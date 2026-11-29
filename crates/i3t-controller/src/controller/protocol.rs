@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 
 use super::switchboard::{Answer, Undelivered};
 use super::usage::UsageReport;
-use super::{Controller, Inner, Live, Seeds, first_failure};
+use super::{Controller, Handling, Inner, Live, Seeds, first_failure};
 use crate::error::{Entity, Error, Rejection, error_chain};
 use crate::netmap::{MAX_ENDPOINTS, VnetFacts};
 use crate::store::{NewSwitch, NodeRecord};
@@ -85,7 +85,7 @@ impl Controller {
         };
         self.wake_if_needed(&inner);
         outcome.map_err(|err| {
-            if let Some(suppressed) = self.error_log_allowance(&err) {
+            if let Some(suppressed) = self.error_log_allowance(Handling::Hello, &err) {
                 tracing::error!(key = ?key, %remote, suppressed, "处理节点报到时出错：{}", error_chain(&err));
             }
             Rejection::Internal

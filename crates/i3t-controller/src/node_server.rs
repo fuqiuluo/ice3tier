@@ -34,7 +34,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use crate::controller::{Admitted, Controller, Waits};
+use crate::controller::{Admitted, Controller, Handling, Waits};
 use crate::error::{Error, Rejection, error_chain};
 use crate::frame::{FrameError, read_frame, write_frame};
 use crate::gate::{Gate, Limits, Pass, Throttle};
@@ -406,7 +406,7 @@ async fn handle_queue(controller: &Arc<Controller>, session: Admitted, remote: I
 
 /// 记下处理节点消息时出的错（限速见 `Controller::error_log_allowance`）。
 fn log_handling_error(controller: &Controller, node: NodeId, err: &Error) {
-    if let Some(suppressed) = controller.error_log_allowance(err) {
+    if let Some(suppressed) = controller.error_log_allowance(Handling::Message, err) {
         tracing::error!(%node, suppressed, "处理节点的消息时出错：{}", error_chain(err));
     }
 }

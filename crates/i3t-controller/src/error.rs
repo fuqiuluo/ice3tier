@@ -131,6 +131,11 @@ impl Error {
         matches!(self, Self::Store(err) if err.is_database_wide())
     }
 
+    /// 判断是否为等别的连接释放锁超时（见 [`StoreError::is_lock_timeout`]）。
+    pub(crate) fn is_lock_timeout(&self) -> bool {
+        matches!(self, Self::Store(err) if err.is_lock_timeout())
+    }
+
     /// 给程序看的分类，管理 API 的应答里用它。
     #[must_use]
     pub const fn code(&self) -> ErrorCode {

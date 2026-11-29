@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use super::groups::resolve_groups;
 use super::nodes::{allocate_address, check_address, check_node_name, inherit, require_node};
 use super::protocol::{Joined, clip};
-use super::{Admitted, Controller, Inner, naming};
+use super::{Admitted, Controller, Handling, Inner, naming};
 use crate::error::{Entity, Error, InField, Rejection, error_chain};
 use crate::secret;
 use crate::store::{DIGEST_LEN, NewNode, NewToken, NodeRecord, Store, TokenRecord, is_pending, token_at};
@@ -158,7 +158,10 @@ impl Controller {
                 rejection
             }
             EnrollFailure::Internal(err) => {
-                tracing::error!(key = ?key, %remote, "处理注册请求时出错：{}", error_chain(&err));
+                // 注册不需要认证，谁都能拿一把新生成的公钥来试：数据库无法读写时同样限速。
+                if let Some(suppressed) = self.error_log_allowance(Handling::Enroll, &err) {
+                    tracing::error!(key = ?key, %remote, suppressed, "处理注册请求时出错：{}", error_chain(&err));
+                }
                 Rejection::Internal
             }
         })

@@ -12,10 +12,11 @@ use i3t_proto::NodeId;
 use tokio::sync::mpsc;
 
 use super::super::testing::{CAN_DO_ALL, Lab, Member, REMOTE, hello, logged};
-use super::super::{Controller, Failures, Timing};
+use super::super::{Controller, Failures, Handling, Timing};
 use super::ordering::{block_column_of, report_endpoints, two_unconnected};
 use super::{is_woken, relations};
-use crate::store::{Scratch, Store};
+use crate::error::{Entity, Error, Rejection};
+use crate::store::{Scratch, Store, StoreError};
 
 /// 让存储里 `nodes` 表的这一列写不进去，模拟这一列暂时写不进去；别的写照常。
 fn block(lab: &Lab, column: &str) {
@@ -505,4 +506,48 @@ fn a_report_whose_route_switches_cannot_be_recorded_still_records_the_rest() {
     assert_eq!(lab.controller.lock().store.node(a.id).unwrap().unwrap().endpoints, [endpoint], "端点已记录");
     assert!(lab.controller.lock().store.switches(a.id, b.id).unwrap().is_empty());
     lab.controller.lock().store.unblock("no_switches", "route_switches");
+}
+
+#[test]
+fn errors_of_each_kind_of_request_are_logged_once_in_a_while_with_their_own_count_and_lock_waits_count_too() {
+    let lab = Lab::new();
+    let down = Error::Store(StoreError::Disconnected);
+    let allow = |handling, err: &Error| lab.controller.error_log_allowance(handling, err);
+    assert_eq!(allow(Handling::Message, &down), Some(0));
+    assert_eq!(allow(Handling::Message, &down), None, "这段时间里只记一条");
+    assert_eq!(allow(Handling::Hello, &down), Some(0), "报到出错另外计数，不被消息出错占掉名额");
+    assert_eq!(allow(Handling::Enroll, &down), Some(0), "注册出错也另外计数");
+    assert_eq!(allow(Handling::Message, &Error::NotFound(Entity::Node)), Some(0), "与数据库无关的错误每条都记");
+
+    // 别的连接锁着整张表：等满一次之后每条语句当即失败，同样限速。
+    let scratch = Scratch::new();
+    let (store, other) = (Store::open(&scratch.database()).unwrap(), Store::open(&scratch.database()).unwrap());
+    other.execute_batch("BEGIN; LOCK TABLE meta IN EXCLUSIVE MODE");
+    store.set_lock_timeout(Duration::from_millis(50));
+    let locked = Error::Store(store.set_meta("k", b"v").unwrap_err());
+    other.execute_batch("ROLLBACK");
+    assert!(locked.is_lock_timeout() && !locked.is_database_wide(), "{locked:?}");
+    assert_eq!(allow(Handling::Message, &locked), None, "和数据库无法读写共用这一类请求的名额");
+}
+
+#[test]
+fn errors_while_enrolling_into_a_database_that_cannot_be_written_are_logged_once_in_a_while() {
+    let mut lab = Lab::new();
+    let network = lab.network("home").id;
+    let secret = lab.secret(network, &CreateEnrollToken::default());
+    lab.controller.lock().store.set_read_only(true);
+    // 注册不需要认证：谁都能拿一把新生成的公钥来试，每一次都会出错。
+    let lines = logged(|| {
+        for _ in 0..3 {
+            let key = lab.fresh_key();
+            let (outbox, _inbox) = mpsc::channel(4);
+            let refused = lab.controller.enroll(key, &secret, &hello(Declared::default()), REMOTE, outbox).err();
+            assert_eq!(refused, Some(Rejection::Internal));
+        }
+    });
+    lab.controller.lock().store.set_read_only(false);
+    let failed: Vec<&String> = lines.iter().filter(|line| line.contains("处理注册请求时出错")).collect();
+    assert_eq!(failed.len(), 1, "{failed:#?}");
+    let key = lab.fresh_key();
+    lab.enroll(key, &secret, Declared::default()).expect("数据库恢复之后照常注册");
 }

@@ -78,8 +78,19 @@ const CONTROLLER_KEY_META: &str = "controller_key";
 const COOLDOWN_SECS: u64 = 90 * 24 * 60 * 60;
 /// 拒绝没有注册的公钥、无效的令牌这一类日志多久最多记一条。谁都能拿一把新生成的公钥连上来，不限的话日志会被刷满。
 const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(10);
-/// 整个数据库无法读写时，处理节点消息出错的日志多久最多记一条，其余的只计数。
-const MESSAGE_ERROR_LOG_EVERY: Duration = Duration::from_secs(10);
+/// 整个数据库无法读写、表被锁住时，处理每一类来自节点的请求出错的日志多久最多记一条，其余的只计数。
+const HANDLING_ERROR_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// 处理的是哪一类来自节点的请求：出错的日志各自限速（见 [`Controller::error_log_allowance`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Handling {
+    /// 已注册的节点报到。
+    Hello,
+    /// 在线节点发来的消息。
+    Message,
+    /// 新节点拿注册令牌注册。
+    Enroll,
+}
 
 /// controller 里的几个时间。默认值是协议约定的，测试里会改短。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,8 +153,11 @@ pub struct Controller {
     check_wake: Notify,
     /// 给还没认出来的连接的拒绝日志限速。
     pub(crate) refusal_log: Throttle,
-    /// 给整个数据库无法读写时处理节点消息、节点报到出错的日志限速：这时每个节点的每份上报、每次回连都会出错。
-    pub(crate) message_error_log: Throttle,
+    /// 给整个数据库无法读写、表被锁住时处理节点报到、节点消息、注册请求出错的日志限速，每一类各一个：
+    /// 这时每个节点的每份上报、每次回连都会出错。
+    hello_error_log: Throttle,
+    message_error_log: Throttle,
+    enroll_error_log: Throttle,
     /// 同一个控制器的节点监听器共用核验配额。重开监听时，旧的阻塞任务仍可能在运行。
     pub(crate) verification_quota: Arc<VerificationQuota>,
 }
@@ -330,7 +344,9 @@ impl Controller {
             release_wake: Notify::new(),
             check_wake: Notify::new(),
             refusal_log: Throttle::new(REFUSAL_LOG_EVERY),
-            message_error_log: Throttle::new(MESSAGE_ERROR_LOG_EVERY),
+            hello_error_log: Throttle::new(HANDLING_ERROR_LOG_EVERY),
+            message_error_log: Throttle::new(HANDLING_ERROR_LOG_EVERY),
+            enroll_error_log: Throttle::new(HANDLING_ERROR_LOG_EVERY),
             verification_quota: VerificationQuota::new(PENDING),
         })
     }
@@ -499,10 +515,21 @@ impl Controller {
         self.wake.notified().await;
     }
 
-    /// 处理节点消息、节点报到时出的错是否记一条错误日志，记的话返回此前省略了几条。整个数据库无法读写时，每个节点的每份上报、
-    /// 每次回连都会出错：这类错误限速（[`Controller::message_error_log`]）；其余错误每条都记。
-    pub(crate) fn error_log_allowance(&self, err: &Error) -> Option<u64> {
-        if err.is_database_wide() { self.message_error_log.allow() } else { Some(0) }
+    /// 处理来自节点的请求（`handling`）时出的错是否记一条错误日志，记的话返回这一类请求此前省略了几条。
+    ///
+    /// 整个数据库无法读写时，每个节点的每份上报、每次回连、每次注册都会出错；别的连接锁着整张表时（例如管理员在做
+    /// `VACUUM FULL`、`ALTER TABLE`）也差不多：存储层等满一次锁之后的一段时间里不再等，每条语句当即失败。这两种错误限速，
+    /// 每一类请求各自计数，省略的条数不混在一起；其余错误每条都记。只锁着一行时出错的只是那一个节点，同样限速。
+    pub(crate) fn error_log_allowance(&self, handling: Handling, err: &Error) -> Option<u64> {
+        if !(err.is_database_wide() || err.is_lock_timeout()) {
+            return Some(0);
+        }
+        let throttle = match handling {
+            Handling::Hello => &self.hello_error_log,
+            Handling::Message => &self.message_error_log,
+            Handling::Enroll => &self.enroll_error_log,
+        };
+        throttle.allow()
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {
