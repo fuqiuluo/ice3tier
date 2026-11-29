@@ -362,12 +362,29 @@ impl Store {
     /// `f` 返回的错误，或开启、提交事务时的数据库错误。若提交请求已发出但未收到响应，则返回
     /// [`StoreError::CommitUnknown`]：此时无法立即确认该事务是否已提交。
     pub fn atomically<T, E: From<StoreError>>(&mut self, f: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
+        self.in_transaction(Unsettled::Track, f)
+    }
+
+    /// 和 [`Store::atomically`] 一样，只是提交没有收到回答时不记下这个事务、不事后去问它算没算数（[`Store::settle_commits`]），
+    /// 照样返回 [`StoreError::CommitUnknown`]。
+    ///
+    /// 给内存里没有任何状态跟着它的写入用，例如只记进界面上的历史的换路：查明它算了数，也没有什么要按数据库补齐的；
+    /// 记下的话，查明之后会照数据库重算一遍各网络，查明之前要等结果的诊断测试也得跟着等。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Store::atomically`]。
+    pub(crate) fn atomically_untracked<T, E: From<StoreError>>(&mut self, f: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
+        self.in_transaction(Unsettled::Forget, f)
+    }
+
+    fn in_transaction<T, E: From<StoreError>>(&mut self, unsettled: Unsettled, f: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
         self.run(|session| session.batch("BEGIN"))?;
         self.transaction.set(Transaction::Open);
         let open = OpenTransaction(self);
         // `f` 出错或者恐慌时 `open` 在这里被丢弃，丢弃即撤销。
         let value = f(self)?;
-        open.commit()?;
+        open.commit(unsettled)?;
         Ok(value)
     }
 
@@ -688,17 +705,29 @@ impl Store {
     }
 }
 
+/// 提交没有收到回答的事务要不要记下、事后去问它算没算数（[`Store::settle_commits`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unsettled {
+    Track,
+    Forget,
+}
+
 /// 开着的事务。提交之前丢掉就是撤销。
 struct OpenTransaction<'a>(&'a Store);
 
 impl OpenTransaction<'_> {
-    fn commit(self) -> Result<(), StoreError> {
+    fn commit(self, unsettled: Unsettled) -> Result<(), StoreError> {
         if self.0.transaction.get() == Transaction::Failed {
             return Err(StoreError::Aborted);
         }
         // 先记录事务编号：提交的响应未能返回时，可凭它事后查询事务是否已生效。未做任何修改的事务没有编号。
-        let transaction: Option<String> =
-            self.0.run(|session| Ok(session.query_one("SELECT pg_current_xact_id_if_assigned()::text", &[])?.try_get(0)?))?;
+        // 不打算事后去问的事务不用记，省一次往返。
+        let transaction: Option<String> = match unsettled {
+            Unsettled::Track => {
+                self.0.run(|session| Ok(session.query_one("SELECT pg_current_xact_id_if_assigned()::text", &[])?.try_get(0)?))?
+            }
+            Unsettled::Forget => None,
+        };
         match self.0.on_session(|session| session.batch("COMMIT")) {
             Ok(()) => {
                 self.0.transaction.set(Transaction::None);
@@ -1405,6 +1434,25 @@ mod tests {
         assert_eq!(answer, Settled { committed: true, pending: false });
         assert_eq!(store.meta("k").unwrap().as_deref(), Some(b"v".as_slice()));
         assert!(!store.has_unsettled_commits(), "问出了结果就不再记着");
+    }
+
+    #[test]
+    fn a_commit_not_to_be_followed_up_that_gets_no_answer_is_still_unknown_but_not_remembered() {
+        let mut store = Store::temporary();
+        store.execute_batch(
+            "CREATE FUNCTION stall() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1.5); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER stall AFTER INSERT OR UPDATE ON meta DEFERRABLE INITIALLY DEFERRED
+                 FOR EACH ROW EXECUTE FUNCTION stall();",
+        );
+        store.set_response_timeout(Duration::from_millis(200));
+        let wake = Arc::new(Notify::new());
+        store.wake_on_unsettled_commit(Arc::clone(&wake));
+        let outcome: Result<(), StoreError> = store.atomically_untracked(|store| store.set_meta("k", b"v"));
+        let error = outcome.unwrap_err();
+        assert!(matches!(error, StoreError::CommitUnknown(_)), "调用方照样知道结果不明：{error:?}");
+        assert!(!store.has_unsettled_commits(), "不记着它，也就不会事后按数据库补齐");
+        let mut woken = std::pin::pin!(wake.notified());
+        assert!(woken.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending(), "也不叫醒谁");
     }
 
     #[test]

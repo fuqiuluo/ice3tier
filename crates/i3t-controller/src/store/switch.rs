@@ -4,6 +4,9 @@
 //! - 一对节点（两个方向一共）只留最近的 [`KEEP_SWITCHES`] 条，一个网络一共最多 [`KEEP_PER_NETWORK`] 条：
 //!   互相通信、又换过路的节点对再多，表的大小也有上限。
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
 use super::codec::{Int, Json, SqlNetwork, SqlNode, Unsigned};
 use super::{Store, StoreError};
 use i3t_model::admin::{KEEP_SWITCHES, NetworkId, SwitchView, Timestamp};
@@ -28,8 +31,12 @@ pub struct NewSwitch {
 impl Store {
     /// 记下一批换路，每条之后删掉这一对和这个网络多出来的老记录，留下的与逐条记下时相同。
     ///
-    /// 全部在一个事务里：要么都记下，要么都不记。整批在提交时落盘一次，不再每条换路各落盘至少一次；
-    /// 代价是多三次往返（开始事务、查询事务编号、提交），只有一条换路时并不更快。
+    /// 全部在一个事务里：要么都记下，要么都不记。整批在提交时落盘一次，不再每条换路各落盘至少一次；代价是多两次往返
+    /// （开始事务、提交）。提交没有收到回答时不记下这个事务事后去问（见 [`Store::atomically_untracked`]）：换路只记进界面上的历史，
+    /// 内存里没有东西跟着它。
+    ///
+    /// 这个网络有几条记录，每批开头数一次，之后随着写入、删除增减：每条之后要删的，就是编号最小的那几条（多出上限的部分）。
+    /// 网络记满之后每条换路都要删一条老的；不这样记着条数的话，每条都要把这个网络的记录排一遍、再扫一遍整张表才找得出来。
     ///
     /// # Errors
     ///
@@ -38,11 +45,39 @@ impl Store {
         if switches.is_empty() {
             return Ok(());
         }
-        self.atomically(|store| switches.iter().try_for_each(|switch| store.insert_switch(switch)))
+        self.atomically_untracked(|store| {
+            let mut counts: BTreeMap<NetworkId, u64> = BTreeMap::new();
+            for switch in switches {
+                let count = match counts.entry(switch.network) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(store.switch_count(switch.network)?),
+                };
+                let dropped = store.insert_switch(switch)?;
+                *count = (*count + 1).saturating_sub(dropped);
+                let excess = count.saturating_sub(u64::from(KEEP_PER_NETWORK));
+                if excess > 0 {
+                    *count = count.saturating_sub(store.delete_oldest_switches(switch.network, excess)?);
+                }
+            }
+            Ok(())
+        })
     }
 
-    /// 记下一次换路，然后把这一对和这个网络多出来的老记录删掉。
-    fn insert_switch(&self, switch: &NewSwitch) -> Result<(), StoreError> {
+    /// 这个网络现在有几条换路的记录。
+    fn switch_count(&self, network: NetworkId) -> Result<u64, StoreError> {
+        let sql = "SELECT COUNT(*) FROM route_switches WHERE network_id = $1";
+        self.query_one(sql, &[&SqlNetwork(network)], |row| Ok(row.try_get::<_, Unsigned>(0)?.0))
+    }
+
+    /// 删掉这个网络编号最小的 `count` 条换路，返回删了几条。
+    fn delete_oldest_switches(&self, network: NetworkId, count: u64) -> Result<u64, StoreError> {
+        let sql = "DELETE FROM route_switches WHERE id IN (SELECT id FROM route_switches WHERE network_id = $1 ORDER BY id LIMIT $2)";
+        let deleted = self.execute(sql, &[&SqlNetwork(network), &Unsigned(count)])?;
+        Ok(u64::try_from(deleted).unwrap_or(u64::MAX))
+    }
+
+    /// 记下一次换路，然后把这一对多出来的老记录删掉，返回删了几条（可能就是刚记下的这一条：它的时刻比留着的都早）。
+    fn insert_switch(&self, switch: &NewSwitch) -> Result<u64, StoreError> {
         self.execute(
             "INSERT INTO route_switches (network_id, from_node, to_node, at, previous, route, cause) VALUES ($1, $2, $3, $4, $5, $6, $7)",
             &[
@@ -56,19 +91,14 @@ impl Store {
             ],
         )?;
         let keep = u32::try_from(KEEP_SWITCHES).unwrap_or(u32::MAX);
-        self.execute(
+        let dropped = self.execute(
             "DELETE FROM route_switches WHERE network_id = $1 AND ((from_node = $2 AND to_node = $3) OR (from_node = $3 AND to_node = $2))
              AND id NOT IN (
                  SELECT id FROM route_switches WHERE network_id = $1 AND ((from_node = $2 AND to_node = $3) OR (from_node = $3 AND to_node = $2))
                  ORDER BY at DESC, id DESC LIMIT $4)",
             &[&SqlNetwork(switch.network), &SqlNode(switch.from), &SqlNode(switch.to), &Int(keep)],
         )?;
-        self.execute(
-            "DELETE FROM route_switches WHERE network_id = $1 AND id NOT IN (
-                 SELECT id FROM route_switches WHERE network_id = $1 ORDER BY id DESC LIMIT $2)",
-            &[&SqlNetwork(switch.network), &Int(KEEP_PER_NETWORK)],
-        )?;
-        Ok(())
+        Ok(u64::try_from(dropped).unwrap_or(u64::MAX))
     }
 
     /// `from` 发往 `to` 这个方向留着的换路，新的在前。
@@ -92,7 +122,8 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::fixtures::store_with_nodes;
+    use crate::store::NewNetwork;
+    use crate::store::fixtures::{home, new_node, store_with_nodes};
 
     #[test]
     fn a_pair_keeps_its_latest_switches_in_both_directions_and_they_go_with_the_node() {
@@ -206,5 +237,39 @@ mod tests {
         assert_eq!(store.query_i64("SELECT COUNT(*) FROM route_switches"), i64::from(KEEP_PER_NETWORK), "不超过上限");
         assert_eq!(store.query_i64("SELECT MIN(id) FROM route_switches"), oldest + 2, "删掉的是最老的两条");
         assert_eq!(store.switches(nodes[0], nodes[2]).unwrap().len(), 2, "新记下的都在");
+    }
+
+    #[test]
+    fn a_network_over_the_limit_is_cut_back_to_it_and_other_networks_are_left_alone() {
+        let (mut store, network, nodes) = store_with_nodes(3);
+        let elsewhere = store.insert_network(&NewNetwork { name: "office".to_owned(), ..home() }).unwrap();
+        let (x, y) = (store.insert_node(&new_node(elsewhere, 8)).unwrap(), store.insert_node(&new_node(elsewhere, 9)).unwrap());
+        // 别的网络的记录更老，编号都更小；这个网络已经比上限多了 3 条（例如上限改小了）。
+        let fill = |network: NetworkId, from: NodeId, to: NodeId, count: u32| {
+            store.execute_batch(&format!(
+                "INSERT INTO route_switches (network_id, from_node, to_node, at, previous, route, cause)
+                 SELECT {}, {}, {}, n, '0', '0', '0' FROM generate_series(1, {count}) AS n",
+                network.0,
+                from.get(),
+                to.get()
+            ));
+        };
+        fill(elsewhere, x, y, 5);
+        fill(network, nodes[0], nodes[1], KEEP_PER_NETWORK + 3);
+        let oldest = store.query_i64(&format!("SELECT MIN(id) FROM route_switches WHERE network_id = {}", network.0));
+        let switch = NewSwitch {
+            network,
+            from: nodes[0],
+            to: nodes[2],
+            at: 10,
+            previous: Route::None,
+            route: Route::Direct { addr: "203.0.113.7:20330".parse().unwrap() },
+            cause: RouteCause::DirectVerified,
+        };
+        store.insert_switches(&[switch]).unwrap();
+        let count = |network: NetworkId| store.query_i64(&format!("SELECT COUNT(*) FROM route_switches WHERE network_id = {}", network.0));
+        assert_eq!(count(network), i64::from(KEEP_PER_NETWORK), "回到上限");
+        assert_eq!(store.query_i64(&format!("SELECT MIN(id) FROM route_switches WHERE network_id = {}", network.0)), oldest + 4);
+        assert_eq!(count(elsewhere), 5, "别的网络的不动");
     }
 }
