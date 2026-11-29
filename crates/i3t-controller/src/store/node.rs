@@ -217,6 +217,34 @@ impl Store {
         self.query(&format!("{SELECT} WHERE network_id = $1 ORDER BY id"), &[&SqlNetwork(network)], NodeRecord::from_row)
     }
 
+    /// 一个网络里编号在 `ids` 之中的节点，按编号排。不在这个网络里的、已经不存在的不返回。
+    ///
+    /// # Errors
+    ///
+    /// 读数据库失败，包括其中有一个节点的记录读不出来。
+    pub fn nodes_among(&self, network: NetworkId, ids: impl IntoIterator<Item = NodeId>) -> Result<Vec<NodeRecord>, StoreError> {
+        let ids: Vec<i64> = ids.into_iter().map(|id| i64::from(id.get())).collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!("{SELECT} WHERE id = ANY($1) AND network_id = $2 ORDER BY id");
+        self.query(&sql, &[&ids, &SqlNetwork(network)], NodeRecord::from_row)
+    }
+
+    /// `ids` 之中仍是这个网络里的节点的那些：只看编号，不读节点的其余各项。
+    ///
+    /// # Errors
+    ///
+    /// 读数据库失败。
+    pub fn members_among(&self, network: NetworkId, ids: impl IntoIterator<Item = NodeId>) -> Result<BTreeSet<NodeId>, StoreError> {
+        let ids: Vec<i64> = ids.into_iter().map(|id| i64::from(id.get())).collect();
+        if ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let sql = "SELECT id FROM nodes WHERE id = ANY($1) AND network_id = $2";
+        self.query_into(sql, &[&ids, &SqlNetwork(network)], |row| Ok(row.try_get::<_, SqlNode>(0)?.0))
+    }
+
     /// 一个网络里启用了 relay 的节点。
     ///
     /// # Errors
@@ -593,6 +621,30 @@ mod tests {
         assert_eq!(store.exits_among(ours, asked).unwrap(), [exit].into(), "{plain} 没有启用出口，{other} 在别的网络，{unknown} 没有");
         assert_eq!(store.exits_among(theirs, asked).unwrap(), [other].into());
         assert!(store.exits_among(ours, [plain]).unwrap().is_empty(), "只看问到的");
+    }
+
+    #[test]
+    fn nodes_among_and_members_among_are_the_given_nodes_of_one_network() {
+        let store = Store::temporary();
+        let ours = store.insert_network(&home()).unwrap();
+        let theirs = store.insert_network(&NewNetwork { name: "office".to_owned(), ..home() }).unwrap();
+        let (a, b, c, other) = (
+            store.insert_node(&new_node(ours, 1)).unwrap(),
+            store.insert_node(&new_node(ours, 2)).unwrap(),
+            store.insert_node(&new_node(ours, 3)).unwrap(),
+            store.insert_node(&new_node(theirs, 4)).unwrap(),
+        );
+        let unknown = NodeId::new(999).unwrap();
+        let asked = [c, a, other, unknown];
+        let read: Vec<NodeRecord> = store.nodes_among(ours, asked).unwrap();
+        assert_eq!(
+            read,
+            [store.node(a).unwrap().unwrap(), store.node(c).unwrap().unwrap()],
+            "{b} 没问到，{other} 在别的网络，{unknown} 没有"
+        );
+        assert_eq!(store.members_among(ours, asked).unwrap(), [a, c].into());
+        assert_eq!(store.members_among(theirs, asked).unwrap(), [other].into());
+        assert!(store.nodes_among(ours, []).unwrap().is_empty() && store.members_among(ours, []).unwrap().is_empty());
     }
 
     #[test]

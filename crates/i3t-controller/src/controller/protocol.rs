@@ -553,14 +553,20 @@ impl Inner {
         Ok(())
     }
 
-    /// 节点报的换路记进历史。只记对端还是这个网络里的节点的；一次最多 [`MAX_REPORTED_SWITCHES`] 条，一起写入（见 [`Store::insert_switches`]）。
+    /// 节点报的换路记进历史。只记对端还是这个网络里的节点的（一条语句按编号查出来）；一次最多 [`MAX_REPORTED_SWITCHES`] 条，
+    /// 一起写入（见 [`Store::insert_switches`]）。
     ///
     /// [`Store::insert_switches`]: crate::store::Store::insert_switches
     fn switches_reported(&mut self, node: &NodeRecord, switches: &[RouteSwitch]) -> Result<(), Error> {
+        let switches = &switches[..switches.len().min(MAX_REPORTED_SWITCHES)];
+        if switches.is_empty() {
+            return Ok(());
+        }
         let now = self.clock.now();
+        let members = self.store.members_among(node.network, switches.iter().map(|switch| switch.peer))?;
         let mut recorded = Vec::new();
-        for switch in switches.iter().take(MAX_REPORTED_SWITCHES) {
-            if self.store.node(switch.peer)?.is_none_or(|peer| peer.network != node.network) {
+        for switch in switches {
+            if !members.contains(&switch.peer) {
                 continue;
             }
             recorded.push(NewSwitch {
