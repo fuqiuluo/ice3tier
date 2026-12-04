@@ -937,19 +937,10 @@ fn create_key(path: &Path) -> Result<NodeKey, Error> {
     Ok(key)
 }
 
-/// 新建一个只有属主可读的文件，已经有了就失败，不覆盖。密钥用它。
+/// 新建一个只有可信的账户能读的文件，已经有了就失败，不覆盖。密钥用它：Windows 上不继承数据目录的访问控制（#81）。
 fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    // 别的平台靠数据目录本身的权限。
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, PRIVATE_MODE);
-    options.open(path)
+    i3t_crypto::create_private_file(path)
 }
-
-/// 只有属主可读写。
-#[cfg(unix)]
-const PRIVATE_MODE: u32 = 0o600;
 
 /// 写完并且落盘之后才算写好。
 fn write_synced(mut file: fs::File, content: &[u8]) -> std::io::Result<()> {

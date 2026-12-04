@@ -20,7 +20,7 @@
 mod texts;
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -123,17 +123,10 @@ fn keygen(out: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 新建一个只有属主可读写的文件。文件已经存在时失败：签名密钥不能被不小心盖掉。
-#[cfg(unix)]
+/// 新建一个只有可信的账户能读写的文件（Windows 上不继承所在目录的访问控制）。文件已经存在时失败：签名密钥不能被
+/// 不小心盖掉。
 fn create_private(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
-}
-
-// Windows 上文件的访问控制继承自所在的目录，所以要把密钥放在只有自己能进的目录里。
-#[cfg(not(unix))]
-fn create_private(path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
+    i3t_crypto::create_private_file(path)
 }
 
 /// `security_floor` 是这次发布写的安全下限；它不能比这次发布的版本新，否则这一版自己也算有安全问题。

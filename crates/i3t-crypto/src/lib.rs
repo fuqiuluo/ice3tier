@@ -7,6 +7,8 @@
 //!   证书是用节点密钥自签的，校验时不看证书链，只把证书里的公钥和期望的公钥比对。
 
 pub mod key;
+pub mod private;
 pub mod tls;
 
 pub use key::{BadSignature, KeyError, NodeKey, Signature, verify};
+pub use private::create_private_file;

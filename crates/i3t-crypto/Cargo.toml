@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "ice3tier 的节点密钥、签名，以及按公钥互相认证的 TLS 配置"
+description = "ice3tier 的节点密钥、签名、放私钥的文件，以及按公钥互相认证的 TLS 配置"
 
 [dependencies]
 base64.workspace = true
@@ -15,6 +15,12 @@ rcgen.workspace = true
 ring.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
