@@ -11,7 +11,7 @@
 use std::time::{Duration, Instant};
 
 /// 空闲 lane 的目标最多这么多条。
-pub(crate) const MAX_IDLE_TARGET: usize = 64;
+pub const MAX_IDLE_TARGET: usize = 64;
 
 const RISE: Duration = Duration::from_secs(1);
 const FALL: Duration = Duration::from_secs(5);

@@ -208,9 +208,9 @@ fn command(lang: Lang) -> clap::Command {
         .mut_subcommand("set", |sub| {
             sub.about(h.set)
                 .mut_arg("setting", |arg| {
-                    arg.value_name("can-exit|can-relay|relay-address|throughput-tests|profile|network|firewall|mtu|offload")
+                    arg.value_name("can-exit|can-relay|relay-address|throughput-tests|profile|network|firewall|mtu|offload|lane-pool")
                 })
-                .mut_arg("value", |arg| arg.value_name("on|off|low-footprint|balanced|high-throughput|IP:PORT|576-1500"))
+                .mut_arg("value", |arg| arg.value_name("on|off|low-footprint|balanced|high-throughput|IP:PORT|576-1500|0-64"))
         })
         .mut_subcommand("status", |sub| sub.about(h.status))
         .mut_subcommand("routes", |sub| sub.about(h.routes))

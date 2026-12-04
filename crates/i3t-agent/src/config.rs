@@ -42,6 +42,8 @@ pub struct Config {
     pub performance: PerformanceConfig,
     #[serde(default)]
     pub network: Network,
+    #[serde(default)]
+    pub lane: Lane,
     /// 原透明访问配置（`[intercept]`），已由虚拟网卡取代：仍接受但不生效，节点启动时记录日志（[`Config::retired`]）。
     #[serde(default, rename = "intercept")]
     retired_intercept: Option<Retired>,
@@ -139,7 +141,7 @@ impl Config {
                 }
                 Change::CanForward(_) => {}
                 Change::Profile(profile) => document[section][key] = toml_edit::value(profile.spelling()),
-                Change::Mtu(mtu) => document[section][key] = toml_edit::value(i64::from(mtu)),
+                Change::Mtu(mtu) | Change::LanePool(mtu) => document[section][key] = toml_edit::value(i64::from(mtu)),
                 Change::RelayAddress(Some(address)) => document[section][key] = toml_edit::value(address.to_string()),
                 Change::RelayAddress(None) => {
                     if let Some(table) = document.get_mut(section).and_then(toml_edit::Item::as_table_like_mut) {
@@ -255,6 +257,9 @@ impl Config {
         if !i3t_vnet::MTU_RANGE.contains(&self.network.mtu) {
             bail!((texts().bad_mtu)(&self.network.mtu.to_string()));
         }
+        if usize::from(self.lane.pool) > MAX_LANE_POOL {
+            bail!((texts().bad_lane_pool)(&self.lane.pool.to_string()));
+        }
         for entry in self.local.readers.iter().chain(&self.local.operators) {
             entry.parse::<Account>()?;
         }
@@ -278,6 +283,7 @@ impl Default for Config {
             tests: Tests::default(),
             performance: PerformanceConfig::default(),
             network: Network::default(),
+            lane: Lane::default(),
             retired_intercept: None,
             log: Log::default(),
             local: LocalAccess::default(),
@@ -347,7 +353,8 @@ impl Capability {
     }
 }
 
-/// `i3t set` 能改的项：两项声明、声明的 relay 地址、接不接受吞吐测试、性能档位、虚拟网卡、它的防火墙规则和 MTU，和不再起作用的 `can-forward`。
+/// `i3t set` 能改的项：两项声明、声明的 relay 地址、接不接受吞吐测试、性能档位、虚拟网卡、它的防火墙规则和 MTU、ice3proxy 的
+/// 预备连接数，和不再起作用的 `can-forward`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
     Declare(Capability),
@@ -368,6 +375,8 @@ pub enum Setting {
     Mtu,
     /// 虚拟网卡与内核之间是否启用分片卸载（`[network] offload`，仅 Linux 支持）。
     Offload,
+    /// 和每个对端之间至少备着几条空闲的 ice3proxy 连接（`[lane] pool`）。
+    LanePool,
 }
 
 impl Setting {
@@ -384,6 +393,7 @@ impl Setting {
             Self::Firewall => ("network", "firewall"),
             Self::Mtu => ("network", "mtu"),
             Self::Offload => ("network", "offload"),
+            Self::LanePool => ("lane", "pool"),
         }
     }
 
@@ -415,6 +425,10 @@ impl Setting {
                 Ok(mtu) if i3t_vnet::MTU_RANGE.contains(&mtu) => Change::Mtu(mtu),
                 Ok(_) | Err(_) => bail!((t.bad_mtu)(value)),
             },
+            Self::LanePool => match value.parse::<u16>() {
+                Ok(pool) if usize::from(pool) <= MAX_LANE_POOL => Change::LanePool(pool),
+                Ok(_) | Err(_) => bail!((t.bad_lane_pool)(value)),
+            },
             Self::Profile => Change::Profile(value.parse().map_err(|_| anyhow::anyhow!((t.unknown_profile)(value)))?),
             Self::RelayAddress => match value {
                 "off" => Change::RelayAddress(None),
@@ -431,7 +445,7 @@ impl Setting {
 }
 
 /// 命令行上的写法：`can-exit`、`can-relay`、`can-forward`、`relay-address`、`throughput-tests`、`profile`、`network`、`firewall`、`mtu`、
-/// `offload`。
+/// `offload`、`lane-pool`。
 impl FromStr for Setting {
     type Err = anyhow::Error;
 
@@ -454,6 +468,7 @@ impl Setting {
             "firewall" => Ok(Self::Firewall),
             "mtu" => Ok(Self::Mtu),
             "offload" => Ok(Self::Offload),
+            "lane-pool" => Ok(Self::LanePool),
             other => Err(anyhow::anyhow!((t.unknown_setting)(other))),
         }
     }
@@ -471,6 +486,7 @@ impl fmt::Display for Setting {
             Self::Firewall => f.write_str("firewall"),
             Self::Mtu => f.write_str("mtu"),
             Self::Offload => f.write_str("offload"),
+            Self::LanePool => f.write_str("lane-pool"),
         }
     }
 }
@@ -489,6 +505,7 @@ pub enum Change {
     Firewall(bool),
     Mtu(u16),
     Offload(bool),
+    LanePool(u16),
 }
 
 impl Change {
@@ -504,6 +521,7 @@ impl Change {
             Self::Firewall(_) => Setting::Firewall,
             Self::Mtu(_) => Setting::Mtu,
             Self::Offload(_) => Setting::Offload,
+            Self::LanePool(_) => Setting::LanePool,
         }
     }
 }
@@ -520,6 +538,7 @@ impl fmt::Display for Change {
             | Self::Offload(on) => f.write_str(if *on { "on" } else { "off" }),
             Self::Profile(profile) => f.write_str(profile.spelling()),
             Self::Mtu(mtu) => mtu.fmt(f),
+            Self::LanePool(pool) => pool.fmt(f),
             Self::RelayAddress(Some(address)) => address.fmt(f),
             Self::RelayAddress(None) => f.write_str("off"),
         }
@@ -742,6 +761,30 @@ const fn default_mtu() -> u16 {
 impl Default for Network {
     fn default() -> Self {
         Self { enabled: true, firewall: true, mtu: default_mtu(), offload: true }
+    }
+}
+
+/// ice3proxy（`[lane]`）：代理选了 ice3proxy 时，本节点和对端之间每条流一条只属于它的 TCP 连接。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lane {
+    /// 和每个对端之间平时至少备着几条空闲的连接（`i3t set lane-pool`），0 到 [`MAX_LANE_POOL`]。新流来得快时实际备的
+    /// 跟着往上走，最多也是 [`MAX_LANE_POOL`]。备得多，突发的新流不用等建连；每条都是一条 TCP 连接，两端各占一点内存。
+    /// 重启后生效。
+    #[serde(default = "default_lane_pool")]
+    pub pool: u16,
+}
+
+/// `[lane] pool` 最多写多少：和按需备的上限一样。
+pub const MAX_LANE_POOL: usize = i3t_lane::MAX_IDLE_TARGET;
+
+fn default_lane_pool() -> u16 {
+    u16::try_from(i3t_lane::LaneConfig::default().min_idle).unwrap_or(u16::MAX)
+}
+
+impl Default for Lane {
+    fn default() -> Self {
+        Self { pool: default_lane_pool() }
     }
 }
 
@@ -1003,6 +1046,39 @@ mod tests {
         Config::set(&path, mtu.change("1400").unwrap()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), texts().template.replace("mtu = 1280", "mtu = 1400"));
         assert_eq!(Config::load(&path).unwrap().network.mtu, 1400);
+    }
+
+    #[test]
+    fn the_ice3proxy_pool_is_a_local_setting_within_its_range() {
+        assert_eq!(Lane::default().pool, i3t_model::local::DEFAULT_LANE_POOL, "没写时和 lane 自己的默认值一样，i3t status 据此不列它");
+        assert_eq!(Config::parse("[lane]\npool = 0\n").unwrap().lane, Lane { pool: 0 });
+        assert_eq!(Config::parse("[lane]\npool = 64\n").unwrap().lane, Lane { pool: 64 });
+        let error = error_of("[lane]\npool = 65\n");
+        assert!(error.contains(&(texts().bad_lane_pool)("65")), "{error}");
+        assert!(Config::parse("[lane]\npool = -1\n").is_err());
+        assert!(Config::parse("[lane]\nsize = 4\n").is_err(), "不认识的键照样报错");
+
+        let pool: Setting = "lane-pool".parse().unwrap();
+        assert_eq!((pool, pool.to_string()), (Setting::LanePool, "lane-pool".to_owned()));
+        assert_eq!(pool.change("0").unwrap(), Change::LanePool(0));
+        assert_eq!(pool.change("64").unwrap().to_string(), "64");
+        for bad in ["65", "-1", "on", "4.5", ""] {
+            assert_eq!(pool.change(bad).unwrap_err().to_string(), (texts().bad_lane_pool)(bad), "{bad}");
+        }
+
+        // 模板里的那一行原地改，别的字节不动。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Config::set(&path, pool.change("8").unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), texts().template.replace("pool = 4", "pool = 8"));
+        assert_eq!(Config::load(&path).unwrap().lane.pool, 8);
+
+        // 更早的版本写的文件里没有这一节：加成一节。
+        let old = dir.path().join("old.toml");
+        fs::write(&old, "port = 20330\n").unwrap();
+        Config::set(&old, Change::LanePool(2)).unwrap();
+        assert!(fs::read_to_string(&old).unwrap().ends_with("[lane]\npool = 2\n"));
+        assert_eq!(Config::load(&old).unwrap().lane.pool, 2);
     }
 
     #[test]

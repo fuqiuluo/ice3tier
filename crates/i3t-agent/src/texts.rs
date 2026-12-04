@@ -26,6 +26,7 @@ pub(crate) struct Texts {
     pub(crate) unknown_profile: fn(&str) -> String,
     pub(crate) bad_relay_address: fn(&str) -> String,
     pub(crate) bad_mtu: fn(&str) -> String,
+    pub(crate) bad_lane_pool: fn(&str) -> String,
     pub(crate) performance_range: fn(&str, u64, u64) -> String,
     pub(crate) not_an_address: fn(&str) -> String,
     pub(crate) create_state_dir: fn(&Path) -> String,
@@ -131,7 +132,9 @@ static ZH: Texts = Texts {
     metrics_not_loopback: |addr| format!("metrics.listen = \"{addr}\" 不是回环地址：指标接口无认证保护，仅允许绑定 127.0.0.1 或 [::1]。"),
     same_proxy_address: |addr| format!("proxy.socks5 与 proxy.http 不能使用相同地址 {addr}"),
     unknown_setting: |other| {
-        format!("未知设置项 {other}：支持 can-exit、can-relay、relay-address、throughput-tests、profile、network、firewall、mtu、offload")
+        format!(
+            "未知设置项 {other}：支持 can-exit、can-relay、relay-address、throughput-tests、profile、network、firewall、mtu、offload、lane-pool"
+        )
     },
     not_a_switch: |other| format!("\"{other}\" 不是有效的开关值：请填写 on 或 off"),
     unknown_profile: |other| format!("未知性能档位 \"{other}\"：支持 low-footprint、balanced、high-throughput"),
@@ -139,6 +142,7 @@ static ZH: Texts = Texts {
         format!("\"{text}\" 不是有效的中继地址：请填写其他节点可达的“地址:端口”（如 \"203.0.113.9:40330\"）或 \"off\"")
     },
     bad_mtu: |text| format!("无效的虚拟网卡 MTU \"{text}\"：请填写 576 至 1500 之间的字节数（默认 1280）"),
+    bad_lane_pool: |text| format!("无效的 ice3proxy 预备连接数 \"{text}\"：请填写 0 至 64 之间的整数（默认 4）"),
     performance_range: |key, low, high| format!("performance.{key} 必须在 {low} 至 {high} 之间"),
     not_an_address: |text| format!("\"{text}\" 不是有效地址：请填写“地址:端口”（如 \"127.0.0.1:1080\"）或 \"off\""),
     create_state_dir: |path| format!("创建状态目录 {}", path.display()),
@@ -231,7 +235,7 @@ static EN: Texts = Texts {
     same_proxy_address: |addr| format!("proxy.socks5 and proxy.http can't share the address {addr}"),
     unknown_setting: |other| {
         format!(
-            "No setting {other}: possible values: can-exit, can-relay, relay-address, throughput-tests, profile, network, firewall, mtu, offload"
+            "No setting {other}: possible values: can-exit, can-relay, relay-address, throughput-tests, profile, network, firewall, mtu, offload, lane-pool"
         )
     },
     not_a_switch: |other| format!("\"{other}\" isn't a switch value: write on or off"),
@@ -240,6 +244,7 @@ static EN: Texts = Texts {
         format!("\"{text}\" can't be a relay address: write an address:port other nodes can reach, e.g. \"203.0.113.9:40330\", or \"off\"")
     },
     bad_mtu: |text| format!("The virtual adapter's MTU can't be \"{text}\": write a number of bytes from 576 to 1500 (default 1280)"),
+    bad_lane_pool: |text| format!("The ice3proxy pool can't be \"{text}\": write a whole number from 0 to 64 (default 4)"),
     performance_range: |key, low, high| format!("performance.{key} must be between {low} and {high}"),
     not_an_address: |text| format!("\"{text}\" isn't an address: write \"127.0.0.1:1080\" (address:port) or \"off\""),
     create_state_dir: |path| format!("Creating the state directory {}", path.display()),
@@ -381,6 +386,12 @@ mtu = 1280
 # 若管理员在 controller 上关闭了网络级分片卸载，此处开启也不会生效。
 offload = true
 
+# ice3proxy：管理员给代理选了 ice3proxy 时，代理的每条流走一条只属于它的 TCP 连接。
+[lane]
+# 和每个对端之间平时至少备着几条空闲的连接（0 至 64；i3t set lane-pool 4）。新流来得快时实际备的会自动增加，最多 64。
+# 备得多，突发的新流不用等建连；每条都占一条 TCP 连接。0 表示不预先备，有流时再建。
+pool = 4
+
 [log]
 # 日志级别：error、warn、info、debug、trace。
 level = "info"
@@ -459,6 +470,13 @@ mtu = 1280
 # whether it is the cause when transfers over the adapter stall or arrive damaged. Where the admin turned this off for
 # the network on the controller, it stays off whatever is written here.
 offload = true
+
+# ice3proxy: when the admin picks ice3proxy for a proxy, each of its streams gets a TCP connection of its own.
+[lane]
+# Idle connections kept ready to each peer at least (0 to 64; i3t set lane-pool 4). When new streams come fast, more are
+# kept by themselves, up to 64. More means a burst of new streams waits less; each one is a TCP connection. 0 keeps none
+# ready and connects when a stream needs one.
+pool = 4
 
 [log]
 # Log level: error, warn, info, debug, trace.

@@ -6,7 +6,9 @@ use std::time::Duration;
 use i3t_lang::table::{Fields, Table};
 use i3t_lang::{Lang, NONE, optional};
 use i3t_model::control::{BindCause, LaneReport, Route, VnetReport, VnetState};
-use i3t_model::local::{Identity, Link, ListenerState, LiveListener, LiveStatus, PingOutcome, PingReport, RelayName, Settings};
+use i3t_model::local::{
+    DEFAULT_LANE_POOL, Identity, Link, ListenerState, LiveListener, LiveStatus, PingOutcome, PingReport, RelayName, Settings,
+};
 use i3t_model::update::UpdateStatus;
 use i3t_proto::NodeId;
 
@@ -28,6 +30,10 @@ pub fn local(state_dir: &Path, identity: &Identity, settings: Option<&Settings>)
         fields.add(t.declared, lang.list(declared.into_iter().filter_map(|(on, name)| on.then_some(name))));
         if let Some(address) = settings.relay_address {
             fields.add(t.relay_address, address.to_string());
+        }
+        // 和别的调优项一样，没改过的不列。
+        if let Some(pool) = settings.lane_pool.filter(|&pool| pool != DEFAULT_LANE_POOL) {
+            fields.add(t.lane_pool, pool.to_string());
         }
     }
     if let Some(controller) = &identity.controller {

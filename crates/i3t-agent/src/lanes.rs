@@ -109,12 +109,21 @@ struct Dialling {
     handoff: bool,
 }
 
+/// 按本机配置的预备连接数调好的 lane 设置。
+fn lane_config(pool: usize) -> LaneConfig {
+    let mut config = LaneConfig::default();
+    config.min_idle = pool;
+    config
+}
+
 impl NodeLanes {
+    /// `pool` 是和每个对端之间平时至少备着几条空闲的 lane（本机配置的 `[lane] pool`）。
+    ///
     /// # Errors
     ///
     /// 用节点密钥签 lane 的证书失败。
-    pub(crate) fn new(key: &NodeKey, endpoint: Arc<Endpoint>) -> anyhow::Result<Self> {
-        let lanes = Lanes::new(key, LaneConfig::default()).context("用节点密钥给 ice3proxy 签证书")?;
+    pub(crate) fn new(key: &NodeKey, endpoint: Arc<Endpoint>, pool: usize) -> anyhow::Result<Self> {
+        let lanes = Lanes::new(key, lane_config(pool)).context("用节点密钥给 ice3proxy 签证书")?;
         let timing = Timing { settle: SETTLE, hold: hold() };
         Ok(Self { lanes: Arc::new(lanes), endpoint, settings: Arc::default(), dialling: Mutex::default(), timing })
     }
@@ -494,6 +503,13 @@ mod tests {
     }
 
     #[test]
+    fn the_configured_pool_is_the_least_kept_idle() {
+        assert_eq!(super::lane_config(0).min_idle, 0);
+        assert_eq!(super::lane_config(12).min_idle, 12);
+        assert_eq!(super::lane_config(12).claim_wait, LaneConfig::default().claim_wait, "别的不变");
+    }
+
+    #[test]
     fn only_peers_with_lanes_on_that_one_side_can_dial_are_planned() {
         let mut map = netmap(1);
         let off = with_peer(&mut map, 2, LaneMode::Off);
@@ -653,7 +669,7 @@ mod tests {
                 map.peers[0].key = peer_key.public();
                 let (netmap_tx, netmap_rx) = watch::channel(Arc::new(map));
                 let endpoint = Arc::new(bind_relay_endpoint(&key, &netmap_rx));
-                let lanes = Arc::new(NodeLanes::new(&key, Arc::clone(&endpoint)).unwrap());
+                let lanes = Arc::new(NodeLanes::new(&key, Arc::clone(&endpoint), LaneConfig::default().min_idle).unwrap());
                 // 先同步应用初始 netmap，确保 relay 的 TCP handoff 在对端开始拨号前已就绪。
                 lanes.apply(&netmap_rx.borrow());
                 let acceptor = lanes.acceptor();

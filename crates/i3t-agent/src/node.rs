@@ -266,7 +266,7 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         quota.map_or_else(QuotaState::default, |record| QuotaState { period_start: record.period_start, used_bytes: record.used_bytes });
     let ports = Arc::new(StatePorts::open(state.clone()));
     // 入口和出口用的连接层：共用的连接，加上 controller 让备着的 ice3proxy（只给选了它的代理的 TCP 流用）。
-    let lanes = Arc::new(NodeLanes::new(&key, Arc::clone(&endpoint))?);
+    let lanes = Arc::new(NodeLanes::new(&key, Arc::clone(&endpoint), usize::from(config.lane.pool))?);
     let connector = lanes.connector();
     // 每条流结束时的摘要里写这对节点的连接走的路，入口和出口问的是同一个。
     let routes: SharedRoutes = Arc::new(EndpointRoutes(Arc::clone(&endpoint)));

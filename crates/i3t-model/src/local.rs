@@ -267,6 +267,9 @@ pub struct NetmapSummary {
     pub relays: usize,
 }
 
+/// `[lane] pool` 没有写时的值。
+pub const DEFAULT_LANE_POOL: u16 = 4;
+
 /// 方法 `settings` 的结果：`i3t set` 能改的每一项现在的值，和几项只读的。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Settings {
@@ -293,6 +296,9 @@ pub struct Settings {
     pub mtu: u16,
     #[serde(default)]
     pub offload: bool,
+    /// 和每个对端之间平时至少备着几条空闲的 ice3proxy 连接（`[lane] pool`）。没有这一项的老 Core 是 `None`。
+    #[serde(default)]
+    pub lane_pool: Option<u16>,
     /// 节点被 `down` 停下了。它是开关，不在配置文件里。
     #[serde(default)]
     pub down: bool,
@@ -758,6 +764,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn settings_from_a_core_without_the_lane_pool_still_read() {
+        let old: Settings = serde_json::from_value(json!({"port": 20330, "mtu": 1280, "offload": true})).unwrap();
+        assert_eq!(old.lane_pool, None);
+        let new = Settings { lane_pool: Some(8), ..Settings::default() };
+        assert_eq!(serde_json::to_value(&new).unwrap()["lane_pool"], 8);
+        assert_eq!(serde_json::from_value::<Settings>(serde_json::to_value(&new).unwrap()).unwrap(), new);
+    }
 
     #[test]
     fn messages_are_written_as_the_spec_shows() {

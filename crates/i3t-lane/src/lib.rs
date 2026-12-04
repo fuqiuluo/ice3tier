@@ -97,6 +97,7 @@ mod stream;
 #[cfg(feature = "test-util")]
 pub mod testing;
 
+pub use demand::MAX_IDLE_TARGET;
 pub use endpoint::{LaneConfig, LanePeer, Lanes, NoDatagrams, is_lane};
 pub use error::{LaneError, OpenLaneError};
 pub use frame::FrameError;

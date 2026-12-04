@@ -310,6 +310,7 @@ impl Shared {
             firewall: config.network.firewall,
             mtu: config.network.mtu,
             offload: config.network.offload,
+            lane_pool: Some(config.lane.pool),
             down: self.state.is_down()?,
             config_path: path.display().to_string(),
         })
