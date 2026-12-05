@@ -372,7 +372,18 @@ mod tests {
         let stale = std::os::unix::net::UnixListener::bind(endpoint.path()).unwrap();
         drop(stale);
         assert!(matches!(connect(&endpoint).await, Err(ConnectError::NotRunning)), "残留的文件当作没有在运行");
-        let _listener = Listener::bind(&endpoint).expect("删掉残留的重建");
+        // 同时在跑的测试 fork 出来的子进程（比如上面执行 `id -G` 的那个）在 exec 之前拿着 `core.lock` 的一份描述符
+        // （O_CLOEXEC 到 exec 才关），刚丢掉的 Core 的锁要等它 exec 之后才放开：没放开时稍等再试。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let _listener = loop {
+            match Listener::bind(&endpoint) {
+                Ok(listener) => break listener,
+                Err(error) if error.is::<crate::local::AlreadyServed>() && std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("删掉残留的重建：{error:#}"),
+            }
+        };
 
         let other = tempfile::tempdir().unwrap();
         let file = Endpoint::of(other.path());
