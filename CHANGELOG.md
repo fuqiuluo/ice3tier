@@ -2,6 +2,40 @@
 
 The node, the controller, the command line and the web UI share one version number.
 
+## 0.2.0 (2026-12-04)
+
+**The controller keeps its data in PostgreSQL only, and the node program stays up as a service that the command line talks to.** Upgrade the controller, nodes, command line and web UI together.
+
+- **Controller: PostgreSQL only.** SQLite is gone. The database is PostgreSQL 16 or newer, given by `--database-url`, `I3T_DATABASE_URL` or a `database.url` file in the data directory.
+  - **When upgrading**: the old `controller.db` is not migrated. The upgraded controller starts empty: create the networks again and join the nodes again. Its log says so when it still finds `controller.db`.
+  - New: the controller runs with Docker; `deploy/docker/compose.yaml` starts it and its PostgreSQL with `docker compose up -d`. The image is `ghcr.io/fuqiuluo/ice3tier-controller` (amd64, arm64).
+  - `install.sh --controller` takes `--database-url` and does not install PostgreSQL. `i3t-controller --backup-to` is removed: back up with `pg_dump` and a copy of `controller.key`.
+  - The controller warns at start when the connection string points at a public address: the connection is not encrypted.
+- **Node: the node program stays up, and the command line is its client.**
+  - The node program no longer exits when it has not joined, was revoked, was refused or has a broken `config.toml`; it waits in that state. `i3t status` says which one, and exits 0 when the node runs, 3 when it does not, 1 when the node program cannot be reached.
+  - `i3t join`, `set`, `key` and `local` ask the running node program over a local socket (a named pipe on Windows) instead of writing the state directory; they fail with a reason when nothing is running. `i3t set` takes effect at once: no more restarting the service.
+  - New: `i3t restart`, `i3t down`, `i3t up`, `i3t leave`.
+  - New: `i3t run --join-token-file <file>` joins on its first start.
+  - Users listed with `i3t local allow <user> [--operator]` run `i3t status`, `routes` and `ping` (and, as operators, `join`, `set`, `restart`) without sudo. The install script lists the user who ran it as an operator.
+  - New: `i3t service install | uninstall [--purge] | start | stop | status | logs` on systemd, launchd and the Windows service manager. The install scripts download, check the signature and call it.
+  - `/usr/local/bin/i3t` is a link to the root-owned copy in `/usr/local/libexec/i3t/` instead of a wrapper script.
+- **Node: Windows.** The node runs as a Windows service with a one-line installer (`install.ps1`). Its log is rotated while it runs and stays under 32 MiB (`I3T_LOG_MAX_SIZE`).
+- **Controller: MCP server for AI agents.** `POST /api/v1/mcp` on the admin API serves 70 tools, one per admin operation. An agent authenticates with a token the admin issues (`i3tctl mcp token create --scope … [--network …] --expires-in …`, or Settings → MCP tokens in the web UI): an EdDSA JWT limited by scopes and optionally to one network, at most 90 days, revocable. Changes made through MCP are logged with the token's name. Back up `mcp.key` with `controller.key`.
+- **Virtual adapter: faster.**
+  - On direct routes the adapter's packets are sealed on their own instead of travelling inside QUIC.
+  - Small packets for one peer are bundled into one frame (per-network switch, on by default).
+  - On Linux the adapter exchanges blocks of up to 64 KB with the kernel (segmentation offload), with per-network offload and MTU settings.
+  - Per-network QUIC acknowledgement settings (`ack_eliciting_threshold`, `max_ack_delay_ms`).
+  - TLS offers AES-128-GCM first: handshakes cost less CPU.
+- New `i3t set lane-pool <0-64>` (`[lane] pool`, default 4): how many idle ice3proxy connections a node keeps ready to each peer; more are still kept when new streams come fast, up to 64.
+- Security:
+  - Install scripts: no privilege escalation from the node's service account to root on Linux or Windows; the release manifest covers every file, and the scripts check its Ed25519 signature, size and SHA-256 before running anything.
+  - Windows: the node secures its state directory itself and refuses one that an untrusted account owns or can write. The controller's keys and the release signing key are created readable only by SYSTEM, Administrators and their owner.
+  - Linux: the controller's `database.url` is written by its service user, never by root through a link.
+- Fixed: many controller fixes around a database that is slow, unreachable or loses a commit's answer: nothing is lost or left half done, and nodes keep their heartbeats. Firewall-rule fixes on systems with nft and without iptables; ice3proxy fixes for streams that are stopped or aborted; exit and port-forward fixes.
+- New: documentation site at https://fuqiuluo.github.io/ice3tier/ (Chinese and English).
+- Upgrade the controller, nodes, command line and web UI together.
+
 ## 0.1.34 (2026-11-21)
 
 - Fixed: a node that was removed, or whose key changed, could keep a connection that was being set up at that moment, and its ice3proxy connections stayed open. Both are closed at once now.

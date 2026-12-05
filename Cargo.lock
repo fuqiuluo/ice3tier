@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "i3t"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-access"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-agent"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gethostname",
@@ -1053,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-cli"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "i3t-lang",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-conn"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "i3t-crypto",
@@ -1089,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-controller"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-controller-bin"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1140,7 +1140,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-crypto"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "i3t-proto",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-exit"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-flow"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "i3t-conn",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-lane"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "i3t-conn",
@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-lang"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "clap",
  "i3t-model",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-local"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "i3t-model",
  "libc",
@@ -1267,11 +1267,11 @@ dependencies = [
 
 [[package]]
 name = "i3t-metrics"
-version = "0.1.34"
+version = "0.2.0"
 
 [[package]]
 name = "i3t-model"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "i3t-proto",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-path"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "i3t-crypto",
@@ -1319,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-proto"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-relay"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "i3t-crypto",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-release"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-underlay"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "i3t-proto",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-update"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "i3t-crypto",
  "i3t-model",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-vnet"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "i3t-conn",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "i3tctl"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
