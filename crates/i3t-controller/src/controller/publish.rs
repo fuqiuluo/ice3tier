@@ -187,11 +187,18 @@ impl Inner {
             tracing::warn!("检测到先前结果未明的事务已提交，将按当前数据库状态重算各网络");
             self.catch_up_with_store()?;
             self.out_of_step = false;
+            // 补齐时 MCP 令牌也照库里重建了。
+            self.mcp_speculative = false;
+        }
+        if self.mcp_speculative && !settled.pending {
+            // 结果都查明了，没有一次算数：先按撤销了算的令牌照库里的来。
+            self.mcp.reload(&self.store)?;
+            self.mcp_speculative = false;
         }
         Ok(settled.pending.then(|| now + RETRY_DELAY))
     }
 
-    /// 照数据库现在的样子把内存里跟着它的状态补齐：数据库里已经没有的节点断开、忘掉，管理令牌按库里记的来，
+    /// 照数据库现在的样子把内存里跟着它的状态补齐：数据库里已经没有的节点断开、忘掉，管理令牌和签过的 MCP 令牌按库里记的来，
     /// 每个网络的 netmap 重算一遍（内容没变的不会下发）。做到一半出错的话下次从头再做，重做没有坏处。
     fn catch_up_with_store(&mut self) -> Result<(), Error> {
         let networks = self.store.networks()?;
@@ -207,6 +214,7 @@ impl Inner {
             self.forget_node(node);
         }
         *self.admin_token.lock().expect("admin token mutex poisoned") = admin_token_hash(&self.store)?;
+        self.mcp.reload(&self.store)?;
         for network in networks {
             match self.refresh(network.id, Seeds::All, None) {
                 Ok(()) => {}
