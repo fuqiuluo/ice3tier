@@ -120,7 +120,7 @@ function NotDeclared({ capability, node, open, onToggle }: NotDeclaredProps) {
   return (
     <>
       <p data-testid={`not-declared-${capability}`}>
-        {t.declare.notDeclared(node.name)}{' '}
+        {t.declare.notDeclared({ node: node.name })}{' '}
         <Button variant="link" size="sm" onClick={onToggle} aria-expanded={open}>
           {open ? t.declare.hide : t.declare.howTo}
         </Button>
@@ -186,12 +186,12 @@ function ReachabilityNotice({ results, onDismiss }: { results: Reachability[]; o
         {results.map((result) => (
           <li key={`${result.protocol}-${result.addr}`} className={result.reachable ? 'text-ok' : 'text-warn'}>
             {result.reachable
-              ? d.reachOk(
-                  result.protocol.toUpperCase(),
-                  result.addr,
-                  result.rtt_ms === null ? '—' : t.common.ms(result.rtt_ms),
-                )
-              : d.reachFail(result.protocol.toUpperCase(), result.addr, result.error ?? '—')}
+              ? d.reachOk({
+                  protocol: result.protocol.toUpperCase(),
+                  addr: result.addr,
+                  rtt: result.rtt_ms === null ? '—' : t.common.ms({ n: result.rtt_ms }),
+                })
+              : d.reachFail({ protocol: result.protocol.toUpperCase(), addr: result.addr, error: result.error ?? '—' })}
           </li>
         ))}
       </ul>
@@ -265,7 +265,7 @@ export function RelayTab({ network, node, onWaiting }: CapabilityTabProps) {
   const attached = attachedCount(nodes.data ?? [], node.id)
   const disable = useAction(network.id, {
     mutationFn: () => api.disableRelay(network.id, node.id),
-    success: d.relayDisabledToast(node.name),
+    success: d.relayDisabledToast({ name: node.name }),
   })
 
   const openForm = () => {
@@ -280,12 +280,12 @@ export function RelayTab({ network, node, onWaiting }: CapabilityTabProps) {
     // 唯一的中继关掉之后，打不通直连的节点对就互不可达了：这是危险级别。
     const confirmed = await confirm({
       tone: only ? 'danger' : 'normal',
-      title: d.relayOffTitle(node.name),
+      title: d.relayOffTitle({ name: node.name }),
       body: (
         <>
-          <p>{only ? d.relayOffOnly(node.name) : d.relayOffGeneric}</p>
-          {attached > 0 ? <p>{d.relayOffAttached(attached)}</p> : null}
-          {pinnedBy > 0 ? <p>{d.relayOffPinned(pinnedBy)}</p> : null}
+          <p>{only ? d.relayOffOnly({ name: node.name }) : d.relayOffGeneric}</p>
+          {attached > 0 ? <p>{d.relayOffAttached({ n: attached })}</p> : null}
+          {pinnedBy > 0 ? <p>{d.relayOffPinned({ n: pinnedBy })}</p> : null}
         </>
       ),
       confirmLabel: d.relayOffConfirm,
@@ -322,7 +322,7 @@ export function RelayTab({ network, node, onWaiting }: CapabilityTabProps) {
         </StatGrid>
         {/* 自动找出来的地址连不上时（机房或路由器做了端口映射），在中继那台机器上声明一个。 */}
         <p className="border-t px-5 py-3 text-xs text-muted-foreground">
-          {d.relayDeclareBefore(node.name)}
+          {d.relayDeclareBefore({ name: node.name })}
           <code className="mx-1 rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
             i3t set relay-address &lt;{d.relayDeclareArg}&gt;
           </code>
@@ -354,7 +354,7 @@ export function RelayTab({ network, node, onWaiting }: CapabilityTabProps) {
       flash={watch.flash}
       control={
         <Switch
-          aria-label={d.relaySwitch(node.name)}
+          aria-label={d.relaySwitch({ name: node.name })}
           checked={enabled || enabling}
           disabled={!(enabled || node.declared.relay) || disable.isPending}
           onCheckedChange={onSwitch}
@@ -401,12 +401,12 @@ export function ExitTab({ network, node, onWaiting }: CapabilityTabProps) {
   const enable = useSaveExit(network, node)
   const disable = useAction(network.id, {
     mutationFn: () => api.disableExit(network.id, node.id),
-    success: d.exitDisabledToast(node.name),
+    success: d.exitDisabledToast({ name: node.name }),
   })
 
   const turnOff = async () => {
     const confirmed = await confirm({
-      title: d.exitOffTitle(node.name),
+      title: d.exitOffTitle({ name: node.name }),
       body: d.exitOffBody,
       confirmLabel: d.exitOffConfirm,
     })
@@ -428,7 +428,7 @@ export function ExitTab({ network, node, onWaiting }: CapabilityTabProps) {
       flash={watch.flash}
       control={
         <Switch
-          aria-label={d.exitSwitch(node.name)}
+          aria-label={d.exitSwitch({ name: node.name })}
           checked={enabled || enable.pending}
           disabled={!(enabled || node.declared.exit) || disable.isPending || enable.pending}
           onCheckedChange={onSwitch}
@@ -476,15 +476,16 @@ export function ForwardTab({ network, node, onWaiting }: CapabilityTabProps) {
   const on = canBeForwardTarget(node)
   const toggle = useAction(network.id, {
     mutationFn: (next: boolean) => api.updateNode(network.id, node.id, { forward_target: next }),
-    success: (_saved: unknown, next: boolean) => (next ? d.forwardOnToast(node.name) : d.forwardOffToast(node.name)),
+    success: (_saved: unknown, next: boolean) =>
+      next ? d.forwardOnToast({ name: node.name }) : d.forwardOffToast({ name: node.name }),
   })
 
   const onSwitch = async (next: boolean) => {
     // 关掉时，指向它的转发都停下（配置留着，打开就恢复）：有这样的转发时问一句。
     if (!next && mine.length > 0) {
       const confirmed = await confirm({
-        title: d.forwardOffTitle(node.name),
-        body: d.forwardOffBody(mine.length),
+        title: d.forwardOffTitle({ name: node.name }),
+        body: d.forwardOffBody({ n: mine.length }),
         confirmLabel: d.forwardOffConfirm,
       })
       if (!confirmed) return
@@ -534,7 +535,7 @@ export function ForwardTab({ network, node, onWaiting }: CapabilityTabProps) {
     body = (
       <>
         <div className="flex min-h-11 items-center justify-between gap-4 px-5 py-2 text-[13px] text-muted-foreground">
-          <span>{on ? d.forwardCount(mine.length) : d.forwardPaused(mine.length)}</span>
+          <span>{on ? d.forwardCount({ n: mine.length }) : d.forwardPaused({ n: mine.length })}</span>
           <Link to={manage} className="rounded-sm text-primary underline-offset-4 hover:underline">
             {d.relatedManage}
           </Link>
@@ -554,7 +555,7 @@ export function ForwardTab({ network, node, onWaiting }: CapabilityTabProps) {
       control={
         bySwitch ? (
           <Switch
-            aria-label={d.forwardSwitch(node.name)}
+            aria-label={d.forwardSwitch({ name: node.name })}
             checked={on}
             disabled={toggle.isPending}
             onCheckedChange={(next) => void onSwitch(next)}

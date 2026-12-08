@@ -50,9 +50,9 @@ function viaText(route: Route, peerOnline = true): { text: string; className: st
 function describe(spoke: Spoke, nodes: readonly Node[]): string {
   const { route, rtt_ms: rtt } = spoke.entry
   const parts = [viaText(route).text]
-  if (route.via !== 'none' && rtt !== null) parts.push(t.common.ms(rtt))
+  if (route.via !== 'none' && rtt !== null) parts.push(t.common.ms({ n: rtt }))
   if (spoke.middle !== null && spoke.middle.length > 0) {
-    parts.push(d.routesViaChain(spoke.middle.map((id) => nodeName(nodes, id)).join(' → ')))
+    parts.push(d.routesViaChain({ chain: spoke.middle.map((id) => nodeName(nodes, id)).join(' → ') }))
   }
   return parts.join(t.common.listSeparator)
 }
@@ -200,8 +200,8 @@ export function RouteStar({
         position: { x: rx * Math.cos(angle) - PEER.width / 2, y: ry * Math.sin(angle) - PEER.height / 2 },
         data: {
           spoke,
-          via: hop === undefined ? '' : d.routesViaChain(nodeName(nodes, hop)),
-          label: d.routesStarPeer(spoke.entry.peer.name, describe(spoke, nodes)),
+          via: hop === undefined ? '' : d.routesViaChain({ chain: nodeName(nodes, hop) }),
+          label: d.routesStarPeer({ name: spoke.entry.peer.name, how: describe(spoke, nodes) }),
           to: `${networkPath(network.id, `nodes/${spoke.entry.peer.id}`)}?tab=routes&view=star`,
           protocol: protocolText(spoke.entry.route, spoke.leg),
         },
@@ -229,7 +229,7 @@ export function RouteStar({
           data: {
             index: 0,
             siblings: 1,
-            label: reachable && rtt !== null ? t.common.ms(rtt) : null,
+            label: reachable && rtt !== null ? t.common.ms({ n: rtt }) : null,
             strong: true,
           },
           style: { ...lineStyle(spoke, colors), strokeWidth: 1.8, opacity: reachable ? 0.9 : 0.7 },
@@ -248,7 +248,7 @@ export function RouteStar({
       <Canvas data-testid="routes-star">
         <GraphCanvas<CenterFlowNode | PeerFlowNode, LineFlowEdge>
           key={signature}
-          label={d.routesStar(node.name)}
+          label={d.routesStar({ name: node.name })}
           nodes={flowNodes}
           edges={edges}
           nodeTypes={nodeTypes}

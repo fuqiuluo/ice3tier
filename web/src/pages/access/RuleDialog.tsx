@@ -50,7 +50,7 @@ export function RuleDialog({ network, graph, rule, draft, open, onClose }: RuleD
   const save = useAction(network.id, {
     mutationFn: (body: { src: GroupId; dst: GroupId; direction: Direction; name: string; enabled: boolean }) =>
       rule === null ? api.createRule(network.id, body) : api.updateRule(network.id, rule.id, body),
-    success: (saved) => (rule === null ? d.created(ruleLabel(saved)) : d.saved(ruleLabel(saved))),
+    success: (saved) => (rule === null ? d.created({ label: ruleLabel(saved) }) : d.saved({ label: ruleLabel(saved) })),
     toastError: false,
   })
   const failure = formFailure(save.error, {})
@@ -64,7 +64,7 @@ export function RuleDialog({ network, graph, rule, draft, open, onClose }: RuleD
       graph.groups.map((group) => ({
         value: group.id,
         label: group.name,
-        hint: t.access.graph.members(group.nodes.length),
+        hint: t.access.graph.members({ n: group.nodes.length }),
       })),
     [graph.groups],
   )
@@ -95,21 +95,23 @@ export function RuleDialog({ network, graph, rule, draft, open, onClose }: RuleD
         enabled !== rule.enabled
 
   const nodesOf = (id: GroupId) =>
-    groupOf(id)?.builtin === true ? d.nodesOfAll(memberCount(id)) : d.nodesOf(refOf(id).name, memberCount(id))
+    groupOf(id)?.builtin === true
+      ? d.nodesOfAll({ n: memberCount(id) })
+      : d.nodesOf({ group: refOf(id).name, n: memberCount(id) })
   let sentence: string | null = null
   if (src !== null && dst !== null) {
     const a = nodesOf(src)
     const b = nodesOf(dst)
-    if (src === dst) sentence = d.sentenceSame(a)
-    else sentence = direction === 'both' ? d.sentenceBoth(a, b) : d.sentenceOneWay(a, b)
+    if (src === dst) sentence = d.sentenceSame({ a })
+    else sentence = direction === 'both' ? d.sentenceBoth({ a, b }) : d.sentenceOneWay({ a, b })
   }
 
   let impactText: string | null = null
   if (impact !== null && duplicate === undefined) {
     if (!enabled) impactText = d.impactDisabled
-    else if (impact.gained > 0 && impact.lost > 0) impactText = d.impactBoth(impact.gained, impact.lost)
-    else if (impact.gained > 0) impactText = d.impactGain(impact.gained)
-    else if (impact.lost > 0) impactText = d.impactLoss(impact.lost)
+    else if (impact.gained > 0 && impact.lost > 0) impactText = d.impactBoth({ gain: impact.gained, loss: impact.lost })
+    else if (impact.gained > 0) impactText = d.impactGain({ pairs: impact.gained })
+    else if (impact.lost > 0) impactText = d.impactLoss({ pairs: impact.lost })
     else impactText = d.impactNone
   }
 
@@ -208,7 +210,7 @@ export function RuleDialog({ network, graph, rule, draft, open, onClose }: RuleD
         )}
       </div>
 
-      {duplicate !== undefined ? <Notice tone="danger">{d.duplicate(ruleLabel(duplicate))}</Notice> : null}
+      {duplicate !== undefined ? <Notice tone="danger">{d.duplicate({ label: ruleLabel(duplicate) })}</Notice> : null}
       {emptyGroups.map((id) => (
         <Notice key={id} tone="warn">
           <span className="inline-flex flex-wrap items-center gap-1.5">

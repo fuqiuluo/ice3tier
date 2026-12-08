@@ -53,9 +53,9 @@ describe('规则写在两个分组之间', () => {
       await pick(user, d.dstLabel, /servers/)
       await user.click(screen.getByRole('radio', { name: d.oneWay }))
       expect(screen.getByTestId('rule-sentence')).toHaveTextContent(
-        d.sentenceOneWay(d.nodesOf('laptops', 1), d.nodesOf('servers', 1)),
+        d.sentenceOneWay({ a: d.nodesOf({ group: 'laptops', n: 1 }), b: d.nodesOf({ group: 'servers', n: 1 }) }),
       )
-      expect(screen.getByTestId('rule-impact')).toHaveTextContent(d.impactGain(1))
+      expect(screen.getByTestId('rule-impact')).toHaveTextContent(d.impactGain({ pairs: 1 }))
 
       await user.click(screen.getByRole('button', { name: d.submitCreate }))
       await waitFor(() => expect(api.callsTo('POST /networks/1/rules')).toHaveLength(1))
@@ -77,7 +77,7 @@ describe('规则写在两个分组之间', () => {
     await pick(user, d.srcLabel, /All/)
     await pick(user, d.dstLabel, /empty/)
     expect(screen.getByTestId('rule-sentence')).toHaveTextContent(
-      d.sentenceBoth(d.nodesOfAll(2), d.nodesOf('empty', 0)),
+      d.sentenceBoth({ a: d.nodesOfAll({ n: 2 }), b: d.nodesOf({ group: 'empty', n: 0 }) }),
     )
     const dialog = screen.getByRole('dialog')
     expect(within(dialog).getByText(d.emptyGroup)).toBeVisible()

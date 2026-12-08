@@ -26,6 +26,7 @@ import {
   hasServerFilter,
   isFiltered,
   isRefKind,
+  LOG_ACTIONS,
   logActionLabel,
   type LogFilter,
   logFilterToParams,
@@ -52,17 +53,21 @@ function shownRefs(entry: LogEntry): LogRef[] {
 /** 记录里提到的一样东西怎么称呼：节点能查到名字的写名字，别的写种类加编号（和说明文字里的写法一致）。 */
 function refLabel(ref: LogRef, names: ReadonlyMap<string, string>, networks: readonly Network[]): string {
   switch (ref.kind) {
-    case 'network':
-      return s.refLabels.network(ref.id, networks.find((network) => network.id === ref.id)?.name ?? null)
-    case 'node':
-      return s.refLabels.node(ref.id, names.get(`node:${ref.id}`) ?? null)
+    case 'network': {
+      const name = networks.find((network) => network.id === ref.id)?.name
+      return name === undefined ? s.refLabels.network({ id: ref.id }) : s.refLabels.networkNamed({ name })
+    }
+    case 'node': {
+      const name = names.get(`node:${ref.id}`)
+      return name === undefined ? s.refLabels.node({ id: ref.id }) : s.refLabels.nodeNamed({ name })
+    }
     case 'group':
     case 'token':
     case 'rule':
     case 'credential':
     case 'proxy':
     case 'forward':
-      return s.refLabels[ref.kind](ref.id)
+      return s.refLabels[ref.kind]({ id: ref.id })
     default:
       return `${ref.kind} #${ref.id}`
   }
@@ -97,11 +102,11 @@ function Refs({ entry, names, networks, onFilter }: RefsProps) {
                 {label}
               </Link>
             )}
-            <Tooltip content={s.filterByRef(label)}>
+            <Tooltip content={s.filterByRef({ label })}>
               <button
                 type="button"
                 onClick={() => onFilter(ref)}
-                aria-label={s.filterByRef(label)}
+                aria-label={s.filterByRef({ label })}
                 className="flex h-full items-center rounded-r-md border-l px-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"
               >
                 <Filter className="size-3" aria-hidden />
@@ -123,7 +128,7 @@ function Actor({ entry }: { entry: LogEntry }) {
   const jti = entry.actor?.jti
   if (label === null || jti === undefined) return null
   return (
-    <Tooltip content={s.actor.jti(jti)}>
+    <Tooltip content={s.actor.jti({ jti })}>
       <Badge tone="accent" tabIndex={0} data-testid="log-actor">
         <Bot aria-hidden />
         {label}
@@ -193,14 +198,13 @@ export function LogTab() {
     ),
   )
   const { page, pages, rows } = paginate(matched, readPage(params), PAGE_SIZE)
-  const kinds = Object.entries(s.kinds).filter((entry): entry is [string, string] => entry[1] !== undefined)
-  const actions = Object.keys(s.actions)
+  const kinds = Object.entries(s.kinds)
 
   const networkLabel = (id: number | null) => {
     if (id === null) return <span className="text-muted-foreground">{s.global}</span>
     const found = allNetworks.find((candidate) => candidate.id === id)
     return found === undefined ? (
-      <span className="text-muted-foreground">{s.deletedNetwork(id)}</span>
+      <span className="text-muted-foreground">{s.deletedNetwork({ id })}</span>
     ) : (
       <Link to={networkPath(found.id)} className="rounded-sm hover:text-primary hover:underline">
         {found.name}
@@ -261,19 +265,17 @@ export function LogTab() {
               <option value="">{s.allActions}</option>
               {kinds.map(([kind, label]) => (
                 <optgroup key={kind} label={label}>
-                  <option value={kind}>{s.kindAll(label)}</option>
-                  {actions
-                    .filter((action) => actionKind(action) === kind)
-                    .map((action) => (
-                      <option key={action} value={action}>
-                        {logActionLabel(action) ?? action}
-                      </option>
-                    ))}
+                  <option value={kind}>{s.kindAll({ kind: label })}</option>
+                  {LOG_ACTIONS.filter((action) => actionKind(action) === kind).map((action) => (
+                    <option key={action} value={action}>
+                      {logActionLabel(action) ?? action}
+                    </option>
+                  ))}
                 </optgroup>
               ))}
               {/* 地址里带来的、这个界面不认识的操作，也要能显示出来。 */}
               {filter.action !== null &&
-              !actions.includes(filter.action) &&
+              !LOG_ACTIONS.includes(filter.action) &&
               !kinds.some(([kind]) => kind === filter.action) ? (
                 <option value={filter.action}>{filter.action}</option>
               ) : null}
@@ -283,11 +285,11 @@ export function LogTab() {
                 className="inline-flex h-7 items-center gap-1 rounded-md bg-muted pr-1 pl-2.5 text-[13px]"
                 data-testid="log-ref-filter"
               >
-                {s.refChip(refLabel(filter.ref, names, allNetworks))}
+                {s.refChip({ label: refLabel(filter.ref, names, allNetworks) })}
                 <button
                   type="button"
                   onClick={() => setFilter({ ...filter, ref: null })}
-                  aria-label={s.refRemove(refLabel(filter.ref, names, allNetworks))}
+                  aria-label={s.refRemove({ label: refLabel(filter.ref, names, allNetworks) })}
                   className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
                 >
                   <X className="size-3.5" aria-hidden />
@@ -354,7 +356,7 @@ export function LogTab() {
               <span className="flex items-center gap-2" data-testid="log-count">
                 {hasNextPage ? (
                   <>
-                    <span className="tabular">{s.loaded(entries.length)}</span>
+                    <span className="tabular">{s.loaded({ n: entries.length })}</span>
                     {isFetchNextPageError && !isFetching ? (
                       <Button variant="link" size="sm" onClick={() => void fetchNextPage()}>
                         {t.common.retry}

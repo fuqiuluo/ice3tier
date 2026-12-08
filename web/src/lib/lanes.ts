@@ -98,31 +98,31 @@ function reasonOf(block: LaneBlock, ends: LaneEnds, nodes: readonly NodeInfo[]):
     case 'no_relay': {
       const node = relayCandidate(ends.listen, ends.exit, nodes)
       return {
-        text: l.reason.noRelay(name(ends.listen), name(ends.exit)),
+        text: l.reason.noRelay({ a: name(ends.listen), b: name(ends.exit) }),
         fix: { kind: 'enable_relay', node },
-        fixLabel: l.fix.enableRelay(name(node)),
+        fixLabel: l.fix.enableRelay({ node: name(node) }),
       }
     }
     case 'no_tcp_address': {
       const { node } = block as Extract<LaneBlock, { reason: 'no_tcp_address' }>
       return {
-        text: l.reason.noTcpAddress(name(node)),
+        text: l.reason.noTcpAddress({ node: name(node) }),
         fix: { kind: 'tcp_address', node },
-        fixLabel: l.fix.tcpAddress(name(node)),
+        fixLabel: l.fix.tcpAddress({ node: name(node) }),
       }
     }
     case 'node_too_old': {
       const { node } = block as Extract<LaneBlock, { reason: 'node_too_old' }>
       return {
-        text: l.reason.nodeTooOld(name(node)),
+        text: l.reason.nodeTooOld({ node: name(node) }),
         fix: { kind: 'update', node },
-        fixLabel: l.fix.update(name(node)),
+        fixLabel: l.fix.update({ node: name(node) }),
       }
     }
     case 'not_connected':
       // 访问规则不让监听的节点访问出口。
       return {
-        text: l.reason.notConnected(name(ends.listen), name(ends.exit)),
+        text: l.reason.notConnected({ a: name(ends.listen), b: name(ends.exit) }),
         fix: { kind: 'access', from: ends.listen, to: ends.exit },
         fixLabel: l.fix.access,
       }
@@ -147,7 +147,7 @@ export function laneEffectView(
       effect.dialers.length > 1
         ? l.bothDial
         : effect.dialers.length === 1
-          ? l.dials(nodeName(nodes, effect.dialers[0] ?? 0))
+          ? l.dials({ name: nodeName(nodes, effect.dialers[0] ?? 0) })
           : null
     const inUse = (pairGlance(sides)?.inUse ?? 0) > 0
     return { kind: 'effective', label: inUse ? l.inUse : l.effective, detail: dialers }
@@ -238,6 +238,6 @@ export function handshakeTotal(failures: LaneHandshakeFailures): number {
 /** 握手失败按原因，只列不是 0 的："公钥不认识 2"。 */
 export function handshakeParts(failures: LaneHandshakeFailures): string[] {
   return CAUSES.filter((cause) => failures[cause] > 0).map((cause) =>
-    l.causeCount(l.handshakeCause[cause], failures[cause]),
+    l.causeCount({ cause: l.handshakeCause[cause], n: failures[cause] }),
   )
 }

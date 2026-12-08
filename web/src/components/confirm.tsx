@@ -82,7 +82,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
             {mustType !== undefined ? (
               <div className="mt-4 flex flex-col gap-1.5">
                 <label htmlFor={typedId} className="text-[13px] font-medium">
-                  {t.confirm.typeName(mustType)}
+                  {t.confirm.typeName({ name: mustType })}
                 </label>
                 <Input id={typedId} value={typed} onChange={(event) => setTyped(event.target.value)} autoFocus />
               </div>

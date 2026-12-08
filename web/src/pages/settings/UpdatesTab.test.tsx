@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 
 import { type ForcedUpdates, type UpdateOverview } from '@/api/types'
 import { t } from '@/i18n'
+import { updateSummary } from '@/lib/nodeUpdate'
 import { makeNode, makeUpdate } from '@/test/fixtures'
 import { fakeApi, NETWORK, renderWithApp, type Routes } from '@/test/harness'
 
@@ -69,19 +70,19 @@ describe('设置里的「节点更新」', () => {
   it('版本、各平台的包、按更新情况数出来的数；controller 比发布旧时提醒它要手动更新', async () => {
     setup()
     renderWithApp(<UpdatesTab />)
-    expect(await screen.findByTestId('release-version')).toHaveTextContent(u.release.latest('0.3.0'))
-    expect(screen.getByText(u.release.controllerNewer('0.2.0', '0.3.0'))).toBeVisible()
+    expect(await screen.findByTestId('release-version')).toHaveTextContent(u.release.latest({ version: '0.3.0' }))
+    expect(screen.getByText(u.release.controllerNewer({ controller: '0.2.0', version: '0.3.0' }))).toBeVisible()
     const pkg = screen.getByTestId('package-linux-x86_64')
     expect(pkg).toHaveTextContent(u.release.packageState.failed)
     expect(pkg).toHaveTextContent('大小对不上')
-    expect(screen.getByTestId('update-summary')).toHaveTextContent(u.nodes.summary(OVERVIEW.nodes))
+    expect(screen.getByTestId('update-summary')).toHaveTextContent(updateSummary(OVERVIEW.nodes))
   })
 
   it('被暂停的版本：横幅写出版本和节点，原因点开才看；继续要确认，确认之后才发请求', async () => {
     const user = userEvent.setup()
     const api = setup({ 'POST /update/resume': { ...OVERVIEW, paused: [] } })
     renderWithApp(<UpdatesTab />)
-    expect(await screen.findByText(u.paused.title('0.3.0', 'laptop'))).toBeVisible()
+    expect(await screen.findByText(u.paused.title({ version: '0.3.0', node: 'laptop' }))).toBeVisible()
     const reason = screen.getByTestId('paused-reason-0.3.0')
     expect(reason).not.toBeVisible()
     await user.click(screen.getByRole('button', { name: u.paused.reason }))
@@ -89,8 +90,8 @@ describe('设置里的「节点更新」', () => {
     expect(reason).toHaveTextContent('自检没有通过：退出码 1')
 
     await user.click(screen.getByRole('button', { name: u.paused.resume }))
-    const question = await screen.findByRole('alertdialog', { name: u.paused.resumeTitle('0.3.0') })
-    expect(question).toHaveTextContent(u.paused.resumeBody('0.3.0', 'laptop'))
+    const question = await screen.findByRole('alertdialog', { name: u.paused.resumeTitle({ version: '0.3.0' }) })
+    expect(question).toHaveTextContent(u.paused.resumeBodyNode({ version: '0.3.0', node: 'laptop' }))
     expect(api.callsTo('POST /update/resume')).toHaveLength(0)
     await user.click(within(question).getByRole('button', { name: u.paused.resumeConfirm }))
     await waitFor(() => expect(api.callsTo('POST /update/resume')).toHaveLength(1))
@@ -138,7 +139,7 @@ describe('设置里的「节点更新」', () => {
     })
     renderWithApp(<UpdatesTab />)
     expect(await screen.findByTestId('source-summary')).toHaveTextContent(
-      u.source.summaryUrl('https://mirror.example.com/r'),
+      u.source.summaryUrl({ url: 'https://mirror.example.com/r' }),
     )
     await user.click(screen.getByText(u.source.title))
     await user.click(screen.getByRole('radio', { name: new RegExp(u.source.kindDefault) }))
@@ -153,7 +154,7 @@ describe('设置里的「节点更新」', () => {
     const api = setup({ 'POST /update/check': OVERVIEW })
     renderWithApp(<UpdatesTab />)
     await user.click(await screen.findByRole('button', { name: u.release.check }))
-    expect(await screen.findByTestId('check-result')).toHaveTextContent(u.release.found('0.3.0', 3))
+    expect(await screen.findByTestId('check-result')).toHaveTextContent(u.release.found({ version: '0.3.0', n: 3 }))
     expect(api.callsTo('POST /update/check')).toHaveLength(1)
 
     api.use({ 'POST /update/check': failed, 'GET /update': failed })
@@ -168,10 +169,10 @@ describe('设置里的「节点更新」', () => {
     setup()
     renderWithApp(<UpdatesTab />)
     const nas = await screen.findByTestId('update-row-nas')
-    expect(within(nas).getByRole('button', { name: u.force.buttonFor('nas') })).toBeEnabled()
+    expect(within(nas).getByRole('button', { name: u.force.buttonFor({ name: 'nas' }) })).toBeEnabled()
     const box = screen.getByTestId('update-row-box')
     expect(box).toHaveTextContent(u.state.cannotSelf)
-    expect(within(box).getByRole('button', { name: u.force.buttonFor('box') })).toBeDisabled()
+    expect(within(box).getByRole('button', { name: u.force.buttonFor({ name: 'box' }) })).toBeDisabled()
     expect(screen.getByTestId('update-row-laptop')).toHaveTextContent(u.state.lastFailed)
   })
 
@@ -179,7 +180,7 @@ describe('设置里的「节点更新」', () => {
     setup({ 'GET /update': { ...OVERVIEW, auto_update: false, paused: [] } })
     renderWithApp(<UpdatesTab />)
     const nas = await screen.findByTestId('update-row-nas')
-    expect(nas).toHaveTextContent(u.state.available('0.3.0'))
+    expect(nas).toHaveTextContent(u.state.available({ version: '0.3.0' }))
     expect(nas).not.toHaveTextContent(u.state.availableManual)
     expect(screen.getByText(u.auto.off)).toBeVisible()
   })
@@ -195,8 +196,8 @@ describe('设置里的「节点更新」', () => {
     const api = setup({ 'POST /update/force': result })
     renderWithApp(<UpdatesTab />)
     await user.click(await screen.findByRole('button', { name: u.nodes.updateAll }))
-    const dialog = await screen.findByRole('dialog', { name: u.forceAll.title('0.3.0') })
-    expect(dialog).toHaveTextContent(u.forceAll.body(2))
+    const dialog = await screen.findByRole('dialog', { name: u.forceAll.title({ version: '0.3.0' }) })
+    expect(dialog).toHaveTextContent(u.forceAll.body({ n: 2 }))
     expect(dialog).toHaveTextContent(u.forceAll.flowsUnknown)
     await user.click(within(dialog).getByRole('radio', { name: new RegExp(u.force.afterDrain) }))
     await user.click(within(dialog).getByRole('button', { name: u.forceAll.confirmDrain }))
@@ -239,17 +240,17 @@ describe('暂停按网络算', () => {
       'POST /update/resume': { ...OVERVIEW, paused: [] },
     })
     renderWithApp(<UpdatesTab />)
-    expect(await screen.findByText(u.paused.titleMany('0.3.0', 2))).toBeVisible()
-    expect(await screen.findByTestId('paused-scope-0.3.0')).toHaveTextContent(u.paused.scope('home、lab'))
+    expect(await screen.findByText(u.paused.titleMany({ version: '0.3.0', networks: 2 }))).toBeVisible()
+    expect(await screen.findByTestId('paused-scope-0.3.0')).toHaveTextContent(u.paused.scope({ networks: 'home、lab' }))
     await user.click(screen.getByRole('button', { name: u.paused.reason }))
     const reasons = screen.getByTestId('paused-reason-0.3.0')
-    expect(reasons).toHaveTextContent(u.paused.entry('home', 'laptop'))
-    expect(reasons).toHaveTextContent(u.paused.entry('lab', 'pi'))
+    expect(reasons).toHaveTextContent(u.paused.entry({ network: 'home', node: 'laptop' }))
+    expect(reasons).toHaveTextContent(u.paused.entry({ network: 'lab', node: 'pi' }))
     expect(reasons).toHaveTextContent('缺一个库')
 
     await user.click(screen.getByRole('button', { name: u.paused.resume }))
-    const question = await screen.findByRole('alertdialog', { name: u.paused.resumeTitle('0.3.0') })
-    expect(question).toHaveTextContent(u.paused.resumeBodyMany('0.3.0', 'home、lab'))
+    const question = await screen.findByRole('alertdialog', { name: u.paused.resumeTitle({ version: '0.3.0' }) })
+    expect(question).toHaveTextContent(u.paused.resumeBodyMany({ version: '0.3.0', networks: 'home、lab' }))
     await user.click(within(question).getByRole('button', { name: u.paused.resumeConfirm }))
     await waitFor(() => expect(api.callsTo('POST /update/resume')).toHaveLength(1))
     expect(api.callsTo('POST /update/resume')[0]?.body).toEqual({ version: '0.3.0' })

@@ -99,7 +99,7 @@ export function RoutingSection({ network }: { network: Network }) {
                     to={networkPath(network.id, 'nodes')}
                     className="block w-fit rounded-sm text-primary underline-offset-4 hover:underline"
                   >
-                    {n.routingOverridden(overriding)}
+                    {n.routingOverridden({ n: overriding })}
                   </Link>
                 ) : null}
               </>
@@ -119,7 +119,7 @@ export function RoutingSection({ network }: { network: Network }) {
             label={n.hopsLabel}
             htmlFor={hopsId}
             description={n.hopsDesc}
-            modified={modifiedFrom(hops, defaults?.max_relay_hops, n.hops, setHops)}
+            modified={modifiedFrom(hops, defaults?.max_relay_hops, (value) => n.hops({ n: value }), setHops)}
           >
             <NativeSelect
               id={hopsId}
@@ -132,7 +132,7 @@ export function RoutingSection({ network }: { network: Network }) {
                 (_, index) => MAX_RELAY_HOPS.min + index,
               ).map((value) => (
                 <option key={value} value={value}>
-                  {n.hops(value)}
+                  {n.hops({ n: value })}
                 </option>
               ))}
             </NativeSelect>

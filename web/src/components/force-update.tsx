@@ -30,7 +30,7 @@ function TimingChoice({
       value={value}
       onChange={onChange}
       options={[
-        { value: 'now', title: f.now, description: flows === null ? undefined : f.nowFlows(flows) },
+        { value: 'now', title: f.now, description: flows === null ? undefined : f.nowFlows({ flows }) },
         { value: 'after_drain', title: f.afterDrain, description: f.afterDrainHint },
       ]}
     />
@@ -61,10 +61,10 @@ export function ForceUpdateDialog({ node, onClose }: ForceUpdateDialogProps) {
     toastError: false,
     success: (result) =>
       result.ordered !== null
-        ? f.ordered(node.name, result.ordered.version)
+        ? f.ordered({ name: node.name, version: result.ordered.version })
         : result.waiting === 'package'
-          ? f.orderedWaitingPackage(node.name)
-          : f.ordered(node.name, version),
+          ? f.orderedWaitingPackage({ name: node.name })
+          : f.ordered({ name: node.name, version }),
   })
 
   const flows = detail.data?.flows ?? null
@@ -79,7 +79,7 @@ export function ForceUpdateDialog({ node, onClose }: ForceUpdateDialogProps) {
 
   return (
     <Dialog open onOpenChange={(open) => (open || force.isPending ? undefined : onClose())}>
-      <DialogContent title={f.title(node.name, version)} size="sm">
+      <DialogContent title={f.title({ name: node.name, version })} size="sm">
         <DialogBody className="space-y-4 text-sm">
           {detail.isPending ? (
             <div aria-busy="true" aria-label={f.loadingDetail} className="space-y-2">
@@ -93,7 +93,9 @@ export function ForceUpdateDialog({ node, onClose }: ForceUpdateDialogProps) {
           )}
           {node.relay !== null ? (
             <p className="text-muted-foreground" data-testid="force-relay-note">
-              {otherRelays > 0 ? f.relayOthers(otherRelays) : f.relayOnly(relayedPairs(matrix.data, node.id))}
+              {otherRelays > 0
+                ? f.relayOthers({ relays: otherRelays })
+                : f.relayOnly({ pairs: relayedPairs(matrix.data, node.id) })}
             </p>
           ) : null}
           <p className="text-[13px] text-muted-foreground">{f.controllerNote}</p>
@@ -127,7 +129,12 @@ export function ForceAllDialog({ version, candidates, onClose, onDone }: ForceAl
   const force = useAction('all', {
     mutationFn: (chosen: ForceTiming) => api.forceUpdateAll({ timing: chosen }),
     toastError: false,
-    success: (result) => t.updates.forceAll.result(result.ordered.length, result.queued.length, result.skipped.length),
+    success: (result) =>
+      t.updates.forceAll.result({
+        ordered: result.ordered.length,
+        queued: result.queued.length,
+        skipped: result.skipped.length,
+      }),
   })
   const a = t.updates.forceAll
 
@@ -144,9 +151,9 @@ export function ForceAllDialog({ version, candidates, onClose, onDone }: ForceAl
 
   return (
     <Dialog open onOpenChange={(open) => (open || force.isPending ? undefined : onClose())}>
-      <DialogContent title={a.title(version)} size="sm">
+      <DialogContent title={a.title({ version })} size="sm">
         <DialogBody className="space-y-4 text-sm">
-          <p>{a.body(candidates)}</p>
+          <p>{a.body({ n: candidates })}</p>
           <TimingChoice value={timing} onChange={setTiming} flows={null} />
           <p className="text-[13px] text-muted-foreground">{a.flowsUnknown}</p>
           <p className="text-[13px] text-muted-foreground">{f.controllerNote}</p>

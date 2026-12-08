@@ -8,14 +8,15 @@ import { configureClient } from '@/api/client'
 import { api as endpoints } from '@/api/endpoints'
 import { type Status } from '@/api/types'
 import { App as RealApp } from '@/App'
-import { setLocale, t } from '@/i18n'
-import { en } from '@/i18n/en'
-import { zhCN } from '@/i18n/zh-CN'
+import { messagesIn, setLocale, t } from '@/i18n'
 import { apiFailure, fakeApi, type FakeApi, renderWithApp, type Routes as ApiRoutes } from '@/test/harness'
 
 import { RequireAuth } from './RequireAuth'
 import { session } from './session'
 import { SignInPage } from './SignInPage'
+
+const en = messagesIn('en')
+const zhCN = messagesIn('zh-CN')
 
 const KEY = 'i3t.adminToken'
 const ADMIN_TOKEN = 'kq3ZbV2m0n8YwQ1r5t7u9x-AbCdEfGhIjKlMnOpQrSt'

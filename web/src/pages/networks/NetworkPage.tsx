@@ -49,7 +49,7 @@ function isSettingsSection(id: SectionId): id is SettingsSection {
 function modifiedMark(network: Network, id: SectionId) {
   const count = isSettingsSection(id) ? modifiedCount(network, id) : 0
   return count === 0 ? undefined : (
-    <Badge tone="accent" aria-label={n.modifiedCount(count)}>
+    <Badge tone="accent" aria-label={n.modifiedCount({ n: count })}>
       {count}
     </Badge>
   )

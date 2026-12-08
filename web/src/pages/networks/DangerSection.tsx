@@ -23,15 +23,18 @@ export function DangerSection({ network }: { network: Network }) {
   const overview = useQuery(q.overview(network.id))
   const remove = useAction(null, {
     mutationFn: () => api.deleteNetwork(network.id),
-    success: n.deleted(network.name),
+    success: n.deleted({ name: network.name }),
   })
 
   const onDelete = async () => {
     const counts = overview.data
     const confirmed = await confirm({
       tone: 'danger',
-      title: n.deleteTitle(network.name),
-      body: counts === undefined ? n.dangerBody : n.deleteBody(counts.rules, counts.proxies, counts.pending_tokens),
+      title: n.deleteTitle({ name: network.name }),
+      body:
+        counts === undefined
+          ? n.dangerBody
+          : n.deleteBody({ rules: counts.rules, proxies: counts.proxies, tokens: counts.pending_tokens }),
       confirmLabel: n.deleteConfirm,
       typeToConfirm: network.name,
     })
@@ -47,7 +50,7 @@ export function DangerSection({ network }: { network: Network }) {
             {n.dangerTitle}
           </h2>
           <p className="mt-0.5 text-[13px] text-muted-foreground">
-            {network.nodes > 0 ? n.dangerNotEmpty(network.nodes) : n.dangerBody}
+            {network.nodes > 0 ? n.dangerNotEmpty({ n: network.nodes }) : n.dangerBody}
             {network.nodes > 0 ? (
               <>
                 {' · '}

@@ -12,7 +12,9 @@ describe('翻页', () => {
     const user = userEvent.setup()
     const onPage = vi.fn()
     render(<Pagination page={2} pages={3} onPage={onPage} />)
-    expect(screen.getByRole('navigation', { name: t.common.pagination })).toHaveTextContent(t.common.pageOf(2, 3))
+    expect(screen.getByRole('navigation', { name: t.common.pagination })).toHaveTextContent(
+      t.common.pageOf({ page: 2, pages: 3 }),
+    )
     await user.click(screen.getByRole('button', { name: t.common.prevPage }))
     await user.click(screen.getByRole('button', { name: t.common.nextPage }))
     expect(onPage.mock.calls).toEqual([[1], [3]])

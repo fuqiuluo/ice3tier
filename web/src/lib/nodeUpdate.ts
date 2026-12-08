@@ -4,6 +4,7 @@ import {
   type PausedVersion,
   type ReleaseInfo,
   type SelfUpdateBlocker,
+  type UpdateCounts,
   type Version,
 } from '@/api/types'
 import { type Tone } from '@/components/status'
@@ -109,32 +110,38 @@ function fromStatus(update: NodeUpdate): UpdateView | null {
         ...view(
           'in_progress',
           'relay',
-          u.state.downloading(Math.floor(progress * 100)),
-          u.state.downloadingDetail(status.version, formatBytes(status.received), formatBytes(status.total)),
+          u.state.downloading({ percent: Math.floor(progress * 100) }),
+          u.state.downloadingDetail({
+            version: status.version,
+            received: formatBytes(status.received),
+            total: formatBytes(status.total),
+          }),
         ),
         progress,
       }
     }
     case 'verifying':
-      return view('in_progress', 'relay', u.state.verifying, u.state.stepDetail(status.version))
+      return view('in_progress', 'relay', u.state.verifying, u.state.stepDetail({ version: status.version }))
     case 'self_check':
-      return view('in_progress', 'relay', u.state.selfCheck, u.state.stepDetail(status.version))
+      return view('in_progress', 'relay', u.state.selfCheck, u.state.stepDetail({ version: status.version }))
     case 'installing':
-      return view('in_progress', 'relay', u.state.installing, u.state.stepDetail(status.version))
+      return view('in_progress', 'relay', u.state.installing, u.state.stepDetail({ version: status.version }))
     case 'restarting':
-      return view('in_progress', 'relay', u.state.restarting, u.state.restartingDetail(status.version))
+      return view('in_progress', 'relay', u.state.restarting, u.state.restartingDetail({ version: status.version }))
     case 'waiting_for_idle':
-      return view('waiting', 'relay', u.state.waitingForIdle, u.state.waitingForIdleDetail(status.version))
+      return view('waiting', 'relay', u.state.waitingForIdle, u.state.waitingForIdleDetail({ version: status.version }))
     case 'draining':
-      return view('waiting', 'relay', u.state.draining, u.state.drainingDetail(status.version))
+      return view('waiting', 'relay', u.state.draining, u.state.drainingDetail({ version: status.version }))
     case 'confirmed':
-      return view('confirmed', 'ok', u.state.confirmed(status.version))
+      return view('confirmed', 'ok', u.state.confirmed({ version: status.version }))
     case 'failed':
       return view(
         'failed',
         'danger',
         u.state.failed,
-        status.kind === 'version_rejected' ? u.state.failedRejected(status.version ?? '') : u.state.failedNotInstalled,
+        status.kind === 'version_rejected'
+          ? u.state.failedRejected({ version: status.version ?? '' })
+          : u.state.failedNotInstalled,
         status.reason,
       )
     default:
@@ -164,10 +171,10 @@ export function describeUpdate(
       'waiting',
       'relay',
       u.state.orderedLabel,
-      u.state.ordered(update.ordered.version, update.ordered.timing),
+      u.state.ordered({ version: update.ordered.version, when: update.ordered.timing }),
     )
   if (update.waiting === 'package')
-    return view('waiting', 'relay', u.state.waitingPackage, u.state.waitingPackageDetail(node.platform))
+    return view('waiting', 'relay', u.state.waitingPackage, u.state.waitingPackageDetail({ platform: node.platform }))
   if (update.waiting === 'relay_turn')
     return view('waiting', 'relay', u.state.waitingRelayTurn, u.state.waitingRelayTurnDetail)
   if (update.waiting !== null) return view('waiting', 'relay', u.state.waitingUnknown)
@@ -179,32 +186,38 @@ export function describeUpdate(
         'failed',
         'danger',
         u.state.lastFailed,
-        u.state.lastFailedDetail(failure.version, formatTime(failure.at)),
+        u.state.lastFailedDetail({ version: failure.version, age: formatTime(failure.at) }),
         failure.reason,
       )
     const block = selfUpdateBlock(update)
-    if (block !== null) return view('manual', 'idle', u.state.cannotSelf, t.common.sentences(block.reason, block.howTo))
+    if (block !== null)
+      return view(
+        'manual',
+        'idle',
+        u.state.cannotSelf,
+        t.common.sentences({ first: block.reason, second: block.howTo }),
+      )
     const detail = !node.online
       ? u.state.availableOffline
       : context.paused.includes(available)
-        ? u.state.availablePaused(available)
+        ? u.state.availablePaused({ version: available })
         : context.autoUpdate
           ? u.state.availableAuto
           : options.autoSwitchShown === true
             ? null
             : u.state.availableManual
-    return view('available', 'warn', u.state.available(available), detail)
+    return view('available', 'warn', u.state.available({ version: available }), detail)
   }
 
   if (node.version === '') return view('never_connected', 'idle', u.state.neverConnected)
   const { release } = context
   if (release !== null && isOlder(node.version, release.version)) {
     const detail = release.controller_too_old
-      ? u.state.behindControllerTooOld(release.version, release.min_controller)
+      ? u.state.behindControllerTooOld({ version: release.version, min: release.min_controller })
       : release.packages.some((pkg) => pkg.platform === node.platform)
-        ? u.state.behindUnknown(release.version)
-        : u.state.behindNoPackage(release.version, node.platform)
-    return view('behind', 'warn', u.state.behind(release.version), detail)
+        ? u.state.behindUnknown({ version: release.version })
+        : u.state.behindNoPackage({ version: release.version, platform: node.platform })
+    return view('behind', 'warn', u.state.behind({ version: release.version }), detail)
   }
   return view('up_to_date', 'idle', u.state.upToDate)
 }
@@ -219,7 +232,8 @@ export function forceAbility(node: Pick<Node, 'online' | 'update'>): ForceAbilit
   const { update } = node
   if (update.available === null) return { ok: false, reason: u.force.cannot.none, short: u.force.cannot.none }
   const block = selfUpdateBlock(update)
-  if (block !== null) return { ok: false, reason: t.common.sentences(block.reason, block.howTo), short: block.reason }
+  if (block !== null)
+    return { ok: false, reason: t.common.sentences({ first: block.reason, second: block.howTo }), short: block.reason }
   if (!node.online) return { ok: false, reason: u.force.cannot.offline, short: t.common.offline }
   if (update.status.state === 'installing' || update.status.state === 'restarting')
     return { ok: false, reason: u.force.cannot.busy, short: u.force.cannot.busy }
@@ -274,4 +288,19 @@ export function groupPaused(paused: readonly PausedVersion[]): PausedGroup[] {
     groups.set(entry.version, [...(groups.get(entry.version) ?? []), entry])
   }
   return [...groups].map(([version, entries]) => ({ version, entries }))
+}
+
+/** 节点更新卡片的那一行概况：一共几个节点，再是有几个的那几种状态，用 ` · ` 隔开。 */
+export function updateSummary(counts: UpdateCounts): string {
+  const n = t.updates.nodes
+  return [
+    n.summaryTotal({ n: counts.total }),
+    counts.up_to_date > 0 ? n.summaryUpToDate({ n: counts.up_to_date }) : null,
+    counts.updating > 0 ? n.summaryUpdating({ n: counts.updating }) : null,
+    counts.outdated > 0 ? n.summaryOutdated({ n: counts.outdated }) : null,
+    counts.failed > 0 ? n.summaryFailed({ n: counts.failed }) : null,
+    counts.manual > 0 ? n.summaryManual({ n: counts.manual }) : null,
+  ]
+    .filter((part) => part !== null)
+    .join(' · ')
 }

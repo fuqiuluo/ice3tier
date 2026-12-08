@@ -31,7 +31,7 @@ export function EditIpDialog({ network, node, open, onClose }: NodeDialogProps) 
   const [touched, setTouched] = useState(false)
   const save = useAction(network.id, {
     mutationFn: () => api.updateNode(network.id, node.id, { virtual_ip: value.trim() }),
-    success: (updated) => d.ipChanged(updated.virtual_ip),
+    success: (updated) => d.ipChanged({ ip: updated.virtual_ip }),
     toastError: false,
   })
   const failure = formFailure(save.error, {
@@ -46,7 +46,7 @@ export function EditIpDialog({ network, node, open, onClose }: NodeDialogProps) 
     <FormDialog
       open={open}
       onClose={onClose}
-      title={d.ipTitle(node.name)}
+      title={d.ipTitle({ name: node.name })}
       size="sm"
       dirty={dirty}
       requireDirty
@@ -61,7 +61,7 @@ export function EditIpDialog({ network, node, open, onClose }: NodeDialogProps) 
     >
       <Field
         label={d.ipLabel}
-        hint={d.ipHint(network.cidr)}
+        hint={d.ipHint({ cidr: network.cidr })}
         error={(touched || dirty ? problem : null) ?? fieldError(failure, 'ip')}
       >
         {(props) => (
@@ -96,7 +96,7 @@ export function SucceedDialog({ network, node, open, onClose }: NodeDialogProps)
 
   const succeed = useAction(network.id, {
     mutationFn: (id: NodeId) => api.succeed(network.id, node.id, { predecessor: id }),
-    success: (updated) => d.succeeded(updated.name),
+    success: (updated) => d.succeeded({ name: updated.name }),
     toastError: false,
   })
   const failure = formFailure(succeed.error, { predecessor_online: 'predecessor' } as const)
@@ -106,11 +106,11 @@ export function SucceedDialog({ network, node, open, onClose }: NodeDialogProps)
     if (chosen === undefined) return
     const confirmed = await confirm({
       tone: 'danger',
-      title: d.succeedConfirmTitle(node.name, chosen.name),
+      title: d.succeedConfirmTitle({ successor: node.name, predecessor: chosen.name }),
       body: (
         <>
-          <p>{d.succeedInherits(node.name, chosen.name)}</p>
-          <p>{d.succeedDeletes(chosen.name)}</p>
+          <p>{d.succeedInherits({ successor: node.name, predecessor: chosen.name })}</p>
+          <p>{d.succeedDeletes({ predecessor: chosen.name })}</p>
         </>
       ),
       confirmLabel: d.succeedConfirm,
@@ -128,7 +128,7 @@ export function SucceedDialog({ network, node, open, onClose }: NodeDialogProps)
     <FormDialog
       open={open}
       onClose={onClose}
-      title={d.succeedTitle(node.name)}
+      title={d.succeedTitle({ name: node.name })}
       dirty={predecessor !== null}
       submitLabel={d.succeedSubmit}
       pending={succeed.isPending}
@@ -156,9 +156,9 @@ export function SucceedDialog({ network, node, open, onClose }: NodeDialogProps)
       </Field>
       {chosen !== undefined ? (
         <div className="space-y-1.5 text-[13px] text-muted-foreground">
-          <p>{d.succeedInherits(node.name, chosen.name)}</p>
+          <p>{d.succeedInherits({ successor: node.name, predecessor: chosen.name })}</p>
           <p>{d.succeedNotInherits}</p>
-          <p className="font-medium text-danger">{d.succeedDeletes(chosen.name)}</p>
+          <p className="font-medium text-danger">{d.succeedDeletes({ predecessor: chosen.name })}</p>
         </div>
       ) : null}
     </FormDialog>

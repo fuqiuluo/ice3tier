@@ -1,7 +1,7 @@
 import { expect, type Locator, type Page, test } from '@playwright/test'
 
 import { Controller, type NodeHandle } from './controller'
-import { en } from '../src/i18n/en'
+import { en } from './i18n'
 import { clearToasts, expectToast, goTo, goToAdmin, literal, t } from './helpers'
 
 /**
@@ -43,7 +43,7 @@ function joinCommand(): Locator {
 /** 关系图上的一条规则线。画图的库把线画成带说明文字的一组 SVG。 */
 function ruleEdge(label: string, enabled: boolean): Locator {
   const state = enabled ? t.access.graph.edgeEnabled : t.access.graph.edgeDisabled
-  return page.getByTestId('group-graph').locator(`[aria-label="${t.access.graph.edgeLabel(label, state)}"]`)
+  return page.getByTestId('group-graph').locator(`[aria-label="${t.access.graph.edgeLabel({ label, state })}"]`)
 }
 
 /**
@@ -60,7 +60,9 @@ async function showPolicies(view: 'list' | 'graph'): Promise<void> {
 }
 
 function groupPoint(group: string, members: number): Locator {
-  return page.getByTestId('group-graph').locator(`[aria-label="${t.access.graph.groupNodeLabel(group, members)}"]`)
+  return page
+    .getByTestId('group-graph')
+    .locator(`[aria-label="${t.access.graph.groupNodeLabel({ group, n: members })}"]`)
 }
 
 test.describe.configure({ mode: 'serial' })
@@ -109,7 +111,7 @@ test('建第一个网络', async () => {
   await name.fill('My Network')
   await expect(page.getByText(t.validate.nameCharset)).toBeVisible()
   await cidr.fill('10.66.0.0/31')
-  await expect(page.getByText(t.validate.cidrTooSmall(30))).toBeVisible()
+  await expect(page.getByText(t.validate.cidrTooSmall({ maxPrefix: 30 }))).toBeVisible()
   await page.getByRole('button', { name: t.networks.createSubmit }).click()
   expect(await controller.api<unknown[]>('GET', '/networks')).toHaveLength(0)
 
@@ -140,11 +142,11 @@ test('建两个分组：servers、laptops', async () => {
     const dialog = page.getByRole('dialog', { name: g.createTitle })
     await dialog.getByRole('textbox', { name: g.nameLabel }).fill(name)
     await dialog.getByRole('button', { name: g.createSubmit }).click()
-    await expectToast(page, g.created(name))
+    await expectToast(page, g.created({ name }))
     await expect(dialog).toBeHidden()
     // 新建之后接着打开它的成员；这里先不加，关掉。
     await page
-      .getByRole('dialog', { name: g.membersOf(name) })
+      .getByRole('dialog', { name: g.membersOf({ name }) })
       .getByRole('button', { name: t.common.done })
       .click()
   }
@@ -204,7 +206,7 @@ test('生成注册令牌，拿到加入命令，节点加入后出现在界面�
     forward_target: false,
   })
   server = { handle, id: joined.id, name: joined.name, ip: joined.virtual_ip }
-  await expect(page.getByTestId('node-joined')).toContainText(t.addNode.joined(server.name, server.ip))
+  await expect(page.getByTestId('node-joined')).toContainText(t.addNode.joined({ name: server.name, ip: server.ip }))
   // 令牌只能用一次。
   expect(await controller.api<unknown[]>('GET', `${NET}/tokens`)).toHaveLength(0)
 
@@ -261,9 +263,9 @@ test('在节点列表上编辑节点的分组：只能选已有的', async () =>
   await goTo(page, t.nav.nodes)
   const row = page.getByTestId(`node-row-${laptop.name}`)
   await expect(row.getByText(t.nodes.addGroups)).toBeVisible()
-  await row.getByRole('button', { name: t.nodes.editGroupsOf(laptop.name) }).click()
+  await row.getByRole('button', { name: t.nodes.editGroupsOf({ name: laptop.name }) }).click()
 
-  const dialog = page.getByRole('dialog', { name: t.nodes.groupsTitle(laptop.name) })
+  const dialog = page.getByRole('dialog', { name: t.nodes.groupsTitle({ name: laptop.name }) })
   await dialog.getByRole('combobox').click()
   const search = page.getByRole('textbox', { name: t.groups.picker.search })
   // 搜索只是筛选：没有这个分组时什么也不会新建。
@@ -277,7 +279,7 @@ test('在节点列表上编辑节点的分组：只能选已有的', async () =>
   await expectToast(page, t.nodes.groupsSaved)
   await page.keyboard.press('Escape')
   await expect(page.getByRole('listbox')).toHaveCount(0)
-  await expect(dialog.getByRole('button', { name: t.groups.picker.remove('laptops') })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: t.groups.picker.remove({ group: 'laptops' }) })).toBeVisible()
   await dialog.getByRole('button', { name: t.nodes.groupsDone }).click()
 
   await expect(row).toContainText('laptops')
@@ -301,13 +303,15 @@ test('在节点列表上编辑节点的分组：只能选已有的', async () =>
 
 test('加一条策略，关系图跟着变；停用默认策略后按分组收紧', async () => {
   await goTo(page, t.nav.access)
-  await expect(page.getByRole('switch', { name: t.access.ruleSwitch('default') })).toBeChecked()
+  await expect(page.getByRole('switch', { name: t.access.ruleSwitch({ label: 'default' }) })).toBeChecked()
   await showPolicies('graph')
   await expect(page.getByTestId('group-graph')).toBeVisible()
   // 现在：只有默认策略 All ⇄ All，左右各一张 All，一根线；servers、laptops 还没有策略，写在角上。
   await expect(groupPoint('All', 2)).toHaveCount(2)
   await expect(groupPoint('servers', 1)).toHaveCount(0)
-  await expect(page.getByText(t.access.graph.unusedGroups(`laptops${t.common.listSeparator}servers`))).toBeVisible()
+  await expect(
+    page.getByText(t.access.graph.unusedGroups({ names: `laptops${t.common.listSeparator}servers` })),
+  ).toBeVisible()
   await expect(ruleEdge('default', true)).toHaveCount(1)
   await expect(page.getByTestId('group-graph').locator('.react-flow__edge')).toHaveCount(1)
   await showPolicies('list')
@@ -321,16 +325,16 @@ test('加一条策略，关系图跟着变；停用默认策略后按分组收�
   await dialog.getByRole('combobox', { name: d.dstLabel }).click()
   await page.getByRole('option', { name: /servers/ }).click()
   // 一句话说出规则的意思，随输入变化。
-  const laptops = d.nodesOf('laptops', 1)
-  const servers = d.nodesOf('servers', 1)
-  await expect(page.getByTestId('rule-sentence')).toContainText(d.sentenceBoth(laptops, servers))
+  const laptops = d.nodesOf({ group: 'laptops', n: 1 })
+  const servers = d.nodesOf({ group: 'servers', n: 1 })
+  await expect(page.getByTestId('rule-sentence')).toContainText(d.sentenceBoth({ a: laptops, b: servers }))
   await dialog.getByRole('radio', { name: d.oneWay }).click()
-  await expect(page.getByTestId('rule-sentence')).toContainText(d.sentenceOneWay(laptops, servers))
+  await expect(page.getByTestId('rule-sentence')).toContainText(d.sentenceOneWay({ a: laptops, b: servers }))
   // 默认规则还开着，所以这条规则现在不改变谁能访问谁。
   await expect(page.getByTestId('rule-impact')).toContainText(d.impactNone)
   await dialog.getByLabel(new RegExp(`^${d.nameLabel}`)).fill('ssh')
   await dialog.getByRole('button', { name: d.submitCreate }).click()
-  await expectToast(page, d.created('ssh'))
+  await expectToast(page, d.created({ label: 'ssh' }))
   await expect(dialog).toBeHidden()
 
   // 列表里多了一行，图上多了一条线。
@@ -352,11 +356,11 @@ test('加一条策略，关系图跟着变；停用默认策略后按分组收�
   await clearToasts(page)
 
   // 停用默认规则。还有 ssh 连着这两个节点，但少了一个方向，所以要确认。
-  await page.getByRole('switch', { name: t.access.ruleSwitch('default') }).click()
-  const question = page.getByRole('alertdialog', { name: t.access.disableTitle('default') })
-  await expect(question).toContainText(t.access.lossBody(1))
+  await page.getByRole('switch', { name: t.access.ruleSwitch({ label: 'default' }) }).click()
+  const question = page.getByRole('alertdialog', { name: t.access.disableTitle({ label: 'default' }) })
+  await expect(question).toContainText(t.access.lossBody({ pairs: 1 }))
   await question.getByRole('button', { name: t.access.disableConfirm }).click()
-  await expectToast(page, t.access.disabledToast('default'))
+  await expectToast(page, t.access.disabledToast({ label: 'default' }))
   await showPolicies('graph')
   await expect(ruleEdge('default', false)).toHaveCount(1)
   await expect(ruleEdge('default', true)).toHaveCount(0)
@@ -373,7 +377,7 @@ test('加一条策略，关系图跟着变；停用默认策略后按分组收�
   await check.getByRole('combobox', { name: c.to }).click()
   await nodeOption(server).click()
   await expect(page.getByTestId(`check-${laptop.name}-${server.name}`)).toContainText(c.allowed)
-  await expect(page.getByTestId(`check-${laptop.name}-${server.name}`)).toContainText(c.byRules('ssh'))
+  await expect(page.getByTestId(`check-${laptop.name}-${server.name}`)).toContainText(c.byRules({ labels: 'ssh' }))
   await expect(page.getByTestId(`check-${server.name}-${laptop.name}`)).toContainText(c.denied)
   await check.getByRole('button', { name: t.common.close }).click()
   await expect(check).toHaveCount(0)
@@ -403,11 +407,11 @@ test('启用出口：节点没有声明时说明原因和要执行的命令，�
   await page.getByRole('link', { name: server.name, exact: true }).click()
   await page.getByRole('tab', { name: t.nodes.detail.tabExit }).click()
   const exitRow = page.getByTestId('capability-exit')
-  const exitSwitch = exitRow.getByRole('switch', { name: t.nodes.detail.exitSwitch(server.name) })
+  const exitSwitch = exitRow.getByRole('switch', { name: t.nodes.detail.exitSwitch({ name: server.name }) })
   await expect(exitSwitch).toBeDisabled()
-  await expect(page.getByTestId('not-declared-exit')).toContainText(t.declare.notDeclared(server.name))
+  await expect(page.getByTestId('not-declared-exit')).toContainText(t.declare.notDeclared({ node: server.name }))
   await exitRow.getByRole('button', { name: t.declare.howTo }).click()
-  await expect(exitRow.getByText(t.declare.step1(server.name))).toBeVisible()
+  await expect(exitRow.getByText(t.declare.step1({ node: server.name }))).toBeVisible()
   await expect(exitRow.getByTestId('declare-command')).toHaveText('i3t set can-exit on')
   await expect(exitRow.getByText(t.declare.waiting)).toBeVisible()
 
@@ -422,10 +426,10 @@ test('启用出口：节点没有声明时说明原因和要执行的命令，�
 
   // 打开就按默认值启用，没有对话框；设置平铺在卡片里，端口限制是其中一行，默认关着。
   await exitSwitch.click()
-  await expectToast(page, t.nodes.detail.exitEnabledToast(server.name))
+  await expectToast(page, t.nodes.detail.exitEnabledToast({ name: server.name }))
   await expect(exitSwitch).toBeChecked()
   const portsCard = page.getByTestId('exit-ports')
-  const portsSwitch = portsCard.getByRole('switch', { name: t.nodes.detail.exitPortsSwitch(server.name) })
+  const portsSwitch = portsCard.getByRole('switch', { name: t.nodes.detail.exitPortsSwitch({ name: server.name }) })
   await expect(portsSwitch).not.toBeChecked()
   await expect(portsCard.getByRole('textbox', { name: t.nodes.detail.exitPortsAdd })).toHaveCount(0)
   await clearToasts(page)
@@ -445,7 +449,7 @@ test('启用出口：节点没有声明时说明原因和要执行的命令，�
   await portsSwitch.click()
   await expectToast(page, t.nodes.detail.exitSavedToast)
   // 用量卡片上写着还没有代理经这里出去：代理在代理页里建，用户名不再选出口。
-  await expect(page.getByTestId('exit-proxies')).toContainText(t.nodes.detail.exitProxies(0))
+  await expect(page.getByTestId('exit-proxies')).toContainText(t.nodes.detail.exitProxies({ n: 0 }))
   const node = (await apiNodes()).find((candidate) => candidate.id === server.id)
   expect(node?.exit).toMatchObject({ ports: null })
   await clearToasts(page)
@@ -473,12 +477,14 @@ test('新建端口转发，再删除', async () => {
   await targetSide.getByRole('combobox', { name: d.node }).click()
   await nodeOption(server).click()
   // 目标还没打开端口转发：对话框里就能打开，不用去节点上声明。
-  await expect(targetSide.getByText(d.targetOff(server.name))).toBeVisible()
+  await expect(targetSide.getByText(d.targetOff({ name: server.name }))).toBeVisible()
   await targetSide.getByRole('button', { name: d.targetTurnOn }).click()
-  await expectToast(page, t.nodes.detail.forwardOnToast(server.name))
-  await expect(targetSide.getByText(d.targetOff(server.name))).toBeHidden()
+  await expectToast(page, t.nodes.detail.forwardOnToast({ name: server.name }))
+  await expect(targetSide.getByText(d.targetOff({ name: server.name }))).toBeHidden()
   // 即时检查：转发不绕过访问规则。laptop → server 由刚才那条规则允许。
-  await expect(page.getByTestId('forward-check')).toContainText(d.checkAllowed(laptop.name, server.name, 'ssh'))
+  await expect(page.getByTestId('forward-check')).toContainText(
+    d.checkAllowed({ listen: laptop.name, target: server.name, rules: 'ssh' }),
+  )
 
   // 端口写错了，在输入框下面说。
   await listenSide.getByLabel(d.port, { exact: true }).fill('70000')
@@ -491,7 +497,7 @@ test('新建端口转发，再删除', async () => {
   await listenSide.getByLabel(d.port, { exact: true }).fill('8080')
   await dialog.getByRole('button', { name: d.submitCreate }).click()
   await expect(dialog).toBeHidden()
-  await expectToast(page, d.created(laptop.name, '127.0.0.1:8080'))
+  await expectToast(page, d.created({ listen: laptop.name, bind: '127.0.0.1:8080' }))
 
   const row = page.getByTestId('forward-row-web')
   await expect(row).toBeVisible()
@@ -521,19 +527,19 @@ test('新建端口转发，再删除', async () => {
 
   // 删除要确认，确认框里写明后果。
   await goTo(page, t.nav.forwards)
-  await page.getByRole('button', { name: t.common.actionsFor('web') }).click()
+  await page.getByRole('button', { name: t.common.actionsFor({ name: 'web' }) }).click()
   await page.getByRole('menuitem', { name: f.menuDelete }).click()
-  const question = page.getByRole('alertdialog', { name: f.deleteTitle('web') })
-  await expect(question).toContainText(f.deleteBody(laptop.name, '127.0.0.1:8080'))
+  const question = page.getByRole('alertdialog', { name: f.deleteTitle({ name: 'web' }) })
+  await expect(question).toContainText(f.deleteBody({ listen: laptop.name, bind: '127.0.0.1:8080' }))
   // 先取消：什么都没变。
   await question.getByRole('button', { name: t.common.cancel, exact: true }).click()
   await expect(page.getByTestId('forward-row-web')).toBeVisible()
   expect(await controller.api<unknown[]>('GET', `${NET}/forwards`)).toHaveLength(1)
 
-  await page.getByRole('button', { name: t.common.actionsFor('web') }).click()
+  await page.getByRole('button', { name: t.common.actionsFor({ name: 'web' }) }).click()
   await page.getByRole('menuitem', { name: f.menuDelete }).click()
   await question.getByRole('button', { name: f.deleteConfirm }).click()
-  await expectToast(page, f.deleted('web'))
+  await expectToast(page, f.deleted({ name: 'web' }))
   await expect(page.getByTestId('forward-row-web')).toHaveCount(0)
   await expect(page.getByText(f.emptyTitle)).toBeVisible()
   expect(await controller.api<unknown[]>('GET', `${NET}/forwards`)).toHaveLength(0)

@@ -146,10 +146,10 @@ function InfoCard({ network, node, onEditIp }: TabProps & { onEditIp: () => void
         <VersionRow node={node} />
         <DetailRow icon={<RefreshCw />} label={d.config}>
           {synced ? (
-            d.configSynced(node.netmap_version)
+            d.configSynced({ version: node.netmap_version })
           ) : (
             <span className="text-warn">
-              {d.configPending(node.acked_version, node.netmap_version)} ·{' '}
+              {d.configPending({ acked: node.acked_version, current: node.netmap_version })} ·{' '}
               {node.online ? d.configPendingOnline : d.configPendingOffline}
             </span>
           )}

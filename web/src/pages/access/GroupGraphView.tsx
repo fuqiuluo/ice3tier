@@ -74,18 +74,18 @@ function GroupCard({ data }: NodeProps<CardNode>) {
       <span className="min-w-0">
         <span className="block truncate text-sm leading-5 font-semibold">{point.group.name}</span>
         <span className="flex items-center gap-1.5 text-xs leading-4 whitespace-nowrap text-muted-foreground tabular">
-          <span>{g.members(point.members.length)}</span>
+          <span>{g.members({ n: point.members.length })}</span>
           {point.members.length > 0 ? (
             <>
               <span aria-hidden>·</span>
               <span className="inline-flex items-center gap-1">
                 <span aria-hidden className="size-1.5 rounded-full bg-ok-dot" />
-                {g.online(up)}
+                {g.online({ n: up })}
               </span>
             </>
           ) : null}
           {point.pending > 0 ? (
-            <span className="inline-flex items-center gap-0.5 text-warn" title={g.unackedBadge(point.pending)}>
+            <span className="inline-flex items-center gap-0.5 text-warn" title={g.unackedBadge({ n: point.pending })}>
               <Clock className="size-3" aria-hidden />
               {point.pending}
             </span>
@@ -251,7 +251,7 @@ export function GroupGraphView({
       // 用户拖动过的位置保留着；两栏里的卡片变了（signature 变了）才重新排。
       position: current.find((node) => node.id === point.id)?.position ?? { x: point.x, y: point.y },
       data: { point, active: point.group.id === activeGroup, online },
-      ariaLabel: g.groupNodeLabel(point.group.name, point.members.length),
+      ariaLabel: g.groupNodeLabel({ group: point.group.name, n: point.members.length }),
     }))
     return [...heads, ...cards]
   }
@@ -290,7 +290,7 @@ export function GroupGraphView({
             strokeDasharray: line.enabled ? undefined : '6 5',
           },
           zIndex: highlighted ? 10 : 0,
-          ariaLabel: g.edgeLabel(ruleLabel(line), line.enabled ? g.edgeEnabled : g.edgeDisabled),
+          ariaLabel: g.edgeLabel({ label: ruleLabel(line), state: line.enabled ? g.edgeEnabled : g.edgeDisabled }),
         }
       }),
     // 线上的说明来自目录：语言变了要重新算。
@@ -325,7 +325,7 @@ export function GroupGraphView({
       {shape.unused.length > 0 ? (
         <Panel position="bottom-left">
           <p className="rounded-md border bg-card/90 px-3 py-1.5 text-xs text-muted-foreground shadow-xs backdrop-blur-sm">
-            {g.unusedGroups(formatList(shape.unused.map((group) => group.name)))}
+            {g.unusedGroups({ names: formatList(shape.unused.map((group) => group.name)) })}
           </p>
         </Panel>
       ) : null}

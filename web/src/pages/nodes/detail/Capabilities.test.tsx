@@ -84,18 +84,24 @@ describe('relay 这一页', () => {
     }
     const api = fakeApi({ 'GET /networks/1/nodes': [makeNode(1, 'hk')], 'PUT /networks/1/nodes/1/relay': reply })
     renderWithApp(<RelayTab network={NETWORK} node={detail()} onWaiting={() => undefined} />)
-    await user.click(await screen.findByRole('switch', { name: d.relaySwitch('hk') }))
+    await user.click(await screen.findByRole('switch', { name: d.relaySwitch({ name: 'hk' }) }))
     await user.click(screen.getByRole('button', { name: d.relayEnable }))
     await waitFor(() => expect(api.callsTo('PUT /networks/1/nodes/1/relay')).toHaveLength(1))
 
     const results = await screen.findByTestId('relay-reachability')
-    expect(within(results).getByText(d.reachOk('UDP', '203.0.113.7:20330', t.common.ms(23)))).toBeVisible()
-    expect(within(results).getByText(d.reachFail('TCP', '203.0.113.7:20330', 'Connection refused'))).toBeVisible()
+    expect(
+      within(results).getByText(d.reachOk({ protocol: 'UDP', addr: '203.0.113.7:20330', rtt: t.common.ms({ n: 23 }) })),
+    ).toBeVisible()
+    expect(
+      within(results).getByText(
+        d.reachFail({ protocol: 'TCP', addr: '203.0.113.7:20330', error: 'Connection refused' }),
+      ),
+    ).toBeVisible()
     expect(screen.getByText(d.reachSomeFail)).toBeVisible()
     // 原因是节点那边的原话（"Connection refused"），原样写在括号里。
     // 不是错误：没有红色的报错，启用成功的提示照样有。
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(await screen.findByText(d.relayEnabledToast('hk'))).toBeVisible()
+    expect(await screen.findByText(d.relayEnabledToast({ name: 'hk' }))).toBeVisible()
 
     await user.click(screen.getByRole('button', { name: d.reachDismiss }))
     expect(screen.queryByTestId('relay-reachability')).not.toBeInTheDocument()
@@ -113,9 +119,9 @@ describe('端口转发这一页', () => {
     })
     renderWithApp(<ForwardTab network={NETWORK} node={node} onWaiting={() => undefined} />)
     expect(screen.queryByRole('button', { name: t.declare.howTo })).not.toBeInTheDocument()
-    await user.click(screen.getByRole('switch', { name: d.forwardSwitch('hk') }))
+    await user.click(screen.getByRole('switch', { name: d.forwardSwitch({ name: 'hk' }) }))
     await waitFor(() => expect(api.callsTo('PATCH /networks/1/nodes/1')[0]?.body).toEqual({ forward_target: true }))
-    expect(await screen.findByText(d.forwardOnToast('hk'))).toBeVisible()
+    expect(await screen.findByText(d.forwardOnToast({ name: 'hk' }))).toBeVisible()
   })
 
   it('更早的 controller 没有开关：照旧看节点的声明，没声明时写怎么声明', () => {

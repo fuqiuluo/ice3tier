@@ -75,13 +75,13 @@ describe('网络', () => {
     })
     const sections = within(screen.getByRole('navigation', { name: n.sectionsLabel }))
     expect(
-      within(sections.getByRole('link', { name: new RegExp(n.routing) })).getByLabelText(n.modifiedCount(2)),
+      within(sections.getByRole('link', { name: new RegExp(n.routing) })).getByLabelText(n.modifiedCount({ n: 2 })),
     ).toBeVisible()
     expect(
-      within(sections.getByRole('link', { name: new RegExp(n.connection) })).getByLabelText(n.modifiedCount(1)),
+      within(sections.getByRole('link', { name: new RegExp(n.connection) })).getByLabelText(n.modifiedCount({ n: 1 })),
     ).toBeVisible()
     expect(
-      within(sections.getByRole('link', { name: new RegExp(n.adapter) })).getByLabelText(n.modifiedCount(2)),
+      within(sections.getByRole('link', { name: new RegExp(n.adapter) })).getByLabelText(n.modifiedCount({ n: 2 })),
     ).toBeVisible()
     expect(sections.getByRole('link', { name: n.basics })).toHaveTextContent(n.basics)
   })
@@ -90,7 +90,7 @@ describe('网络', () => {
     setup()
     open('connection', { ...NETWORK, ack_eliciting_threshold: 4, defaults: undefined })
     expect(screen.queryByText(t.common.modified)).not.toBeInTheDocument()
-    expect(screen.queryByLabelText(n.modifiedCount(1))).not.toBeInTheDocument()
+    expect(screen.queryByLabelText(n.modifiedCount({ n: 1 }))).not.toBeInTheDocument()
   })
 
   it('基本信息：一张卡片；其他网络一行一个，点了切过去', async () => {
@@ -101,7 +101,10 @@ describe('网络', () => {
     expect(basics).toHaveTextContent('home.i3t')
     expect(basics).toHaveTextContent('10.66.0.0/16')
     expect(within(basics).getByRole('button', { name: n.expand })).toBeVisible()
-    expect(await screen.findByRole('link', { name: n.switchTo('lab') })).toHaveAttribute('href', '/n/2/network')
+    expect(await screen.findByRole('link', { name: n.switchTo({ name: 'lab' }) })).toHaveAttribute(
+      'href',
+      '/n/2/network',
+    )
   })
 
   it('基本信息：只有这一个网络时没有其他网络那张卡片', async () => {
@@ -119,7 +122,10 @@ describe('网络', () => {
     expect(save).toBeDisabled()
     expect(screen.getByText(n.routingDirectFirstDesc)).toBeVisible()
     // 单独设了选路模式的节点有几个，点过去看。
-    expect(await screen.findByRole('link', { name: n.routingOverridden(1) })).toHaveAttribute('href', '/n/1/nodes')
+    expect(await screen.findByRole('link', { name: n.routingOverridden({ n: 1 }) })).toHaveAttribute(
+      'href',
+      '/n/1/nodes',
+    )
 
     await user.selectOptions(screen.getByLabelText(n.routingLabel), 'lowest_cost')
     await user.selectOptions(screen.getByLabelText(n.reachLabel), 'direct_only')
@@ -151,10 +157,10 @@ describe('网络', () => {
     const api = setup()
     open('routing', { ...NETWORK, max_relay_hops: 3, class: 'bulk' })
     expect(screen.getAllByText(t.common.modified)).toHaveLength(2)
-    expect(screen.getByText(t.common.defaultIs(n.hops(2)), { exact: false })).toBeVisible()
-    expect(screen.getByText(t.common.defaultIs(t.serviceClass.auto), { exact: false })).toBeVisible()
+    expect(screen.getByText(t.common.defaultIs({ value: n.hops({ n: 2 }) }), { exact: false })).toBeVisible()
+    expect(screen.getByText(t.common.defaultIs({ value: t.serviceClass.auto }), { exact: false })).toBeVisible()
 
-    await user.click(screen.getByRole('button', { name: t.common.restoreDefaultOf(n.hopsLabel) }))
+    await user.click(screen.getByRole('button', { name: t.common.restoreDefaultOf({ name: n.hopsLabel }) }))
     expect(screen.getByLabelText(n.hopsLabel)).toHaveValue('2')
     expect(screen.getAllByText(t.common.modified)).toHaveLength(1)
     expect(api.callsTo('PATCH /networks/1')).toHaveLength(0)
@@ -179,7 +185,7 @@ describe('网络', () => {
     await user.type(threshold, '4')
     // 表单里的值一和默认值不一样，这一行就标出来，写着默认值。
     expect(screen.getByText(t.common.modified)).toBeVisible()
-    expect(screen.getByText(t.common.defaultIs(`3 ${n.ackThresholdUnit}`), { exact: false })).toBeVisible()
+    expect(screen.getByText(t.common.defaultIs({ value: `3 ${n.ackThresholdUnit}` }), { exact: false })).toBeVisible()
     await user.click(save)
     await waitFor(() => expect(api.callsTo('PATCH /networks/1')).toHaveLength(1))
     expect(api.callsTo('PATCH /networks/1')[0]?.body).toEqual({ ack_eliciting_threshold: 4, max_ack_delay_ms: 2 })
@@ -192,7 +198,7 @@ describe('网络', () => {
     const delay = screen.getByLabelText(n.ackDelayLabel)
     await user.clear(delay)
     await user.type(delay, '26')
-    expect(screen.getByRole('alert')).toHaveTextContent(n.wholeNumberBetween(1, 25))
+    expect(screen.getByRole('alert')).toHaveTextContent(n.wholeNumberBetween({ min: 1, max: 25 }))
     expect(screen.getByRole('button', { name: n.saveSettings })).toBeDisabled()
     await user.type(delay, '{Enter}')
     expect(api.callsTo('PATCH /networks/1')).toHaveLength(0)
@@ -206,7 +212,7 @@ describe('网络', () => {
     const user = userEvent.setup()
     const api = setup()
     open('connection', { ...NETWORK, ack_eliciting_threshold: 4, max_ack_delay_ms: 5 })
-    await user.click(screen.getByRole('button', { name: t.common.restoreDefaultOf(n.ackDelayLabel) }))
+    await user.click(screen.getByRole('button', { name: t.common.restoreDefaultOf({ name: n.ackDelayLabel }) }))
     expect(screen.getByLabelText(n.ackDelayLabel)).toHaveValue('2')
     await user.click(screen.getByRole('button', { name: n.saveSettings }))
     await waitFor(() => expect(api.callsTo('PATCH /networks/1')).toHaveLength(1))
@@ -236,12 +242,12 @@ describe('网络', () => {
     const offload = screen.getByRole('switch', { name: n.offloadLabel })
     await user.click(offload)
     expect(offload).not.toBeChecked()
-    expect(screen.getByText(t.common.defaultIs(n.switchOn), { exact: false })).toBeVisible()
+    expect(screen.getByText(t.common.defaultIs({ value: n.switchOn }), { exact: false })).toBeVisible()
     await user.click(screen.getByRole('button', { name: n.saveSettings }))
     await waitFor(() => expect(api.callsTo('PATCH /networks/1')).toHaveLength(1))
     expect(api.callsTo('PATCH /networks/1')[0]?.body).toEqual({ vnet_offload: false })
 
-    await user.click(screen.getByRole('button', { name: t.common.restoreDefaultOf(n.offloadLabel) }))
+    await user.click(screen.getByRole('button', { name: t.common.restoreDefaultOf({ name: n.offloadLabel }) }))
     expect(offload).toBeChecked()
   })
 
@@ -253,18 +259,18 @@ describe('网络', () => {
     for (const wrong of ['575', '1501', '12.5', '']) {
       await user.clear(mtu)
       if (wrong !== '') await user.type(mtu, wrong)
-      expect(screen.getByRole('alert')).toHaveTextContent(n.wholeNumberBetween(576, 1500))
+      expect(screen.getByRole('alert')).toHaveTextContent(n.wholeNumberBetween({ min: 576, max: 1500 }))
       expect(screen.getByRole('button', { name: n.saveSettings })).toBeDisabled()
     }
     await user.clear(mtu)
     await user.type(mtu, '1400')
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(screen.getByText(t.common.defaultIs(`1280 ${n.mtuUnit}`), { exact: false })).toBeVisible()
+    expect(screen.getByText(t.common.defaultIs({ value: `1280 ${n.mtuUnit}` }), { exact: false })).toBeVisible()
     await user.click(screen.getByRole('button', { name: n.saveSettings }))
     await waitFor(() => expect(api.callsTo('PATCH /networks/1')).toHaveLength(1))
     expect(api.callsTo('PATCH /networks/1')[0]?.body).toEqual({ vnet_mtu: 1400 })
 
-    await user.click(screen.getByRole('button', { name: t.common.restoreDefaultOf(n.mtuLabel) }))
+    await user.click(screen.getByRole('button', { name: t.common.restoreDefaultOf({ name: n.mtuLabel }) }))
     expect(mtu).toHaveValue('1280')
   })
 
@@ -282,7 +288,7 @@ describe('网络', () => {
     await waitFor(() => expect(api.callsTo('PATCH /networks/1')).toHaveLength(1))
     expect(api.callsTo('PATCH /networks/1')[0]?.body).toEqual({ bundle_small_packets: false })
 
-    await user.click(screen.getByRole('button', { name: t.common.restoreDefaultOf(n.bundleLabel) }))
+    await user.click(screen.getByRole('button', { name: t.common.restoreDefaultOf({ name: n.bundleLabel }) }))
     expect(bundling).toBeChecked()
   })
 
@@ -363,6 +369,6 @@ describe('网络', () => {
     setup()
     open('danger', { ...NETWORK, nodes: 2 })
     expect(screen.getByRole('button', { name: n.deleteButton })).toBeDisabled()
-    expect(screen.getByText(n.dangerNotEmpty(2), { exact: false })).toBeVisible()
+    expect(screen.getByText(n.dangerNotEmpty({ n: 2 }), { exact: false })).toBeVisible()
   })
 })

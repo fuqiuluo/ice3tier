@@ -59,7 +59,7 @@ function MoreNodeView({ data }: NodeProps<MoreFlowNode>) {
       style={BOX}
       className="flex cursor-pointer items-center justify-center rounded-lg border border-dashed border-border-strong text-[13px] text-muted-foreground hover:bg-muted"
     >
-      {g.more(data.hidden)}
+      {g.more({ n: data.hidden })}
     </div>
   )
 }
@@ -98,7 +98,7 @@ export function NodeGraphView({ access, rules, expanded, onExpand, onFocus }: No
         type: 'focus',
         position: { x: shape.focus.x, y: shape.focus.y - BOX.height / 2 },
         data: { node: shape.focus.node },
-        ariaLabel: g.focusLabel(shape.focus.node.name),
+        ariaLabel: g.focusLabel({ name: shape.focus.node.name }),
         draggable: false,
       },
       ...shape.peers.map<PeerFlowNode>((peer) => ({
@@ -106,7 +106,7 @@ export function NodeGraphView({ access, rules, expanded, onExpand, onFocus }: No
         type: 'peer',
         position: { x: peer.x, y: peer.y - BOX.height / 2 },
         data: { node: peer.node, side: peer.side },
-        ariaLabel: g.peerLabel(peer.node.name, formatList(peer.rules.map(ruleLabel))),
+        ariaLabel: g.peerLabel({ name: peer.node.name, rules: formatList(peer.rules.map(ruleLabel)) }),
         draggable: false,
       })),
       ...shape.more.map<MoreFlowNode>((more) => ({
@@ -114,7 +114,7 @@ export function NodeGraphView({ access, rules, expanded, onExpand, onFocus }: No
         type: 'more',
         position: { x: more.x, y: more.y - BOX.height / 2 },
         data: { hidden: more.hidden, side: more.side },
-        ariaLabel: g.more(more.hidden),
+        ariaLabel: g.more({ n: more.hidden }),
         draggable: false,
       })),
     ],

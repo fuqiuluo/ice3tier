@@ -35,9 +35,9 @@ export function relayRowView(relay: BackboneRelay, name: (id: NodeId) => string)
       tone: known ? STATE_TONE[relay.state] : 'idle',
       hint: textFor(b.stateHint, relay.state) ?? b.stateHint.unknown,
     },
-    load: relay.load_percent === null ? null : b.load(relay.load_percent),
-    age: relay.age_ms === null ? null : b.rowAge(formatAge(relay.age_ms / 1000)),
-    reportedBy: relay.reported_by === null ? null : b.reportedBy(name(relay.reported_by)),
+    load: relay.load_percent === null ? null : b.load({ percent: relay.load_percent }),
+    age: relay.age_ms === null ? null : b.rowAge({ age: formatAge(relay.age_ms / 1000) }),
+    reportedBy: relay.reported_by === null ? null : b.reportedBy({ name: name(relay.reported_by) }),
   }
 }
 
@@ -65,9 +65,9 @@ export function linkView(relay: BackboneRelay, to: NodeId): LinkView | null {
   const loss = formatPermille(link.loss_permille)
   return {
     rtt: link.rtt_ms,
-    detail: b.detail(link.jitter_ms, loss),
+    detail: b.detail({ jitter: link.jitter_ms, loss }),
     lossy,
     tone: lossy ? 'warn' : 'ok',
-    text: b.cell(link.rtt_ms, link.jitter_ms, loss),
+    text: b.cell({ rtt: link.rtt_ms, jitter: link.jitter_ms, loss }),
   }
 }

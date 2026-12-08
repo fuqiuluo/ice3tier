@@ -74,17 +74,17 @@ export function RunRow({ test, throughput, onThroughput, onStart, onStop, starti
             {test.finished_at !== null ? (
               <>
                 <span aria-hidden>·</span>
-                {s.tookSecs(test.finished_at - test.started_at)}
+                {s.tookSecs({ secs: test.finished_at - test.started_at })}
               </>
             ) : null}
             <span aria-hidden>·</span>
-            <span className="tabular">{d.number(test.id)}</span>
+            <span className="tabular">{d.number({ id: test.id })}</span>
           </span>
         )}
         {showSteps ? (
           <ol
             className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs"
-            aria-label={d.progress(finished, list.length)}
+            aria-label={d.progress({ done: finished, total: list.length })}
           >
             {list.map((step) => {
               const Icon = STEP_ICON[step.state]

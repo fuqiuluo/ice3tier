@@ -191,7 +191,7 @@ export function RelayPicker({ id, nodes, self, value, onChange, busy = false, ..
           </p>
         ) : null}
         {/* 底下一行灰字：不选是什么意思、最多几个。选满了这一句就是没勾的行为什么是灰的。 */}
-        <p className="border-t px-3 py-2 text-xs text-muted-foreground">{d.pinnedHint(MAX_PINNED_RELAYS)}</p>
+        <p className="border-t px-3 py-2 text-xs text-muted-foreground">{d.pinnedHint({ max: MAX_PINNED_RELAYS })}</p>
       </PopoverContent>
     </Popover>
   )

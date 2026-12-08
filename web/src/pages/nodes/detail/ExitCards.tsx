@@ -202,7 +202,7 @@ function ExitSettingsList({ node, ctl }: { node: NodeDetail; ctl: ExitForm }) {
           <SettingRow label={d.exitPortsTitle} hint={d.exitPortsDesc} htmlFor={ids.ports}>
             <Switch
               id={ids.ports}
-              aria-label={d.exitPortsSwitch(node.name)}
+              aria-label={d.exitPortsSwitch({ name: node.name })}
               checked={form.limitPorts}
               onCheckedChange={(on) =>
                 on ? setForm({ ...form, limitPorts: true }) : commit({ ...form, limitPorts: false })
@@ -221,7 +221,7 @@ function ExitSettingsList({ node, ctl }: { node: NodeDetail; ctl: ExitForm }) {
           <SettingRow label={d.upstreamTitle} hint={d.upstreamDesc} htmlFor={ids.upstream}>
             <Switch
               id={ids.upstream}
-              aria-label={d.upstreamSwitch(node.name)}
+              aria-label={d.upstreamSwitch({ name: node.name })}
               checked={upstreamOn}
               onCheckedChange={(next) => {
                 setUpstreamOpened(next)
@@ -291,7 +291,7 @@ function PortsEditor({ ctl }: { ctl: ExitForm }) {
     if (items.length === 0) return
     const bad = items.find((item) => validatePort(item) !== null)
     if (bad !== undefined) {
-      setError(t.validate.portListItem(bad))
+      setError(t.validate.portListItem({ item: bad }))
       return
     }
     setDraft('')
@@ -312,7 +312,7 @@ function PortsEditor({ ctl }: { ctl: ExitForm }) {
               <button
                 type="button"
                 onClick={() => save(ports.filter((other) => other !== port))}
-                aria-label={d.exitPortsRemove(port)}
+                aria-label={d.exitPortsRemove({ port })}
                 className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
               >
                 <X className="size-3.5" aria-hidden />
@@ -449,7 +449,7 @@ function ExitUsageCard({ network, node }: { network: Network; node: NodeDetail }
       />
       {/* 有几个代理经这里出去：代理在代理页里建，这里只说个数。 */}
       <p className="border-b px-5 py-2.5 text-[13px] text-muted-foreground" data-testid="exit-proxies">
-        {d.exitProxies(proxies)}
+        {d.exitProxies({ n: proxies })}
       </p>
       {exits.isPending ? (
         <div className="px-5 py-4">
@@ -464,7 +464,7 @@ function ExitUsageCard({ network, node }: { network: Network; node: NodeDetail }
           {usage.quota !== null ? (
             <div className="border-b px-5 py-4">
               <p className="mb-2 text-[13px] text-muted-foreground">{d.exitFormQuota}</p>
-              <UsageBar view={quotaView(usage.quota)} label={e.quotaLabel(node.name)}>
+              <UsageBar view={quotaView(usage.quota)} label={e.quotaLabel({ name: node.name })}>
                 <span className="text-xs text-muted-foreground">{quotaView(usage.quota).resets}</span>
               </UsageBar>
             </div>

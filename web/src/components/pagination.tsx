@@ -27,7 +27,7 @@ export function Pagination({ page, pages, onPage, top }: PaginationProps) {
       <Button size="sm" disabled={page <= 1} onClick={() => go(page - 1)}>
         {t.common.prevPage}
       </Button>
-      <span className="tabular">{t.common.pageOf(page, pages)}</span>
+      <span className="tabular">{t.common.pageOf({ page, pages })}</span>
       <Button size="sm" disabled={page >= pages} onClick={() => go(page + 1)}>
         {t.common.nextPage}
       </Button>

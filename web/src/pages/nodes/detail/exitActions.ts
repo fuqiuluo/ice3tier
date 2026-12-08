@@ -17,7 +17,7 @@ export function useSaveExit(network: Network, node: Pick<Node, 'id' | 'name' | '
   const enabled = node.exit !== null
   const save = useAction(network.id, {
     mutationFn: (state: ExitFormState) => api.enableExit(network.id, node.id, exitFormToInput(state)),
-    success: enabled ? d.exitSavedToast : d.exitEnabledToast(node.name),
+    success: enabled ? d.exitSavedToast : d.exitEnabledToast({ name: node.name }),
     toastError: false,
   })
 
@@ -26,8 +26,8 @@ export function useSaveExit(network: Network, node: Pick<Node, 'id' | 'name' | '
     if (!exitFormValid(state)) return false
     if (state.lan && node.exit?.lan !== true) {
       const confirmed = await confirm({
-        title: d.exitLanTitle(node.name),
-        body: d.exitLanBody(node.name),
+        title: d.exitLanTitle({ name: node.name }),
+        body: d.exitLanBody({ name: node.name }),
         confirmLabel: d.exitLanConfirm,
       })
       if (!confirmed) return false
@@ -56,12 +56,12 @@ export function exitSummary(exit: NonNullable<Node['exit']>): string {
 /** 摘要的每一项：表格里一项不拆成两行，所以要分开排。 */
 export function exitSummaryParts(exit: NonNullable<Node['exit']>): string[] {
   return [
-    exit.ports === null ? d.exitPortsAny : d.exitPorts(exit.ports.join(', ')),
+    exit.ports === null ? d.exitPortsAny : d.exitPorts({ ports: exit.ports.join(', ') }),
     exit.lan ? d.exitLanOn : d.exitLanOff,
-    exit.quota_bytes === null ? null : d.exitQuota(formatBytes(exit.quota_bytes), exit.quota_reset_day),
+    exit.quota_bytes === null ? null : d.exitQuota({ limit: formatBytes(exit.quota_bytes), day: exit.quota_reset_day }),
     exit.family === 'ipv4' ? d.exitFamilyIpv4 : exit.family === 'ipv6' ? d.exitFamilyIpv6 : null,
-    exit.connects_per_minute === null ? null : d.exitConnects(exit.connects_per_minute),
-    exit.class === null ? null : t.serviceClass.value(classLabel(exit.class)),
-    exit.upstream_socks5 === null ? null : d.exitUpstream(exit.upstream_socks5),
+    exit.connects_per_minute === null ? null : d.exitConnects({ n: exit.connects_per_minute }),
+    exit.class === null ? null : t.serviceClass.value({ name: classLabel(exit.class) }),
+    exit.upstream_socks5 === null ? null : d.exitUpstream({ addr: exit.upstream_socks5 }),
   ].filter((part): part is string => part !== null)
 }

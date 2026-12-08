@@ -153,7 +153,7 @@ test('分组页：All 在最前面；新建分组，名字的写法不对、重�
   const all = page.getByTestId('group-row-All')
   await expect(all).toContainText(g.builtin)
   // All 不能改名、删除：没有菜单。
-  await expect(page.getByRole('button', { name: t.common.actionsFor('All') })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: t.common.actionsFor({ name: 'All' }) })).toHaveCount(0)
 
   await page.getByRole('button', { name: g.create }).click()
   const dialog = page.getByRole('dialog', { name: g.createTitle })
@@ -171,7 +171,7 @@ test('分组页：All 在最前面；新建分组，名字的写法不对、重�
   for (const group of ['servers', 'laptops']) {
     await name.fill(group)
     await dialog.getByRole('button', { name: g.createSubmit }).click()
-    await expectToast(page, g.created(group))
+    await expectToast(page, g.created({ name: group }))
     await expect(dialog).toBeHidden()
     // 新建之后接着打开它的成员，就能添加。
     await expect(page.getByTestId(`group-members-${group}`)).toContainText(g.noMembers)
@@ -217,7 +217,7 @@ test('规则写在两个分组之间，访问跟着变', async () => {
   const d = t.access.dialog
   await goTo(page, t.nav.access)
   // 界面上的规则是停用之后的样子，影响才算得对。
-  await expect(page.getByRole('switch', { name: t.access.ruleSwitch('default') })).not.toBeChecked()
+  await expect(page.getByRole('switch', { name: t.access.ruleSwitch({ label: 'default' }) })).not.toBeChecked()
   await page.getByRole('button', { name: t.access.newRule }).click()
   const dialog = page.getByRole('dialog', { name: d.createTitle })
   await dialog.getByRole('combobox', { name: d.srcLabel }).click()
@@ -227,12 +227,12 @@ test('规则写在两个分组之间，访问跟着变', async () => {
   await page.getByRole('option', { name: /servers/ }).click()
   await dialog.getByRole('radio', { name: d.oneWay }).click()
   await expect(page.getByTestId('rule-sentence')).toContainText(
-    d.sentenceOneWay(d.nodesOf('laptops', 1), d.nodesOf('servers', 1)),
+    d.sentenceOneWay({ a: d.nodesOf({ group: 'laptops', n: 1 }), b: d.nodesOf({ group: 'servers', n: 1 }) }),
   )
-  await expect(page.getByTestId('rule-impact')).toContainText(d.impactGain(1))
+  await expect(page.getByTestId('rule-impact')).toContainText(d.impactGain({ pairs: 1 }))
   await dialog.getByLabel(new RegExp(`^${d.nameLabel}`)).fill('web')
   await dialog.getByRole('button', { name: d.submitCreate }).click()
-  await expectToast(page, d.created('web'))
+  await expectToast(page, d.created({ label: 'web' }))
   await expectReachable(true)
   await clearToasts(page)
 })
@@ -241,12 +241,12 @@ test('分组改名：规则记的是编号，照样通', async () => {
   test.setTimeout(90_000)
   const g = t.groups
   await goTo(page, t.nav.groups)
-  await page.getByRole('button', { name: t.common.actionsFor('laptops') }).click()
+  await page.getByRole('button', { name: t.common.actionsFor({ name: 'laptops' }) }).click()
   await page.getByRole('menuitem', { name: g.menuRename }).click()
-  const dialog = page.getByRole('dialog', { name: g.renameTitle('laptops') })
+  const dialog = page.getByRole('dialog', { name: g.renameTitle({ name: 'laptops' }) })
   await dialog.getByRole('textbox', { name: g.nameLabel }).fill('Notebooks')
   await dialog.getByRole('button', { name: g.renameSubmit, exact: true }).click()
-  await expectToast(page, g.renamed('laptops', 'Notebooks'))
+  await expectToast(page, g.renamed({ from: 'laptops', to: 'Notebooks' }))
   await expect(page.getByTestId('group-row-Notebooks')).toBeVisible()
 
   // 规则、节点上写的是新名字；访问没有变。
@@ -263,14 +263,14 @@ test('删除分组：确认框里写着它从几个节点上移除、几条规�
   test.setTimeout(90_000)
   const g = t.groups
   await goTo(page, t.nav.groups)
-  await page.getByRole('button', { name: t.common.actionsFor('Notebooks') }).click()
+  await page.getByRole('button', { name: t.common.actionsFor({ name: 'Notebooks' }) }).click()
   await page.getByRole('menuitem', { name: g.menuDelete }).click()
-  const question = page.getByRole('alertdialog', { name: g.deleteTitle('Notebooks') })
-  await expect(question).toContainText(g.deleteImpact(1, 1) ?? '')
+  const question = page.getByRole('alertdialog', { name: g.deleteTitle({ name: 'Notebooks' }) })
+  await expect(question).toContainText(g.deleteImpactBoth({ nodes: 1, rules: 1 }))
   // 不能撤回：默认焦点在"取消"上。
   await expect(question.getByRole('button', { name: t.common.cancel })).toBeFocused()
   await question.getByRole('button', { name: g.deleteConfirm }).click()
-  await expectToast(page, g.deleted('Notebooks'))
+  await expectToast(page, g.deleted({ name: 'Notebooks' }))
   await expect(page.getByTestId('group-row-Notebooks')).toHaveCount(0)
 
   expect(Object.keys(await groupsByName())).toEqual(['All', 'servers'])

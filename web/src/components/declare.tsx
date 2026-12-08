@@ -24,7 +24,7 @@ export function DeclareHowTo({ capability, nodeName, waiting = false, className 
     <div className={cn('rounded-md bg-muted/70 px-4 py-3.5 text-[13px]', className)}>
       <ol className="list-decimal space-y-2.5 pl-4.5 marker:font-medium marker:text-muted-foreground">
         <li>
-          <p>{t.declare.step1(nodeName)}</p>
+          <p>{t.declare.step1({ node: nodeName })}</p>
           <CodeBlock
             copy={declareCommand(capability)}
             copyLabel={t.declare.copyCommand}

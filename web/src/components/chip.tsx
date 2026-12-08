@@ -45,7 +45,7 @@ export function ChipList<T>({
         <Tooltip content={formatList(rest)}>
           <span
             tabIndex={0}
-            aria-label={t.common.moreItems(rest.length, formatList(rest))}
+            aria-label={t.common.moreItems({ n: rest.length, list: formatList(rest) })}
             className="rounded-sm px-1 text-xs text-muted-foreground tabular"
           >
             +{rest.length}

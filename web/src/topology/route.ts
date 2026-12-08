@@ -51,7 +51,7 @@ export function routeText(route: Route, name: (id: NodeId) => string): string {
     case 'direct':
       return t.routes.direct
     case 'relay':
-      return t.routes.via(route.relays.map(name).join(t.routes.hopSeparator))
+      return t.routes.via({ hops: route.relays.map(name).join(t.routes.hopSeparator) })
     case 'none':
       return t.routes.none
   }
@@ -81,15 +81,15 @@ export function routeDetailHint(route: Route, detail: RouteDetail): string | nul
 export function routeTextWithDetail(route: Route, detail: RouteDetail, name: (id: NodeId) => string): string {
   const text = routeText(route, name)
   const extra = routeDetail(route, detail)
-  return extra === null ? text : t.routes.withDetail(text, extra)
+  return extra === null ? text : t.routes.withDetail({ route: text, detail: extra })
 }
 
 /** 矩阵一格的完整说法：路（和它的细节）、对端地址、延迟、多久之前的、过没过期。悬停和读屏都用它。 */
 export function entryText(entry: MatrixEntry, name: (id: NodeId) => string): string {
   const parts = [routeTextWithDetail(entry.route, entry, name)]
-  if (entry.route.via === 'direct') parts.push(t.routes.addr(entry.route.addr))
-  if (entry.rtt_ms !== null) parts.push(t.routes.rtt(entry.rtt_ms))
-  parts.push(t.routes.age(formatAge(entry.age_secs)))
+  if (entry.route.via === 'direct') parts.push(t.routes.addr({ addr: entry.route.addr }))
+  if (entry.rtt_ms !== null) parts.push(t.routes.rtt({ ms: entry.rtt_ms }))
+  parts.push(t.routes.age({ age: formatAge(entry.age_secs) }))
   if (entry.stale) parts.push(t.routes.stale)
   return parts.join(t.routes.factSeparator)
 }
@@ -115,10 +115,10 @@ export function indexEntries(entries: readonly MatrixEntry[]): Map<string, Matri
 export function formatMicros(us: number): string {
   const ms = us / 1000
   const digits = ms < 1 ? 2 : ms < 100 ? 1 : 0
-  return t.routes.ms(formatNumber(ms, digits))
+  return t.routes.ms({ value: formatNumber(ms, digits) })
 }
 
 /** 千分之几写成百分数：千分之 5 是 0.5%。 */
 export function formatPermille(permille: number): string {
-  return t.routes.percent(formatNumber(permille / 10, permille % 10 === 0 ? 0 : 1))
+  return t.routes.percent({ value: formatNumber(permille / 10, permille % 10 === 0 ? 0 : 1) })
 }

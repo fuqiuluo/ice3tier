@@ -77,7 +77,7 @@ export function NodeGrid({
                   type="button"
                   onClick={() => pick(node.id)}
                   aria-pressed={label !== null}
-                  aria-label={label === null ? node.name : `${node.name}，${d.picked(label)}`}
+                  aria-label={label === null ? node.name : `${node.name}，${d.picked({ label })}`}
                   className={cn(
                     'relative flex w-full items-center gap-3 rounded-xl border bg-card px-3 py-2.5 text-left transition-[box-shadow,border-color] hover:border-border-strong hover:shadow-card',
                     label !== null && 'border-primary ring-2 ring-primary/20 hover:border-primary',

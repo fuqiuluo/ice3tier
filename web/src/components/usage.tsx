@@ -50,7 +50,7 @@ export function UsageBar({ view, label, className, children }: UsageBarProps) {
                   : 'text-muted-foreground',
             )}
           >
-            {t.common.percent(view.percent)}
+            {t.common.percent({ n: view.percent })}
           </span>
         ) : null}
       </div>
@@ -93,10 +93,10 @@ export function TrafficText({
     <Tooltip content={tip}>
       <span
         tabIndex={0}
-        aria-label={t.common.trafficUpDownLabel(upText, downText)}
+        aria-label={t.common.trafficUpDownLabel({ up: upText, down: downText })}
         className={cn('rounded-sm whitespace-nowrap tabular', className)}
       >
-        {t.common.trafficUpDown(upText, downText)}
+        {t.common.trafficUpDown({ up: upText, down: downText })}
       </span>
     </Tooltip>
   )

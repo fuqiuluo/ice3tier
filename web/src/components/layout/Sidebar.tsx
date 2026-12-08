@@ -145,7 +145,9 @@ function NavGroups({ current, collapsed = false, touch = false, onNavigate }: Na
                 type="button"
                 onClick={() => toggleGroup(group.id)}
                 aria-expanded={open}
-                aria-label={t.nav.toggleGroup(group.label, open)}
+                aria-label={
+                  open ? t.nav.collapseGroup({ name: group.label }) : t.nav.expandGroup({ name: group.label })
+                }
                 disabled={containsCurrent}
                 className="group/label flex w-full items-center justify-between rounded-md px-2.5 pb-1 text-[11px] leading-4 font-medium text-muted-foreground transition-colors hover:text-foreground disabled:cursor-default disabled:hover:text-muted-foreground"
               >

@@ -4,7 +4,7 @@ import { Route, Routes } from 'react-router'
 import { describe, expect, it } from 'vitest'
 
 import { type CreatedMcpToken, type McpScope, type McpTokenInfo, type Network } from '@/api/types'
-import { setLocale, t } from '@/i18n'
+import { lookup, setLocale, t } from '@/i18n'
 import { networkPath } from '@/pages/networks/context'
 import { makeMcpToken, makeOverview } from '@/test/fixtures'
 import { fakeApi, type FakeApi, NETWORK, renderWithApp, type Routes as ApiRoutes } from '@/test/harness'
@@ -87,7 +87,7 @@ async function openDialog(user: User): Promise<HTMLElement> {
 }
 
 const scopeBox = (dialog: HTMLElement, scope: McpScope) =>
-  within(dialog).getByRole('checkbox', { name: m.scopeNames[scope] })
+  within(dialog).getByRole('checkbox', { name: lookup(m.scopeNames, scope) })
 
 /** 浏览器的一个存储里现在放着的全部值。 */
 const stored = (storage: Storage) =>
@@ -107,20 +107,20 @@ describe('设置里的 MCP 令牌', () => {
       expect(active).toHaveTextContent('nodes:enroll')
       expect(active).toHaveTextContent(m.anyNetwork)
       expect(active).toHaveTextContent('jti-claude')
-      expect(active).toHaveTextContent(m.remaining(t.time.days(30)))
-      expect(within(active).getByRole('button', { name: m.revokeFor('claude-code') })).toBeVisible()
+      expect(active).toHaveTextContent(m.remaining({ remaining: t.time.days({ n: 30 }) }))
+      expect(within(active).getByRole('button', { name: m.revokeFor({ name: 'claude-code' }) })).toBeVisible()
 
       // 网络写名字，点了去那个网络；这个界面不认识的权限原样写出来。
       const expired = screen.getByTestId('mcp-token-row-2')
       expect(expired).toHaveTextContent(m.state.expired)
       expect(expired).toHaveTextContent('future:scope')
       expect(within(expired).getByRole('link', { name: 'office' })).toHaveAttribute('href', networkPath(2))
-      expect(within(expired).queryByRole('button', { name: m.revokeFor('cursor') })).not.toBeInTheDocument()
+      expect(within(expired).queryByRole('button', { name: m.revokeFor({ name: 'cursor' }) })).not.toBeInTheDocument()
 
       const revoked = screen.getByTestId('mcp-token-row-3')
       expect(revoked).toHaveTextContent(m.state.revoked)
       expect(within(revoked).getByRole('link', { name: 'home' })).toHaveAttribute('href', networkPath(1))
-      expect(within(revoked).queryByRole('button', { name: m.revokeFor('codex') })).not.toBeInTheDocument()
+      expect(within(revoked).queryByRole('button', { name: m.revokeFor({ name: 'codex' }) })).not.toBeInTheDocument()
     })
   }
 
@@ -148,7 +148,7 @@ describe('设置里的 MCP 令牌', () => {
     expect(row).toHaveTextContent('suspended')
     // 这一行里只剩复制 jti 的那一个按钮。
     expect(within(row).getAllByRole('button')).toEqual([
-      within(row).getByRole('button', { name: t.common.copyValue('jti-9') }),
+      within(row).getByRole('button', { name: t.common.copyValue({ value: 'jti-9' }) }),
     ])
   })
 
@@ -161,10 +161,10 @@ describe('设置里的 MCP 令牌', () => {
     // 新开的表单只勾着只读，有效期 30 天。
     expect(scopeBox(dialog, 'read')).toBeChecked()
     expect(scopeBox(dialog, 'nodes:enroll')).not.toBeChecked()
-    expect(scopeBox(dialog, 'nodes:enroll')).toHaveAccessibleDescription(m.scopeHints['nodes:enroll'])
+    expect(scopeBox(dialog, 'nodes:enroll')).toHaveAccessibleDescription(m.scopeHints.nodes_enroll)
     await user.type(within(dialog).getByRole('textbox', { name: d.name }), ' claude-code ')
     await user.click(scopeBox(dialog, 'nodes:enroll'))
-    await user.selectOptions(within(dialog).getByRole('combobox', { name: d.lifetime }), t.time.days(7))
+    await user.selectOptions(within(dialog).getByRole('combobox', { name: d.lifetime }), t.time.days({ n: 7 }))
     await user.click(within(dialog).getByRole('button', { name: d.submit }))
 
     const issued = await screen.findByRole('dialog', { name: m.issued.title })
@@ -177,7 +177,7 @@ describe('设置里的 MCP 令牌', () => {
       `claude mcp add --transport http ice3tier ${endpoint()} --header "Authorization: Bearer ${JWT}"`,
     )
     expect(within(issued).getByText(m.issued.shownOnce)).toBeVisible()
-    expect(within(issued).getByText(m.issued.otherClients(endpoint()))).toBeVisible()
+    expect(within(issued).getByText(m.issued.otherClients({ endpoint: endpoint() }))).toBeVisible()
     expect(within(issued).getByRole('button', { name: m.issued.copyToken })).toBeVisible()
     expect(within(issued).getByRole('button', { name: m.issued.copyCommand })).toBeVisible()
     // 没有右上角的叉：只能点"完成"。
@@ -253,7 +253,7 @@ describe('设置里的 MCP 令牌', () => {
     expect(scopeBox(dialog, 'networks:write')).toBeDisabled()
     await user.selectOptions(network, m.anyNetwork)
     expect(scopeBox(dialog, 'networks:write')).toBeEnabled()
-    expect(scopeBox(dialog, 'networks:write')).toHaveAccessibleDescription(m.scopeHints['networks:write'])
+    expect(scopeBox(dialog, 'networks:write')).toHaveAccessibleDescription(m.scopeHints.networks_write)
   })
 
   it('提交之前：名字不能空，至少一项权限；不合格的不发请求', async () => {
@@ -272,7 +272,7 @@ describe('设置里的 MCP 令牌', () => {
 
     await user.type(within(dialog).getByRole('textbox', { name: d.name }), 'x'.repeat(65))
     expect(within(dialog).getByRole('textbox', { name: d.name })).toHaveAccessibleDescription(
-      new RegExp(t.validate.titleTooLong(64)),
+      new RegExp(t.validate.titleTooLong({ max: 64 })),
     )
   })
 
@@ -321,12 +321,12 @@ describe('设置里的 MCP 令牌', () => {
     const submit = within(dialog).getByRole('button', { name: d.submit })
     await user.type(name, 'cursor')
     await user.click(submit)
-    await waitFor(() => expect(name).toHaveAccessibleDescription(new RegExp(m.errors.nameMalformed(64))))
+    await waitFor(() => expect(name).toHaveAccessibleDescription(new RegExp(m.errors.nameMalformed({ max: 64 }))))
 
     api.use({ 'POST /mcp/tokens': () => refusal(400, 'invalid_request', 'out_of_range', 'expires_in_secs') })
     await user.click(submit)
     const lifetime = within(dialog).getByRole('combobox', { name: d.lifetime })
-    await waitFor(() => expect(lifetime).toHaveAccessibleDescription(new RegExp(m.errors.lifetime(90))))
+    await waitFor(() => expect(lifetime).toHaveAccessibleDescription(new RegExp(m.errors.lifetime({ days: 90 }))))
     expect(name).not.toBeInvalid()
 
     api.use({
@@ -352,19 +352,19 @@ describe('设置里的 MCP 令牌', () => {
     render()
     const row = await screen.findByTestId('mcp-token-row-1')
 
-    await user.click(within(row).getByRole('button', { name: m.revokeFor('claude-code') }))
-    const confirm = await screen.findByRole('alertdialog', { name: m.revokeTitle('claude-code') })
+    await user.click(within(row).getByRole('button', { name: m.revokeFor({ name: 'claude-code' }) }))
+    const confirm = await screen.findByRole('alertdialog', { name: m.revokeTitle({ name: 'claude-code' }) })
     expect(confirm).toHaveTextContent(m.revokeBody)
     await user.click(within(confirm).getByRole('button', { name: t.common.cancel }))
     await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument())
     expect(api.callsTo('POST /mcp/tokens/1/revoke')).toHaveLength(0)
 
-    await user.click(within(row).getByRole('button', { name: m.revokeFor('claude-code') }))
+    await user.click(within(row).getByRole('button', { name: m.revokeFor({ name: 'claude-code' }) }))
     await user.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: m.revokeConfirm }))
-    expect(await screen.findByText(m.revoked('claude-code'))).toBeVisible()
+    expect(await screen.findByText(m.revoked({ name: 'claude-code' }))).toBeVisible()
     expect(api.callsTo('POST /mcp/tokens/1/revoke')).toHaveLength(1)
     await waitFor(() => expect(screen.getByTestId('mcp-token-row-1')).toHaveTextContent(m.state.revoked))
-    expect(screen.queryByRole('button', { name: m.revokeFor('claude-code') })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: m.revokeFor({ name: 'claude-code' }) })).not.toBeInTheDocument()
   })
 
   it('列表取不到：说一句，可以重试', async () => {

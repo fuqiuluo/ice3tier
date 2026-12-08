@@ -52,8 +52,8 @@ describe('立即更新的确认框', () => {
       }),
     })
     renderWithApp(<ForceUpdateDialog node={NAS} onClose={onClose} />)
-    const dialog = await screen.findByRole('dialog', { name: f.title('nas', '0.3.0') })
-    expect(await within(dialog).findByText(f.nowFlows(3))).toBeVisible()
+    const dialog = await screen.findByRole('dialog', { name: f.title({ name: 'nas', version: '0.3.0' }) })
+    expect(await within(dialog).findByText(f.nowFlows({ flows: 3 }))).toBeVisible()
     expect(within(dialog).getByText(f.afterDrainHint)).toBeVisible()
     await user.click(within(dialog).getByRole('radio', { name: new RegExp(f.afterDrain) }))
     await user.click(within(dialog).getByRole('button', { name: f.confirmDrain }))
@@ -113,7 +113,7 @@ describe('立即更新的确认框', () => {
     }
     setup(hk, 0, { 'GET /networks/1/routes': matrix })
     renderWithApp(<ForceUpdateDialog node={hk} onClose={() => undefined} />)
-    expect(await screen.findByText(f.relayOnly(2))).toBeVisible()
+    expect(await screen.findByText(f.relayOnly({ pairs: 2 }))).toBeVisible()
   })
 
   it('还有别的 relay 时说会通知经它中转的节点换路', async () => {
@@ -121,7 +121,7 @@ describe('立即更新的确认框', () => {
     const sg = makeNode(5, 'sg', { relay: RELAY })
     setup(hk, 0, { 'GET /networks/1/nodes': [hk, sg], 'GET /networks/1/routes': { nodes: [], entries: [] } })
     renderWithApp(<ForceUpdateDialog node={hk} onClose={() => undefined} />)
-    expect(await screen.findByText(f.relayOthers(1))).toBeVisible()
+    expect(await screen.findByText(f.relayOthers({ relays: 1 }))).toBeVisible()
   })
 })
 
@@ -130,7 +130,7 @@ describe('节点列表的版本一列', () => {
     fakeApi({ 'GET /update': makeOverview() })
     renderWithApp(<VersionCell node={NAS} />)
     const mark = await screen.findByTestId('update-mark-available')
-    expect(mark).toHaveAccessibleName(new RegExp(t.updates.state.available('0.3.0')))
+    expect(mark).toHaveAccessibleName(new RegExp(t.updates.state.available({ version: '0.3.0' })))
   })
 
   it('已是最新时不标', () => {

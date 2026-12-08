@@ -114,7 +114,7 @@ export function AdapterSection({ network }: { network: Network }) {
                 (value) => `${value} ${n.mtuUnit}`,
                 (value) => changed(setMtu)(String(value)),
               )}
-              error={mtuInvalid ? n.wholeNumberBetween(VNET_MTU.min, VNET_MTU.max) : null}
+              error={mtuInvalid ? n.wholeNumberBetween({ min: VNET_MTU.min, max: VNET_MTU.max }) : null}
             >
               <NumberWithUnit id={mtuId} value={mtu} unit={n.mtuUnit} invalid={mtuInvalid} onChange={changed(setMtu)} />
             </SettingRow>

@@ -64,7 +64,7 @@ export function NetworkSwitcher({ networks, current, onSignOut }: NetworkSwitche
         <div className="px-2 pt-1.5 pb-2">
           <p className="truncate text-sm leading-5 font-semibold">{current.name}</p>
           <p className="truncate text-xs leading-4 text-muted-foreground tabular">
-            {current.cidr} · {t.switcher.nodes(current.nodes)}
+            {current.cidr} · {t.switcher.nodes({ n: current.nodes })}
           </p>
         </div>
 

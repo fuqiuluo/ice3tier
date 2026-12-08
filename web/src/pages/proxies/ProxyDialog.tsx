@@ -103,7 +103,7 @@ export function ProxyDialog({ network, proxy, onClose }: ProxyDialogProps) {
   const save = useAction(network.id, {
     mutationFn: (input: ProxyInput) =>
       proxy === null ? api.createProxy(network.id, input) : api.updateProxy(network.id, proxy.id, input),
-    success: (saved) => (proxy === null ? d.created(saved.name) : d.saved(saved.name)),
+    success: (saved) => (proxy === null ? d.created({ name: saved.name }) : d.saved({ name: saved.name })),
     toastError: false,
   })
   const failure = formFailure(save.error, {
@@ -157,7 +157,7 @@ export function ProxyDialog({ network, proxy, onClose }: ProxyDialogProps) {
     <FormDialog
       open
       onClose={onClose}
-      title={proxy === null ? d.createTitle : d.editTitle(proxy.name)}
+      title={proxy === null ? d.createTitle : d.editTitle({ name: proxy.name })}
       dirty={dirty}
       requireDirty={proxy !== null}
       submitLabel={proxy === null ? d.submitCreate : t.common.save}
@@ -193,7 +193,7 @@ export function ProxyDialog({ network, proxy, onClose }: ProxyDialogProps) {
 
       {check.data?.allowed === false && entryNode !== undefined && exitNode !== undefined ? (
         <Notice tone="warn">
-          {d.accessDenied(entryNode.name, exitNode.name)}{' '}
+          {d.accessDenied({ entry: entryNode.name, exit: exitNode.name })}{' '}
           <Link to={networkPath(network.id, 'access')} className="text-primary hover:underline">
             {d.goPolicies}
           </Link>

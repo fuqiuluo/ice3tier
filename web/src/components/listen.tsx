@@ -23,7 +23,7 @@ export function ListenStateCell({ view, udp = false }: { view: ListenView; udp?:
       {traffic !== null ? (
         <span className="mt-0.5 block text-xs text-muted-foreground">
           <span className="block tabular">
-            {udp ? t.listen.sessions(traffic.connections) : t.listen.connections(traffic.connections)}
+            {udp ? t.listen.sessions({ n: traffic.connections }) : t.listen.connections({ n: traffic.connections })}
           </span>
           <TrafficText up={traffic.bytes_up} down={traffic.bytes_down} tip={t.listen.trafficTip} />
         </span>

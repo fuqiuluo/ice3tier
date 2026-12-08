@@ -312,7 +312,7 @@ describe('一条路的说法', () => {
     expect(hopsOf(2, 4, viaRelays(1))).toEqual([2, 1, 4])
     expect(hopsOf(2, 3, direct())).toEqual([2, 3])
     expect(hopsOf(2, 3, noRoute)).toBeNull()
-    expect(routeText(viaRelays(1, 4), name)).toBe(t.routes.via(['hk', 'office'].join(t.routes.hopSeparator)))
+    expect(routeText(viaRelays(1, 4), name)).toBe(t.routes.via({ hops: ['hk', 'office'].join(t.routes.hopSeparator) }))
     expect(routeText(direct(), name)).toBe(t.routes.direct)
   })
 
@@ -321,7 +321,13 @@ describe('一条路的说法', () => {
     if (stale === undefined) throw new Error('没有过期的格子')
     const r = t.routes
     expect(entryText(stale, name)).toBe(
-      [r.direct, r.addr('203.0.113.7:20330'), r.rtt(9), r.age(t.time.hoursAgo(1)), r.stale].join(r.factSeparator),
+      [
+        r.direct,
+        r.addr({ addr: '203.0.113.7:20330' }),
+        r.rtt({ ms: 9 }),
+        r.age({ age: t.time.hoursAgo({ n: 1 }) }),
+        r.stale,
+      ].join(r.factSeparator),
     )
   })
 

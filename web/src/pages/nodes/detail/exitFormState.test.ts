@@ -61,7 +61,7 @@ describe('出口设置的表单', () => {
   it('账期只在有配额时检查', () => {
     const state = { ...exitFormFrom(null), resetDay: '31' }
     expect(exitFormProblems(state).resetDay).toBeNull()
-    expect(exitFormProblems({ ...state, quota: '10' }).resetDay).toBe(t.validate.dayOfMonth(28))
+    expect(exitFormProblems({ ...state, quota: '10' }).resetDay).toBe(t.validate.dayOfMonth({ max: 28 }))
   })
 
   it('配额、建连预算不能是 0（controller 不收），写法不对的拦下来', () => {

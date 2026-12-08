@@ -103,12 +103,14 @@ export function BackboneView({
       <div className="flex min-h-9 flex-wrap items-center justify-between gap-x-6 gap-y-2">
         <p className="text-xs text-muted-foreground">
           {data !== undefined && data.answered.length > 0
-            ? b.answered(formatList(data.answered.map((node) => node.name)))
+            ? b.answered({ names: formatList(data.answered.map((node) => node.name)) })
             : null}
         </p>
         <div className="flex items-center gap-3">
           {data !== undefined && !backbone.isFetching ? (
-            <span className="text-xs text-muted-foreground">{b.queried(formatAge(Math.max(0, now - queriedAt)))}</span>
+            <span className="text-xs text-muted-foreground">
+              {b.queried({ age: formatAge(Math.max(0, now - queriedAt)) })}
+            </span>
           ) : null}
           <Button size="sm" pending={backbone.isFetching} onClick={() => void backbone.refetch()}>
             {backbone.isFetching ? null : <RefreshCw aria-hidden />}
@@ -201,7 +203,11 @@ export function BackboneView({
                             )
                           }
                           const link = linkView(row, column.relay.id)
-                          const label = t.topology.cellLabel(row.relay.name, column.relay.name, link?.text ?? b.noLink)
+                          const label = t.topology.cellLabel({
+                            from: row.relay.name,
+                            to: column.relay.name,
+                            what: link?.text ?? b.noLink,
+                          })
                           const enter = () => setHover({ from: row.relay.id, to: column.relay.id })
                           const leave = () => setHover(null)
                           return (

@@ -49,7 +49,7 @@ export function usageView(used: number, limit: number | null): UsageView {
     ratio,
     percent: formatPercent(ratio),
     tone: exhausted ? 'danger' : nearly ? 'warn' : 'ok',
-    text: t.common.usageOf(usedText, limitText),
+    text: t.common.usageOf({ used: usedText, limit: limitText }),
     used: usedText,
     limit: limitText,
     exhausted,
@@ -68,7 +68,7 @@ export interface QuotaView extends UsageView {
 export function quotaView(quota: QuotaUsage): QuotaView {
   return {
     ...usageView(quota.used_bytes, quota.limit_bytes),
-    resets: t.exits.quotaResets(formatUtcDay(quota.period_end)),
+    resets: t.exits.quotaResets({ day: formatUtcDay(quota.period_end) }),
     resetsAt: quota.period_end,
   }
 }

@@ -69,7 +69,7 @@ export function ConnectionSection({ network }: { network: Network }) {
             )}
             error={
               nextThreshold === null
-                ? n.wholeNumberBetween(ACK_ELICITING_THRESHOLD.min, ACK_ELICITING_THRESHOLD.max)
+                ? n.wholeNumberBetween({ min: ACK_ELICITING_THRESHOLD.min, max: ACK_ELICITING_THRESHOLD.max })
                 : null
             }
           >
@@ -92,7 +92,9 @@ export function ConnectionSection({ network }: { network: Network }) {
               (value) => `${value} ${n.ackDelayUnit}`,
               (value) => changed(setDelay)(String(value)),
             )}
-            error={nextDelay === null ? n.wholeNumberBetween(MAX_ACK_DELAY_MS.min, MAX_ACK_DELAY_MS.max) : null}
+            error={
+              nextDelay === null ? n.wholeNumberBetween({ min: MAX_ACK_DELAY_MS.min, max: MAX_ACK_DELAY_MS.max }) : null
+            }
           >
             <NumberWithUnit
               id={delayId}

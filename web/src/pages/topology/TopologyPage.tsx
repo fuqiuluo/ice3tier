@@ -130,7 +130,7 @@ export function TopologyPage() {
   }
 
   const names = new Map((matrix.data?.nodes ?? []).map((node) => [node.id, node.name]))
-  const name = (id: NodeId) => names.get(id) ?? t.common.nodeMissing(id)
+  const name = (id: NodeId) => names.get(id) ?? t.common.nodeMissing({ id })
   const nodeA = matrix.data?.nodes.find((node) => node.id === selection?.a)
   const nodeB = matrix.data?.nodes.find((node) => node.id === selection?.b)
 
@@ -177,7 +177,7 @@ export function TopologyPage() {
             />
             <p className="flex h-9 items-center text-xs text-muted-foreground">
               {selection === null ? `${g.pickHint} · ` : null}
-              {t.common.updatedEvery(REPORT_INTERVAL_SECS)}
+              {t.common.updatedEvery({ secs: REPORT_INTERVAL_SECS })}
             </p>
           </div>
 

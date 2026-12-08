@@ -47,15 +47,17 @@ describe('虚拟网卡的说法', () => {
   it('原因：管理员、root 写成怎么运行；能力名原样；地址段重叠带上重叠的那个', () => {
     expect(vnetCauseText({ code: 'no_permission', missing: ['Administrator'] })).toBe(v.causes.administrator)
     expect(vnetCauseText({ code: 'no_permission', missing: ['root'] })).toBe(v.causes.root)
-    expect(vnetCauseText({ code: 'no_permission', missing: ['CAP_NET_ADMIN'] })).toBe(v.causes.missing('CAP_NET_ADMIN'))
+    expect(vnetCauseText({ code: 'no_permission', missing: ['CAP_NET_ADMIN'] })).toBe(
+      v.causes.missing({ what: 'CAP_NET_ADMIN' }),
+    )
     expect(vnetCauseText({ code: 'no_permission', missing: ['CAP_NET_BIND_SERVICE'] })).toBe(
-      v.causes.missing('CAP_NET_BIND_SERVICE'),
+      v.causes.missing({ what: 'CAP_NET_BIND_SERVICE' }),
     )
     expect(vnetCauseText({ code: 'range_in_use', with: '192.168.1.5/24 dev eth0' })).toBe(
-      v.causes.rangeInUse('192.168.1.5/24 dev eth0'),
+      v.causes.rangeInUse({ what: '192.168.1.5/24 dev eth0' }),
     )
     expect(vnetCauseText({ code: 'program_missing', program: 'nft' })).toBe(
-      v.causes.programMissingPackage('nft', 'nftables'),
+      v.causes.programMissingPackage({ program: 'nft', pkg: 'nftables' }),
     )
     expect(vnetCauseText({ code: 'later' } as never)).toBe(v.causes.unknown)
   })
@@ -75,11 +77,13 @@ describe('概览上的虚拟网卡', () => {
     expect(card).toHaveTextContent(v.state.installed)
     expect(card).toHaveTextContent('i3t0')
     // MTU 单独一行（在节点上用 i3t set mtu 改，这里只显示）。
-    expect(screen.getByTestId('vnet-mtu')).toHaveTextContent(v.mtuValue(1280))
+    expect(screen.getByTestId('vnet-mtu')).toHaveTextContent(v.mtuValue({ bytes: 1280 }))
     expect(card).toHaveTextContent(v.namesResolved)
     // 防火墙的两条规则是节点本机的事（在节点上用 i3t network status 看），界面不写。
     expect(screen.queryByTestId('vnet-firewall')).toBeNull()
-    expect(screen.getByTestId('vnet-dropped')).toHaveTextContent(v.dropValue(v.drop.not_allowed, '12'))
+    expect(screen.getByTestId('vnet-dropped')).toHaveTextContent(
+      v.dropValue({ label: v.drop.not_allowed, count: '12' }),
+    )
     expect(screen.getByTestId('vnet-dropped')).not.toHaveTextContent(v.drop.unreachable)
     expect(screen.getByTestId('vnet-how')).toHaveTextContent(v.howOff)
   })
@@ -98,7 +102,7 @@ describe('概览上的虚拟网卡', () => {
       />,
     )
     expect(screen.getByTestId('vnet')).toHaveTextContent(v.state.failed)
-    expect(screen.getByTestId('vnet-cause')).toHaveTextContent(v.causes.missing('CAP_NET_ADMIN'))
+    expect(screen.getByTestId('vnet-cause')).toHaveTextContent(v.causes.missing({ what: 'CAP_NET_ADMIN' }))
     expect(screen.getByTestId('vnet-cause')).toHaveClass('text-danger')
   })
 

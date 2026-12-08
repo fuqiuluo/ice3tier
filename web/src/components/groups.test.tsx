@@ -47,7 +47,7 @@ describe('选分组', () => {
       const user = userEvent.setup()
       renderWithApp(<Harness />)
       expect(screen.getByText('All')).toBeVisible()
-      expect(screen.queryByRole('button', { name: t.groups.picker.remove('All') })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: t.groups.picker.remove({ group: 'All' }) })).not.toBeInTheDocument()
 
       await user.click(screen.getByRole('combobox', { name: 'groups' }))
       const list = screen.getByRole('listbox', { name: t.groups.picker.options })
@@ -56,10 +56,10 @@ describe('选分组', () => {
           .getAllByRole('option')
           .map((row) => row.textContent),
       ).toEqual([
-        `All${t.groups.picker.nodes(3)}`,
-        `laptops${t.groups.picker.nodes(2)}`,
-        `Servers${t.groups.picker.nodes(1)}`,
-        `home${t.groups.picker.nodes(0)}`,
+        `All${t.groups.picker.nodes({ n: 3 })}`,
+        `laptops${t.groups.picker.nodes({ n: 2 })}`,
+        `Servers${t.groups.picker.nodes({ n: 1 })}`,
+        `home${t.groups.picker.nodes({ n: 0 })}`,
       ])
       expect(option('All')).toHaveAttribute('aria-selected', 'true')
       expect(option('All')).toHaveAttribute('aria-disabled', 'true')
@@ -113,7 +113,7 @@ describe('选分组', () => {
     await user.click(option('Servers'))
     expect(value()).toBe('4')
     await user.keyboard('{Escape}')
-    await user.click(screen.getByRole('button', { name: t.groups.picker.remove('home') }))
+    await user.click(screen.getByRole('button', { name: t.groups.picker.remove({ group: 'home' }) }))
     expect(value()).toBe('')
     // 点叉不会打开列表。
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
@@ -148,6 +148,8 @@ describe('一串分组', () => {
     )
     expect(screen.getByText('a')).toBeVisible()
     expect(screen.queryByText('c')).not.toBeInTheDocument()
-    expect(screen.getByLabelText(t.common.moreItems(2, `c${t.common.listSeparator}d`))).toHaveTextContent('+2')
+    expect(screen.getByLabelText(t.common.moreItems({ n: 2, list: `c${t.common.listSeparator}d` }))).toHaveTextContent(
+      '+2',
+    )
   })
 })

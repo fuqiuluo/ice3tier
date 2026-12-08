@@ -245,8 +245,8 @@ function setup(extra: Record<string, unknown> = {}) {
 
 describe('写法', () => {
   it('延迟 10 ms 以下留一位小数，丢包写成百分比，速率按量级', () => {
-    expect(msText(640)).toBe(t.common.ms(0.6))
-    expect(msText(61_240)).toBe(t.common.ms(61))
+    expect(msText(640)).toBe(t.common.ms({ n: 0.6 }))
+    expect(msText(61_240)).toBe(t.common.ms({ n: 61 }))
     expect(permilleText(30)).toBe('3%')
     expect(permilleText(5)).toBe('0.5%')
     expect(rateText(19_054_000)).toBe('19.1 Mbps')
@@ -256,7 +256,7 @@ describe('写法', () => {
   it('原因按码写，带上是哪个节点的；认不出的码用原话', () => {
     const nodes = [laptop, nas]
     expect(problemText({ code: 'mapping_varies', node: 5, message: 'x' }, nodes)).toBe(
-      s.problemOf('nas', s.problems.mapping_varies),
+      s.problemOf({ node: 'nas', text: s.problems.mapping_varies }),
     )
     expect(problemText({ code: 'brand_new', node: null, message: '原话' }, nodes)).toBe('原话')
   })
@@ -270,12 +270,12 @@ describe('路径诊断：一次诊断', () => {
     // 丢包 3%（两条路都是）要注意，别的都通过；延迟优先有更便宜的路是提示。
     const verdict = await screen.findByTestId('verdict')
     expect(verdict).toHaveAttribute('data-tone', 'warn')
-    expect(verdict).toHaveTextContent(d.verdict.warn(1))
+    expect(verdict).toHaveTextContent(d.verdict.warn({ n: 1 }))
     expect(screen.getByTestId('check-direct')).toHaveAttribute('data-status', 'pass')
-    expect(screen.getByTestId('check-direct')).toHaveTextContent(s.directIn(640))
+    expect(screen.getByTestId('check-direct')).toHaveTextContent(s.directIn({ ms: 640 }))
     // 最低延迟是经 hk 的那条。
     expect(screen.getByTestId('check-latency')).toHaveTextContent(
-      d.value.latency(t.common.ms(52), t.routes.via('hk'), t.common.ms(57)),
+      d.value.latency({ avg: t.common.ms({ n: 52 }), path: t.routes.via({ hops: 'hk' }), p95: t.common.ms({ n: 57 }) }),
     )
     expect(screen.getByTestId('check-loss')).toHaveAttribute('data-status', 'warn')
     expect(screen.getByTestId('check-loss')).toHaveTextContent(d.reference.loss)
@@ -316,12 +316,12 @@ describe('路径诊断：一次诊断', () => {
     renderWithApp(<PathPage />, { network: NETWORK, route: '/n/1/diagnosis?a=2&b=5' })
     expect(await screen.findByTestId('test-path-0')).toHaveTextContent(s.qualityDirect)
     expect(screen.getByTestId('latency-direct')).toBeInTheDocument()
-    expect(screen.getByTestId('test-path-0-latency')).toHaveTextContent(t.common.ms(61))
+    expect(screen.getByTestId('test-path-0-latency')).toHaveTextContent(t.common.ms({ n: 61 }))
     expect(screen.getByTestId('test-path-0-loss')).toHaveTextContent('3%')
-    expect(screen.getByTestId('test-path-0-loss')).toHaveTextContent(s.lossSplit('1%', '2%'))
-    expect(screen.getByTestId('test-path-1')).toHaveTextContent(t.routes.via('hk'))
+    expect(screen.getByTestId('test-path-0-loss')).toHaveTextContent(s.lossSplit({ up: '1%', down: '2%' }))
+    expect(screen.getByTestId('test-path-1')).toHaveTextContent(t.routes.via({ hops: 'hk' }))
     expect(screen.getByTestId('test-path-1')).toHaveTextContent(s.pickedBy.lowest_cost)
-    expect(screen.getByTestId('test-path-1-latency')).toHaveTextContent(t.common.ms(52))
+    expect(screen.getByTestId('test-path-1-latency')).toHaveTextContent(t.common.ms({ n: 52 }))
   })
 
   it('联动：鼠标停在一条路上，路径、各条路、候选路径里同一条路亮着，别的淡下去', async () => {
@@ -348,7 +348,7 @@ describe('路径诊断：一次诊断', () => {
     expect(rates).toHaveTextContent('19.1 Mbps')
     expect(rates).toHaveTextContent('19.5 Mbps')
     // 经 hk 那条没有量吞吐：没有条，写没测。
-    expect(screen.queryByTestId(`bandwidth-${t.routes.via('hk')}`)).not.toBeInTheDocument()
+    expect(screen.queryByTestId(`bandwidth-${t.routes.via({ hops: 'hk' })}`)).not.toBeInTheDocument()
     expect(screen.getByTestId('test-path-1-throughput')).toHaveTextContent(d.chart.notMeasured)
   })
 
@@ -367,10 +367,10 @@ describe('路径诊断：一次诊断', () => {
   it('选路：候选路径一张表，两种模式各会走哪条打勾，悬停看为什么', async () => {
     setup()
     renderWithApp(<PathPage />, { network: NETWORK, route: '/n/1/diagnosis?a=2&b=5' })
-    expect(await screen.findByTestId('leg-forward')).toHaveTextContent(t.path.forward('laptop', 'nas'))
+    expect(await screen.findByTestId('leg-forward')).toHaveTextContent(t.path.forward({ a: 'laptop', b: 'nas' }))
     const lowest = await screen.findByTestId('pick-2-lowest_cost')
     expect(lowest).toHaveAccessibleName(
-      `${d.reason.within_margin}${t.common.listSeparator}${d.cheaperLine(t.routes.via('hk'), t.common.ms(72))}`,
+      `${d.reason.within_margin}${t.common.listSeparator}${d.cheaperLine({ route: t.routes.via({ hops: 'hk' }), cost: t.common.ms({ n: 72 }) })}`,
     )
     // 两种模式都留在现在走的那条上。
     expect(lowest.closest('tr')).toHaveAttribute('data-testid', 'candidate-current')
@@ -383,10 +383,12 @@ describe('路径诊断：一次诊断', () => {
     const head = await screen.findByTestId('host-a')
     await waitFor(() => expect(head).toHaveTextContent('laptop'))
     await waitFor(() => expect(screen.getByTestId('hosts-system')).toHaveTextContent('Debian GNU/Linux 13 (trixie)'))
-    expect(screen.getByTestId('hosts-resources')).toHaveTextContent(d.host.cpuValue('61%', '98%'))
+    expect(screen.getByTestId('hosts-resources')).toHaveTextContent(d.host.cpuValue({ system: '61%', process: '98%' }))
     expect(screen.getByTestId('hosts-resources')).toHaveTextContent('0.35 · 0.22 · 0.18')
-    expect(screen.getByTestId('hosts-connections')).toHaveTextContent(d.host.lanesValue(0, 4))
-    expect(screen.getByTestId('hosts-peer')).toHaveTextContent(d.host.packetsValue('18230', '41', '0.2%'))
+    expect(screen.getByTestId('hosts-connections')).toHaveTextContent(d.host.lanesValue({ inUse: 0, idle: 4 }))
+    expect(screen.getByTestId('hosts-peer')).toHaveTextContent(
+      d.host.packetsValue({ sent: '18230', lost: '41', loss: '0.2%' }),
+    )
     expect(screen.getByTestId('hosts-peer')).toHaveTextContent('1420')
     // nas 的版本太旧：只有诊断才有的几组，它那一列写为什么。
     expect(screen.getByTestId('hosts-system')).toHaveTextContent(d.hostTooOld)
@@ -394,7 +396,7 @@ describe('路径诊断：一次诊断', () => {
     expect(screen.getByTestId('hosts-network')).toHaveTextContent(d.host.udpOk)
     // CPU 卡住是结果表里要注意的一项；nas 不报，只有 laptop 的。
     expect(screen.getByTestId('check-cpu')).toHaveAttribute('data-status', 'warn')
-    expect(screen.getByTestId('check-cpu')).toHaveTextContent(d.value.side('laptop', '98%'))
+    expect(screen.getByTestId('check-cpu')).toHaveTextContent(d.value.side({ name: 'laptop', value: '98%' }))
     expect(screen.getByTestId('check-cpu')).not.toHaveTextContent('nas')
   })
 
@@ -404,7 +406,7 @@ describe('路径诊断：一次诊断', () => {
     renderWithApp(<PathPage />, { network: NETWORK, route: '/n/1/diagnosis?a=2&b=5' })
     await user.click(await screen.findByRole('button', { name: new RegExp(d.sections.raw) }))
     const text = await screen.findByTestId('diagnosis-output-text')
-    await waitFor(() => expect(text).toHaveTextContent(d.value.side('laptop', '98%')))
+    await waitFor(() => expect(text).toHaveTextContent(d.value.side({ name: 'laptop', value: '98%' })))
     expect(text).toHaveTextContent(d.report.title)
     expect(text).toHaveTextContent(`[${d.status.warn}] ${d.check.cpu}`)
     expect(text).toHaveTextContent('Debian GNU/Linux 13 (trixie)')
@@ -461,7 +463,7 @@ describe('路径诊断：一次诊断', () => {
     await user.click(screen.getByRole('button', { name: d.run }))
     await waitFor(() => expect(api.callsTo('POST /networks/1/tests')).toHaveLength(1))
     expect(api.callsTo('POST /networks/1/tests')[0]?.body).toEqual({ a: 2, b: 5, throughput: true })
-    expect(await screen.findByText(d.started('laptop', 'nas'))).toBeVisible()
+    expect(await screen.findByText(d.started({ a: 'laptop', b: 'nas' }))).toBeVisible()
     expect(await screen.findByTestId('test-state')).toHaveTextContent(s.state.running)
     expect(screen.getByTestId('step-direct')).toHaveAttribute('data-state', 'done')
     expect(screen.getByTestId('step-relay_quality')).toHaveAttribute('data-state', 'pending')
@@ -484,7 +486,9 @@ describe('路径诊断：一次诊断', () => {
       },
     })
     renderWithApp(<PathPage />, { network: NETWORK, route: '/n/1/diagnosis?a=2&b=5&test=12' })
-    expect(await screen.findByText(d.find.testFailed(s.problemOf('nas', s.problems.node_offline)))).toBeVisible()
+    expect(
+      await screen.findByText(d.find.testFailed({ why: s.problemOf({ node: 'nas', text: s.problems.node_offline }) })),
+    ).toBeVisible()
   })
 
   it('还没选两个节点：只说一句，不问测试', async () => {

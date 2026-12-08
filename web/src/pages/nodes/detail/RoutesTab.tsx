@@ -99,7 +99,7 @@ function modeHint(entry: NodeRoute): string | undefined {
     case 'verified':
       return states.verified
     case 'failed':
-      return states.failed(t.routes.directCause[status.cause?.code ?? 'unknown'])
+      return states.failed({ cause: t.routes.directCause[status.cause?.code ?? 'unknown'] })
     default:
       return states.unknown
   }
@@ -137,7 +137,7 @@ function NextHop({ middle, nodes }: { middle: readonly NodeId[] | null; nodes: r
   if (middle.length < 2) return name
   const chain = middle.map((id) => nodeName(nodes, id)).join(' → ')
   return (
-    <Tooltip content={d.routesViaChain(chain)}>
+    <Tooltip content={d.routesViaChain({ chain })}>
       <span tabIndex={0} className="cursor-help rounded-sm">
         {name}
       </span>
@@ -169,7 +169,9 @@ function Protocol({ route, leg, lane }: { route: Route; leg: Leg; lane: string |
         </span>
       </Tooltip>
     ) : (
-      <span className="whitespace-nowrap">{leg === 'udp' ? p.over(p.quic, t.routes.legTransport.udp) : p.quic}</span>
+      <span className="whitespace-nowrap">
+        {leg === 'udp' ? p.over({ app: p.quic, transport: t.routes.legTransport.udp }) : p.quic}
+      </span>
     )
   if (lane === null) return quic
   return (
@@ -180,7 +182,7 @@ function Protocol({ route, leg, lane }: { route: Route; leg: Leg; lane: string |
           to={lane}
           className="self-start rounded-sm text-xs whitespace-nowrap text-muted-foreground hover:text-foreground hover:underline"
         >
-          {p.over(p.lane, t.routes.legTransport.tcp)}
+          {p.over({ app: p.lane, transport: t.routes.legTransport.tcp })}
         </Link>
       </Tooltip>
     </span>
@@ -267,18 +269,18 @@ export function RoutesTab({ network, node }: { network: Network; node: NodeDetai
         <div className="flex items-center gap-2">
           <p data-testid="routes-updated">
             {freshest === null
-              ? t.common.updatedEvery(REPORT_INTERVAL_SECS)
-              : t.common.reportedAgo(formatAge(freshest))}
+              ? t.common.updatedEvery({ secs: REPORT_INTERVAL_SECS })
+              : t.common.reportedAgo({ age: formatAge(freshest) })}
           </p>
           {asksPaths ? (
-            <Tooltip content={d.routesRecompute(modeLabel(other))}>
+            <Tooltip content={d.routesRecompute({ mode: modeLabel(other) })}>
               <Button
                 variant="ghost"
                 size="icon-sm"
                 className="text-muted-foreground"
                 onClick={recompute}
                 disabled={computing}
-                aria-label={d.routesRecompute(modeLabel(other))}
+                aria-label={d.routesRecompute({ mode: modeLabel(other) })}
               >
                 <RotateCw className={cn(computing && 'animate-spin')} aria-hidden />
               </Button>
@@ -328,7 +330,7 @@ export function RoutesTab({ network, node }: { network: Network; node: NodeDetai
             <tr>
               <th aria-hidden />
               <th colSpan={6} scope="colgroup" className="px-3 pt-2 text-left text-xs font-medium text-foreground">
-                {d.routesGroupNow(modeLabel(mode))}
+                {d.routesGroupNow({ mode: modeLabel(mode) })}
               </th>
               <th
                 colSpan={6}
@@ -336,7 +338,7 @@ export function RoutesTab({ network, node }: { network: Network; node: NodeDetai
                 className={cn('px-3 pt-2 text-left text-xs font-medium text-foreground', BAND)}
               >
                 <span className="inline-flex items-center gap-1">
-                  {d.routesColOther(modeLabel(other))}
+                  {d.routesColOther({ mode: modeLabel(other) })}
                   <InfoTip>{d.routesGroupOtherTip}</InfoTip>
                 </span>
               </th>
@@ -465,11 +467,11 @@ export function RoutesTab({ network, node }: { network: Network; node: NodeDetai
                       ) : rtt === null ? (
                         <span className="text-muted-foreground">—</span>
                       ) : (
-                        <span className="text-sm font-medium tabular">{t.common.ms(rtt)}</span>
+                        <span className="text-sm font-medium tabular">{t.common.ms({ n: rtt })}</span>
                       )}
                       {delta !== null && delta !== 0 ? (
                         <span className={cn('ml-1.5 text-xs tabular', delta < 0 ? 'text-ok' : 'text-warn')}>
-                          {d.routesDelta(delta)}
+                          {d.routesDelta({ delta: `${delta < 0 ? '-' : '+'}${Math.abs(delta)}` })}
                         </span>
                       ) : null}
                     </Td>
@@ -509,7 +511,7 @@ export function RoutesTab({ network, node }: { network: Network; node: NodeDetai
                     {entry.rtt_ms === null ? (
                       <span className="text-muted-foreground">—</span>
                     ) : (
-                      <span className="text-sm font-medium tabular">{t.common.ms(entry.rtt_ms)}</span>
+                      <span className="text-sm font-medium tabular">{t.common.ms({ n: entry.rtt_ms })}</span>
                     )}
                   </Td>
                   {otherCells}
@@ -530,7 +532,7 @@ export function RoutesTab({ network, node }: { network: Network; node: NodeDetai
                   >
                     {formatDuration(entry.since_secs)}
                     {freshest !== null && entry.age_secs - freshest > 2 * REPORT_INTERVAL_SECS ? (
-                      <span className="block text-warn">{d.rowStale(formatAge(entry.age_secs))}</span>
+                      <span className="block text-warn">{d.rowStale({ age: formatAge(entry.age_secs) })}</span>
                     ) : null}
                   </Td>
                   <Td cell="end">

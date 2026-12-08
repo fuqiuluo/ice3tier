@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 
 import { expect, type Page, test } from '@playwright/test'
 
-import { en } from '../src/i18n/en'
+import { en } from './i18n'
 import { Controller, type NodeHandle } from './controller'
 import { clearToasts, goTo, goToAdmin, literal, signIn, t } from './helpers'
 import { type ReleaseKit, releaseKit, ReleaseSource } from './release'
@@ -153,7 +153,7 @@ test('空的网络：每个页面没有数据时的样子', async () => {
   await page.getByRole('button', { name: t.addNode.done }).click()
 
   await goTo(page, t.nav.access)
-  await expect(page.getByRole('switch', { name: t.access.ruleSwitch('default') })).toBeVisible()
+  await expect(page.getByRole('switch', { name: t.access.ruleSwitch({ label: 'default' }) })).toBeVisible()
   await shot('access-default-rule-only')
   await page.getByRole('radio', { name: t.access.viewGraph }).click()
   await expect(page.getByTestId('group-graph')).toBeVisible()
@@ -401,9 +401,9 @@ test('有数据时：总览、节点', async () => {
   await page.getByRole('button', { name: new RegExp(`^${literal(om.pickNode)}`) }).click()
   await expect(page.getByRole('menu')).toBeVisible()
   await page.keyboard.press('Escape')
-  await page.getByRole('button', { name: om.groupLabel('All', members) }).click()
+  await page.getByRole('button', { name: om.groupLabel({ group: 'All', n: members }) }).click()
   await expect(page).toHaveURL(/view=group/)
-  await page.getByRole('link', { name: new RegExp(`^${literal(om.ruleLabel('default', ''))}`) }).click()
+  await page.getByRole('link', { name: new RegExp(`^${literal(om.ruleLabel({ rule: 'default', how: '' }))}`) }).click()
   await expect(page).toHaveURL(/\/access/)
 
   await goTo(page, t.nav.nodes)
@@ -423,11 +423,11 @@ test('有数据时：总览、节点', async () => {
   await shot('nodes-no-matches')
   await page.getByRole('button', { name: t.common.clearFilters }).click()
 
-  await page.getByRole('checkbox', { name: t.nodes.selectOne('laptop') }).check()
-  await page.getByRole('checkbox', { name: t.nodes.selectOne('office-pc') }).check()
+  await page.getByRole('checkbox', { name: t.nodes.selectOne({ name: 'laptop' }) }).check()
+  await page.getByRole('checkbox', { name: t.nodes.selectOne({ name: 'office-pc' }) }).check()
   await shot('nodes-selection-bar', { fullPage: false })
   await page.getByRole('button', { name: t.nodes.batchAddGroup }).click()
-  await expect(page.getByRole('dialog', { name: t.nodes.batchAddTitle(2) })).toBeVisible()
+  await expect(page.getByRole('dialog', { name: t.nodes.batchAddTitle({ n: 2 }) })).toBeVisible()
   await shot('nodes-batch-group', { fullPage: false })
   await page.getByRole('button', { name: t.common.cancel, exact: true }).click()
   await page.getByRole('button', { name: t.nodes.batchCancel }).click()
@@ -536,16 +536,16 @@ test('有数据时：节点详情', async () => {
   // 更新：nas-home 在容器里，不能自己更新；laptop 能，"立即更新"的确认框。
   await goTo(page, t.nav.nodes)
   await page.getByRole('link', { name: 'nas-home', exact: true }).click()
-  await page.getByRole('button', { name: u.detail.upgrade(kit.newVersion) }).click()
+  await page.getByRole('button', { name: u.detail.upgrade({ version: kit.newVersion }) }).click()
   await expect(page.getByTestId('node-self-update')).toContainText(u.blocker.container)
   await shot('node-detail-update-manual', { fullPage: false })
   await page.keyboard.press('Escape')
 
   await goTo(page, t.nav.nodes)
   await page.getByRole('link', { name: 'laptop', exact: true }).click()
-  await expect(page.getByRole('button', { name: u.detail.upgrade(kit.newVersion) })).toBeVisible()
+  await expect(page.getByRole('button', { name: u.detail.upgrade({ version: kit.newVersion }) })).toBeVisible()
   await shot('node-detail-update')
-  await page.getByRole('button', { name: u.detail.upgrade(kit.newVersion) }).click()
+  await page.getByRole('button', { name: u.detail.upgrade({ version: kit.newVersion }) }).click()
   await expect(page.getByRole('dialog')).toContainText(u.force.idleBody)
   await shot('node-force-update-dialog', { fullPage: false })
   await page.getByRole('button', { name: t.common.cancel, exact: true }).click()
@@ -581,7 +581,7 @@ test('有数据时：访问控制', async () => {
   await shot('access-all-open')
 
   // 停用默认规则，按分组收紧。
-  await page.getByRole('switch', { name: t.access.ruleSwitch('default') }).click()
+  await page.getByRole('switch', { name: t.access.ruleSwitch({ label: 'default' }) }).click()
   await expect(page.getByRole('alertdialog')).toBeVisible()
   await shot('access-disable-default-confirm', { fullPage: false })
   await page.getByRole('button', { name: t.access.disableConfirm }).click()
@@ -635,7 +635,7 @@ test('有数据时：分组', async () => {
   await expect(page.getByTestId('group-row-servers')).toBeVisible()
   await shot('groups')
 
-  await page.getByRole('button', { name: g.membersOf('servers') }).click()
+  await page.getByRole('button', { name: g.membersOf({ name: 'servers' }) }).click()
   await expect(page.getByTestId('group-members-servers')).toBeVisible()
   await shot('groups-members', { fullPage: false })
   await page.getByRole('button', { name: t.common.done }).click()
@@ -649,9 +649,9 @@ test('有数据时：分组', async () => {
   await create.getByRole('button', { name: t.common.cancel, exact: true }).click()
   await page.getByRole('button', { name: t.common.discardConfirm }).click()
 
-  await page.getByRole('button', { name: t.common.actionsFor('home') }).click()
+  await page.getByRole('button', { name: t.common.actionsFor({ name: 'home' }) }).click()
   await page.getByRole('menuitem', { name: g.menuDelete }).click()
-  await expect(page.getByRole('alertdialog', { name: g.deleteTitle('home') })).toBeVisible()
+  await expect(page.getByRole('alertdialog', { name: g.deleteTitle({ name: 'home' }) })).toBeVisible()
   await shot('groups-delete-confirm', { fullPage: false })
   await page.getByRole('button', { name: t.common.cancel, exact: true }).click()
 
@@ -740,7 +740,7 @@ test('有数据时：管理区和设置', async () => {
   await expect(page.getByText(t.settings.session.stored)).toBeVisible()
   await shot('settings-session')
   await page.getByRole('link', { name: new RegExp(literal(t.updates.tab)) }).click()
-  await expect(page.getByTestId('release-version')).toHaveText(t.updates.release.latest(kit.newVersion))
+  await expect(page.getByTestId('release-version')).toHaveText(t.updates.release.latest({ version: kit.newVersion }))
   await shot('settings-updates')
   await page.getByRole('button', { name: t.updates.nodes.updateAll }).click()
   await expect(page.getByRole('dialog')).toBeVisible()
@@ -773,7 +773,7 @@ test('有数据时：管理区和设置', async () => {
   await page
     .locator('[data-testid^="log-row-"]')
     .first()
-    .getByRole('button', { name: counted((n) => l.filterByRef(l.refLabels.proxy(n))) })
+    .getByRole('button', { name: counted((n) => l.filterByRef({ label: l.refLabels.proxy({ id: n }) })) })
     .first()
     .click()
   await expect(page.getByTestId('log-ref-filter')).toBeVisible()
@@ -934,7 +934,7 @@ test('ice3proxy', async () => {
   })
   await expect(page.getByTestId('proxy-lane-laptop-nas')).toContainText(l.blocked)
   await shot('proxies-lanes')
-  await page.getByRole('button', { name: l.detailsFor('gw-hk', 'nas-home') }).click()
+  await page.getByRole('button', { name: l.detailsFor({ a: 'gw-hk', b: 'nas-home' }) }).click()
   await expect(page.getByTestId('lane-details-hk-nas')).toBeVisible()
   await shot('proxies-lanes-details')
   await page.getByRole('button', { name: l.detailsHide, exact: true }).click()
@@ -1008,16 +1008,16 @@ test('英文：长度最要紧的几页', async ({ browser }) => {
   await english.goto(`${controller.baseUrl}/n/1/groups`)
   await expect(english.getByTestId('group-row-servers')).toBeVisible()
   await enShot('groups')
-  await english.getByRole('button', { name: en.common.actionsFor('home') }).click()
+  await english.getByRole('button', { name: en.common.actionsFor({ name: 'home' }) }).click()
   await english.getByRole('menuitem', { name: en.groups.menuDelete }).click()
-  await expect(english.getByRole('alertdialog', { name: en.groups.deleteTitle('home') })).toBeVisible()
+  await expect(english.getByRole('alertdialog', { name: en.groups.deleteTitle({ name: 'home' }) })).toBeVisible()
   await enShot('groups-delete-confirm', { fullPage: false })
   await english.getByRole('button', { name: en.common.cancel, exact: true }).click()
   await english.goto(`${controller.baseUrl}/n/1/nodes`)
-  await english.getByRole('checkbox', { name: en.nodes.selectOne('laptop') }).check()
-  await english.getByRole('checkbox', { name: en.nodes.selectOne('office-pc') }).check()
+  await english.getByRole('checkbox', { name: en.nodes.selectOne({ name: 'laptop' }) }).check()
+  await english.getByRole('checkbox', { name: en.nodes.selectOne({ name: 'office-pc' }) }).check()
   await english.getByRole('button', { name: en.nodes.batchRemoveGroup }).click()
-  await expect(english.getByRole('dialog', { name: en.nodes.batchRemoveTitle(2) })).toBeVisible()
+  await expect(english.getByRole('dialog', { name: en.nodes.batchRemoveTitle({ n: 2 }) })).toBeVisible()
   await enShot('nodes-batch-group', { fullPage: false })
   await english.getByRole('button', { name: en.common.cancel, exact: true }).click()
   await english.goto(`${controller.baseUrl}/n/1/nodes/3`)

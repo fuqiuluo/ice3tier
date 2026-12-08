@@ -29,9 +29,9 @@ describe('骨干矩阵一行的表头', () => {
   it('状态、负载、多新、从谁那里问来', () => {
     expect(relayRowView(relay(), name)).toEqual({
       state: { label: b.state.serving, tone: 'ok', hint: b.stateHint.serving },
-      load: b.load(12),
-      age: b.rowAge(t.time.secondsAgo(2)),
-      reportedBy: b.reportedBy('laptop'),
+      load: b.load({ percent: 12 }),
+      age: b.rowAge({ age: t.time.secondsAgo({ n: 2 }) }),
+      reportedBy: b.reportedBy({ name: 'laptop' }),
     })
   })
 
@@ -67,10 +67,10 @@ describe('两个 relay 之间的一格', () => {
   it('连得上：大字是延迟，第二行抖动和丢包', () => {
     expect(linkView(relay(), 5)).toEqual({
       rtt: 150,
-      detail: b.detail(2, '0.5%'),
+      detail: b.detail({ jitter: 2, loss: '0.5%' }),
       lossy: false,
       tone: 'ok',
-      text: b.cell(150, 2, '0.5%'),
+      text: b.cell({ rtt: 150, jitter: 2, loss: '0.5%' }),
     })
   })
 

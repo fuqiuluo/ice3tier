@@ -102,7 +102,7 @@ export function CopyText({ value, children, mono = true, wrap = false, className
           event.stopPropagation()
           copy()
         }}
-        aria-label={t.common.copyValue(value)}
+        aria-label={t.common.copyValue({ value })}
         className={cn(
           'group/copy inline-flex max-w-full items-center gap-1 rounded-sm text-left hover:text-primary',
           mono && 'font-mono text-[13px]',

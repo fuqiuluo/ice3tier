@@ -24,7 +24,7 @@ function option(ip: string): Locator {
 }
 
 function nodeLabel(name: string, relay: boolean): string {
-  return `[aria-label="${t.topology.nodeLabel(name, relay, true)}"]`
+  return `[aria-label="${(relay ? t.topology.relayLabelOnline : t.topology.nodeLabelOnline)({ name })}"]`
 }
 
 async function pick(label: string, ip: string): Promise<void> {
@@ -87,15 +87,15 @@ test('拓扑的实时图：三个节点、relay 画在中间，选两个节点�
   await expect(page).toHaveURL(/[?&]a=2&b=3/)
   // 两个方向各一段，画在最上面；面板上用文字再说一遍。
   await expect(graph.locator('.react-flow__edge')).toHaveCount(5)
-  await expect(page.getByTestId('pair-forward')).toContainText(t.topology.forward('laptop', 'nas'))
+  await expect(page.getByTestId('pair-forward')).toContainText(t.topology.forward({ a: 'laptop', b: 'nas' }))
   await expect(page.getByTestId('pair-forward')).toContainText(t.routes.direct)
-  await expect(page.getByTestId('pair-reverse')).toContainText(t.topology.forward('nas', 'laptop'))
+  await expect(page.getByTestId('pair-reverse')).toContainText(t.topology.forward({ a: 'nas', b: 'laptop' }))
 
   // 在图上先后点两个节点，和用选择器选一样。
   await graph.locator(nodeLabel('hk', true)).click()
   await expect(page.getByTestId('pair-panel')).toHaveCount(0)
   await graph.locator(nodeLabel('nas', false)).click()
-  await expect(page.getByTestId('pair-forward')).toContainText(t.topology.forward('hk', 'nas'))
+  await expect(page.getByTestId('pair-forward')).toContainText(t.topology.forward({ a: 'hk', b: 'nas' }))
   await expect(page).toHaveURL(/[?&]a=1&b=3/)
 })
 
@@ -104,16 +104,16 @@ test('路由矩阵：每个方向一格，点一格选中这一对', async () =>
   const matrix = page.getByTestId('route-matrix')
   await expect(matrix).toBeVisible()
   // 选中的那一对跟着切过来了。
-  await expect(page.getByTestId('pair-forward')).toContainText(t.topology.forward('hk', 'nas'))
+  await expect(page.getByTestId('pair-forward')).toContainText(t.topology.forward({ a: 'hk', b: 'nas' }))
   await expect(matrix.locator('[data-testid^="cell-"]')).toHaveCount(6)
   const cell = page.getByTestId(`cell-${nodes.laptop.id}-${nodes.hk.id}`)
   // 节点说得出直连的方式时（新的节点）写在括号里，旧的节点不写。
   await expect(cell).toHaveAccessibleName(
-    new RegExp(`^${literal(t.topology.cellLabel('laptop', 'hk', t.routes.direct))}`),
+    new RegExp(`^${literal(t.topology.cellLabel({ from: 'laptop', to: 'hk', what: t.routes.direct }))}`),
   )
-  await expect(cell).toHaveAccessibleName(new RegExp(literal(t.routes.addr(''))))
+  await expect(cell).toHaveAccessibleName(new RegExp(literal(t.routes.addr({ addr: '' }))))
   await cell.click()
-  await expect(page.getByTestId('pair-forward')).toContainText(t.topology.forward('laptop', 'hk'))
+  await expect(page.getByTestId('pair-forward')).toContainText(t.topology.forward({ a: 'laptop', b: 'hk' }))
   await expect(cell).toHaveAttribute('aria-pressed', 'true')
   await expect(page).toHaveURL(/view=matrix/)
 
@@ -123,17 +123,17 @@ test('路由矩阵：每个方向一格，点一格选中这一对', async () =>
   await expect(page.getByRole('heading', { name: t.path.title })).toBeVisible()
   const forward = page.getByTestId('path-forward')
   await expect(forward).toHaveAttribute('data-source', 'query')
-  await expect(forward).toContainText(t.path.forward('laptop', 'hk'))
+  await expect(forward).toContainText(t.path.forward({ a: 'laptop', b: 'hk' }))
   await expect(forward).toContainText(t.path.source.query)
   await expect(forward).toContainText(t.routes.direct)
-  await expect(page.getByTestId('path-reverse')).toContainText(t.path.forward('hk', 'laptop'))
+  await expect(page.getByTestId('path-reverse')).toContainText(t.path.forward({ a: 'hk', b: 'laptop' }))
 })
 
 test('节点详情的星状图：在对端上按下、手稍一动再松开，也去它的星状图', async () => {
   await page.goto(`${controller.baseUrl}/n/1/nodes/${nodes.laptop.id}?tab=routes&view=star`)
   const peer = page
     .getByTestId('routes-star')
-    .getByRole('link', { name: new RegExp(`^${literal(t.nodes.detail.routesStarPeer('nas', ''))}`) })
+    .getByRole('link', { name: new RegExp(`^${literal(t.nodes.detail.routesStarPeer({ name: 'nas', how: '' }))}`) })
   await expect(peer).toBeVisible()
   // click() 按下到松开鼠标不动；人手总会动一点。挪过 1 像素，画布就当成拖动，把点击吞了。
   // 只挪 2 像素：挪到 3 像素，浏览器就开始拖这个链接本身，那样本来就不算点击。
@@ -156,7 +156,7 @@ test('节点详情的路由表连到拓扑和路径诊断', async () => {
     `/n/1/topology?a=${nodes.laptop.id}&b=${nodes.nas.id}`,
   )
   await row.getByRole('link', { name: t.nodes.detail.routesDiagnose }).click()
-  await expect(page.getByTestId('path-forward')).toContainText(t.path.forward('laptop', 'nas'))
+  await expect(page.getByTestId('path-forward')).toContainText(t.path.forward({ a: 'laptop', b: 'nas' }))
   await expect(page.getByTestId('path-forward')).toHaveAttribute('data-source', 'query')
 })
 

@@ -5,6 +5,7 @@ import { q, useAction } from '@/api/queries'
 import { type Network, type Node } from '@/api/types'
 import { useConfirm } from '@/components/confirm'
 import { t } from '@/i18n'
+import { deleteRefs } from '@/lib/nodes'
 import { COOLDOWN_DAYS } from '@/lib/product'
 
 /**
@@ -16,7 +17,7 @@ export function useDeleteNode(network: Network): (node: Node) => Promise<boolean
   const client = useQueryClient()
   const remove = useAction(network.id, {
     mutationFn: (node: Node) => api.deleteNode(network.id, node.id),
-    success: (_data, node) => t.nodes.deleted(node.name),
+    success: (_data, node) => t.nodes.deleted({ name: node.name }),
   })
 
   return async (node) => {
@@ -29,21 +30,21 @@ export function useDeleteNode(network: Network): (node: Node) => Promise<boolean
     const refs =
       forwards === null || proxies === null || pairs === null
         ? null
-        : t.nodes.deleteRefs(
+        : deleteRefs(
             forwards.filter((forward) => forward.listen_node === node.id || forward.target_node === node.id).length,
             proxies.filter((proxy) => proxy.node === node.id || proxy.exit === node.id).length,
             pairs.filter((pair) => pair.a === node.id || pair.b === node.id).length,
           )
     const confirmed = await confirm({
       tone: 'danger',
-      title: t.nodes.deleteTitle(node.name),
+      title: t.nodes.deleteTitle({ name: node.name }),
       body: (
         <>
           <p>
             {t.nodes.deleteLead}
             {refs !== null ? ` ${refs}` : null}
           </p>
-          <p>{t.nodes.deleteCooldown(node.virtual_ip, node.name, COOLDOWN_DAYS)}</p>
+          <p>{t.nodes.deleteCooldown({ ip: node.virtual_ip, name: node.name, days: COOLDOWN_DAYS })}</p>
         </>
       ),
       confirmLabel: t.nodes.deleteConfirm,

@@ -74,9 +74,9 @@ export function formatRelative(at: Timestamp, now: Timestamp): string {
   const elapsed = now - at
   if (elapsed < -FUTURE_TOLERANCE) return formatDate(at, now)
   if (elapsed < 45) return t.time.justNow
-  if (elapsed < HOUR) return t.time.minutesAgo(Math.max(1, Math.round(elapsed / MINUTE)))
-  if (elapsed < DAY) return t.time.hoursAgo(Math.round(elapsed / HOUR))
-  if (elapsed < WEEK) return t.time.daysAgo(Math.round(elapsed / DAY))
+  if (elapsed < HOUR) return t.time.minutesAgo({ n: Math.max(1, Math.round(elapsed / MINUTE)) })
+  if (elapsed < DAY) return t.time.hoursAgo({ n: Math.round(elapsed / HOUR) })
+  if (elapsed < WEEK) return t.time.daysAgo({ n: Math.round(elapsed / DAY) })
   return formatDate(at, now)
 }
 
@@ -85,9 +85,9 @@ export function formatRemaining(until: Timestamp, now: Timestamp): string | null
   const left = until - now
   if (left <= 0) return null
   if (left < MINUTE) return t.time.lessThanMinute
-  if (left < HOUR) return t.time.minutes(Math.ceil(left / MINUTE))
-  if (left < 2 * DAY) return t.time.hours(Math.round(left / HOUR))
-  return t.time.days(Math.round(left / DAY))
+  if (left < HOUR) return t.time.minutes({ n: Math.ceil(left / MINUTE) })
+  if (left < 2 * DAY) return t.time.hours({ n: Math.round(left / HOUR) })
+  return t.time.days({ n: Math.round(left / DAY) })
 }
 
 /**
@@ -96,18 +96,18 @@ export function formatRemaining(until: Timestamp, now: Timestamp): string | null
  */
 export function formatAge(secs: number): string {
   if (secs < 1) return t.time.now
-  if (secs < MINUTE) return t.time.secondsAgo(Math.round(secs))
-  if (secs < HOUR) return t.time.minutesAgo(Math.floor(secs / MINUTE))
-  if (secs < DAY) return t.time.hoursAgo(Math.floor(secs / HOUR))
-  return t.time.daysAgo(Math.floor(secs / DAY))
+  if (secs < MINUTE) return t.time.secondsAgo({ n: Math.round(secs) })
+  if (secs < HOUR) return t.time.minutesAgo({ n: Math.floor(secs / MINUTE) })
+  if (secs < DAY) return t.time.hoursAgo({ n: Math.floor(secs / HOUR) })
+  return t.time.daysAgo({ n: Math.floor(secs / DAY) })
 }
 
 /** 一段时长（秒），写成"不到 1 分钟""3 分钟""2 小时""5 天"。给"这条路走了多久"这类用。 */
 export function formatDuration(secs: number): string {
   if (secs < MINUTE) return t.time.lessThanMinute
-  if (secs < HOUR) return t.time.minutes(Math.floor(secs / MINUTE))
-  if (secs < DAY) return t.time.hours(Math.floor(secs / HOUR))
-  return t.time.days(Math.floor(secs / DAY))
+  if (secs < HOUR) return t.time.minutes({ n: Math.floor(secs / MINUTE) })
+  if (secs < DAY) return t.time.hours({ n: Math.floor(secs / HOUR) })
+  return t.time.days({ n: Math.floor(secs / DAY) })
 }
 
 /**

@@ -8,6 +8,8 @@ import {
   EMPTY_LOG_FILTER,
   hasServerFilter,
   isFiltered,
+  LOG_ACTIONS,
+  logActionLabel,
   logFilterToParams,
   logFilterToQuery,
   logJtis,
@@ -20,6 +22,18 @@ import {
 } from './logFilter'
 
 const params = (text: string) => new URLSearchParams(text)
+
+describe('认识的操作', () => {
+  it('每一种都有名字，文字里也没有多出来的', () => {
+    expect(LOG_ACTIONS.filter((action) => logActionLabel(action) === null)).toEqual([])
+    expect(Object.keys(t.settings.log.actions)).toHaveLength(LOG_ACTIONS.length)
+  })
+
+  it('不认识的操作没有名字', () => {
+    expect(logActionLabel('node.teleport')).toBeNull()
+    expect(logActionLabel('constructor')).toBeNull()
+  })
+})
 
 describe('操作记录的筛选写在地址里', () => {
   it('什么都没写：没有条件', () => {
@@ -115,22 +129,22 @@ describe('MCP 令牌的操作按参数写成一句话', () => {
   it('签发：编号、名字、权限、限不限网络', () => {
     const params = { token: 3, name: 'claude-code', jti: 'abc', scopes: ['read', 'nodes:enroll'], expires_at: 9 }
     expect(logSentence(entry('mcp.token.create', { ...params, network: 1, network_name: 'home' }))).toBe(
-      say.mcpTokenCreate(3, 'claude-code', 'read、nodes:enroll', 'home'),
+      say.mcpTokenCreate({ id: 3, name: 'claude-code', scopes: 'read、nodes:enroll', network: 'home' }),
     )
     expect(logSentence(entry('mcp.token.create', { ...params, network: null, network_name: null }))).toBe(
-      say.mcpTokenCreate(3, 'claude-code', 'read、nodes:enroll', null),
+      say.mcpTokenCreateAnyNetwork({ id: 3, name: 'claude-code', scopes: 'read、nodes:enroll' }),
     )
     // 网络的名字没有记下来：写编号。
     expect(logSentence(entry('mcp.token.create', { ...params, network: 7 }))).toBe(
-      say.mcpTokenCreate(3, 'claude-code', 'read、nodes:enroll', '#7'),
+      say.mcpTokenCreate({ id: 3, name: 'claude-code', scopes: 'read、nodes:enroll', network: '#7' }),
     )
   })
 
   it('撤销、换签名密钥', () => {
     expect(logSentence(entry('mcp.token.revoke', { token: 3, name: 'claude-code', jti: 'abc' }))).toBe(
-      say.mcpTokenRevoke(3, 'claude-code'),
+      say.mcpTokenRevoke({ id: 3, name: 'claude-code' }),
     )
-    expect(logSentence(entry('mcp.key.rotate', { revoked: 2 }))).toBe(say.mcpKeyRotate(2))
+    expect(logSentence(entry('mcp.key.rotate', { revoked: 2 }))).toBe(say.mcpKeyRotate({ revoked: 2 }))
   })
 
   it('参数不全、写法不对的，和别的操作：不写句子，由调用的地方写操作的名字', () => {
@@ -145,7 +159,7 @@ describe('MCP 令牌的操作按参数写成一句话', () => {
   it('谁做的：MCP 令牌写它的名字；没有就不写；不认识的种类原样写', () => {
     const by = (actor: LogEntry['actor']): LogEntry => ({ ...entry('node.update'), actor })
     expect(actorLabel(by({ kind: 'mcp', name: 'claude-code', jti: 'abc' }))).toBe(
-      t.settings.log.actor.mcp('claude-code'),
+      t.settings.log.actor.mcp({ name: 'claude-code' }),
     )
     expect(actorLabel(by(null))).toBeNull()
     expect(actorLabel(entry('node.update'))).toBeNull()

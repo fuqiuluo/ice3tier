@@ -1,4 +1,5 @@
 import { type Group, type GroupId, type GroupRef } from '@/api/types'
+import { t } from '@/i18n'
 
 /**
  * 分组的几件小事。
@@ -37,4 +38,13 @@ export function byGroupName(a: Pick<GroupRef, 'name'>, b: Pick<GroupRef, 'name'>
 /** 只要编号和名字：选分组的控件、节点上的分组都用这个形状。 */
 export function groupRef(group: Pick<Group, 'id' | 'name' | 'builtin'>): GroupRef {
   return { id: group.id, name: group.name, builtin: group.builtin }
+}
+
+/** 删除分组的确认框里那段说明：会从几个节点上移除、几条策略跟着删。都没有时不写（`null`）。 */
+export function deleteImpact(nodes: number, rules: number): string | null {
+  const g = t.groups
+  if (nodes > 0 && rules > 0) return g.deleteImpactBoth({ nodes, rules })
+  if (nodes > 0) return g.deleteImpactNodes({ nodes })
+  if (rules > 0) return g.deleteImpactRules({ rules })
+  return null
 }

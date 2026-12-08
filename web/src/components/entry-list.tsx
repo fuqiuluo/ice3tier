@@ -134,7 +134,7 @@ export function UsageCell({
   return (
     <span className="text-xs whitespace-nowrap text-muted-foreground">
       <span className="block tabular">
-        {udp ? t.listen.sessions(usage.connections) : t.listen.connections(usage.connections)}
+        {udp ? t.listen.sessions({ n: usage.connections }) : t.listen.connections({ n: usage.connections })}
       </span>
       <TrafficText up={usage.up} down={usage.down} tip={t.listen.trafficTip} />
     </span>

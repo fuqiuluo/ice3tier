@@ -46,7 +46,7 @@ export function groupNameFailure(error: unknown): FormFailure<'name'> | null {
         error.what === 'empty'
           ? t.validate.groupRequired
           : error.what === 'too_long'
-            ? t.validate.groupTooLong(MAX_GROUP_NAME_LEN)
+            ? t.validate.groupTooLong({ max: MAX_GROUP_NAME_LEN })
             : error.what === 'malformed'
               ? t.validate.groupCharset
               : null
@@ -69,7 +69,7 @@ export function mcpTokenFailure(error: unknown): FormFailure<McpTokenField> | nu
     const at = (field: McpTokenField, message: string): FormFailure<McpTokenField> => ({ field, message, detail: null })
     switch (error.field) {
       case 'name':
-        return at('name', error.what === 'empty' ? t.validate.titleRequired : e.nameMalformed(MAX_TITLE_LEN))
+        return at('name', error.what === 'empty' ? t.validate.titleRequired : e.nameMalformed({ max: MAX_TITLE_LEN }))
       case 'scopes':
         return at(
           'scopes',
@@ -79,7 +79,7 @@ export function mcpTokenFailure(error: unknown): FormFailure<McpTokenField> | nu
         // 选的网络在这期间被删掉了。
         return at('network', error.code === 'not_found' ? e.networkGone : errorMessage(error))
       case 'expires_in_secs':
-        return at('lifetime', e.lifetime(MCP_MAX_LIFETIME_DAYS))
+        return at('lifetime', e.lifetime({ days: MCP_MAX_LIFETIME_DAYS }))
     }
   }
   return formFailure(error, {})

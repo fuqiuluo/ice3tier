@@ -58,8 +58,8 @@ const GROUP: Record<CheckKey, CheckGroup> = {
 
 const a_ = d.advice
 
-const nameOf = (nodes: Named, id: number) => nodes.find((node) => node.id === id)?.name ?? t.common.nodeMissing(id)
-const legLabel = (leg: PathLeg) => t.path.forward(leg.from.name, leg.to.name)
+const nameOf = (nodes: Named, id: number) => nodes.find((node) => node.id === id)?.name ?? t.common.nodeMissing({ id })
+const legLabel = (leg: PathLeg) => t.path.forward({ a: leg.from.name, b: leg.to.name })
 const join = (parts: readonly string[]) => parts.join(' · ')
 
 function check(
@@ -99,9 +99,9 @@ function hostMissing(test: TestView | undefined, nodes: Named): { status: CheckS
 function connectivity({ a, b, path, nodes }: DiagnosisInput): Check {
   const offline = [a, b].filter((node): node is NodeDetail => node !== undefined && !node.online)
   if (offline.length > 0) {
-    return check('connectivity', 'fail', join(offline.map((node) => v.offline(node.name))), {
-      note: t.path.offline(offline[0]?.name ?? ''),
-      advice: a_.offline(offline[0]?.name ?? ''),
+    return check('connectivity', 'fail', join(offline.map((node) => v.offline({ name: node.name }))), {
+      note: t.path.offline({ name: offline[0]?.name ?? '' }),
+      advice: a_.offline({ name: offline[0]?.name ?? '' }),
       section: 'path',
     })
   }
@@ -116,7 +116,7 @@ function connectivity({ a, b, path, nodes }: DiagnosisInput): Check {
   }
   const broken = legs.filter((leg) => leg.route === null || leg.route.via === 'none')
   if (broken.length > 0) {
-    return check('connectivity', 'fail', join(broken.map((leg) => v.noRoute(legLabel(leg)))), {
+    return check('connectivity', 'fail', join(broken.map((leg) => v.noRoute({ direction: legLabel(leg) }))), {
       advice: a_.noRoute,
       section: 'path',
     })
@@ -126,7 +126,13 @@ function connectivity({ a, b, path, nodes }: DiagnosisInput): Check {
     'pass',
     join(
       legs.map((leg) =>
-        v.leg(legLabel(leg), routeName(leg.route, nodes), leg.rtt_ms === null ? '' : t.common.ms(leg.rtt_ms)).trim(),
+        v
+          .leg({
+            direction: legLabel(leg),
+            route: routeName(leg.route, nodes),
+            rtt: leg.rtt_ms === null ? '' : t.common.ms({ n: leg.rtt_ms }),
+          })
+          .trim(),
       ),
     ),
     { section: 'path' },
@@ -152,7 +158,7 @@ function direct({ test, nodes }: DiagnosisInput): Check {
       ? t.tests.directAlready
       : result.elapsed_ms === null
         ? null
-        : t.tests.directIn(result.elapsed_ms),
+        : t.tests.directIn({ ms: result.elapsed_ms }),
   ].filter((part): part is string => part !== null)
   return check('direct', 'pass', join([t.tests.directOk, ...how]))
 }
@@ -165,7 +171,7 @@ function routing({ path, test, nodes }: DiagnosisInput): Check {
       return check(
         'routing',
         'warn',
-        join(unused.map((leg) => v.directUnused(legLabel(leg), routeName(leg.route, nodes)))),
+        join(unused.map((leg) => v.directUnused({ direction: legLabel(leg), route: routeName(leg.route, nodes) }))),
         {
           note: unused.map((leg) => leg.reason ?? leg.since?.reason ?? null).find((reason) => reason !== null) ?? null,
           advice: a_.directUnused,
@@ -181,12 +187,12 @@ function routing({ path, test, nodes }: DiagnosisInput): Check {
     return check(
       'routing',
       'info',
-      d.find.cheaper(
-        t.path.forward(nameOf(nodes, decision.from), nameOf(nodes, decision.to)),
-        routeName(choice.cheaper.route, nodes),
-        msText(choice.cheaper.cost_us),
-        msText(choice.cost_us),
-      ),
+      d.find.cheaper({
+        direction: t.path.forward({ a: nameOf(nodes, decision.from), b: nameOf(nodes, decision.to) }),
+        route: routeName(choice.cheaper.route, nodes),
+        cost: msText(choice.cheaper.cost_us),
+        current: msText(choice.cost_us),
+      }),
       { section: 'routing' },
     )
   }
@@ -214,13 +220,13 @@ function quality({ test, nodes }: DiagnosisInput): Check[] {
   }))
   const worst = Math.max(...losses.map(({ loss }) => loss ?? 0))
   return [
-    check('latency', 'pass', v.latency(msText(latency?.avg_us), label, msText(latency?.p95_us)), {
+    check('latency', 'pass', v.latency({ avg: msText(latency?.avg_us), path: label, p95: msText(latency?.p95_us) }), {
       section: 'latency',
     }),
     check(
       'jitter',
       jitter !== null && jitter >= 30_000 ? 'fail' : jitter !== null && jitter >= 10_000 ? 'warn' : 'pass',
-      v.best(msText(jitter), label),
+      v.best({ value: msText(jitter), path: label }),
       {
         reference: d.reference.jitter,
         note: jitter !== null && jitter >= 10_000 ? d.note.jitter : null,
@@ -231,7 +237,7 @@ function quality({ test, nodes }: DiagnosisInput): Check[] {
     check(
       'loss',
       worst >= 50 ? 'fail' : worst >= 10 ? 'warn' : 'pass',
-      join(losses.map(({ label: path, loss }) => v.side(path, permilleText(loss)))),
+      join(losses.map(({ label: path, loss }) => v.side({ name: path, value: permilleText(loss) }))),
       {
         reference: d.reference.loss,
         note: worst >= 10 ? d.note.loss : null,
@@ -251,11 +257,11 @@ function throughput({ test, nodes }: DiagnosisInput): Check {
     return check(
       'throughput',
       'pass',
-      v.throughput(
-        rateText(wide.result.throughput.up?.bits_per_second),
-        rateText(wide.result.throughput.down?.bits_per_second),
-        pathLabel(wide, nodes),
-      ),
+      v.throughput({
+        up: rateText(wide.result.throughput.up?.bits_per_second),
+        down: rateText(wide.result.throughput.down?.bits_per_second),
+        path: pathLabel(wide, nodes),
+      }),
       { section: 'throughput' },
     )
   }
@@ -271,9 +277,9 @@ function transport({ path }: DiagnosisInput): Check {
   if (relayed.length === 0) return check('transport', 'pass', v.noRelay, { section: 'path' })
   const tcp = relayed.filter((leg) => leg.relay_leg === 'tcp')
   if (tcp.length > 0) {
-    return check('transport', 'warn', join(tcp.map((leg) => v.tcp(legLabel(leg)))), {
+    return check('transport', 'warn', join(tcp.map((leg) => v.tcp({ direction: legLabel(leg) }))), {
       note: d.note.tcp,
-      advice: a_.tcp(tcp[0]?.from.name ?? ''),
+      advice: a_.tcp({ name: tcp[0]?.from.name ?? '' }),
       section: 'path',
     })
   }
@@ -292,12 +298,12 @@ function nat({ a, b, test, nodes }: DiagnosisInput): Check {
     if (udp !== null || varies !== null) known = true
     const name = nameOf(nodes, node.id)
     if (udp === false) {
-      problems.push(v.udpBlocked(name))
-      advice ??= a_.udp(name)
+      problems.push(v.udpBlocked({ name }))
+      advice ??= a_.udp({ name })
     }
     if (varies === true) {
-      problems.push(v.symmetric(name))
-      advice ??= a_.nat(name)
+      problems.push(v.symmetric({ name }))
+      advice ??= a_.nat({ name })
     }
   }
   if (problems.length > 0) return check('nat', 'warn', join(problems), { advice, section: 'hosts' })
@@ -334,7 +340,7 @@ function hostChecks({ test, nodes }: DiagnosisInput): Check[] {
   const worstLink =
     worst === undefined
       ? undefined
-      : { loss: worst.loss, direction: t.path.forward(name(worst.host), peerOf(worst.host.node)) }
+      : { loss: worst.loss, direction: t.path.forward({ a: name(worst.host), b: peerOf(worst.host.node) }) }
   const severe = links.some(({ loss }) => loss >= 100)
   return [
     peaks.length === 0
@@ -342,11 +348,11 @@ function hostChecks({ test, nodes }: DiagnosisInput): Check[] {
       : check(
           'cpu',
           busy ? 'warn' : 'pass',
-          join(peaks.map(({ host, percent }) => v.side(name(host), `${percent}%`))),
+          join(peaks.map(({ host, percent }) => v.side({ name: name(host), value: `${percent}%` }))),
           {
             reference: d.reference.cpu,
             note: busy ? d.note.cpu : null,
-            advice: busy ? a_.cpu(name(peaks.find(({ percent }) => percent >= 85)?.host ?? hosts[0])) : null,
+            advice: busy ? a_.cpu({ name: name(peaks.find(({ percent }) => percent >= 85)?.host ?? hosts[0]) }) : null,
             section: 'hosts',
           },
         ),
@@ -357,18 +363,22 @@ function hostChecks({ test, nodes }: DiagnosisInput): Check[] {
           low ? 'warn' : 'pass',
           join(
             memories.map(({ host, memory }) =>
-              v.memory(name(host), formatBytes(memory.available_bytes), formatBytes(memory.total_bytes)),
+              v.memory({
+                name: name(host),
+                free: formatBytes(memory.available_bytes),
+                total: formatBytes(memory.total_bytes),
+              }),
             ),
           ),
           {
             reference: d.reference.memory,
             note: low ? d.note.memory : null,
             advice: low
-              ? a_.memory(
-                  name(
+              ? a_.memory({
+                  name: name(
                     memories.find(({ memory }) => memory.available_bytes / memory.total_bytes < 0.1)?.host ?? hosts[0],
                   ),
-                )
+                })
               : null,
             section: 'hosts',
           },
@@ -378,14 +388,14 @@ function hostChecks({ test, nodes }: DiagnosisInput): Check[] {
       : check(
           'connection',
           severe ? 'fail' : lossy ? 'warn' : 'pass',
-          join(links.map(({ host, loss }) => v.sent(name(host), permilleText(loss)))),
+          join(links.map(({ host, loss }) => v.sent({ name: name(host), loss: permilleText(loss) }))),
           {
             reference: d.reference.connection,
             note: lossy ? d.note.connection : null,
             advice:
               worstLink === undefined || !lossy
                 ? null
-                : a_.connection(worstLink.direction, permilleText(worstLink.loss)),
+                : a_.connection({ direction: worstLink.direction, loss: permilleText(worstLink.loss) }),
             section: 'hosts',
           },
         ),
@@ -396,8 +406,9 @@ function version({ a, b }: DiagnosisInput): Check {
   if (a === undefined || b === undefined || a.version === '' || b.version === '') {
     return check('version', 'skip', t.path.querying)
   }
-  if (a.version === b.version) return check('version', 'pass', v.versionSame(a.version), { section: 'hosts' })
-  return check('version', 'info', v.versionDiffer(a.name, a.version, b.name, b.version), {
+  if (a.version === b.version)
+    return check('version', 'pass', v.versionSame({ version: a.version }), { section: 'hosts' })
+  return check('version', 'info', v.versionDiffer({ a: a.name, av: a.version, b: b.name, bv: b.version }), {
     note: d.note.version,
     advice: a_.version,
     section: 'hosts',
@@ -413,10 +424,10 @@ function report({ a, b }: DiagnosisInput): Check {
   if (ages.length === 0) return check('report', 'skip', d.note.notTested)
   const slowest = ages.reduce((worst, item) => (item.age > worst.age ? item : worst))
   const stale = slowest.age > 60
-  return check('report', stale ? 'warn' : 'pass', v.reported(formatAge(slowest.age)), {
+  return check('report', stale ? 'warn' : 'pass', v.reported({ age: formatAge(slowest.age) }), {
     reference: d.reference.report,
     note: stale ? d.note.stale : null,
-    advice: stale ? a_.stale(slowest.name) : null,
+    advice: stale ? a_.stale({ name: slowest.name }) : null,
     section: 'hosts',
   })
 }
@@ -449,13 +460,13 @@ export function verdict(
   nodes: Named = [],
 ): { tone: VerdictTone; title: string } {
   if (test?.error !== null && test?.error !== undefined) {
-    return { tone: 'fail', title: d.find.testFailed(problemText(test.error, nodes)) }
+    return { tone: 'fail', title: d.find.testFailed({ why: problemText(test.error, nodes) }) }
   }
   const fails = list.filter((item) => item.status === 'fail').length
   const warns = list.filter((item) => item.status === 'warn').length
-  if (fails > 0) return { tone: 'fail', title: d.verdict.fail(fails) }
+  if (fails > 0) return { tone: 'fail', title: d.verdict.fail({ n: fails }) }
   if (test?.state === 'running') return { tone: 'pending', title: d.verdict.pending }
   if (test === undefined) return { tone: 'none', title: d.verdict.none }
-  if (warns > 0) return { tone: 'warn', title: d.verdict.warn(warns) }
+  if (warns > 0) return { tone: 'warn', title: d.verdict.warn({ n: warns }) }
   return { tone: 'ok', title: d.verdict.ok }
 }

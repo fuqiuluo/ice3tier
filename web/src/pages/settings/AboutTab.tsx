@@ -33,8 +33,10 @@ export function AboutTab() {
               </span>
               {status.data.newer_version !== null ? (
                 <span className="mt-0.5 block text-[13px]">
-                  <StatusText tone="warn">{v.newer(status.data.newer_version)}</StatusText>
-                  <span className="block text-muted-foreground">{v.newerHint(status.data.newer_version)}</span>
+                  <StatusText tone="warn">{v.newer({ version: status.data.newer_version })}</StatusText>
+                  <span className="block text-muted-foreground">
+                    {v.newerHint({ version: status.data.newer_version })}
+                  </span>
                   <Link to="/settings/updates" className="text-primary hover:underline">
                     {v.newerLink}
                   </Link>
@@ -47,7 +49,7 @@ export function AboutTab() {
               </span>
               {status.data.version === WEB_VERSION ? null : (
                 <span className="mt-0.5 block text-[13px] text-warn" data-testid="about-version-mismatch">
-                  {v.mismatch(WEB_VERSION, status.data.version)}
+                  {v.mismatch({ web: WEB_VERSION, controller: status.data.version })}
                 </span>
               )}
             </InfoRow>
@@ -60,7 +62,11 @@ export function AboutTab() {
             </InfoRow>
             <InfoRow label={s.about.totals}>
               <span className="tabular">
-                {s.about.totalsValue(status.data.networks, status.data.nodes, status.data.online)}
+                {s.about.totalsValue({
+                  networks: status.data.networks,
+                  nodes: status.data.nodes,
+                  online: status.data.online,
+                })}
               </span>
             </InfoRow>
             <InfoRow label={v.metrics}>

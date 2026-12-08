@@ -1,6 +1,6 @@
 import { type NameService, type VnetCause, type VnetDrops, type VnetReport } from '@/api/types'
 import { type Tone } from '@/components/status'
-import { t } from '@/i18n'
+import { lookup, t } from '@/i18n'
 
 /** 虚拟网卡的状态。比界面新的节点报的、和没有报的（`null`）都是 `unknown`：不当成关着。 */
 export type VnetState = VnetReport['state'] | 'unknown'
@@ -26,26 +26,28 @@ export function vnetCauseText(cause: VnetCause | null | undefined): string {
       const missing: readonly string[] = Array.isArray(cause.missing) ? cause.missing : [String(cause.missing)]
       if (missing.includes('Administrator')) return c.administrator
       if (missing.includes('root')) return c.root
-      return c.missing(missing.join(t.common.listSeparator))
+      return c.missing({ what: missing.join(t.common.listSeparator) })
     }
     case 'no_device':
-      return c.noDevice(cause.detail)
+      return c.noDevice({ detail: cause.detail })
     case 'driver_missing':
-      return c.driverMissing(cause.path)
+      return c.driverMissing({ path: cause.path })
     case 'device_failed':
-      return c.deviceFailed(cause.detail)
+      return c.deviceFailed({ detail: cause.detail })
     case 'program_missing': {
-      const pkg = Object.hasOwn(c.programPackage, cause.program) ? c.programPackage[cause.program] : undefined
-      return pkg === undefined ? c.programMissing(cause.program) : c.programMissingPackage(cause.program, pkg)
+      const pkg = lookup(c.programPackage, cause.program)
+      return pkg === undefined
+        ? c.programMissing({ program: cause.program })
+        : c.programMissingPackage({ program: cause.program, pkg })
     }
     case 'command_failed':
-      return c.commandFailed(cause.program, cause.detail)
+      return c.commandFailed({ program: cause.program, detail: cause.detail })
     case 'port_in_use':
-      return c.portInUse(cause.address)
+      return c.portInUse({ address: cause.address })
     case 'bind_failed':
-      return c.bindFailed(cause.address, cause.detail)
+      return c.bindFailed({ address: cause.address, detail: cause.detail })
     case 'range_in_use':
-      return c.rangeInUse(cause.with)
+      return c.rangeInUse({ what: cause.with })
     default:
       return c.unknown
   }
@@ -60,7 +62,7 @@ export function namesText(names: NameService | null | undefined): string | null 
     case 'no_resolver':
       return v.namesNoResolver
     case 'failed':
-      return v.namesFailed(vnetCauseText(names.cause))
+      return v.namesFailed({ cause: vnetCauseText(names.cause) })
     default:
       return null
   }

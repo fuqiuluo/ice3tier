@@ -4,3 +4,5 @@ pnpm-lock.yaml
 playwright-report
 test-results
 screenshots
+# 由 pnpm i18n 从 zh-CN.ftl 生成，locales.test.ts 检查它是最新的。
+src/i18n/messages.ts

@@ -29,7 +29,7 @@ function setup() {
 }
 
 async function select(user: ReturnType<typeof userEvent.setup>, ...names: string[]) {
-  for (const name of names) await user.click(await screen.findByRole('checkbox', { name: t.nodes.selectOne(name) }))
+  for (const name of names) await user.click(await screen.findByRole('checkbox', { name: t.nodes.selectOne({ name }) }))
 }
 
 describe('节点列表上的分组', () => {
@@ -40,7 +40,7 @@ describe('节点列表上的分组', () => {
       renderWithApp(<NodesPage />, { network: NETWORK, route: '/n/1/nodes?group=3' })
       expect(await screen.findByTestId('node-row-laptop')).toHaveTextContent('laptops')
       expect(screen.queryByTestId('node-row-gw')).not.toBeInTheDocument()
-      expect(await screen.findByText(t.nodes.chipGroup('laptops'))).toBeVisible()
+      expect(await screen.findByText(t.nodes.chipGroup({ group: 'laptops' }))).toBeVisible()
     })
   }
 
@@ -50,7 +50,7 @@ describe('节点列表上的分组', () => {
     renderWithApp(<NodesPage />, { network: NETWORK, route: '/n/1/nodes' })
     await select(user, 'laptop', 'phone')
     await user.click(screen.getByRole('button', { name: t.nodes.batchAddGroup }))
-    const dialog = await screen.findByRole('dialog', { name: t.nodes.batchAddTitle(2) })
+    const dialog = await screen.findByRole('dialog', { name: t.nodes.batchAddTitle({ n: 2 }) })
     // All 不在里面：每个节点本来就在。
     await user.click(within(dialog).getByRole('combobox', { name: t.nodes.batchGroupLabel }))
     expect(screen.queryByRole('option', { name: /All/ })).not.toBeInTheDocument()
@@ -58,7 +58,7 @@ describe('节点列表上的分组', () => {
     await user.click(within(dialog).getByRole('button', { name: t.nodes.batchAddSubmit }))
     await waitFor(() => expect(api.callsTo('PATCH /networks/1/groups/4/nodes')).toHaveLength(1))
     expect(api.callsTo('PATCH /networks/1/groups/4/nodes')[0]?.body).toEqual({ add: [2, 5] })
-    expect(await screen.findByText(t.nodes.batchAdded(2, 'servers'))).toBeVisible()
+    expect(await screen.findByText(t.nodes.batchAdded({ n: 2, group: 'servers' }))).toBeVisible()
   })
 
   it('从分组移除：只列选中的节点里有人在的分组', async () => {
@@ -67,11 +67,11 @@ describe('节点列表上的分组', () => {
     renderWithApp(<NodesPage />, { network: NETWORK, route: '/n/1/nodes' })
     await select(user, 'laptop', 'phone')
     await user.click(screen.getByRole('button', { name: t.nodes.batchRemoveGroup }))
-    const dialog = await screen.findByRole('dialog', { name: t.nodes.batchRemoveTitle(2) })
+    const dialog = await screen.findByRole('dialog', { name: t.nodes.batchRemoveTitle({ n: 2 }) })
     expect(within(dialog).getByText(t.nodes.batchRemoveNote)).toBeVisible()
     await user.click(within(dialog).getByRole('combobox', { name: t.nodes.batchGroupLabel }))
     expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual([
-      `laptops${t.access.graph.members(0)}`,
+      `laptops${t.access.graph.members({ n: 0 })}`,
     ])
     await user.click(screen.getByRole('option', { name: /laptops/ }))
     await user.click(within(dialog).getByRole('button', { name: t.nodes.batchRemoveSubmit }))
@@ -84,7 +84,7 @@ describe('节点列表上的分组', () => {
     renderWithApp(<NodesPage />, { network: NETWORK, route: '/n/1/nodes' })
     await select(user, 'phone')
     await user.click(screen.getByRole('button', { name: t.nodes.batchRemoveGroup }))
-    const dialog = await screen.findByRole('dialog', { name: t.nodes.batchRemoveTitle(1) })
+    const dialog = await screen.findByRole('dialog', { name: t.nodes.batchRemoveTitle({ n: 1 }) })
     expect(await within(dialog).findByText(t.nodes.batchNotInGroups)).toBeVisible()
     expect(within(dialog).getByRole('button', { name: t.nodes.batchRemoveSubmit })).toBeDisabled()
   })
@@ -98,7 +98,7 @@ describe('节点的分组', () => {
       const api = setup()
       api.use({ 'PATCH /networks/1/nodes/2': { ...laptop, groups: [LAPTOPS, SERVERS] } })
       renderWithApp(<NodeGroupsDialog network={NETWORK} node={laptop} open onClose={() => undefined} />)
-      const dialog = await screen.findByRole('dialog', { name: t.nodes.groupsTitle('laptop') })
+      const dialog = await screen.findByRole('dialog', { name: t.nodes.groupsTitle({ name: 'laptop' }) })
       const input = within(dialog).getByRole('combobox')
       await user.type(input, 'serv{Enter}')
       await waitFor(() => expect(api.callsTo('PATCH /networks/1/nodes/2')).toHaveLength(1))

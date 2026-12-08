@@ -27,7 +27,7 @@ function ExpandDialog({ network, open, onClose }: { network: Network; open: bool
   const [touched, setTouched] = useState(false)
   const expand = useAction(network.id, {
     mutationFn: () => api.updateNetwork(network.id, { cidr: value.trim() }),
-    success: (updated) => n.expanded(updated.cidr),
+    success: (updated) => n.expanded({ cidr: updated.cidr }),
     toastError: false,
   })
   const failure = formFailure(expand.error, { range_overlaps: 'cidr', range_not_superset: 'cidr' } as const)
@@ -37,14 +37,14 @@ function ExpandDialog({ network, open, onClose }: { network: Network; open: bool
   const dirty = next !== null && current !== null && formatCidr(next) !== formatCidr(current)
   let problem = validateNetworkCidr(value)
   if (problem === null && next !== null && current !== null && !cidrContains(next, current))
-    problem = n.expandNotSuperset(network.cidr)
+    problem = n.expandNotSuperset({ cidr: network.cidr })
 
   return (
     <FormDialog
       open={open}
       onClose={onClose}
-      title={n.expandTitle(network.name)}
-      description={n.expandLead(network.cidr)}
+      title={n.expandTitle({ name: network.name })}
+      description={n.expandLead({ cidr: network.cidr })}
       size="sm"
       dirty={dirty}
       requireDirty
@@ -104,7 +104,7 @@ function BasicsCard({ network, onExpand }: { network: Network; onExpand: () => v
             to={networkPath(network.id, 'nodes')}
             className="rounded-sm text-foreground underline-offset-4 hover:text-primary hover:underline"
           >
-            {n.nodes(network.nodes)}
+            {n.nodes({ n: network.nodes })}
           </Link>
         </DetailRow>
         <DetailRow icon={<CalendarDays />} label={n.createdAt}>
@@ -127,12 +127,14 @@ function OthersCard({ networks, current }: { networks: readonly Network[]; curre
           <li key={other.id}>
             <Link
               to={networkPath(other.id, 'network')}
-              aria-label={n.switchTo(other.name)}
+              aria-label={n.switchTo({ name: other.name })}
               className="grid min-h-11 grid-cols-[minmax(0,1fr)_auto_auto_1rem] items-center gap-4 px-5 py-2 text-sm transition-colors last:rounded-b-xl hover:bg-muted/50"
             >
               <span className="truncate font-medium">{other.name}</span>
               <span className="font-mono text-[13px] text-muted-foreground">{other.cidr}</span>
-              <span className="w-16 text-right text-[13px] text-muted-foreground tabular">{n.nodes(other.nodes)}</span>
+              <span className="w-16 text-right text-[13px] text-muted-foreground tabular">
+                {n.nodes({ n: other.nodes })}
+              </span>
               <ChevronRight className="size-4 text-faint" aria-hidden />
             </Link>
           </li>

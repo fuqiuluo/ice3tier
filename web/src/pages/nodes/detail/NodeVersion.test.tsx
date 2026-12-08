@@ -35,17 +35,19 @@ describe('概览上的版本', () => {
   it('有新版本时版本右边是"升级到"，平常不是红的', async () => {
     fakeApi({ 'GET /update': makeOverview(), 'GET /networks/1/nodes/1': detail() })
     renderWithApp(<VersionRow node={detail({ update: makeUpdate({ available: '0.1.11' }) })} />)
-    const button = await screen.findByRole('button', { name: u.detail.upgrade('0.1.11') })
+    const button = await screen.findByRole('button', { name: u.detail.upgrade({ version: '0.1.11' }) })
     expect(button).toBeEnabled()
     expect(button.className).not.toMatch(/bg-destructive/)
     await userEvent.click(button)
-    expect(await screen.findByRole('dialog', { name: u.force.title('laptop', '0.1.11') })).toBeVisible()
+    expect(
+      await screen.findByRole('dialog', { name: u.force.title({ name: 'laptop', version: '0.1.11' }) }),
+    ).toBeVisible()
   })
 
   it('安全更新的按钮是红的，悬停说明', async () => {
     fakeApi({ 'GET /update': makeOverview() })
     renderWithApp(<VersionRow node={detail({ update: makeUpdate({ available: '0.1.11', security: true }) })} />)
-    const button = await screen.findByRole('button', { name: u.detail.upgrade('0.1.11') })
+    const button = await screen.findByRole('button', { name: u.detail.upgrade({ version: '0.1.11' }) })
     expect(button.className).toMatch(/bg-destructive/)
     await userEvent.hover(button)
     expect((await screen.findAllByText(u.detail.securityTip)).length).toBeGreaterThan(0)
@@ -64,15 +66,17 @@ describe('概览上的版本', () => {
     fakeApi({ 'GET /update': makeOverview() })
     const update = makeUpdate({ available: '0.1.11', self_update: { able: false, blocker: 'read_only_dir' } })
     renderWithApp(<VersionRow node={detail({ update })} />)
-    await userEvent.click(await screen.findByRole('button', { name: u.detail.upgrade('0.1.11') }))
-    const dialog = await screen.findByRole('dialog', { name: u.detail.manualTitle('laptop', '0.1.11') })
+    await userEvent.click(await screen.findByRole('button', { name: u.detail.upgrade({ version: '0.1.11' }) }))
+    const dialog = await screen.findByRole('dialog', {
+      name: u.detail.manualTitle({ name: 'laptop', version: '0.1.11' }),
+    })
     expect(dialog).toHaveTextContent(u.blocker.read_only_dir)
   })
 
   it('离线时置灰', async () => {
     fakeApi({ 'GET /update': makeOverview() })
     renderWithApp(<VersionRow node={detail({ online: false, update: makeUpdate({ available: '0.1.11' }) })} />)
-    expect(await screen.findByRole('button', { name: u.detail.upgrade('0.1.11') })).toBeDisabled()
+    expect(await screen.findByRole('button', { name: u.detail.upgrade({ version: '0.1.11' }) })).toBeDisabled()
   })
 
   it('上次更新失败时版本下面写出来', async () => {

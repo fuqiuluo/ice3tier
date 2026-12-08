@@ -85,7 +85,7 @@ export function PathPage() {
   const [throughput, setThroughput] = useState(() => readStored('diagnosis.throughput', true, isBoolean))
   const start = useAction(network.id, {
     mutationFn: (body: { a: NodeId; b: NodeId; throughput: boolean }) => api.createTest(network.id, body),
-    success: (created) => d.started(created.a.name, created.b.name),
+    success: (created) => d.started({ a: created.a.name, b: created.b.name }),
   })
   const stop = useAction(network.id, {
     mutationFn: (id: number) => api.cancelTest(network.id, id),
@@ -114,7 +114,7 @@ export function PathPage() {
   const list = useMemo(() => nodes.data ?? [], [nodes.data])
   const byId = new Map(list.map((node) => [node.id, node]))
   const named = useMemo(() => [...list, ...(test === undefined ? [] : [test.a, test.b])], [list, test])
-  const name = (id: NodeId) => byId.get(id)?.name ?? t.common.nodeMissing(id)
+  const name = (id: NodeId) => byId.get(id)?.name ?? t.common.nodeMissing({ id })
   const input: DiagnosisInput = { a: detailA.data, b: detailB.data, path: path.data, test, nodes: named }
   const notPeers =
     path.data !== undefined && [path.data.forward, path.data.reverse].some((leg) => leg.source === 'not_peers')
@@ -194,9 +194,11 @@ export function PathPage() {
             ) : null}
             {[a, b].map((id) => {
               const node = byId.get(id)
-              return node === undefined || node.online ? null : <Notice key={id}>{p.offline(node.name)}</Notice>
+              return node === undefined || node.online ? null : (
+                <Notice key={id}>{p.offline({ name: node.name })}</Notice>
+              )
             })}
-            {current.isError && shown !== null ? <Notice tone="warn">{t.tests.testGone(shown)}</Notice> : null}
+            {current.isError && shown !== null ? <Notice tone="warn">{t.tests.testGone({ id: shown })}</Notice> : null}
 
             <FocusContext value={focusValue}>
               <ReportSectionBlock id="report-result" title={d.sections.result}>

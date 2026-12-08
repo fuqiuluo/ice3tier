@@ -74,7 +74,7 @@ export function VnetCard({ node }: { node: NodeDetail }) {
           {report.mtu !== undefined ? (
             <DetailRow icon={<Ruler />} label={<Label text={v.mtu} hint={v.mtuHint} />}>
               <span className="text-foreground tabular" data-testid="vnet-mtu">
-                {v.mtuValue(report.mtu)}
+                {v.mtuValue({ bytes: report.mtu })}
               </span>
             </DetailRow>
           ) : null}
@@ -93,9 +93,11 @@ export function VnetCard({ node }: { node: NodeDetail }) {
             </DetailRow>
           ) : null}
           <DetailRow icon={<ArrowDownUp />} label={v.traffic} multiline>
-            <span className="block tabular">{v.sent(formatBytes(report.sent_bytes), count(report.sent_packets))}</span>
             <span className="block tabular">
-              {v.received(formatBytes(report.received_bytes), count(report.received_packets))}
+              {v.sent({ bytes: formatBytes(report.sent_bytes), packets: count(report.sent_packets) })}
+            </span>
+            <span className="block tabular">
+              {v.received({ bytes: formatBytes(report.received_bytes), packets: count(report.received_packets) })}
             </span>
           </DetailRow>
           {dropped.length > 0 ? (
@@ -104,7 +106,7 @@ export function VnetCard({ node }: { node: NodeDetail }) {
                 {dropped.map(({ key, count: value }) => (
                   <Tooltip key={key} content={v.dropHint[key]}>
                     <span tabIndex={0} className="rounded-sm tabular">
-                      {v.dropValue(v.drop[key], count(value))}
+                      {v.dropValue({ label: v.drop[key], count: count(value) })}
                     </span>
                   </Tooltip>
                 ))}

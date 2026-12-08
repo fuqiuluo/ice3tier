@@ -66,11 +66,11 @@ export function SettingRow({
       ) : null}
       {modified !== null ? (
         <p className="mt-0.5 text-[13px] text-muted-foreground">
-          {t.common.defaultIs(modified.defaultLabel)}
+          {t.common.defaultIs({ value: modified.defaultLabel })}
           {' · '}
           <button
             type="button"
-            aria-label={t.common.restoreDefaultOf(label)}
+            aria-label={t.common.restoreDefaultOf({ name: label })}
             onClick={modified.onRestore}
             className="rounded-sm text-primary underline-offset-4 hover:underline"
           >

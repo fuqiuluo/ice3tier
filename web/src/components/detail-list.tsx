@@ -43,7 +43,7 @@ export function DetailRow({ icon, label, children, copy, actions, multiline = fa
           <CopyButton
             value={copy}
             variant="ghost"
-            label={t.common.copyValue(copy)}
+            label={t.common.copyValue({ value: copy })}
             className="size-7 shrink-0 text-muted-foreground hover:text-foreground [&_svg]:size-3.5"
           />
         ) : null}

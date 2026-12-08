@@ -37,7 +37,7 @@ function RouteLine({ entry, to, name }: { entry: MatrixEntry; to: MatrixNode; na
     // 直连是怎么建立的（局域网、打洞……）在悬停里：每格都写一遍太吵。
     main = r.direct
   } else if (route.via === 'relay') {
-    main = r.via(route.relays.map(name).join(r.hopSeparator))
+    main = r.via({ hops: route.relays.map(name).join(r.hopSeparator) })
     if (entry.relay_leg === 'tcp') extra = { text: r.legTransport.tcp, warn: true }
   } else {
     main = to.online ? r.none : r.noneOffline
@@ -81,7 +81,7 @@ interface MatrixViewProps {
 export function MatrixView({ matrix, pair, looks, onPick }: MatrixViewProps) {
   const index = useMemo(() => indexEntries(matrix.entries), [matrix.entries])
   const names = useMemo(() => new Map(matrix.nodes.map((node) => [node.id, node.name])), [matrix.nodes])
-  const name = (id: NodeId) => names.get(id) ?? t.common.nodeMissing(id)
+  const name = (id: NodeId) => names.get(id) ?? t.common.nodeMissing({ id })
   const [hover, setHover] = useState<{ from: NodeId; to: NodeId } | null>(null)
   const selected = (from: NodeId, to: NodeId) =>
     (pair.a === from && pair.b === to) || (pair.a === to && pair.b === from)
@@ -152,7 +152,9 @@ export function MatrixView({ matrix, pair, looks, onPick }: MatrixViewProps) {
                       title={r.classEmpty}
                     >
                       <span aria-hidden>{r.symbolEmpty}</span>
-                      <span className="sr-only">{g.cellLabel(from.name, to.name, r.classEmpty)}</span>
+                      <span className="sr-only">
+                        {g.cellLabel({ from: from.name, to: to.name, what: r.classEmpty })}
+                      </span>
                     </div>
                   )
                 }
@@ -160,7 +162,7 @@ export function MatrixView({ matrix, pair, looks, onPick }: MatrixViewProps) {
                 const text = entryText(entry, name)
                 return (
                   <div key={to.id} role="cell" className="min-w-0">
-                    <Tooltip content={g.cellLabel(from.name, to.name, text)}>
+                    <Tooltip content={g.cellLabel({ from: from.name, to: to.name, what: text })}>
                       <button
                         type="button"
                         onClick={() => onPick(from.id, to.id)}
@@ -168,7 +170,7 @@ export function MatrixView({ matrix, pair, looks, onPick }: MatrixViewProps) {
                         onMouseLeave={() => setHover(null)}
                         onFocus={() => setHover({ from: from.id, to: to.id })}
                         onBlur={() => setHover(null)}
-                        aria-label={g.cellLabel(from.name, to.name, text)}
+                        aria-label={g.cellLabel({ from: from.name, to: to.name, what: text })}
                         aria-pressed={selected(from.id, to.id)}
                         data-testid={`cell-${from.id}-${to.id}`}
                         className={cn(

@@ -36,12 +36,12 @@ function Verdict({ network, from, to }: { network: Network; from: Node; to: Node
             <CircleX className="mt-0.5 size-4 shrink-0 text-danger" aria-hidden />
           )}
           <p className="flex flex-wrap items-baseline gap-x-2.5 text-sm">
-            <span className="font-medium">{c.direction(from.name, to.name)}</span>
+            <span className="font-medium">{c.direction({ from: from.name, to: to.name })}</span>
             <span className={check.data.allowed ? 'font-medium' : 'font-medium text-danger'}>
               {check.data.allowed ? c.allowed : c.denied}
             </span>
             <span className="text-muted-foreground">
-              {check.data.allowed ? c.byRules(formatList(check.data.rules.map(ruleLabel))) : c.noRule}
+              {check.data.allowed ? c.byRules({ labels: formatList(check.data.rules.map(ruleLabel)) }) : c.noRule}
             </span>
           </p>
         </>
@@ -119,8 +119,8 @@ export function AccessCheck({ network, nodes, all, from, to, onChange, onClose, 
         {denied && fromNode !== undefined && toNode !== undefined && !same ? (
           <DialogFooter className="justify-between text-[13px]">
             <p className="flex min-w-0 flex-col text-muted-foreground">
-              <span className="truncate">{c.groupsOf(fromNode.name, groupsOf(fromNode))}</span>
-              <span className="truncate">{c.groupsOf(toNode.name, groupsOf(toNode))}</span>
+              <span className="truncate">{c.groupsOf({ node: fromNode.name, groups: groupsOf(fromNode) })}</span>
+              <span className="truncate">{c.groupsOf({ node: toNode.name, groups: groupsOf(toNode) })}</span>
             </p>
             <Button
               variant="primary"

@@ -34,7 +34,7 @@ describe('一条转发的状态', () => {
     })
     const view = forwardStatusView(forward, NODES)
     expect(view).toMatchObject({ tone: 'danger', label: t.listen.portInUse, needsAttention: true })
-    expect(view.detail).toBe(t.listen.portInUseDetail('laptop', '8080'))
+    expect(view.detail).toBe(t.listen.portInUseDetail({ node: 'laptop', port: '8080' }))
     expect(view.listen?.reported).toBe('Address already in use')
   })
 
@@ -50,7 +50,7 @@ describe('一条转发的状态', () => {
     expect(forwardStatusView(makeForward(1, 'web', { status: 'access_denied' }), NODES)).toMatchObject({
       linkToRules: true,
       needsAttention: true,
-      detail: s.accessDeniedDetail('laptop', 'gw-home'),
+      detail: s.accessDeniedDetail({ listen: 'laptop', target: 'gw-home' }),
     })
     expect(forwardStatusView(makeForward(1, 'web', { status: 'target_not_declared' }), NODES).tone).toBe('warn')
     expect(forwardStatusView(makeForward(1, 'web', { status: 'target_not_allowed' }), NODES)).toMatchObject({

@@ -36,7 +36,7 @@ export function NetworkLayout() {
             action={
               fallback === undefined ? undefined : (
                 <Button asChild variant="primary">
-                  <Link to={networkPath(fallback.id)}>{t.networks.goTo(fallback.name)}</Link>
+                  <Link to={networkPath(fallback.id)}>{t.networks.goTo({ name: fallback.name })}</Link>
                 </Button>
               )
             }

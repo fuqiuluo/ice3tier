@@ -81,7 +81,7 @@ export function AttentionChip({ network, nodes }: { network: Network; nodes: rea
     if (data.relays === 0) {
       attention.push({
         key,
-        text: o.unreachableNoRelay(pair.a.name, pair.b.name),
+        text: o.unreachableNoRelay({ a: pair.a.name, b: pair.b.name }),
         action: (
           <Button
             size="sm"
@@ -98,7 +98,7 @@ export function AttentionChip({ network, nodes }: { network: Network; nodes: rea
     } else {
       attention.push({
         key,
-        text: o.unreachableWithRelay(pair.a.name, pair.b.name),
+        text: o.unreachableWithRelay({ a: pair.a.name, b: pair.b.name }),
         action: <GoLink to={`${nodePath(network.id, pair.a.id)}?tab=routes`}>{o.viewRoutes}</GoLink>,
       })
     }
@@ -108,7 +108,7 @@ export function AttentionChip({ network, nodes }: { network: Network; nodes: rea
     if (node.relay !== null || node.exit !== null) {
       attention.push({
         key: `offline:${node.id}`,
-        text: node.relay !== null ? o.relayOffline(node.name) : o.exitOffline(node.name),
+        text: node.relay !== null ? o.relayOffline({ name: node.name }) : o.exitOffline({ name: node.name }),
         action: <GoLink to={nodePath(network.id, node.id)}>{o.viewNode}</GoLink>,
       })
     }
@@ -119,11 +119,11 @@ export function AttentionChip({ network, nodes }: { network: Network; nodes: rea
     const health = exitHealthView(exit)
     const text =
       view?.exhausted === true
-        ? o.quotaExhausted(exit.node.name)
+        ? o.quotaExhausted({ name: exit.node.name })
         : view?.nearly === true
-          ? o.quotaNearly(exit.node.name, view.percent ?? 0)
+          ? o.quotaNearly({ name: exit.node.name, percent: view.percent ?? 0 })
           : exit.health === 'degraded'
-            ? o.exitDegraded(exit.node.name, health.label)
+            ? o.exitDegraded({ name: exit.node.name, state: health.label })
             : null
     if (text === null) continue
     attention.push({
@@ -137,7 +137,7 @@ export function AttentionChip({ network, nodes }: { network: Network; nodes: rea
     if (!status.needsAttention) continue
     attention.push({
       key: `proxy:${proxy.id}`,
-      text: o.proxyBroken(proxy.name, t.proxies.status[status.code]),
+      text: o.proxyBroken({ name: proxy.name, state: t.proxies.status[status.code] }),
       action: <GoLink to={networkPath(network.id, 'proxies')}>{o.view}</GoLink>,
     })
   }
@@ -146,7 +146,7 @@ export function AttentionChip({ network, nodes }: { network: Network; nodes: rea
     if (!view.needsAttention) continue
     attention.push({
       key: `forward:${forward.id}`,
-      text: o.forwardBlocked(forwardLabel(forward), view.label),
+      text: o.forwardBlocked({ name: forwardLabel(forward), state: view.label }),
       action: (
         <GoLink
           to={
@@ -164,7 +164,7 @@ export function AttentionChip({ network, nodes }: { network: Network; nodes: rea
   const healthy = attention.length === 0
   const allOffline = data.online === 0
   const tone = !healthy ? 'warn' : allOffline ? 'idle' : 'ok'
-  const text = !healthy ? o.statusIssues(attention.length) : allOffline ? o.statusAllOffline : o.statusOk
+  const text = !healthy ? o.statusIssues({ n: attention.length }) : allOffline ? o.statusAllOffline : o.statusOk
 
   const chip =
     'inline-flex h-8 items-center gap-2 rounded-full bg-card px-3 text-[13px] font-medium shadow-nav transition-colors'

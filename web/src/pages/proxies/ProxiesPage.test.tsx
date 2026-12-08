@@ -85,7 +85,7 @@ describe('代理页', () => {
     expect(row).toHaveTextContent('tokyo')
     expect(row).toHaveTextContent('u1')
     expect(row).toHaveTextContent(s.status.listening)
-    expect(row).toHaveTextContent(t.listen.connections(2))
+    expect(row).toHaveTextContent(t.listen.connections({ n: 2 }))
     expect(screen.getByTestId('proxy-row-tv')).toHaveTextContent(s.status.access_denied)
     expect(screen.getByTestId('proxy-row-tv')).toHaveTextContent(s.noAuth)
     expect(screen.getByTestId('proxy-row-old')).toHaveTextContent(s.status.disabled)
@@ -99,7 +99,7 @@ describe('代理页', () => {
       'PATCH /networks/1/proxies/1': proxy({ enabled: false }),
     })
     renderWithApp(<ProxiesPage />, { network: NETWORK })
-    await user.click(await screen.findByRole('switch', { name: s.switchLabel('phone') }))
+    await user.click(await screen.findByRole('switch', { name: s.switchLabel({ name: 'phone' }) }))
     await waitFor(() => expect(api.callsTo('PATCH /networks/1/proxies/1')).toHaveLength(1))
     expect(api.callsTo('PATCH /networks/1/proxies/1')[0]?.body).toEqual({ enabled: false })
   })
@@ -160,9 +160,9 @@ describe('代理页', () => {
         ),
     })
     renderWithApp(<ProxiesPage />, { network: NETWORK })
-    await user.click(await screen.findByRole('button', { name: t.common.actionsFor('phone') }))
+    await user.click(await screen.findByRole('button', { name: t.common.actionsFor({ name: 'phone' }) }))
     await user.click(await screen.findByRole('menuitem', { name: s.menuEdit }))
-    const dialog = await screen.findByRole('dialog', { name: d.editTitle('phone') })
+    const dialog = await screen.findByRole('dialog', { name: d.editTitle({ name: 'phone' }) })
     const port = within(dialog).getByRole('textbox', { name: d.port })
     await user.clear(port)
     await user.type(port, '1081')
@@ -188,7 +188,9 @@ describe('代理页', () => {
     await user.click(await screen.findByRole('option', { name: /tokyo/ }))
     await user.click(within(dialog).getByRole('combobox', { name: d.entry }))
     await user.click(await screen.findByRole('option', { name: /nas/ }))
-    expect(await within(dialog).findByText(d.accessDenied('nas', 'tokyo'), { exact: false })).toBeVisible()
+    expect(
+      await within(dialog).findByText(d.accessDenied({ entry: 'nas', exit: 'tokyo' }), { exact: false }),
+    ).toBeVisible()
   })
 })
 
@@ -234,16 +236,18 @@ describe('代理上的 ice3proxy', () => {
     renderWithApp(<ProxiesPage />, { network: NETWORK })
     const cell = await screen.findByTestId('proxy-lane-phone')
     expect(cell).toHaveTextContent(l.inUse)
-    expect(cell).toHaveTextContent(l.dials('nas'))
+    expect(cell).toHaveTextContent(l.dials({ name: 'nas' }))
     // 没打开的那一行写"关"。
     expect(screen.getByTestId('proxy-row-tv')).toHaveTextContent(l.off)
 
-    await user.click(within(cell).getByRole('button', { name: l.detailsFor('nas', 'tokyo') }))
-    const table = screen.getByRole('table', { name: l.detailsTitle('nas', 'tokyo') })
+    await user.click(within(cell).getByRole('button', { name: l.detailsFor({ a: 'nas', b: 'tokyo' }) }))
+    const table = screen.getByRole('table', { name: l.detailsTitle({ a: 'nas', b: 'tokyo' }) })
     expect(within(table).getByRole('columnheader', { name: 'nas' })).toBeVisible()
     expect(within(table).getByRole('columnheader', { name: 'tokyo' })).toBeVisible()
-    expect(within(table).getByText(l.row.waitedValue(3, t.common.ms(412)))).toBeVisible()
-    await waitFor(() => expect(within(table).getByText(l.causeCount(l.handshakeCause.unknown_key, 2))).toBeVisible())
+    expect(within(table).getByText(l.row.waitedValue({ n: 3, wait: t.common.ms({ n: 412 }) }))).toBeVisible()
+    await waitFor(() =>
+      expect(within(table).getByText(l.causeCount({ cause: l.handshakeCause.unknown_key, n: 2 }))).toBeVisible(),
+    )
     expect(screen.getByText(l.sharedNote)).toBeVisible()
   })
 
@@ -265,21 +269,24 @@ describe('代理上的 ice3proxy', () => {
     const cell = await screen.findByTestId('proxy-lane-phone')
     expect(cell).toHaveTextContent(l.blocked)
     const blocked = screen.getByTestId('proxy-lane-blocked-phone')
-    expect(blocked).toHaveTextContent(l.reason.noRelay('nas', 'tokyo'))
-    expect(blocked).toHaveTextContent(l.reason.nodeTooOld('nas'))
+    expect(blocked).toHaveTextContent(l.reason.noRelay({ a: 'nas', b: 'tokyo' }))
+    expect(blocked).toHaveTextContent(l.reason.nodeTooOld({ node: 'nas' }))
     expect(blocked).not.toHaveTextContent(summary)
-    expect(within(blocked).getByRole('link', { name: l.fix.update('nas') })).toHaveAttribute('href', '/n/1/nodes/2')
+    expect(within(blocked).getByRole('link', { name: l.fix.update({ node: 'nas' }) })).toHaveAttribute(
+      'href',
+      '/n/1/nodes/2',
+    )
     // 两端都没报：没有详情。
-    expect(within(cell).queryByRole('button', { name: l.detailsFor('nas', 'tokyo') })).toBeNull()
+    expect(within(cell).queryByRole('button', { name: l.detailsFor({ a: 'nas', b: 'tokyo' }) })).toBeNull()
   })
 
   it('修改：开关在对话框里，和别的一起提交', async () => {
     const user = userEvent.setup()
     const api = setup([proxy()])
     renderWithApp(<ProxiesPage />, { network: NETWORK })
-    await user.click(await screen.findByRole('button', { name: t.common.actionsFor('phone') }))
+    await user.click(await screen.findByRole('button', { name: t.common.actionsFor({ name: 'phone' }) }))
     await user.click(await screen.findByRole('menuitem', { name: s.menuEdit }))
-    const dialog = await screen.findByRole('dialog', { name: d.editTitle('phone') })
+    const dialog = await screen.findByRole('dialog', { name: d.editTitle({ name: 'phone' }) })
     const toggle = within(dialog).getByRole('switch', { name: l.title })
     expect(toggle).not.toBeChecked()
     expect(toggle).toHaveAccessibleDescription(l.switchHint)

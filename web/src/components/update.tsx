@@ -64,7 +64,7 @@ export function VersionCell({ node }: { node: Node }) {
   const view = useUpdateView(node)
   const mark = updateMark(view.kind)
   const style = mark === null ? null : MARKS[mark]
-  const tip = view.detail === null ? view.label : t.common.sentences(view.label, view.detail)
+  const tip = view.detail === null ? view.label : t.common.sentences({ first: view.label, second: view.detail })
   return (
     <div className="space-y-1.5">
       <div className="flex items-center gap-2 text-[13px] tabular">
@@ -124,7 +124,7 @@ export function ManualUpdate({ block, platform }: { block: SelfUpdateBlock; plat
       {block.commands ? (
         isPlatform(platform) ? (
           <>
-            <p className="text-[13px] text-muted-foreground">{u.detail.manualDownload(platform)}</p>
+            <p className="text-[13px] text-muted-foreground">{u.detail.manualDownload({ platform })}</p>
             <CodeBlock copy={downloadCommands(platform).join('\n')}>{downloadCommands(platform).join('\n')}</CodeBlock>
           </>
         ) : (

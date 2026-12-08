@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 
 import { type Group, type NodeRef, type Rule } from '@/api/types'
 import { setLocale, t } from '@/i18n'
+import { deleteImpact } from '@/lib/groups'
 import { FOCUSED_ROW } from '@/lib/useFocusRow'
 import { makeNode } from '@/test/fixtures'
 import { fakeApi, NETWORK, renderWithApp } from '@/test/harness'
@@ -62,8 +63,8 @@ describe('分组页', () => {
       expect(cells[2]).toHaveTextContent('ssh')
       // 没有策略的分组写一句"没有策略"。
       expect(within(all).getAllByRole('cell')[2]).toHaveTextContent(g().noRules)
-      expect(screen.queryByRole('button', { name: t.common.actionsFor('All') })).not.toBeInTheDocument()
-      expect(screen.getByRole('button', { name: t.common.actionsFor('laptops') })).toBeVisible()
+      expect(screen.queryByRole('button', { name: t.common.actionsFor({ name: 'All' }) })).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: t.common.actionsFor({ name: 'laptops' }) })).toBeVisible()
       const rows = screen.getAllByTestId(/^group-row-/)
       expect(rows[0]).toBe(all)
     })
@@ -98,7 +99,7 @@ describe('分组页', () => {
     await user.type(input, 'Büro')
     api.use({ 'GET /networks/1/groups': [ALL, { id: 9, name: 'Büro', builtin: false, nodes: [], rules: [] }] })
     await user.click(within(dialog).getByRole('button', { name: g().createSubmit }))
-    expect(await screen.findByText(g().created('Büro'))).toBeVisible()
+    expect(await screen.findByText(g().created({ name: 'Büro' }))).toBeVisible()
     expect(api.callsTo('POST /networks/1/groups').at(-1)?.body).toEqual({ name: 'Büro' })
     expect(await screen.findByTestId('group-members-Büro')).toHaveTextContent(g().noMembers)
   })
@@ -108,14 +109,14 @@ describe('分组页', () => {
     const api = setup()
     api.use({ 'PATCH /networks/1/groups/3': (call) => ({ ...LAPTOPS, name: (call.body as { name: string }).name }) })
     render()
-    await user.click(await screen.findByRole('button', { name: t.common.actionsFor('laptops') }))
+    await user.click(await screen.findByRole('button', { name: t.common.actionsFor({ name: 'laptops' }) }))
     await user.click(await screen.findByRole('menuitem', { name: g().menuRename }))
-    const dialog = await screen.findByRole('dialog', { name: g().renameTitle('laptops') })
+    const dialog = await screen.findByRole('dialog', { name: g().renameTitle({ name: 'laptops' }) })
     const input = within(dialog).getByRole('textbox', { name: g().nameLabel })
     await user.clear(input)
     await user.type(input, 'Notebooks')
     await user.click(within(dialog).getByRole('button', { name: g().renameSubmit }))
-    expect(await screen.findByText(g().renamed('laptops', 'Notebooks'))).toBeVisible()
+    expect(await screen.findByText(g().renamed({ from: 'laptops', to: 'Notebooks' }))).toBeVisible()
     expect(api.callsTo('PATCH /networks/1/groups/3')[0]?.body).toEqual({ name: 'Notebooks' })
   })
 
@@ -129,7 +130,7 @@ describe('分组页', () => {
     const input = within(dialog).getByRole('textbox', { name: g().nameLabel })
     await user.type(input, 'ok')
     await user.click(within(dialog).getByRole('button', { name: g().createSubmit }))
-    await waitFor(() => expect(input).toHaveAccessibleDescription(t.validate.groupTooLong(32)))
+    await waitFor(() => expect(input).toHaveAccessibleDescription(t.validate.groupTooLong({ max: 32 })))
   })
 
   for (const locale of ['zh-CN', 'en'] as const) {
@@ -144,13 +145,13 @@ describe('分组页', () => {
         'DELETE /networks/1/groups/3': { id: 3, name: 'laptops', nodes: fresh.nodes, rules: [ssh], tokens: [] },
       })
       render()
-      await user.click(await screen.findByRole('button', { name: t.common.actionsFor('laptops') }))
+      await user.click(await screen.findByRole('button', { name: t.common.actionsFor({ name: 'laptops' }) }))
       await user.click(await screen.findByRole('menuitem', { name: g().menuDelete }))
-      const question = await screen.findByRole('alertdialog', { name: g().deleteTitle('laptops') })
-      expect(question).toHaveTextContent(g().deleteImpact(2, 1) ?? '')
+      const question = await screen.findByRole('alertdialog', { name: g().deleteTitle({ name: 'laptops' }) })
+      expect(question).toHaveTextContent(deleteImpact(2, 1) ?? '')
       await user.click(within(question).getByRole('button', { name: g().deleteConfirm }))
       await waitFor(() => expect(api.callsTo('DELETE /networks/1/groups/3')).toHaveLength(1))
-      expect(await screen.findByText(g().deleted('laptops'))).toBeVisible()
+      expect(await screen.findByText(g().deleted({ name: 'laptops' }))).toBeVisible()
     })
   }
 
@@ -159,10 +160,10 @@ describe('分组页', () => {
     const api = setup()
     api.use({ 'GET /networks/1/groups/4': { ...SERVERS, rules: [] } })
     render()
-    await user.click(await screen.findByRole('button', { name: t.common.actionsFor('servers') }))
+    await user.click(await screen.findByRole('button', { name: t.common.actionsFor({ name: 'servers' }) }))
     await user.click(await screen.findByRole('menuitem', { name: g().menuDelete }))
-    const question = await screen.findByRole('alertdialog', { name: g().deleteTitle('servers') })
-    expect(question).not.toHaveTextContent(g().deleteImpact(0, 1) ?? '')
+    const question = await screen.findByRole('alertdialog', { name: g().deleteTitle({ name: 'servers' }) })
+    expect(question).not.toHaveTextContent(deleteImpact(0, 1) ?? '')
   })
 
   it('分组在这期间被删掉了：不弹确认框，说分组不存在', async () => {
@@ -170,7 +171,7 @@ describe('分组页', () => {
     const api = setup()
     api.use({ 'GET /networks/1/groups/4': () => refusal(404, 'not_found', 'group', null) })
     render()
-    await user.click(await screen.findByRole('button', { name: t.common.actionsFor('servers') }))
+    await user.click(await screen.findByRole('button', { name: t.common.actionsFor({ name: 'servers' }) }))
     await user.click(await screen.findByRole('menuitem', { name: g().menuDelete }))
     expect(await screen.findByText(t.errors.group.notFound)).toBeVisible()
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
@@ -184,13 +185,15 @@ describe('分组页', () => {
       'DELETE /networks/1/groups/3/nodes/2': { ...LAPTOPS, nodes: [] },
     })
     render()
-    await user.click(await screen.findByRole('button', { name: g().membersOf('laptops') }))
+    await user.click(await screen.findByRole('button', { name: g().membersOf({ name: 'laptops' }) }))
     const members = await screen.findByTestId('group-members-laptops')
-    await user.click(within(members).getByRole('button', { name: g().removeMember('laptop', 'laptops') }))
+    await user.click(
+      within(members).getByRole('button', { name: g().removeMember({ node: 'laptop', group: 'laptops' }) }),
+    )
     await waitFor(() => expect(api.callsTo('DELETE /networks/1/groups/3/nodes/2')).toHaveLength(1))
-    expect(await screen.findByText(g().removed('laptop', 'laptops'))).toBeVisible()
+    expect(await screen.findByText(g().removed({ node: 'laptop', group: 'laptops' }))).toBeVisible()
 
-    await user.click(within(members).getByRole('combobox', { name: g().addMemberTo('laptops') }))
+    await user.click(within(members).getByRole('combobox', { name: g().addMemberTo({ name: 'laptops' }) }))
     await user.click(await screen.findByRole('option', { name: /gw/ }))
     await waitFor(() => expect(api.callsTo('PUT /networks/1/groups/3/nodes/1')).toHaveLength(1))
 
@@ -209,6 +212,6 @@ describe('分组页', () => {
     unmount()
     setup()
     render('/n/1/groups?focus=77')
-    expect(await screen.findByText(g().focusMissing(77))).toBeVisible()
+    expect(await screen.findByText(g().focusMissing({ id: 77 }))).toBeVisible()
   })
 })

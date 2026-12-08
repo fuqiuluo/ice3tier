@@ -159,7 +159,7 @@ export function CellButton({ className, ...props }: ComponentProps<'button'>) {
 export function RowsTotal({ shown, total }: { shown: number; total?: number }) {
   return (
     <span className="tabular">
-      {t.common.rowsTotal(shown)}
+      {t.common.rowsTotal({ n: shown })}
       {total !== undefined && total !== shown ? ` / ${total}` : ''}
     </span>
   )

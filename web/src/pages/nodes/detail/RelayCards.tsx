@@ -94,7 +94,7 @@ function TopologyLink({
 /** 右边的延迟：深色的数；没有时是灰色的说明。 */
 function Rtt({ ms, none }: { ms: number | null; none?: string }) {
   if (ms === null) return <span className="text-[13px] text-muted-foreground">{none ?? '—'}</span>
-  return <span className="text-sm tabular">{t.common.ms(ms)}</span>
+  return <span className="text-sm tabular">{t.common.ms({ n: ms })}</span>
 }
 
 const STATE_TONE: Record<RelayState, Tone> = { serving: 'ok', overloaded: 'warn', draining: 'warn', unknown: 'idle' }
@@ -114,7 +114,9 @@ export function RelayStateValue({ network, relay }: { network: Network; relay: N
         {b.state[row.state]}
       </StatusText>
       {row.load_percent !== null && row.load_percent > 0 ? (
-        <span className="text-[13px] font-normal text-muted-foreground tabular">{b.load(row.load_percent)}</span>
+        <span className="text-[13px] font-normal text-muted-foreground tabular">
+          {b.load({ percent: row.load_percent })}
+        </span>
       ) : null}
     </span>
   )
@@ -277,7 +279,7 @@ export function RelayPairsCard({ network, relay, relayName }: { network: Network
       <BoxCardHeader
         title={
           <span>
-            <NamedText text={d.relayPairsTitle} name={relayName} />
+            <NamedText text={(name) => d.relayPairsTitle({ name })} name={relayName} />
           </span>
         }
         tip={d.relayPairsTip}
@@ -290,11 +292,11 @@ export function RelayPairsCard({ network, relay, relayName }: { network: Network
       {matrix.isPending ? (
         <Pending />
       ) : rows.length === 0 ? (
-        <Empty>{d.relayPairsNone(relayName)}</Empty>
+        <Empty>{d.relayPairsNone({ name: relayName })}</Empty>
       ) : (
         <ul
           className="grid grid-cols-[max-content_auto_max-content_minmax(0,1fr)_auto] gap-x-2.5 divide-y"
-          aria-label={d.relayPairsTitle(relayName)}
+          aria-label={d.relayPairsTitle({ name: relayName })}
         >
           {rows.map((row) => (
             <li
@@ -312,7 +314,7 @@ export function RelayPairsCard({ network, relay, relayName }: { network: Network
               </span>
               {row.relays.length > 1 ? (
                 <span className="col-span-full text-xs text-muted-foreground">
-                  {d.relayVia(row.relays.map(name).join(' → '))}
+                  {d.relayVia({ path: row.relays.map(name).join(' → ') })}
                 </span>
               ) : null}
             </li>
@@ -369,7 +371,10 @@ export function RelayLinksCard({ network, relay }: { network: Network; relay: No
                 sub={
                   link.rtt_ms === null ? null : (
                     <span className={cn(link.loss_permille >= 10 && 'text-warn')}>
-                      {d.relayLinkStats(t.common.ms(link.jitter_ms), formatPermille(link.loss_permille))}
+                      {d.relayLinkStats({
+                        jitter: t.common.ms({ n: link.jitter_ms }),
+                        loss: formatPermille(link.loss_permille),
+                      })}
                     </span>
                   )
                 }

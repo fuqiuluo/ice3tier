@@ -22,9 +22,13 @@ export function VersionBadge({ status }: { status: Status | undefined }) {
   const newer = status?.newer_version ?? null
   const both =
     status === undefined
-      ? v.footerWeb(WEB_VERSION)
-      : `${v.footerController(status.version)} · ${v.footerWeb(WEB_VERSION)}`
-  const tip = mismatch ? v.mismatch(WEB_VERSION, status.version) : newer !== null ? v.newerHint(newer) : both
+      ? v.footerWeb({ version: WEB_VERSION })
+      : `${v.footerController({ version: status.version })} · ${v.footerWeb({ version: WEB_VERSION })}`
+  const tip = mismatch
+    ? v.mismatch({ web: WEB_VERSION, controller: status.version })
+    : newer !== null
+      ? v.newerHint({ version: newer })
+      : both
   const tone = mismatch ? 'bg-warn-soft text-warn' : 'bg-foreground/[0.05] text-muted-foreground hover:text-foreground'
 
   const content = (
@@ -42,7 +46,7 @@ export function VersionBadge({ status }: { status: Status | undefined }) {
       {newer !== null ? (
         <Link
           to="/settings/updates"
-          aria-label={`${mismatch ? tip : both}. ${v.newer(newer)}`}
+          aria-label={`${mismatch ? tip : both}. ${v.newer({ version: newer })}`}
           data-testid="version-badge"
           data-mismatch={mismatch || undefined}
           className={cn(BADGE, tone)}

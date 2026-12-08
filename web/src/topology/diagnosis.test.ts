@@ -158,10 +158,12 @@ describe('逐项检查', () => {
   it('都好：每一项都有结果，总评正常；没要主机数据的三项写为什么', () => {
     const list = checks(input())
     expect(status(list, 'connectivity')).toBe('pass')
-    expect(value(list, 'connectivity')).toContain(t.path.forward('a', 'b'))
+    expect(value(list, 'connectivity')).toContain(t.path.forward({ a: 'a', b: 'b' }))
     expect(status(list, 'direct')).toBe('pass')
     expect(status(list, 'latency')).toBe('pass')
-    expect(value(list, 'latency')).toBe(d.value.latency(t.common.ms(10), t.tests.qualityDirect, t.common.ms(12)))
+    expect(value(list, 'latency')).toBe(
+      d.value.latency({ avg: t.common.ms({ n: 10 }), path: t.tests.qualityDirect, p95: t.common.ms({ n: 12 }) }),
+    )
     expect(status(list, 'loss')).toBe('pass')
     expect(status(list, 'throughput')).toBe('skip')
     expect(value(list, 'throughput')).toBe(d.note.noThroughput)
@@ -181,12 +183,12 @@ describe('逐项检查', () => {
   it('不在线、不是对端：连通性异常，总评异常', () => {
     const offline = checks(input({ a: { ...A, online: false } }))
     expect(status(offline, 'connectivity')).toBe('fail')
-    expect(value(offline, 'connectivity')).toBe(d.value.offline('a'))
+    expect(value(offline, 'connectivity')).toBe(d.value.offline({ name: 'a' }))
     const notPeers = checks(
       input({ path: { ...PATH, forward: { ...PATH.forward, source: 'not_peers', route: null } } }),
     )
     expect(value(notPeers, 'connectivity')).toBe(d.value.notPeers)
-    expect(verdict(notPeers, TEST)).toEqual({ tone: 'fail', title: d.verdict.fail(1) })
+    expect(verdict(notPeers, TEST)).toEqual({ tone: 'fail', title: d.verdict.fail({ n: 1 }) })
   })
 
   it('能直连但现在经中继：路由选择要注意；到中继走 TCP：传输要注意', () => {
@@ -196,11 +198,13 @@ describe('逐项检查', () => {
       }),
     )
     expect(status(list, 'routing')).toBe('warn')
-    expect(value(list, 'routing')).toBe(d.value.directUnused(t.path.forward('b', 'a'), t.routes.via('r')))
+    expect(value(list, 'routing')).toBe(
+      d.value.directUnused({ direction: t.path.forward({ a: 'b', b: 'a' }), route: t.routes.via({ hops: 'r' }) }),
+    )
     expect(list.find((item) => item.key === 'routing')?.note).toBe('中继更近')
     expect(status(list, 'transport')).toBe('warn')
-    expect(value(list, 'transport')).toBe(d.value.tcp(t.path.forward('b', 'a')))
-    expect(verdict(list, TEST)).toEqual({ tone: 'warn', title: d.verdict.warn(2) })
+    expect(value(list, 'transport')).toBe(d.value.tcp({ direction: t.path.forward({ a: 'b', b: 'a' }) }))
+    expect(verdict(list, TEST)).toEqual({ tone: 'warn', title: d.verdict.warn({ n: 2 }) })
   })
 
   it('不能直连：直连要注意，写原因；UDP 不通、对称型 NAT：NAT 与 UDP 要注意', () => {
@@ -229,10 +233,10 @@ describe('逐项检查', () => {
     const list = checks(input({ test }))
     expect(status(list, 'direct')).toBe('warn')
     expect(list.find((item) => item.key === 'direct')?.note).toBe(
-      t.tests.problemOf('b', t.tests.problems.mapping_varies),
+      t.tests.problemOf({ node: 'b', text: t.tests.problems.mapping_varies }),
     )
     expect(status(list, 'nat')).toBe('warn')
-    expect(value(list, 'nat')).toBe([d.value.udpBlocked('b'), d.value.symmetric('b')].join(' · '))
+    expect(value(list, 'nat')).toBe([d.value.udpBlocked({ name: 'b' }), d.value.symmetric({ name: 'b' })].join(' · '))
   })
 
   it('丢包到 1% 注意，到 5% 异常；抖动到 10 ms 注意', () => {
@@ -273,16 +277,18 @@ describe('逐项检查', () => {
     }
     const list = checks(input({ test }))
     expect(status(list, 'cpu')).toBe('warn')
-    expect(value(list, 'cpu')).toBe([d.value.side('a', '99%'), d.value.side('b', '30%')].join(' · '))
+    expect(value(list, 'cpu')).toBe(
+      [d.value.side({ name: 'a', value: '99%' }), d.value.side({ name: 'b', value: '30%' })].join(' · '),
+    )
     expect(status(list, 'memory')).toBe('warn')
     // 计数是每一端发出的：b 发出的丢了 5%，是 b → a 这个方向不好。
     expect(status(list, 'connection')).toBe('warn')
-    expect(value(list, 'connection')).toBe(d.value.sent('b', '5%'))
+    expect(value(list, 'connection')).toBe(d.value.sent({ name: 'b', loss: '5%' }))
     expect(list.find((item) => item.key === 'connection')?.advice).toBe(
-      d.advice.connection(t.path.forward('b', 'a'), '5%'),
+      d.advice.connection({ direction: t.path.forward({ a: 'b', b: 'a' }), loss: '5%' }),
     )
     // 要注意、异常的项都有建议。
-    expect(list.find((item) => item.key === 'cpu')?.advice).toBe(d.advice.cpu('a'))
+    expect(list.find((item) => item.key === 'cpu')?.advice).toBe(d.advice.cpu({ name: 'a' }))
   })
 
   it('主机数据：旧版本的节点不报、诊断还在跑，各写各的', () => {
@@ -307,7 +313,7 @@ describe('逐项检查', () => {
       input({ a: { ...A, version: '0.1.22' }, b: { ...B, version: '0.1.23', reported_secs_ago: 300 } }),
     )
     expect(status(list, 'version')).toBe('info')
-    expect(value(list, 'version')).toBe(d.value.versionDiffer('a', '0.1.22', 'b', '0.1.23'))
+    expect(value(list, 'version')).toBe(d.value.versionDiffer({ a: 'a', av: '0.1.22', b: 'b', bv: '0.1.23' }))
     expect(status(list, 'report')).toBe('warn')
   })
 })
@@ -336,7 +342,7 @@ describe('测了的路和进度', () => {
 
   it('路的说法和拓扑一样：直连、经 r', () => {
     expect(routeName(direct('1.2.3.4:5'), NODES)).toBe(t.routes.direct)
-    expect(routeName(viaRelays(3), NODES)).toBe(t.routes.via('r'))
+    expect(routeName(viaRelays(3), NODES)).toBe(t.routes.via({ hops: 'r' }))
     expect(routeName(null, NODES)).toBe(t.tests.noRoute)
   })
 })
@@ -346,10 +352,10 @@ describe('完整输出', () => {
     const text = reportText(input({ test: { ...TEST, hosts: [host(1), host(2)] } }), 1_794_000_100)
     expect(text).toContain(d.report.title)
     expect(text).toContain(d.verdict.ok)
-    expect(text).toContain(t.path.forward('a', 'b'))
-    expect(text).toContain(d.report.test(7, t.tests.state.done))
-    expect(text).toContain(t.routes.via('r'))
-    expect(text).toContain(d.host.cpuValue('20%', '30%'))
+    expect(text).toContain(t.path.forward({ a: 'a', b: 'b' }))
+    expect(text).toContain(d.report.test({ id: 7, state: t.tests.state.done }))
+    expect(text).toContain(t.routes.via({ hops: 'r' }))
+    expect(text).toContain(d.host.cpuValue({ system: '20%', process: '30%' }))
   })
 
   it('有要注意的项时报告里有建议', () => {
@@ -358,7 +364,7 @@ describe('完整输出', () => {
       1_794_000_100,
     )
     expect(text).toContain(d.adviceTitle)
-    expect(text).toContain(d.advice.tcp('b'))
+    expect(text).toContain(d.advice.tcp({ name: 'b' }))
   })
 
   it('没诊断过：报告里照实说', () => {

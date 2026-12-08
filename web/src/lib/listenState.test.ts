@@ -31,7 +31,7 @@ describe('一个监听的状态', () => {
     expect(view.tone).toBe('danger')
     expect(view.needsAttention).toBe(true)
     expect(view.label).toBe(s.portInUse)
-    expect(view.detail).toBe(s.portInUseDetail('laptop', '8080'))
+    expect(view.detail).toBe(s.portInUseDetail({ node: 'laptop', port: '8080' }))
     expect(view.reported).toBe('Address already in use (os error 98)')
     expect(view.local).toBeNull()
     // 没有在监听：连接数和流量的 0 没有意思，不写。
@@ -49,14 +49,14 @@ describe('一个监听的状态', () => {
       bind: '192.168.9.9:1080',
     })
     expect(failed).toMatchObject({ tone: 'danger', label: s.failed, needsAttention: true })
-    expect(failed.detail).toBe(s.failedDetail('laptop', '192.168.9.9:1080'))
+    expect(failed.detail).toBe(s.failedDetail({ node: 'laptop', bind: '192.168.9.9:1080' }))
     expect(failed.reported).toBe('Cannot assign requested address')
     const unsupported = listenView(at({ state: 'unsupported', detail: '虚拟 IP 上不能写 0' }), context)
     expect(unsupported).toMatchObject({
       tone: 'danger',
       label: s.unsupported,
       needsAttention: true,
-      detail: s.unsupportedDetail('laptop'),
+      detail: s.unsupportedDetail({ node: 'laptop' }),
       reported: '虚拟 IP 上不能写 0',
     })
   })

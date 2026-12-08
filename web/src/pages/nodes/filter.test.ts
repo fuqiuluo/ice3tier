@@ -128,7 +128,7 @@ describe('节点上需要处理的事', () => {
     const issues = nodeIssues(laptop, [former, laptop])
     expect(issues).toHaveLength(1)
     expect(issues[0]?.kind).toBe('pinned_gone')
-    expect(issues[0]?.message).toBe(t.nodes.issue.pinnedGone('gw-hk、#9'))
+    expect(issues[0]?.message).toBe(t.nodes.issue.pinnedGone({ names: 'gw-hk、#9' }))
   })
 
   it('固定挂靠的 relay 还在就没有事', () => {
@@ -143,9 +143,9 @@ describe('时间的写法', () => {
 
   it('一周以内写相对时间', () => {
     expect(formatRelative(now - 10, now)).toBe(t.time.justNow)
-    expect(formatRelative(now - 3 * 60, now)).toBe(t.time.minutesAgo(3))
-    expect(formatRelative(now - 2 * 3600, now)).toBe(t.time.hoursAgo(2))
-    expect(formatRelative(now - 3 * 86_400, now)).toBe(t.time.daysAgo(3))
+    expect(formatRelative(now - 3 * 60, now)).toBe(t.time.minutesAgo({ n: 3 }))
+    expect(formatRelative(now - 2 * 3600, now)).toBe(t.time.hoursAgo({ n: 2 }))
+    expect(formatRelative(now - 3 * 86_400, now)).toBe(t.time.daysAgo({ n: 3 }))
   })
 
   it('刚发生的事不会因为钟差了几秒就写成一个日期', () => {
@@ -165,9 +165,9 @@ describe('时间的写法', () => {
 
   it('令牌还剩多久；过了就是 null', () => {
     expect(formatRemaining(now + 30, now)).toBe(t.time.lessThanMinute)
-    expect(formatRemaining(now + 10 * 60, now)).toBe(t.time.minutes(10))
-    expect(formatRemaining(now + 86_400, now)).toBe(t.time.hours(24))
-    expect(formatRemaining(now + 7 * 86_400, now)).toBe(t.time.days(7))
+    expect(formatRemaining(now + 10 * 60, now)).toBe(t.time.minutes({ n: 10 }))
+    expect(formatRemaining(now + 86_400, now)).toBe(t.time.hours({ n: 24 }))
+    expect(formatRemaining(now + 7 * 86_400, now)).toBe(t.time.days({ n: 7 }))
     expect(formatRemaining(now, now)).toBeNull()
     expect(formatRemaining(now - 5, now)).toBeNull()
   })

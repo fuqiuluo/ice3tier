@@ -1,6 +1,6 @@
 import { expect, type Page } from '@playwright/test'
 
-import { zhCN as t } from '../src/i18n/zh-CN'
+import { zhCN as t } from './i18n'
 import { type Controller } from './controller'
 
 /**

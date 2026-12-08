@@ -43,7 +43,7 @@ export function RelayDialog({ network, node, onClose, onSaved }: RelayDialogProp
 
   const save = useAction(network.id, {
     mutationFn: (input: RelayInput) => api.enableRelay(network.id, node.id, input),
-    success: d.relayEnabledToast(node.name),
+    success: d.relayEnabledToast({ name: node.name }),
     toastError: false,
   })
 
@@ -66,7 +66,7 @@ export function RelayDialog({ network, node, onClose, onSaved }: RelayDialogProp
     <FormDialog
       open
       onClose={onClose}
-      title={d.relaySwitch(node.name)}
+      title={d.relaySwitch({ name: node.name })}
       dirty={bandwidthText !== ''}
       submitLabel={d.relayEnable}
       pending={save.isPending}
@@ -74,7 +74,7 @@ export function RelayDialog({ network, node, onClose, onSaved }: RelayDialogProp
       error={save.isError ? errorMessage(save.error) : null}
       errorDetail={save.isError ? errorDetail(save.error) : null}
       onSubmit={submit}
-      footerNote={d.relayPortReminder(DEFAULT_NODE_PORT)}
+      footerNote={d.relayPortReminder({ port: DEFAULT_NODE_PORT })}
     >
       {address === null ? (
         <Notice tone="warn">{d.relayNoAddress}</Notice>

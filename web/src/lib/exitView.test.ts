@@ -26,13 +26,13 @@ const report = (extra: Partial<ExitReport> = {}): ExitReport => ({
 describe('出口的健康', () => {
   it('正常：带着最近 5 分钟的数', () => {
     const view = exitHealthView(makeExitView(1, 'gw', { health: 'ok', recent_requests: 120, recent_failures: 1 }))
-    expect(view).toEqual({ tone: 'ok', label: h.ok, detail: h.okDetail(120, 1) })
+    expect(view).toEqual({ tone: 'ok', label: h.ok, detail: h.okDetail({ requests: 120, failures: 1 }) })
   })
 
   it('有问题：琥珀色（还能用），说是出口自己的失败', () => {
     const view = exitHealthView(makeExitView(1, 'gw', { health: 'degraded', recent_requests: 20, recent_failures: 5 }))
     expect(view.tone).toBe('warn')
-    expect(view.detail).toBe(h.degradedDetail(20, 5))
+    expect(view.detail).toBe(h.degradedDetail({ requests: 20, failures: 5 }))
   })
 
   it('说不上来：最近没有请求', () => {
@@ -42,6 +42,6 @@ describe('出口的健康', () => {
   it('离线和排空比算出来的健康更要紧', () => {
     expect(exitHealthView(makeExitView(1, 'gw', { online: false, health: 'ok' })).label).toBe(h.offline)
     const draining = exitHealthView(makeExitView(1, 'gw', { usage: report({ draining: true, active: 3 }) }))
-    expect(draining).toMatchObject({ tone: 'warn', label: h.draining, detail: h.drainingDetail(3) })
+    expect(draining).toMatchObject({ tone: 'warn', label: h.draining, detail: h.drainingDetail({ active: 3 }) })
   })
 })

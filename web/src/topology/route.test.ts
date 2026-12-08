@@ -13,12 +13,14 @@ describe('一条路的细节', () => {
     for (const kind of ['lan', 'ipv6', 'reachable', 'punched', 'unknown'] as const) {
       expect(routeDetail(direct(), { direct: kind })).toBe(t.routes.directKind[kind])
     }
-    expect(routeTextWithDetail(direct(), { direct: 'lan' }, name)).toBe(r.withDetail(r.direct, r.directKind.lan))
+    expect(routeTextWithDetail(direct(), { direct: 'lan' }, name)).toBe(
+      r.withDetail({ route: r.direct, detail: r.directKind.lan }),
+    )
   })
 
   it('经 relay 写第一段的传输', () => {
     expect(routeTextWithDetail(viaRelays(1), { relay_leg: 'tcp' }, name)).toBe(
-      r.withDetail(r.via('hk'), r.legTransport.tcp),
+      r.withDetail({ route: r.via({ hops: 'hk' }), detail: r.legTransport.tcp }),
     )
     expect(routeDetail(viaRelays(1), { relay_leg: 'udp' })).toBe(t.routes.legTransport.udp)
   })
@@ -27,14 +29,16 @@ describe('一条路的细节', () => {
     expect(routeDetail(direct(), {})).toBeNull()
     expect(routeDetail(direct(), { direct: null, relay_leg: null })).toBeNull()
     expect(routeDetail(noRoute, { direct: 'lan' })).toBeNull()
-    expect(routeTextWithDetail(viaRelays(1), {}, name)).toBe(r.via('hk'))
+    expect(routeTextWithDetail(viaRelays(1), {}, name)).toBe(r.via({ hops: 'hk' }))
   })
 
   it('矩阵格子的悬停文字带着细节', () => {
     const entry = makeEntry(2, 1, direct('203.0.113.7:20330'), { direct: 'punched' })
     expect(
       entryText(entry, name).startsWith(
-        [r.withDetail(r.direct, r.directKind.punched), r.addr('203.0.113.7:20330')].join(r.factSeparator),
+        [r.withDetail({ route: r.direct, detail: r.directKind.punched }), r.addr({ addr: '203.0.113.7:20330' })].join(
+          r.factSeparator,
+        ),
       ),
     ).toBe(true)
   })

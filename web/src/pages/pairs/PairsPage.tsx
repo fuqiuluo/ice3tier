@@ -78,22 +78,23 @@ export function PairsPage() {
   }, [])
   const all: readonly Node[] = useMemo(() => nodes.data ?? [], [nodes.data])
 
-  const names = (pair: Pick<PairView, 'a' | 'b'>) => [nodeName(all, pair.a), nodeName(all, pair.b)] as const
+  const names = (pair: Pick<PairView, 'a' | 'b'>) => ({ a: nodeName(all, pair.a), b: nodeName(all, pair.b) })
 
   // 开关和下拉改了立即生效：可以马上改回来，不打断任何正在跑的流。请求只带改的那一项。
   const setKeepAlive = useAction(network.id, {
     mutationFn: ({ pair, keepAlive }: { pair: PairView; keepAlive: boolean }) =>
       api.setPair(network.id, pair.a, pair.b, { keep_alive: keepAlive }),
-    success: (_data, { pair, keepAlive }) => (keepAlive ? p.on(...names(pair)) : p.off(...names(pair))),
+    success: (_data, { pair, keepAlive }) => (keepAlive ? p.on(names(pair)) : p.off(names(pair))),
   })
   const setCongestion = useAction(network.id, {
     mutationFn: ({ pair, congestion }: { pair: PairView; congestion: PairCongestion | null }) =>
       api.setPair(network.id, pair.a, pair.b, { congestion }),
-    success: (_data, { pair, congestion }) => p.congestionChanged(...names(pair), congestionLabel(congestion)),
+    success: (_data, { pair, congestion }) =>
+      p.congestionChanged({ ...names(pair), value: congestionLabel(congestion) }),
   })
   const remove = useAction(network.id, {
     mutationFn: (pair: PairView) => api.deletePair(network.id, pair.a, pair.b),
-    success: (_data, pair) => p.removed(...names(pair)),
+    success: (_data, pair) => p.removed(names(pair)),
   })
 
   const rows = useMemo(() => allPairs(all, pairs.data ?? []), [all, pairs.data])
@@ -102,7 +103,7 @@ export function PairsPage() {
   const visible = rows.filter(
     (pair) =>
       (show === 'all' || pairStored(pair)) &&
-      (needle === '' || names(pair).some((name) => name.toLowerCase().includes(needle))),
+      (needle === '' || Object.values(names(pair)).some((name) => name.toLowerCase().includes(needle))),
   )
   const loading = pairs.isPending || nodes.isPending
   const tooFew = nodes.isSuccess && all.length < 2
@@ -150,7 +151,7 @@ export function PairsPage() {
             <tbody>
               {loading ? <SkeletonRows columns={4} rows={3} /> : null}
               {visible.map((pair) => {
-                const [a, b] = names(pair)
+                const { a, b } = names(pair)
                 const stored = pairStored(pair)
                 const key = pairKey(pair.a, pair.b)
                 const focused = focusKey === key
@@ -179,7 +180,7 @@ export function PairsPage() {
                     </Td>
                     <Td cell="row" label={p.colKeepAlive}>
                       <Switch
-                        aria-label={p.toggle(a, b)}
+                        aria-label={p.toggle({ a, b })}
                         checked={pair.keep_alive}
                         disabled={busy(pair)}
                         onCheckedChange={(keepAlive) => setKeepAlive.mutate({ pair, keepAlive })}
@@ -188,7 +189,7 @@ export function PairsPage() {
                     {/* 下拉框比一行字高：表头往下挪一点，和它里面的字对齐。 */}
                     <Td cell="row" label={p.colCongestion} className="[--stack-label-top:0.375rem]">
                       <NativeSelect
-                        aria-label={p.congestionSelect(a, b)}
+                        aria-label={p.congestionSelect({ a, b })}
                         className="h-8 w-36 text-[13px]"
                         value={pair.congestion ?? ''}
                         disabled={busy(pair)}
@@ -216,7 +217,7 @@ export function PairsPage() {
                             <Button
                               variant="ghost"
                               size="icon-sm"
-                              aria-label={p.removeFor(a, b)}
+                              aria-label={p.removeFor({ a, b })}
                               disabled={remove.isPending}
                               onClick={() => remove.mutate(pair)}
                             >

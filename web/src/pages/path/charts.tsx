@@ -47,7 +47,7 @@ function PathName({ kind, children }: { kind: Kind; children: ReactNode }) {
   )
 }
 
-const nameOf = (nodes: Named, id: NodeId) => nodes.find((node) => node.id === id)?.name ?? t.common.nodeMissing(id)
+const nameOf = (nodes: Named, id: NodeId) => nodes.find((node) => node.id === id)?.name ?? t.common.nodeMissing({ id })
 const kindOf = (via: string | undefined): Kind => (via === 'direct' ? 'direct' : via === 'relay' ? 'relay' : 'none')
 
 /** 表头的一格：小号灰字。 */
@@ -142,7 +142,7 @@ function DirectionRows({
   const meta = [
     view.since === null
       ? null
-      : `${t.path.sinceLabel} ${view.since}${sinceReason === null ? '' : d.report.paren(sinceReason)}`,
+      : `${t.path.sinceLabel} ${view.since}${sinceReason === null ? '' : d.report.paren({ text: sinceReason })}`,
     view.reason ?? view.sinceReason,
     view.mode?.label ?? null,
   ].filter((part): part is string => part !== null)
@@ -162,7 +162,7 @@ function DirectionRows({
           {index === 0 ? (
             <th scope="rowgroup" rowSpan={rows.length} className="w-[34%] py-2 pr-3 text-left font-normal">
               <span className="flex flex-wrap items-baseline gap-x-2">
-                <span className="font-semibold">{t.path.forward(leg.from.name, leg.to.name)}</span>
+                <span className="font-semibold">{t.path.forward({ a: leg.from.name, b: leg.to.name })}</span>
                 <span className="ml-auto font-semibold tabular">{view.rtt ?? '—'}</span>
               </span>
               <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs">
@@ -372,7 +372,7 @@ export function PathsTable({ test, nodes }: { test: TestView | undefined; nodes:
               label={s.latency}
               width={withThroughput ? '24%' : '36%'}
               scale={latencyScale}
-              format={(tick, last) => (last ? t.common.ms(tick) : String(tick))}
+              format={(tick, last) => (last ? t.common.ms({ n: tick }) : String(tick))}
             />
             <Head right className="align-bottom">
               {c.avgKey}
@@ -438,19 +438,25 @@ export function PathsTable({ test, nodes }: { test: TestView | undefined; nodes:
                           latency === null ? null : (
                             <span className="block space-y-0.5">
                               <span className="block">
-                                {s.latencyValue(msText(latency.min_us), msText(latency.avg_us), msText(latency.p95_us))}
+                                {s.latencyValue({
+                                  min: msText(latency.min_us),
+                                  avg: msText(latency.avg_us),
+                                  p95: msText(latency.p95_us),
+                                })}
                               </span>
-                              <span className="block">{s.answered(latency.answered, latency.probes)}</span>
+                              <span className="block">
+                                {s.answered({ answered: latency.answered, probes: latency.probes })}
+                              </span>
                               {result.hops.length > 1
                                 ? result.hops.map((hop) => (
                                     <span key={`${hop.from}>${hop.to}`} className="block">
-                                      {t.path.legLine(
-                                        nameOf(nodes, hop.from),
-                                        nameOf(nodes, hop.to),
-                                        msText(hop.rtt_us),
-                                        msText(hop.jitter_us),
-                                        permilleText(hop.loss_permille),
-                                      )}
+                                      {t.path.legLine({
+                                        from: nameOf(nodes, hop.from),
+                                        to: nameOf(nodes, hop.to),
+                                        rtt: msText(hop.rtt_us),
+                                        jitter: msText(hop.jitter_us),
+                                        loss: permilleText(hop.loss_permille),
+                                      })}
                                     </span>
                                   ))
                                 : null}
@@ -491,10 +497,10 @@ export function PathsTable({ test, nodes }: { test: TestView | undefined; nodes:
                       {permilleText(loss)}
                       {latency?.loss_up_permille != null && latency.loss_down_permille !== null ? (
                         <span className="block text-[11px] font-normal text-muted-foreground">
-                          {s.lossSplit(
-                            permilleText(latency.loss_up_permille),
-                            permilleText(latency.loss_down_permille),
-                          )}
+                          {s.lossSplit({
+                            up: permilleText(latency.loss_up_permille),
+                            down: permilleText(latency.loss_down_permille),
+                          })}
                         </span>
                       ) : null}
                     </td>
@@ -505,8 +511,8 @@ export function PathsTable({ test, nodes }: { test: TestView | undefined; nodes:
                             <Tooltip
                               content={
                                 <span className="block space-y-0.5">
-                                  {transferLine(c.up, throughput.up)}
-                                  {transferLine(c.down, throughput.down)}
+                                  {transferLine((rate) => c.up({ rate }), throughput.up)}
+                                  {transferLine((rate) => c.down({ rate }), throughput.down)}
                                   <span className="block">
                                     {d.congestion} {throughput.congestion?.toUpperCase() ?? '—'}
                                   </span>
@@ -602,7 +608,7 @@ function Pick({
   const cheaper =
     choice.cheaper === null || choice.cheaper === undefined
       ? null
-      : d.cheaperLine(routeName(choice.cheaper.route, nodes), msText(choice.cheaper.cost_us))
+      : d.cheaperLine({ route: routeName(choice.cheaper.route, nodes), cost: msText(choice.cheaper.cost_us) })
   return (
     <Tooltip
       content={
@@ -706,7 +712,7 @@ export function CandidatesTable({
                   scope="colgroup"
                   className="pt-2 pb-1 text-left text-xs font-medium text-muted-foreground"
                 >
-                  {t.path.forward(leg.from.name, leg.to.name)}
+                  {t.path.forward({ a: leg.from.name, b: leg.to.name })}
                 </th>
               </tr>
               {rows.slice(0, 6).map((candidate) => {
@@ -720,13 +726,13 @@ export function CandidatesTable({
                         <span className="block space-y-0.5">
                           {candidate.legs.map((segment) => (
                             <span key={`${segment.from}>${segment.to}`} className="block">
-                              {t.path.legLine(
-                                nameOf(nodes, segment.from),
-                                nameOf(nodes, segment.to),
-                                msText(segment.rtt_us),
-                                msText(segment.jitter_us),
-                                permilleText(segment.loss_permille),
-                              )}
+                              {t.path.legLine({
+                                from: nameOf(nodes, segment.from),
+                                to: nameOf(nodes, segment.to),
+                                rtt: msText(segment.rtt_us),
+                                jitter: msText(segment.jitter_us),
+                                loss: permilleText(segment.loss_permille),
+                              })}
                             </span>
                           ))}
                         </span>
@@ -819,13 +825,13 @@ export function CpuChart({ hosts, nodes, empty }: { hosts: readonly HostReport[]
       [
         {
           key: 'system',
-          label: c.cpuSystem(name),
+          label: c.cpuSystem({ name }),
           start: host.cpu?.system_percent ?? null,
           peak: host.cpu_peak.system_percent,
         },
         {
           key: 'process',
-          label: c.cpuProcess(name),
+          label: c.cpuProcess({ name }),
           start: host.cpu?.process_percent ?? null,
           peak: host.cpu_peak.process_percent,
         },
@@ -906,7 +912,7 @@ export function MemoryChart({ hosts, nodes, empty }: { hosts: readonly HostRepor
             <div className="flex items-baseline justify-between gap-3">
               <span>{nameOf(nodes, host.node)}</span>
               <span className="text-xs text-muted-foreground tabular">
-                {c.memoryFree} {c.memoryValue(formatBytes(memory.available_bytes), formatBytes(total))}
+                {c.memoryFree} {c.memoryValue({ free: formatBytes(memory.available_bytes), total: formatBytes(total) })}
               </span>
             </div>
             <Tooltip

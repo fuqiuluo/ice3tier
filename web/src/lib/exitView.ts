@@ -18,15 +18,19 @@ export interface HealthView {
 export function exitHealthView(view: ExitView): HealthView {
   if (!view.online) return { tone: 'idle', label: h.offline, detail: h.offlineDetail }
   if (view.usage?.draining === true)
-    return { tone: 'warn', label: h.draining, detail: h.drainingDetail(view.usage.active) }
+    return { tone: 'warn', label: h.draining, detail: h.drainingDetail({ active: view.usage.active }) }
   switch (view.health) {
     case 'ok':
-      return { tone: 'ok', label: h.ok, detail: h.okDetail(view.recent_requests, view.recent_failures) }
+      return {
+        tone: 'ok',
+        label: h.ok,
+        detail: h.okDetail({ requests: view.recent_requests, failures: view.recent_failures }),
+      }
     case 'degraded':
       return {
         tone: 'warn',
         label: h.degraded,
-        detail: h.degradedDetail(view.recent_requests, view.recent_failures),
+        detail: h.degradedDetail({ requests: view.recent_requests, failures: view.recent_failures }),
       }
     case 'unknown':
       return { tone: 'idle', label: h.unknown, detail: h.unknownDetail }

@@ -222,7 +222,7 @@ describe('添加节点', () => {
     await openOptions(user)
     const ip = screen.getByLabelText(containing(t.addNode.ipLabel))
     await user.type(ip, '10.99.0.5')
-    expect(screen.getByText(t.validate.ipOutOfRange('10.66.0.0/16'))).toBeInTheDocument()
+    expect(screen.getByText(t.validate.ipOutOfRange({ cidr: '10.66.0.0/16' }))).toBeInTheDocument()
     expect(screen.getByRole('button', { name: t.addNode.generate })).toBeDisabled()
 
     await user.clear(ip)
@@ -251,9 +251,13 @@ describe('添加节点', () => {
 
     // 节点执行了加入命令：令牌用掉了，网络里多出一个节点。
     api.use({ 'GET /networks/1/tokens': [], 'GET /networks/1/nodes': [node(5, 'nas-01')] })
-    expect(await screen.findByTestId('node-joined')).toHaveTextContent(t.addNode.joined('nas-01', '10.66.0.5'))
+    expect(await screen.findByTestId('node-joined')).toHaveTextContent(
+      t.addNode.joined({ name: 'nas-01', ip: '10.66.0.5' }),
+    )
     // 名字取自它报的主机名，写出来，用户认得出是哪台机器。
-    expect(screen.getByTestId('node-joined-hostname')).toHaveTextContent(t.addNode.joinedHostname('nas-01.lan'))
+    expect(screen.getByTestId('node-joined-hostname')).toHaveTextContent(
+      t.addNode.joinedHostname({ hostname: 'nas-01.lan' }),
+    )
     expect(screen.queryByText(t.addNode.waiting)).not.toBeInTheDocument()
     expect(screen.queryByText(t.addNode.shownOnce)).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: t.addNode.copyToken })).not.toBeInTheDocument()

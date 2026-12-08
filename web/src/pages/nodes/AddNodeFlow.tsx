@@ -389,7 +389,7 @@ export function AddNodeFlow({ network, intro, onStateChange, onNavigate }: AddNo
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
               <p className="flex items-center gap-1.5 text-sm">
                 <CircleCheck className="size-4 text-ok" aria-hidden />
-                {remaining === null ? t.addNode.expired : t.addNode.generated(remaining)}
+                {remaining === null ? t.addNode.expired : t.addNode.generated({ remaining })}
               </p>
               {joined === null ? (
                 <>
@@ -491,13 +491,15 @@ export function AddNodeFlow({ network, intro, onStateChange, onNavigate }: AddNo
               <div>
                 <p className="flex items-center gap-2 text-sm font-semibold" data-testid="node-joined">
                   <CircleCheck className="size-4 text-ok" aria-hidden />
-                  {t.addNode.joined(joined.name, joined.virtual_ip)}
+                  {t.addNode.joined({ name: joined.name, ip: joined.virtual_ip })}
                 </p>
                 {/* 脚本装的服务加入之后自己启动，不用再提醒去启动。 */}
                 {joined.hostname !== '' || start !== null ? (
                   <p className="mt-0.5 flex flex-wrap gap-x-1.5 pl-6 text-[13px] text-muted-foreground">
                     {joined.hostname !== '' ? (
-                      <span data-testid="node-joined-hostname">{t.addNode.joinedHostname(joined.hostname)}</span>
+                      <span data-testid="node-joined-hostname">
+                        {t.addNode.joinedHostname({ hostname: joined.hostname })}
+                      </span>
                     ) : null}
                     {joined.hostname !== '' && start !== null ? <span aria-hidden>·</span> : null}
                     {start !== null ? <span>{t.addNode.joinedHint}</span> : null}

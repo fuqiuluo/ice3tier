@@ -179,7 +179,7 @@ function Group({
   const items: ReactNode[] = [
     <p key="head" className="flex items-baseline justify-between px-1.5 pb-0.5 text-xs text-muted-foreground">
       {d.groups[group]}
-      {measured.length > 0 ? <span className="tabular">{d.groupCount(passed, measured.length)}</span> : null}
+      {measured.length > 0 ? <span className="tabular">{d.groupCount({ passed, total: measured.length })}</span> : null}
     </p>,
     ...checks
       .filter((check) => check.status !== 'skip')
@@ -256,7 +256,7 @@ export function ResultBlock({
           </span>
           <span className={cn('text-[15px] font-semibold', look.text)}>{verdict.title}</span>
           <span className="text-xs text-muted-foreground">
-            {verdict.tone === 'none' ? d.verdict.noneHint : d.passed(passed, measured.length)}
+            {verdict.tone === 'none' ? d.verdict.noneHint : d.passed({ passed, total: measured.length })}
           </span>
         </p>
         {measured.length > 0 ? <SummaryBar checks={checks} /> : null}

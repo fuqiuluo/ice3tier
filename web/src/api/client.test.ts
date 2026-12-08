@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { setLocale, t } from '@/i18n'
-import { en } from '@/i18n/en'
+import { messagesIn, setLocale, t } from '@/i18n'
 
 import { ApiError, configureClient, errorDetail, errorMessage, request } from './client'
 import { fieldError, formError, formErrorDetail, formFailure, groupNameFailure } from './formErrors'
+
+const en = messagesIn('en')
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } })
@@ -138,7 +139,7 @@ describe('出错时', () => {
     const error = await failure(request('GET', '/networks'))
     expect(error.code).toBe('some_future_code')
     expect(error.message).toBe('以后才有的一种错误')
-    expect(errorMessage(error)).toBe(t.errors.http(409))
+    expect(errorMessage(error)).toBe(t.errors.http({ status: 409 }))
     expect(errorDetail(error)).toBe('以后才有的一种错误')
   })
 
@@ -147,8 +148,8 @@ describe('出错时', () => {
     const error = await failure(request('GET', '/status'))
     expect(error.status).toBe(502)
     expect(error.code).toBe('http_502')
-    expect(error.message).toBe(t.errors.http(502))
-    expect(errorMessage(error)).toBe(t.errors.http(502))
+    expect(error.message).toBe(t.errors.http({ status: 502 }))
+    expect(errorMessage(error)).toBe(t.errors.http({ status: 502 }))
     expect(errorDetail(error)).toBeNull()
   })
 
@@ -250,7 +251,7 @@ describe('分组的错误（码加上 what）', () => {
       setLocale(locale, { remember: false })
       const name = (what: string) => groupNameFailure(groupError(400, 'invalid_request', what, 'name'))
       expect(name('empty')).toEqual({ field: 'name', message: t.validate.groupRequired, detail: null })
-      expect(fieldError(name('too_long'), 'name')).toBe(t.validate.groupTooLong(32))
+      expect(fieldError(name('too_long'), 'name')).toBe(t.validate.groupTooLong({ max: 32 }))
       expect(fieldError(name('malformed'), 'name')).toBe(t.validate.groupCharset)
       expect(fieldError(groupNameFailure(groupError(409, 'name_taken', 'group', 'name')), 'name')).toBe(
         t.errors.group.nameTaken,

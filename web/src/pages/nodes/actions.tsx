@@ -26,7 +26,7 @@ export function RenameNodeDialog({ network, node, open, onClose }: NodeDialogPro
   const [touched, setTouched] = useState(false)
   const rename = useAction(network.id, {
     mutationFn: () => api.updateNode(network.id, node.id, { name: name.trim().toLowerCase() }),
-    success: (updated) => t.nodes.renamed(updated.name),
+    success: (updated) => t.nodes.renamed({ name: updated.name }),
     toastError: false,
   })
   const failure = formFailure(rename.error, { name_taken: 'name', name_cooling_down: 'name' } as const)
@@ -37,7 +37,7 @@ export function RenameNodeDialog({ network, node, open, onClose }: NodeDialogPro
     <FormDialog
       open={open}
       onClose={onClose}
-      title={t.nodes.renameTitle(node.name)}
+      title={t.nodes.renameTitle({ name: node.name })}
       size="sm"
       dirty={dirty}
       requireDirty
@@ -103,9 +103,14 @@ export function NodeGroupsEditor({ network, node, ...props }: NodeGroupsEditorPr
 export function NodeGroupsDialog({ network, node, open, onClose }: NodeDialogProps) {
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? undefined : onClose())}>
-      <DialogContent title={t.nodes.groupsTitle(node.name)} description={t.nodes.groupsHint} size="sm">
+      <DialogContent title={t.nodes.groupsTitle({ name: node.name })} description={t.nodes.groupsHint} size="sm">
         <DialogBody>
-          <NodeGroupsEditor network={network} node={node} aria-label={t.nodes.groupsTitle(node.name)} autoFocus />
+          <NodeGroupsEditor
+            network={network}
+            node={node}
+            aria-label={t.nodes.groupsTitle({ name: node.name })}
+            autoFocus
+          />
         </DialogBody>
         <DialogFooter className="justify-between">
           <GroupsLink network={network.id} onClick={onClose} />

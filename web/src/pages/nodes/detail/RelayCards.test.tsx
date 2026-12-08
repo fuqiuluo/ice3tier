@@ -78,17 +78,17 @@ describe('中继页的卡片', () => {
   it('经它中转的节点对：两个方向都经它的合成一行，路径里写出经过的每个中继，按延迟排', async () => {
     fakeApi({ 'GET /networks/1/routes': MATRIX })
     renderWithApp(<RelayPairsCard network={NETWORK} relay={1} relayName="hk" />)
-    const list = await screen.findByRole('list', { name: d.relayPairsTitle('hk') })
+    const list = await screen.findByRole('list', { name: d.relayPairsTitle({ name: 'hk' }) })
     const rows = within(list).getAllByRole('listitem')
     // laptop ⇄ nas（40 ms），pc → nas（经 tokyo、hk，120 ms）。不经 hk 的、一端是 hk 的都不在里面。
     expect(rows).toHaveLength(2)
     // 名字前面是读屏用的"在线"。
     const on = t.common.online
     expect(rows[0]).toHaveTextContent(`${on}laptop⇄${on}nas`)
-    expect(rows[0]).toHaveTextContent(t.common.ms(40))
-    expect(rows[0]).not.toHaveTextContent(d.relayVia(''))
+    expect(rows[0]).toHaveTextContent(t.common.ms({ n: 40 }))
+    expect(rows[0]).not.toHaveTextContent(d.relayVia({ path: '' }))
     expect(rows[1]).toHaveTextContent(`${on}pc→${on}nas`)
-    expect(rows[1]).toHaveTextContent(d.relayVia('tokyo → hk'))
+    expect(rows[1]).toHaveTextContent(d.relayVia({ path: 'tokyo → hk' }))
   })
 
   it('到其他中继：延迟、抖动、丢包，连不上的写出来', async () => {
@@ -97,8 +97,8 @@ describe('中继页的卡片', () => {
     const list = await screen.findByRole('list', { name: d.relayLinksTitle })
     const rows = within(list).getAllByRole('listitem')
     expect(rows[0]).toHaveTextContent('tokyo')
-    expect(rows[0]).toHaveTextContent(t.common.ms(52))
-    expect(rows[0]).toHaveTextContent(d.relayLinkStats(t.common.ms(3), '0%'))
+    expect(rows[0]).toHaveTextContent(t.common.ms({ n: 52 }))
+    expect(rows[0]).toHaveTextContent(d.relayLinkStats({ jitter: t.common.ms({ n: 3 }), loss: '0%' }))
     expect(rows[1]).toHaveTextContent('atl')
     expect(rows[1]).toHaveTextContent(d.relayLinkDown)
   })
@@ -107,7 +107,7 @@ describe('中继页的卡片', () => {
     fakeApi({ 'GET /networks/1/backbone': BACKBONE })
     renderWithApp(<RelayStateValue network={NETWORK} relay={1} />)
     expect(await screen.findByText(b.state.overloaded)).toBeVisible()
-    expect(screen.getByText(b.load(97))).toBeVisible()
+    expect(screen.getByText(b.load({ percent: 97 }))).toBeVisible()
   })
 
   it('带宽点着改：回车保存，只交带宽和现在的地址；写错了不交', async () => {

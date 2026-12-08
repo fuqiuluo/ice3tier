@@ -86,7 +86,7 @@ export function LaneCell({
           size="sm"
           className="-ml-2 h-6 px-2 text-xs text-muted-foreground"
           aria-expanded={expanded}
-          aria-label={expanded ? l.detailsHide : l.detailsFor(name, exit)}
+          aria-label={expanded ? l.detailsHide : l.detailsFor({ a: name, b: exit })}
           onClick={onToggle}
         >
           {expanded ? l.detailsHide : l.details}
@@ -166,7 +166,10 @@ export function LaneDetails({ network, proxy, nodes }: { network: Network; proxy
           ? dash
           : report.lanes.claims_waited === 0
             ? 0
-            : l.row.waitedValue(report.lanes.claims_waited, t.common.ms(report.lanes.claim_wait_ms)),
+            : l.row.waitedValue({
+                n: report.lanes.claims_waited,
+                wait: t.common.ms({ n: report.lanes.claim_wait_ms }),
+              }),
     },
     { label: l.row.claimsFailed, value: ({ report }) => report?.lanes.claims_failed ?? dash },
     {
@@ -206,12 +209,12 @@ export function LaneDetails({ network, proxy, nodes }: { network: Network; proxy
       <div className="overflow-x-auto">
         <table
           className="w-full border-collapse text-[13px]"
-          aria-label={l.detailsTitle(first?.name ?? '', second?.name ?? '')}
+          aria-label={l.detailsTitle({ a: first?.name ?? '', b: second?.name ?? '' })}
         >
           <thead>
             <tr className="border-b border-border-strong/60 text-xs text-muted-foreground">
               <th scope="col" className="px-3 py-2 text-left font-medium">
-                {l.detailsTitle(first?.name ?? '', second?.name ?? '')}
+                {l.detailsTitle({ a: first?.name ?? '', b: second?.name ?? '' })}
               </th>
               {sides.map((side) => (
                 <th key={side.id} scope="col" className="px-3 py-2 text-right font-medium">

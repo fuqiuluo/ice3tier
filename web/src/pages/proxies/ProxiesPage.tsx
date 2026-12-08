@@ -57,19 +57,19 @@ function addressOf(proxy: Proxy): string {
 function statusDetail(proxy: Proxy, code: ProxyStatusView['code'], entry: string, exit: string): string | null {
   switch (code) {
     case 'pending':
-      return t.listen.pendingDetail(entry)
+      return t.listen.pendingDetail({ node: entry })
     case 'node_offline':
-      return s.backOnline(entry)
+      return s.backOnline({ node: entry })
     case 'port_in_use':
-      return t.listen.portInUseDetail(entry, String(parseSocketAddr(proxy.bind)?.port ?? proxy.bind))
+      return t.listen.portInUseDetail({ node: entry, port: String(parseSocketAddr(proxy.bind)?.port ?? proxy.bind) })
     case 'bind_failed':
-      return t.listen.failedDetail(entry, proxy.bind)
+      return t.listen.failedDetail({ node: entry, bind: proxy.bind })
     case 'exit_disabled':
-      return s.exitOffDetail(exit)
+      return s.exitOffDetail({ exit })
     case 'exit_offline':
-      return s.backOnline(exit)
+      return s.backOnline({ node: exit })
     case 'access_denied':
-      return s.accessDeniedDetail(entry, exit)
+      return s.accessDeniedDetail({ entry, exit })
     case 'exit_missing':
       return s.exitMissingDetail
     case 'listening':
@@ -109,16 +109,16 @@ export function ProxiesPage() {
   const toggle = useAction(network.id, {
     mutationFn: ({ proxy, enabled }: { proxy: Proxy; enabled: boolean }) =>
       api.updateProxy(network.id, proxy.id, { enabled }),
-    success: (saved) => (saved.enabled ? s.enabledToast(saved.name) : s.disabledToast(saved.name)),
+    success: (saved) => (saved.enabled ? s.enabledToast({ name: saved.name }) : s.disabledToast({ name: saved.name })),
   })
   const remove = useAction(network.id, {
     mutationFn: (proxy: Proxy) => api.deleteProxy(network.id, proxy.id),
-    success: (_data, proxy) => s.deleted(proxy.name),
+    success: (_data, proxy) => s.deleted({ name: proxy.name }),
   })
   const onDelete = async (proxy: Proxy) => {
     const confirmed = await confirm({
       tone: 'danger',
-      title: s.deleteTitle(proxy.name),
+      title: s.deleteTitle({ name: proxy.name }),
       body: s.deleteBody,
       confirmLabel: s.deleteConfirm,
     })
@@ -194,7 +194,7 @@ export function ProxiesPage() {
                         <NameCell
                           toggle={
                             <Switch
-                              aria-label={s.switchLabel(proxy.name)}
+                              aria-label={s.switchLabel({ name: proxy.name })}
                               checked={proxy.enabled}
                               disabled={toggle.isPending && toggle.variables.proxy.id === proxy.id}
                               onCheckedChange={(enabled) => toggle.mutate({ proxy, enabled })}
@@ -273,7 +273,7 @@ export function ProxiesPage() {
                         />
                       </Td>
                       <Td cell="end" className="pl-0 text-right" data-keep>
-                        <RowActions label={t.common.actionsFor(proxy.name)}>
+                        <RowActions label={t.common.actionsFor({ name: proxy.name })}>
                           <DropdownMenuItem onSelect={() => setEditing({ proxy })}>
                             <Pencil aria-hidden />
                             {s.menuEdit}

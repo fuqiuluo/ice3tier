@@ -23,11 +23,13 @@ function ariaLabels(): Partial<AriaLabelConfig> {
     'node.a11yDescription.default': f.nodeDefault,
     'node.a11yDescription.keyboardDisabled': f.nodeKeyboardDisabled,
     'node.a11yDescription.ariaLiveMessage': ({ direction, x, y }) =>
-      f.nodeMoved(
-        Object.hasOwn(f.directions, direction) ? f.directions[direction as keyof typeof f.directions] : direction,
-        Math.round(x),
-        Math.round(y),
-      ),
+      f.nodeMoved({
+        direction: Object.hasOwn(f.directions, direction)
+          ? f.directions[direction as keyof typeof f.directions]
+          : direction,
+        x: Math.round(x),
+        y: Math.round(y),
+      }),
     'edge.a11yDescription.default': f.edgeDefault,
     'controls.ariaLabel': f.controls,
     'controls.zoomIn.ariaLabel': f.zoomIn,

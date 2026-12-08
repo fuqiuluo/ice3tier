@@ -140,7 +140,7 @@ describe('路由', () => {
         .getAllByRole('cell')
         .map((cell) => cell.textContent)
     // 现在：中继、下一跳 hk 和它的虚拟 IP、QUIC/UDP、路径长度 2、150 ms。
-    expect(texts(nas).slice(1, 7)).toEqual([d.routesRelay, 'hk', '10.66.0.3', 'QUIC/UDP', '2', t.common.ms(150)])
+    expect(texts(nas).slice(1, 7)).toEqual([d.routesRelay, 'hk', '10.66.0.3', 'QUIC/UDP', '2', t.common.ms({ n: 150 })])
     // 换成延迟优先：中继、经过 tokyo → hk、底下的传输不知道（第一个中继换了）、长度 3、90 ms，比现在少 60 ms。
     // 下一跳是 tokyo（经 tokyo → hk，长度 3）。
     await waitFor(() => expect(nas).toHaveTextContent('10.66.0.5'))
@@ -150,15 +150,15 @@ describe('路由', () => {
       '10.66.0.5',
       'QUIC',
       '3',
-      `${t.common.ms(90)}${d.routesDelta(-60)}`,
+      `${t.common.ms({ n: 90 })}${d.routesDelta({ delta: '-60' })}`,
     ])
 
     // 直连的那一行：P2P、经过一道横线、UDP、长度 1；延迟优先也是这条，照常写出来。
     const pc = screen.getByText('10.66.0.4').closest('tr')
     if (pc === null) throw new Error('没有 pc 那一行')
-    expect(texts(pc).slice(1, 7)).toEqual([d.routesP2P, '—', '—', 'QUIC/UDP', '1', t.common.ms(2)])
+    expect(texts(pc).slice(1, 7)).toEqual([d.routesP2P, '—', '—', 'QUIC/UDP', '1', t.common.ms({ n: 2 })])
     await waitFor(() =>
-      expect(texts(pc).slice(7, 13)).toEqual([d.routesP2P, '—', '—', 'QUIC/UDP', '1', t.common.ms(2)]),
+      expect(texts(pc).slice(7, 13)).toEqual([d.routesP2P, '—', '—', 'QUIC/UDP', '1', t.common.ms({ n: 2 })]),
     )
   })
 
@@ -228,44 +228,50 @@ describe('路由', () => {
       '10.66.0.3',
       'TCP',
       '2',
-      t.common.ms(150),
+      t.common.ms({ n: 150 }),
       d.routesP2P,
       '—',
       '—',
       'QUIC/UDP',
       '1',
-      `${t.common.ms(40)}${d.routesDelta(-110)}`,
+      `${t.common.ms({ n: 40 })}${d.routesDelta({ delta: '-110' })}`,
     ])
     await userEvent.hover(within(nas).getByText(d.routesRelay))
     expect(
-      (await screen.findAllByText(t.routes.directState.failed(t.routes.directCause.no_answer))).length,
+      (await screen.findAllByText(t.routes.directState.failed({ cause: t.routes.directCause.no_answer }))).length,
     ).toBeGreaterThan(0)
 
     // 报了 null：和现在一样，照常写出来。有选了 ice3proxy 的代理经过这一对，协议下面多一行。
     const pc = screen.getByText('10.66.0.4').closest('tr')
     if (pc === null) throw new Error('没有 pc 那一行')
-    const lane = `QUIC/UDP${t.routes.protocol.over(t.routes.protocol.lane, 'TCP')}`
+    const lane = `QUIC/UDP${t.routes.protocol.over({ app: t.routes.protocol.lane, transport: 'TCP' })}`
     expect(texts(pc).slice(1, 13)).toEqual([
       d.routesP2P,
       '—',
       '—',
       lane,
       '1',
-      t.common.ms(2),
+      t.common.ms({ n: 2 }),
       d.routesP2P,
       '—',
       '—',
       lane,
       '1',
-      t.common.ms(2),
+      t.common.ms({ n: 2 }),
     ])
     // ice3proxy 那一行点了去代理页（它属于代理，节点对上没有了）。
     expect(
-      within(pc).getAllByRole('link', { name: t.routes.protocol.over(t.routes.protocol.lane, 'TCP') })[0],
+      within(pc).getAllByRole('link', {
+        name: t.routes.protocol.over({ app: t.routes.protocol.lane, transport: 'TCP' }),
+      })[0],
     ).toHaveAttribute('href', '/n/1/proxies')
-    expect(within(nas).queryByRole('link', { name: t.routes.protocol.over(t.routes.protocol.lane, 'TCP') })).toBeNull()
+    expect(
+      within(nas).queryByRole('link', {
+        name: t.routes.protocol.over({ app: t.routes.protocol.lane, transport: 'TCP' }),
+      }),
+    ).toBeNull()
     expect(api.callsTo('GET /networks/1/path')).toHaveLength(0)
-    expect(screen.queryByRole('button', { name: d.routesRecompute(d.routingLowestCost) })).toBeNull()
+    expect(screen.queryByRole('button', { name: d.routesRecompute({ mode: d.routingLowestCost }) })).toBeNull()
   })
 
   it('本节点自己是中继、对端挂在它上面：中间没有别人，协议看对端连本节点用的什么', async () => {
@@ -294,7 +300,7 @@ describe('路由', () => {
     const cells = within(nas)
       .getAllByRole('cell')
       .map((cell) => cell.textContent)
-    expect(cells.slice(1, 7)).toEqual([d.routesRelay, '—', '—', 'TCP', '1', t.common.ms(150)])
+    expect(cells.slice(1, 7)).toEqual([d.routesRelay, '—', '—', 'TCP', '1', t.common.ms({ n: 150 })])
   })
 
   it('右上角切成星状图：本节点在中间，一个对端一个框，写方式、协议和下一跳；点开是对端的星状图；不再去问另一种模式', async () => {
@@ -307,15 +313,18 @@ describe('路由', () => {
     renderWithApp(<RoutesTab network={NETWORK} node={node} />, { route: '/n/1/nodes/1?tab=routes&view=star' })
     const star = await screen.findByTestId('routes-star')
     expect(screen.queryByRole('table')).not.toBeInTheDocument()
-    expect(within(star).getByRole('application', { name: d.routesStar('laptop') })).toBeInTheDocument()
+    expect(within(star).getByRole('application', { name: d.routesStar({ name: 'laptop' }) })).toBeInTheDocument()
     // 画图的库量不出框的大小（测试里没有排版），框一直是藏着的：按 aria-label 找。
     const nas = await within(star).findByLabelText(
-      d.routesStarPeer('nas', [d.routesRelay, t.common.ms(150), d.routesViaChain('hk')].join(t.common.listSeparator)),
+      d.routesStarPeer({
+        name: 'nas',
+        how: [d.routesRelay, t.common.ms({ n: 150 }), d.routesViaChain({ chain: 'hk' })].join(t.common.listSeparator),
+      }),
     )
     expect(nas).toHaveAttribute('href', '/n/1/nodes/2?tab=routes&view=star')
     expect(nas).toHaveTextContent('QUIC/UDP')
     const pc = within(star).getByLabelText(
-      d.routesStarPeer('pc', [d.routesP2P, t.common.ms(2)].join(t.common.listSeparator)),
+      d.routesStarPeer({ name: 'pc', how: [d.routesP2P, t.common.ms({ n: 2 })].join(t.common.listSeparator) }),
     )
     expect(pc).toHaveTextContent(d.routesP2P)
     expect(api.callsTo('GET /networks/1/path')).toHaveLength(0)

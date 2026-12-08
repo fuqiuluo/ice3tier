@@ -50,7 +50,7 @@ export function GroupChip({ name, builtin: flag, onRemove, muted = false, size =
             event.stopPropagation()
             onRemove()
           }}
-          aria-label={t.groups.picker.remove(name)}
+          aria-label={t.groups.picker.remove({ group: name })}
           className="-mr-1 flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
         >
           <X className="size-3" aria-hidden />
@@ -283,7 +283,7 @@ export function GroupPicker({
                 />
                 <span className="ml-auto flex shrink-0 items-center gap-1.5 text-[13px] text-muted-foreground tabular">
                   <Server className="size-3.5" aria-hidden />
-                  {t.groups.picker.nodes(group.nodes.length)}
+                  {t.groups.picker.nodes({ n: group.nodes.length })}
                 </span>
                 <CheckMark checked={checked} locked={group.builtin} />
               </li>

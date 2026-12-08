@@ -129,7 +129,7 @@ async function toApiError(response: Response): Promise<ApiError> {
     )
   }
   // 不是 controller 写的应答（例如开发时代理报的 502）：按状态码说一句。
-  return new ApiError(response.status, `http_${response.status}`, t.errors.http(response.status))
+  return new ApiError(response.status, `http_${response.status}`, t.errors.http({ status: response.status }))
 }
 
 /**
@@ -203,7 +203,7 @@ export function errorMessage(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.code === 'network') return t.errors.network
     if (error.code === 'bad_response') return t.errors.badResponse
-    return specificText(error) ?? codeText(error.code) ?? t.errors.http(error.status)
+    return specificText(error) ?? codeText(error.code) ?? t.errors.http({ status: error.status })
   }
   if (error instanceof Error && error.message !== '') return error.message
   return t.errors.unknown

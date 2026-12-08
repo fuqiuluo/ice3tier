@@ -32,7 +32,7 @@ interface RuleListProps {
 function GroupCell({ group, graph }: { group: GroupRef; graph: AccessGraph }) {
   const members = graph.groups.find((candidate) => candidate.id === group.id)?.nodes.length ?? 0
   return (
-    <Tooltip content={a.members(members)}>
+    <Tooltip content={a.members({ n: members })}>
       <span tabIndex={0} className="inline-flex rounded-md">
         <GroupChip name={group.name} builtin={group.builtin} />
       </span>
@@ -108,7 +108,7 @@ export function RuleList({ network, graph, rules, focused, onEdit }: RuleListPro
               </Td>
               <Td cell="end">
                 <Switch
-                  aria-label={a.ruleSwitch(label)}
+                  aria-label={a.ruleSwitch({ label })}
                   checked={rule.enabled}
                   disabled={actions.pendingRuleId === rule.id}
                   onCheckedChange={(checked) => void actions.toggle(rule, checked)}
@@ -124,7 +124,7 @@ export function RuleList({ network, graph, rules, focused, onEdit }: RuleListPro
                 <GroupCell group={rule.dst} graph={graph} />
               </Td>
               <Td cell="end" className="pl-0 text-right">
-                <RowActions label={a.ruleActions(label)}>
+                <RowActions label={a.ruleActions({ label })}>
                   <DropdownMenuItem onSelect={() => onEdit(rule)}>
                     <Pencil aria-hidden />
                     {a.menuEdit}

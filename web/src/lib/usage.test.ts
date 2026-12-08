@@ -56,7 +56,7 @@ describe('出口的配额', () => {
       period_end: DEC_1,
     })
     expect(view.text).toBe('42.0 GB / 100 GB')
-    expect(view.resets).toBe(t.exits.quotaResets('12月1日'))
+    expect(view.resets).toBe(t.exits.quotaResets({ day: '12月1日' }))
     expect(view.resetsAt).toBe(DEC_1)
   })
 
@@ -119,7 +119,7 @@ describe('账期从每月几号开始', () => {
 
   it('29 号以后不是每个月都有，不收', () => {
     for (const raw of ['0', '29', '31', '', 'x']) {
-      expect(parseResetDay(raw).error, raw).toBe(t.validate.dayOfMonth(MAX_QUOTA_RESET_DAY))
+      expect(parseResetDay(raw).error, raw).toBe(t.validate.dayOfMonth({ max: MAX_QUOTA_RESET_DAY }))
     }
   })
 })
@@ -127,8 +127,8 @@ describe('账期从每月几号开始', () => {
 describe('一段时长', () => {
   it('取整到最大的单位', () => {
     expect(formatDuration(30)).toBe(t.time.lessThanMinute)
-    expect(formatDuration(150)).toBe(t.time.minutes(2))
-    expect(formatDuration(3 * 3600 + 59 * 60)).toBe(t.time.hours(3))
-    expect(formatDuration(9 * 86400)).toBe(t.time.days(9))
+    expect(formatDuration(150)).toBe(t.time.minutes({ n: 2 }))
+    expect(formatDuration(3 * 3600 + 59 * 60)).toBe(t.time.hours({ n: 3 }))
+    expect(formatDuration(9 * 86400)).toBe(t.time.days({ n: 9 }))
   })
 })

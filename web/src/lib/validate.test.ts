@@ -43,7 +43,7 @@ describe('网络和节点的名字', () => {
 
   it('最长 63 个字符', () => {
     expect(MAX_NAME_LEN).toBe(63)
-    expect(validateName('a'.repeat(64))).toBe(v.nameTooLong(63))
+    expect(validateName('a'.repeat(64))).toBe(v.nameTooLong({ max: 63 }))
   })
 
   it('别的字符不行：下划线、点、空格、中文', () => {
@@ -88,11 +88,11 @@ describe('分组的名字', () => {
   it('不能是空的，最长 32 个字符（按 Unicode 的字符数，不按字节，也不按 UTF-16 的单元）', () => {
     expect(MAX_GROUP_NAME_LEN).toBe(32)
     expect(validateGroupName('  ')).toBe(v.groupRequired)
-    expect(validateGroupName('a'.repeat(33))).toBe(v.groupTooLong(32))
+    expect(validateGroupName('a'.repeat(33))).toBe(v.groupTooLong({ max: 32 }))
     expect(validateGroupName('组'.repeat(32))).toBeNull()
     // 𝐀（数学粗体 A）在 UTF-16 里占两个单元，仍然算一个字符。
     expect(validateGroupName('𝐀'.repeat(32))).toBeNull()
-    expect(validateGroupName('𝐀'.repeat(33))).toBe(v.groupTooLong(32))
+    expect(validateGroupName('𝐀'.repeat(33))).toBe(v.groupTooLong({ max: 32 }))
   })
 
   it('别的字符不行', () => {
@@ -116,7 +116,7 @@ describe('规则、凭据、监听器、端口转发的名字', () => {
   it('最长 64 个字符，按字符数不按字节数', () => {
     expect(MAX_TITLE_LEN).toBe(64)
     expect(validateTitle('名'.repeat(64), true)).toBeNull()
-    expect(validateTitle('名'.repeat(65), true)).toBe(v.titleTooLong(64))
+    expect(validateTitle('名'.repeat(65), true)).toBe(v.titleTooLong({ max: 64 }))
     // 首尾的空白会被 controller 去掉，不占长度。
     expect(validateTitle(`  ${'a'.repeat(64)}  `, true)).toBeNull()
   })
@@ -148,8 +148,8 @@ describe('网络的地址段', () => {
   })
 
   it('太小，放不下两个节点', () => {
-    expect(validateNetworkCidr('10.66.0.0/31')).toBe(v.cidrTooSmall(30))
-    expect(validateNetworkCidr('10.66.0.1/32')).toBe(v.cidrTooSmall(30))
+    expect(validateNetworkCidr('10.66.0.0/31')).toBe(v.cidrTooSmall({ maxPrefix: 30 }))
+    expect(validateNetworkCidr('10.66.0.1/32')).toBe(v.cidrTooSmall({ maxPrefix: 30 }))
   })
 })
 
@@ -168,8 +168,8 @@ describe('节点的虚拟 IP', () => {
   })
 
   it('不在地址段里', () => {
-    expect(validateVirtualIp('10.67.0.9', cidr)).toBe(v.ipOutOfRange(cidr))
-    expect(validateVirtualIp('10.66.1.1', cidr)).toBe(v.ipOutOfRange(cidr))
+    expect(validateVirtualIp('10.67.0.9', cidr)).toBe(v.ipOutOfRange({ cidr }))
+    expect(validateVirtualIp('10.66.1.1', cidr)).toBe(v.ipOutOfRange({ cidr }))
   })
 
   it('网络地址和广播地址不能分给节点', () => {
@@ -235,8 +235,8 @@ describe('来源白名单', () => {
   })
 
   it('指出第一处写错的', () => {
-    expect(validateCidrList(['192.168.1.0/24', 'office', '300.1.1.1'])).toBe(v.cidrListItem('office'))
-    expect(validateCidrList(['192.168.1.0/40'])).toBe(v.cidrListItem('192.168.1.0/40'))
+    expect(validateCidrList(['192.168.1.0/24', 'office', '300.1.1.1'])).toBe(v.cidrListItem({ item: 'office' }))
+    expect(validateCidrList(['192.168.1.0/40'])).toBe(v.cidrListItem({ item: '192.168.1.0/40' }))
   })
 
   it('IPv6 的写法不细查，留给 controller', () => {
@@ -258,8 +258,8 @@ describe('出口允许的端口', () => {
   })
 
   it('有一项不是端口', () => {
-    expect(parsePortList('80, https')).toEqual({ ports: [], error: v.portListItem('https') })
-    expect(parsePortList('80, 70000')).toEqual({ ports: [], error: v.portListItem('70000') })
+    expect(parsePortList('80, https')).toEqual({ ports: [], error: v.portListItem({ item: 'https' }) })
+    expect(parsePortList('80, 70000')).toEqual({ ports: [], error: v.portListItem({ item: '70000' }) })
   })
 
   it('一个都没填', () => {

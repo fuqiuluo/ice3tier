@@ -82,7 +82,7 @@ function UpgradeButton({ node }: { node: NodeDetail }) {
       onClick={() => setOpen(true)}
     >
       {security ? <ShieldAlert aria-hidden /> : <CircleArrowUp aria-hidden />}
-      {u.detail.upgrade(version)}
+      {u.detail.upgrade({ version })}
     </ReasonButton>
   )
 
@@ -92,7 +92,7 @@ function UpgradeButton({ node }: { node: NodeDetail }) {
       {open && block === null ? <ForceUpdateDialog node={node} onClose={() => setOpen(false)} /> : null}
       {open && block !== null ? (
         <Dialog open onOpenChange={(next) => (next ? undefined : setOpen(false))}>
-          <DialogContent title={u.detail.manualTitle(node.name, version)} size="sm">
+          <DialogContent title={u.detail.manualTitle({ name: node.name, version })} size="sm">
             <DialogBody data-testid="node-self-update">
               <ManualUpdate block={block} platform={node.platform} />
             </DialogBody>

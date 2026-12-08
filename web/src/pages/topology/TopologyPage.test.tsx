@@ -52,21 +52,31 @@ describe('拓扑的路由矩阵', () => {
     const relayed = within(matrix).getByTestId('cell-2-3')
     // 上面一行延迟，下面一行用字写怎么走。
     expect(relayed).toHaveTextContent('40ms')
-    expect(relayed).toHaveTextContent(r.via('hk'))
+    expect(relayed).toHaveTextContent(r.via({ hops: 'hk' }))
     expect(relayed).toHaveAccessibleName(
-      g.cellLabel('laptop', 'nas', facts(r.via('hk'), r.rtt(40), r.age(t.time.secondsAgo(4)))),
+      g.cellLabel({
+        from: 'laptop',
+        to: 'nas',
+        what: facts(r.via({ hops: 'hk' }), r.rtt({ ms: 40 }), r.age({ age: t.time.secondsAgo({ n: 4 }) })),
+      }),
     )
     expect(within(matrix).getByTestId('cell-3-2')).toHaveAccessibleName(
-      g.cellLabel(
-        'nas',
-        'laptop',
-        facts(r.direct, r.addr('192.168.1.2:20330'), r.rtt(5), r.age(t.time.minutesAgo(10)), r.stale),
-      ),
+      g.cellLabel({
+        from: 'nas',
+        to: 'laptop',
+        what: facts(
+          r.direct,
+          r.addr({ addr: '192.168.1.2:20330' }),
+          r.rtt({ ms: 5 }),
+          r.age({ age: t.time.minutesAgo({ n: 10 }) }),
+          r.stale,
+        ),
+      }),
     )
     expect(within(matrix).getByTestId('cell-1-2')).toHaveTextContent(t.routes.symbolNone)
     // hk → nas 没有数据：不是按钮，读屏念"没有连接"。
     expect(within(matrix).queryByTestId('cell-1-3')).not.toBeInTheDocument()
-    expect(within(matrix).getByText(g.cellLabel('hk', 'nas', r.classEmpty))).toBeInTheDocument()
+    expect(within(matrix).getByText(g.cellLabel({ from: 'hk', to: 'nas', what: r.classEmpty }))).toBeInTheDocument()
   })
 
   it('点一格选中这一对：两个方向用文字再说一遍，入口去路径诊断', async () => {
@@ -74,11 +84,13 @@ describe('拓扑的路由矩阵', () => {
     setup()
     renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology?view=matrix' })
     await user.click(await screen.findByTestId('cell-2-3'))
-    expect(screen.getByTestId('pair-forward')).toHaveTextContent(g.forward('laptop', 'nas'))
+    expect(screen.getByTestId('pair-forward')).toHaveTextContent(g.forward({ a: 'laptop', b: 'nas' }))
     const panel = screen.getByTestId('pair-panel')
-    expect(within(panel).getByTestId('pair-forward')).toHaveTextContent(r.via('hk'))
+    expect(within(panel).getByTestId('pair-forward')).toHaveTextContent(r.via({ hops: 'hk' }))
     expect(within(panel).getByTestId('pair-forward')).toHaveTextContent(['laptop', 'hk', 'nas'].join(r.hopSeparator))
-    expect(within(panel).getByTestId('pair-reverse')).toHaveTextContent(g.legStale(t.time.minutesAgo(10)))
+    expect(within(panel).getByTestId('pair-reverse')).toHaveTextContent(
+      g.legStale({ age: t.time.minutesAgo({ n: 10 }) }),
+    )
     expect(within(panel).getByRole('link', { name: g.toPath })).toHaveAttribute('href', '/n/1/diagnosis?a=2&b=3')
     expect(screen.getByTestId('cell-2-3')).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByTestId('cell-3-2')).toHaveAttribute('aria-pressed', 'true')
@@ -141,13 +153,13 @@ describe('骨干：relay 之间的延迟', () => {
     await user.click(await screen.findByRole('radio', { name: g.viewBackbone }))
     const row = await screen.findByTestId('backbone-row-1')
     expect(row).toHaveTextContent(g.backbone.state.overloaded)
-    expect(row).toHaveTextContent(g.backbone.load(97))
-    expect(row).toHaveTextContent(g.backbone.reportedBy('laptop'))
+    expect(row).toHaveTextContent(g.backbone.load({ percent: 97 }))
+    expect(row).toHaveTextContent(g.backbone.reportedBy({ name: 'laptop' }))
     expect(screen.getByTestId('backbone-cell-1-4')).toHaveAccessibleName(
-      g.cellLabel('hk', 'la', g.backbone.cell(150, 2, '0.5%')),
+      g.cellLabel({ from: 'hk', to: 'la', what: g.backbone.cell({ rtt: 150, jitter: 2, loss: '0.5%' }) }),
     )
     expect(screen.getByTestId('backbone-row-4')).toHaveTextContent(g.backbone.noRow)
-    expect(screen.getByText(g.backbone.answered('laptop'))).toBeVisible()
+    expect(screen.getByText(g.backbone.answered({ names: 'laptop' }))).toBeVisible()
     // 选节点对的那一栏和骨干无关，不出现。
     expect(screen.queryByRole('combobox', { name: g.pickA })).not.toBeInTheDocument()
 
@@ -162,7 +174,7 @@ describe('骨干：relay 之间的延迟', () => {
     setup({ 'GET /networks/1/backbone': { ...BACKBONE, relays: first === undefined ? [] : [first] } })
     renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology?view=backbone' })
     expect(await screen.findByText(g.backbone.oneRelay)).toBeVisible()
-    expect(screen.getByTestId('backbone-row-1')).toHaveTextContent(g.backbone.load(97))
+    expect(screen.getByTestId('backbone-row-1')).toHaveTextContent(g.backbone.load({ percent: 97 }))
     expect(screen.queryByRole('table')).not.toBeInTheDocument()
   })
 
@@ -185,10 +197,12 @@ describe('骨干：relay 之间的延迟', () => {
     renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology?view=matrix' })
     const relayed = await screen.findByTestId('cell-2-3')
     expect(relayed).toHaveTextContent('TCP')
-    expect((relayed.getAttribute('aria-label') ?? '').includes(r.withDetail(r.via('hk'), r.legTransport.tcp))).toBe(
-      true,
-    )
+    expect(
+      (relayed.getAttribute('aria-label') ?? '').includes(
+        r.withDetail({ route: r.via({ hops: 'hk' }), detail: r.legTransport.tcp }),
+      ),
+    ).toBe(true)
     const lan = screen.getByTestId('cell-3-2').getAttribute('aria-label') ?? ''
-    expect(lan.includes(r.withDetail(r.direct, r.directKind.lan))).toBe(true)
+    expect(lan.includes(r.withDetail({ route: r.direct, detail: r.directKind.lan }))).toBe(true)
   })
 })

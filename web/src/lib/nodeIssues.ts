@@ -35,11 +35,15 @@ export function nodeIssues(node: Node, all: readonly Node[]): NodeIssue[] {
   const gone = node.pinned_relays.filter((id) => all.find((other) => other.id === id)?.relay == null)
   if (gone.length > 0) {
     const names = formatList(gone.map((id) => all.find((other) => other.id === id)?.name ?? `#${id}`))
-    issues.push({ kind: 'pinned_gone', message: t.nodes.issue.pinnedGone(names), tone: 'warn' })
+    issues.push({ kind: 'pinned_gone', message: t.nodes.issue.pinnedGone({ names }), tone: 'warn' })
   }
   const block = selfUpdateBlock(node.update)
   if (available !== null && block !== null) {
-    issues.push({ kind: 'manual_update', message: t.updates.issue.manual(available, block.reason), tone: 'warn' })
+    issues.push({
+      kind: 'manual_update',
+      message: t.updates.issue.manual({ version: available, why: block.reason }),
+      tone: 'warn',
+    })
   }
   return issues
 }

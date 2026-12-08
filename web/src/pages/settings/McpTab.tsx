@@ -15,7 +15,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardHeader } from '@/components/ui/card'
 import { Tooltip } from '@/components/ui/tooltip'
-import { t } from '@/i18n'
+import { lookup, t } from '@/i18n'
 import { mcpEndpoint } from '@/lib/mcp'
 import { formatDateTime, formatFullTime, formatRemaining } from '@/lib/time'
 import { useNow } from '@/lib/useNow'
@@ -38,10 +38,10 @@ const STATE_TONES: Partial<Record<string, Tone>> = {
 
 /** 一项权限：写它的代码（各语言、命令行、JWT 里都是这个写法），悬停看它管什么。不认识的只写代码。 */
 function Scope({ scope }: { scope: string }) {
-  const name = m.scopeNames[scope]
-  const hint = m.scopeHints[scope]
+  const name = lookup(m.scopeNames, scope)
+  const hint = lookup(m.scopeHints, scope)
   return (
-    <Tooltip content={name !== undefined && hint !== undefined ? m.scopeTip(name, hint) : undefined}>
+    <Tooltip content={name !== undefined && hint !== undefined ? m.scopeTip({ name, hint }) : undefined}>
       <Badge tabIndex={0} className="font-mono font-normal">
         {scope}
       </Badge>
@@ -73,9 +73,13 @@ function TokenRow({ token, networks, revoking, onRevoke }: TokenRowProps) {
         </div>
       </Td>
       <Td cell="row" label={m.colState} className="whitespace-nowrap">
-        <Tooltip content={token.revoked_at === null ? undefined : m.revokedAt(formatFullTime(token.revoked_at))}>
+        <Tooltip
+          content={token.revoked_at === null ? undefined : m.revokedAt({ time: formatFullTime(token.revoked_at) })}
+        >
           <span tabIndex={token.revoked_at === null ? undefined : 0} className="rounded-sm">
-            <StatusText tone={STATE_TONES[token.state] ?? 'idle'}>{m.state[token.state] ?? token.state}</StatusText>
+            <StatusText tone={STATE_TONES[token.state] ?? 'idle'}>
+              {lookup(m.state, token.state) ?? token.state}
+            </StatusText>
           </span>
         </Tooltip>
       </Td>
@@ -90,7 +94,7 @@ function TokenRow({ token, networks, revoking, onRevoke }: TokenRowProps) {
         {token.network === null ? (
           <span className="text-muted-foreground">{m.anyNetwork}</span>
         ) : network === undefined ? (
-          <span className="text-muted-foreground">{m.networkGone(token.network)}</span>
+          <span className="text-muted-foreground">{m.networkGone({ id: token.network })}</span>
         ) : (
           <Link to={networkPath(network.id)} className="rounded-sm hover:text-primary hover:underline">
             {network.name}
@@ -99,7 +103,7 @@ function TokenRow({ token, networks, revoking, onRevoke }: TokenRowProps) {
       </Td>
       <Td cell="row" label={m.colExpires} className="whitespace-nowrap">
         <div className="text-[13px] tabular">{formatDateTime(token.expires_at)}</div>
-        {remaining !== null ? <div className="text-xs text-muted-foreground">{m.remaining(remaining)}</div> : null}
+        {remaining !== null ? <div className="text-xs text-muted-foreground">{m.remaining({ remaining })}</div> : null}
       </Td>
       <Td cell="end" className="text-right">
         {/* 过期的、撤销了的没有什么可撤销的。 */}
@@ -109,7 +113,7 @@ function TokenRow({ token, networks, revoking, onRevoke }: TokenRowProps) {
             variant="ghost"
             pending={revoking}
             onClick={() => onRevoke(token)}
-            aria-label={m.revokeFor(token.name)}
+            aria-label={m.revokeFor({ name: token.name })}
           >
             {m.revoke}
           </Button>
@@ -136,13 +140,13 @@ export function McpTab() {
 
   const revoke = useAction(null, {
     mutationFn: (token: McpTokenInfo) => api.revokeMcpToken(token.id),
-    success: (_data, token) => m.revoked(token.name),
+    success: (_data, token) => m.revoked({ name: token.name }),
   })
 
   const onRevoke = async (token: McpTokenInfo) => {
     const confirmed = await confirm({
       tone: 'danger',
-      title: m.revokeTitle(token.name),
+      title: m.revokeTitle({ name: token.name }),
       body: m.revokeBody,
       confirmLabel: m.revokeConfirm,
     })

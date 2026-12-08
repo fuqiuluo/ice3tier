@@ -27,7 +27,7 @@ function Leg({
   const hops = entry === null ? null : hopsOf(entry.from, entry.to, entry.route)
   return (
     <section className="space-y-1" data-testid={testId}>
-      <h3 className="text-[13px] font-semibold">{g.forward(from.name, to.name)}</h3>
+      <h3 className="text-[13px] font-semibold">{g.forward({ a: from.name, b: to.name })}</h3>
       {entry === null ? (
         <p className="flex items-center gap-1.5 text-[13px] text-muted-foreground">
           {g.legNoData}
@@ -40,17 +40,19 @@ function Leg({
               {routeText(entry.route, name)}
             </StatusText>
             {entry.rtt_ms !== null ? (
-              <span className="ml-2 text-muted-foreground tabular">{t.routes.rtt(entry.rtt_ms)}</span>
+              <span className="ml-2 text-muted-foreground tabular">{t.routes.rtt({ ms: entry.rtt_ms })}</span>
             ) : null}
           </p>
           {hops !== null && hops.length > 2 ? (
             <p className="text-[13px] text-muted-foreground">{hops.map(name).join(t.routes.hopSeparator)}</p>
           ) : null}
           {entry.route.via === 'direct' ? (
-            <p className="font-mono text-xs text-muted-foreground">{t.routes.addr(entry.route.addr)}</p>
+            <p className="font-mono text-xs text-muted-foreground">{t.routes.addr({ addr: entry.route.addr })}</p>
           ) : null}
           <p className={entry.stale ? 'text-[13px] text-warn' : 'text-[13px] text-muted-foreground'}>
-            {entry.stale ? g.legStale(formatAge(entry.age_secs)) : t.routes.age(formatAge(entry.age_secs))}
+            {entry.stale
+              ? g.legStale({ age: formatAge(entry.age_secs) })
+              : t.routes.age({ age: formatAge(entry.age_secs) })}
           </p>
         </>
       )}

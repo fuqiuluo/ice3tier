@@ -56,7 +56,7 @@ export function forwardStatusView(
         ...base,
         tone: 'warn',
         label: s.targetOff,
-        detail: s.targetOffDetail(target),
+        detail: s.targetOffDetail({ target }),
         needsAttention: true,
       }
     case 'target_not_declared':
@@ -64,7 +64,7 @@ export function forwardStatusView(
         ...base,
         tone: 'warn',
         label: s.targetNotDeclared,
-        detail: s.targetNotDeclaredDetail(target),
+        detail: s.targetNotDeclaredDetail({ target }),
         needsAttention: true,
       }
     case 'access_denied':
@@ -72,7 +72,7 @@ export function forwardStatusView(
         ...base,
         tone: 'danger',
         label: s.accessDenied,
-        detail: s.accessDeniedDetail(listenName, target),
+        detail: s.accessDeniedDetail({ listen: listenName, target }),
         needsAttention: true,
         linkToRules: true,
       }
@@ -85,13 +85,18 @@ export function forwardStatusView(
         needsAttention: true,
       }
     case 'listener_offline':
-      return { ...base, tone: 'idle', label: s.listenerOffline, detail: s.listenerOfflineDetail(listenName) }
+      return {
+        ...base,
+        tone: 'idle',
+        label: s.listenerOffline,
+        detail: s.listenerOfflineDetail({ listen: listenName }),
+      }
     case 'target_offline':
       return {
         ...base,
         tone: 'idle',
         label: s.targetOffline,
-        detail: s.targetOfflineDetail(target),
+        detail: s.targetOfflineDetail({ target }),
         listen: listenView(forward.listen, { node: listenName, bind: forward.bind, online: true }),
       }
   }

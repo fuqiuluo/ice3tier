@@ -100,7 +100,7 @@ export function RoleBadges({ node, attached, exitUsers, size = 'sm' }: RoleBadge
   return (
     <>
       {node.relay !== null ? (
-        <Tooltip content={attached === undefined ? null : t.nodes.roleRelayAttached(attached)}>
+        <Tooltip content={attached === undefined ? null : t.nodes.roleRelayAttached({ n: attached })}>
           <Badge
             tabIndex={attached === undefined ? undefined : 0}
             data-testid={`relay-badge-${node.name}`}
@@ -115,7 +115,7 @@ export function RoleBadges({ node, attached, exitUsers, size = 'sm' }: RoleBadge
         </Tooltip>
       ) : null}
       {node.exit !== null ? (
-        <Tooltip content={exitUsers === undefined ? null : t.nodes.roleExitUsers(exitUsers)}>
+        <Tooltip content={exitUsers === undefined ? null : t.nodes.roleExitUsers({ n: exitUsers })}>
           <Badge tabIndex={exitUsers === undefined ? undefined : 0} className={className}>
             {md ? <DoorOpen aria-hidden /> : null}
             {t.nodes.roleExit}
@@ -199,7 +199,9 @@ function BatchGroupDialog({ network, nodes, mode, onClose }: BatchGroupDialogPro
       return api.setGroupMembers(network.id, target.id, adding ? { add: ids } : { remove: ids })
     },
     success: (_data, target) =>
-      adding ? t.nodes.batchAdded(nodes.length, target.name) : t.nodes.batchRemoved(nodes.length, target.name),
+      adding
+        ? t.nodes.batchAdded({ n: nodes.length, group: target.name })
+        : t.nodes.batchRemoved({ n: nodes.length, group: target.name }),
     toastError: false,
   })
   const failure = formFailure(apply.error, {})
@@ -209,7 +211,7 @@ function BatchGroupDialog({ network, nodes, mode, onClose }: BatchGroupDialogPro
     <FormDialog
       open
       onClose={() => onClose(false)}
-      title={adding ? t.nodes.batchAddTitle(nodes.length) : t.nodes.batchRemoveTitle(nodes.length)}
+      title={adding ? t.nodes.batchAddTitle({ n: nodes.length }) : t.nodes.batchRemoveTitle({ n: nodes.length })}
       size="sm"
       dirty={group !== null}
       submitLabel={adding ? t.nodes.batchAddSubmit : t.nodes.batchRemoveSubmit}
@@ -236,7 +238,7 @@ function BatchGroupDialog({ network, nodes, mode, onClose }: BatchGroupDialogPro
             options={choices.map((candidate) => ({
               value: candidate.id,
               label: candidate.name,
-              hint: t.access.graph.members(candidate.nodes.length),
+              hint: t.access.graph.members({ n: candidate.nodes.length }),
             }))}
             placeholder={groups.isSuccess && choices.length === 0 ? nothing : t.groups.picker.pickOne}
             searchPlaceholder={t.groups.picker.search}
@@ -347,7 +349,7 @@ export function NodesPage() {
   const onBatchDelete = async () => {
     const confirmed = await confirm({
       tone: 'danger',
-      title: t.nodes.batchDeleteTitle(selectedNodes.length),
+      title: t.nodes.batchDeleteTitle({ n: selectedNodes.length }),
       body: (
         <>
           <p className="font-medium text-foreground">{formatList(selectedNodes.map((node) => node.name))}</p>
@@ -358,8 +360,8 @@ export function NodesPage() {
     })
     if (!confirmed) return
     const { ok, failures } = await batchDelete.mutateAsync(selectedNodes)
-    if (failures.length === 0) toast.success(t.nodes.batchDeleted(ok))
-    else toast.error(t.nodes.batchDeleteFailed(ok, failures.length, failures[0] ?? ''))
+    if (failures.length === 0) toast.success(t.nodes.batchDeleted({ n: ok }))
+    else toast.error(t.nodes.batchDeleteFailed({ ok, failed: failures.length, reason: failures[0] ?? '' }))
     setSelected(new Set())
   }
 
@@ -388,7 +390,7 @@ export function NodesPage() {
     ...(filters.search.trim() !== ''
       ? [
           {
-            label: t.nodes.chipSearch(filters.search),
+            label: t.nodes.chipSearch({ text: filters.search }),
             remove: () => {
               setSearchText('')
               applyFilters({ search: '' })
@@ -397,15 +399,15 @@ export function NodesPage() {
         ]
       : []),
     ...filters.groups.map((id) => ({
-      label: t.nodes.chipGroup(groupName(id)),
+      label: t.nodes.chipGroup({ group: groupName(id) }),
       remove: () => applyFilters({ groups: toggled(filters.groups, id, false) }),
     })),
     ...filters.roles.map((role) => ({
-      label: t.nodes.chipRole(roleLabel(role)),
+      label: t.nodes.chipRole({ role: roleLabel(role) }),
       remove: () => applyFilters({ roles: toggled(filters.roles, role, false) }),
     })),
     ...filters.platforms.map((platform) => ({
-      label: t.nodes.chipPlatform(platform),
+      label: t.nodes.chipPlatform({ platform }),
       remove: () => applyFilters({ platforms: toggled(filters.platforms, platform, false) }),
     })),
   ]
@@ -527,7 +529,7 @@ export function NodesPage() {
                     <button
                       type="button"
                       onClick={chip.remove}
-                      aria-label={t.nodes.removeFilter(chip.label)}
+                      aria-label={t.nodes.removeFilter({ label: chip.label })}
                       className="flex size-4.5 items-center justify-center rounded-full text-muted-foreground hover:bg-border hover:text-foreground"
                     >
                       <X className="size-3" aria-hidden />
@@ -596,7 +598,7 @@ export function NodesPage() {
                     >
                       <Td cell="hide" className="pr-0">
                         <Checkbox
-                          aria-label={t.nodes.selectOne(node.name)}
+                          aria-label={t.nodes.selectOne({ name: node.name })}
                           checked={selected.has(node.id)}
                           onCheckedChange={(checked) =>
                             setSelected((current) => {
@@ -633,7 +635,7 @@ export function NodesPage() {
                       <Td cell="full">
                         <CellButton
                           onClick={() => setDialog({ kind: 'groups', node })}
-                          aria-label={t.nodes.editGroupsOf(node.name)}
+                          aria-label={t.nodes.editGroupsOf({ name: node.name })}
                           className={cn(node.groups.length === 0 && 'text-[13px] text-muted-foreground')}
                         >
                           {node.groups.length === 0 ? (
@@ -671,7 +673,7 @@ export function NodesPage() {
                         <VersionCell node={node} />
                       </Td>
                       <Td cell="end" className="pl-0 text-right" data-keep>
-                        <RowActions label={t.common.actionsFor(node.name)}>
+                        <RowActions label={t.common.actionsFor({ name: node.name })}>
                           <DropdownMenuItem onSelect={() => void navigate(nodePath(network.id, node.id))}>
                             <Server aria-hidden />
                             {t.nodes.menuDetails}
@@ -715,11 +717,11 @@ export function NodesPage() {
       {selectedNodes.length > 0 ? (
         <div
           role="region"
-          aria-label={t.nodes.selected(selectedNodes.length)}
+          aria-label={t.nodes.selected({ n: selectedNodes.length })}
           className="fixed bottom-6 left-1/2 z-30 flex -translate-x-1/2 animate-rise items-center gap-2 rounded-xl border bg-foreground py-2 pr-2 pl-4 text-sm text-background shadow-pop"
         >
           <span className="mr-2 font-medium tabular" aria-live="polite">
-            {t.nodes.selected(selectedNodes.length)}
+            {t.nodes.selected({ n: selectedNodes.length })}
           </span>
           <Button size="sm" onClick={() => setBatchGroup('add')}>
             <CirclePlus aria-hidden />

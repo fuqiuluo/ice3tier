@@ -118,7 +118,7 @@ export function GettingStarted({ network, nodes }: { network: Network; nodes: re
           <AddNodeFlow
             key={current}
             network={network}
-            intro={current === 2 ? <Notice>{g.step2Tip(t.capability.relay.full)}</Notice> : undefined}
+            intro={current === 2 ? <Notice>{g.step2Tip({ option: t.capability.relay.full })}</Notice> : undefined}
           />
         </div>
 

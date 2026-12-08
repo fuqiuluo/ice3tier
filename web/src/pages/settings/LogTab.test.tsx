@@ -3,12 +3,13 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
 
 import { type LogEntry } from '@/api/types'
-import { en } from '@/i18n/en'
-import { setLocale, t } from '@/i18n'
+import { messagesIn, setLocale, t } from '@/i18n'
 import { makeNode } from '@/test/fixtures'
 import { apiFailure, type ApiCall, fakeApi, NETWORK, renderWithApp } from '@/test/harness'
 
 import { LogTab } from './LogTab'
+
+const en = messagesIn('en')
 
 const s = t.settings.log
 
@@ -72,14 +73,14 @@ describe('操作记录', () => {
     expect(await screen.findByTestId('log-row-150')).toBeVisible()
     expect(screen.getByTestId('log-row-126')).toBeVisible()
     expect(screen.queryByTestId('log-row-125')).not.toBeInTheDocument()
-    expect(screen.getByTestId('log-count')).toHaveTextContent(t.common.rowsTotal(150))
-    expect(screen.getByText(t.common.pageOf(1, 6))).toBeVisible()
+    expect(screen.getByTestId('log-count')).toHaveTextContent(t.common.rowsTotal({ n: 150 }))
+    expect(screen.getByText(t.common.pageOf({ page: 1, pages: 6 }))).toBeVisible()
     expect(screen.getByRole('button', { name: t.common.prevPage })).toBeDisabled()
 
     await user.click(screen.getByRole('button', { name: t.common.nextPage }))
     expect(screen.getByTestId('log-row-125')).toBeVisible()
     expect(screen.queryByTestId('log-row-150')).not.toBeInTheDocument()
-    expect(screen.getByText(t.common.pageOf(2, 6))).toBeVisible()
+    expect(screen.getByText(t.common.pageOf({ page: 2, pages: 6 }))).toBeVisible()
 
     await user.click(screen.getByRole('button', { name: t.common.prevPage }))
     expect(screen.getByTestId('log-row-150')).toBeVisible()
@@ -91,8 +92,8 @@ describe('操作记录', () => {
   it('一次取不完的接着往前取：下一批从上一批最后一条的编号往前，取完才写一共几项', async () => {
     const api = fakeApi({ 'GET /log': serveFrom(MANY), 'GET /networks': [NETWORK], 'GET /networks/1/nodes': [] })
     renderWithApp(<LogTab />, { route: '/settings/log' })
-    expect(await screen.findByText(t.common.pageOf(1, 48))).toBeVisible()
-    expect(screen.getByTestId('log-count')).toHaveTextContent(t.common.rowsTotal(1200))
+    expect(await screen.findByText(t.common.pageOf({ page: 1, pages: 48 }))).toBeVisible()
+    expect(screen.getByTestId('log-count')).toHaveTextContent(t.common.rowsTotal({ n: 1200 }))
     const calls = api.callsTo('GET /log')
     expect(calls).toHaveLength(2)
     expect(calls[1]?.query.get('before')).toBe('201')
@@ -108,15 +109,15 @@ describe('操作记录', () => {
     })
     renderWithApp(<LogTab />, { route: '/settings/log' })
     const retry = await screen.findByRole('button', { name: t.common.retry })
-    expect(screen.getByTestId('log-count')).toHaveTextContent(s.loaded(1000))
+    expect(screen.getByTestId('log-count')).toHaveTextContent(s.loaded({ n: 1000 }))
     // 已经取回来的照样能翻。
-    expect(screen.getByText(t.common.pageOf(1, 40))).toBeVisible()
+    expect(screen.getByText(t.common.pageOf({ page: 1, pages: 40 }))).toBeVisible()
     expect(api.callsTo('GET /log')).toHaveLength(2)
 
     api.use({ 'GET /log': serve })
     await user.click(retry)
-    expect(await screen.findByText(t.common.pageOf(1, 48))).toBeVisible()
-    expect(screen.getByTestId('log-count')).toHaveTextContent(t.common.rowsTotal(1200))
+    expect(await screen.findByText(t.common.pageOf({ page: 1, pages: 48 }))).toBeVisible()
+    expect(screen.getByTestId('log-count')).toHaveTextContent(t.common.rowsTotal({ n: 1200 }))
   })
 
   it('地址里的页码直接生效；改了条件回到第一页', async () => {
@@ -125,10 +126,10 @@ describe('操作记录', () => {
     renderWithApp(<LogTab />, { route: '/settings/log?page=3' })
     expect(await screen.findByTestId('log-row-100')).toBeVisible()
     expect(screen.queryByTestId('log-row-150')).not.toBeInTheDocument()
-    expect(screen.getByText(t.common.pageOf(3, 6))).toBeVisible()
+    expect(screen.getByText(t.common.pageOf({ page: 3, pages: 6 }))).toBeVisible()
 
     await user.selectOptions(screen.getByRole('combobox', { name: s.filterAction }), 'node')
-    expect(await screen.findByText(t.common.pageOf(1, 6))).toBeVisible()
+    expect(await screen.findByText(t.common.pageOf({ page: 1, pages: 6 }))).toBeVisible()
     expect(screen.getByTestId('log-row-149')).toBeVisible()
   })
 
@@ -136,8 +137,11 @@ describe('操作记录', () => {
     setup()
     renderWithApp(<LogTab />, { route: '/settings/log' })
     const row = await screen.findByTestId('log-row-150')
-    expect(within(row).getByRole('link', { name: s.refLabels.credential(5) })).toHaveAttribute('href', '/n/1/proxies')
-    expect(await within(row).findByRole('link', { name: s.refLabels.node(2, 'laptop') })).toHaveAttribute(
+    expect(within(row).getByRole('link', { name: s.refLabels.credential({ id: 5 }) })).toHaveAttribute(
+      'href',
+      '/n/1/proxies',
+    )
+    expect(await within(row).findByRole('link', { name: s.refLabels.nodeNamed({ name: 'laptop' }) })).toHaveAttribute(
       'href',
       '/n/1/nodes/2',
     )
@@ -151,7 +155,7 @@ describe('操作记录', () => {
     await screen.findByTestId('log-row-150')
     await user.selectOptions(screen.getByRole('combobox', { name: s.filterAction }), 'credential')
     await waitFor(() => expect(api.callsTo('GET /log').at(-1)?.query.get('action')).toBe('credential'))
-    expect(await screen.findByTestId('log-count')).toHaveTextContent(t.common.rowsTotal(1))
+    expect(await screen.findByTestId('log-count')).toHaveTextContent(t.common.rowsTotal({ n: 1 }))
     expect(screen.queryByTestId('log-row-149')).not.toBeInTheDocument()
   })
 
@@ -160,13 +164,17 @@ describe('操作记录', () => {
     const api = setup()
     renderWithApp(<LogTab />, { route: '/settings/log' })
     const row = await screen.findByTestId('log-row-150')
-    await user.click(within(row).getByRole('button', { name: s.filterByRef(s.refLabels.credential(5)) }))
+    await user.click(
+      within(row).getByRole('button', { name: s.filterByRef({ label: s.refLabels.credential({ id: 5 }) }) }),
+    )
     await waitFor(() => expect(api.callsTo('GET /log').at(-1)?.query.get('ref')).toBe('credential:5'))
     expect(api.callsTo('GET /log').at(-1)?.query.get('network')).toBe('1')
-    expect(screen.getByTestId('log-ref-filter')).toHaveTextContent(s.refChip(s.refLabels.credential(5)))
-    expect(await screen.findByTestId('log-count')).toHaveTextContent(t.common.rowsTotal(1))
+    expect(screen.getByTestId('log-ref-filter')).toHaveTextContent(
+      s.refChip({ label: s.refLabels.credential({ id: 5 }) }),
+    )
+    expect(await screen.findByTestId('log-count')).toHaveTextContent(t.common.rowsTotal({ n: 1 }))
 
-    await user.click(screen.getByRole('button', { name: s.refRemove(s.refLabels.credential(5)) }))
+    await user.click(screen.getByRole('button', { name: s.refRemove({ label: s.refLabels.credential({ id: 5 }) }) }))
     await waitFor(() => expect(api.callsTo('GET /log').at(-1)?.query.get('ref')).toBeNull())
     expect(await screen.findByTestId('log-row-149')).toBeVisible()
   })
@@ -191,10 +199,10 @@ describe('操作记录', () => {
     await screen.findByTestId('log-row-150')
     const search = screen.getByRole('searchbox', { name: s.searchPlaceholder })
     await user.type(search, 'phone')
-    expect(screen.getByTestId('log-count')).toHaveTextContent(`${t.common.rowsTotal(1)} / 150`)
+    expect(screen.getByTestId('log-count')).toHaveTextContent(`${t.common.rowsTotal({ n: 1 })} / 150`)
     await user.clear(search)
-    await user.type(search, s.actions['credential.revoke'])
-    expect(screen.getByTestId('log-count')).toHaveTextContent(`${t.common.rowsTotal(1)} / 150`)
+    await user.type(search, s.actions.credential_revoke)
+    expect(screen.getByTestId('log-count')).toHaveTextContent(`${t.common.rowsTotal({ n: 1 })} / 150`)
     // 第 30 条在第五页上，照样找得到；只剩一页，不显示翻页。
     await user.clear(search)
     await user.type(search, '第 30 条')
@@ -206,7 +214,7 @@ describe('操作记录', () => {
     setup()
     renderWithApp(<LogTab />, { route: '/settings/log' })
     const row = await screen.findByTestId('log-row-150')
-    expect(within(row).getByTestId('log-action')).toHaveTextContent(s.actions['credential.revoke'])
+    expect(within(row).getByTestId('log-action')).toHaveTextContent(s.actions.credential_revoke)
     expect(within(row).getByTestId('log-detail')).toHaveTextContent('凭据 #5 phone 已吊销')
   })
 
@@ -215,8 +223,8 @@ describe('操作记录', () => {
     setup()
     renderWithApp(<LogTab />, { route: '/settings/log' })
     const row = await screen.findByTestId('log-row-150')
-    expect(within(row).getByTestId('log-action')).toHaveTextContent(en.settings.log.actions['credential.revoke'])
-    expect(within(row).getByRole('link', { name: en.settings.log.refLabels.credential(5) })).toBeVisible()
+    expect(within(row).getByTestId('log-action')).toHaveTextContent(en.settings.log.actions.credential_revoke)
+    expect(within(row).getByRole('link', { name: en.settings.log.refLabels.credential({ id: 5 }) })).toBeVisible()
     expect(within(row).getByTestId('log-detail')).toHaveTextContent('凭据 #5 phone 已吊销')
   })
 
@@ -253,8 +261,8 @@ describe('操作记录', () => {
       })
       renderWithApp(<LogTab />, { route: '/settings/log' })
       const row = await screen.findByTestId('log-row-7')
-      expect(within(row).getByTestId('log-action')).toHaveTextContent(t.settings.log.actions['group.members'])
-      expect(within(row).getByRole('link', { name: t.settings.log.refLabels.group(3) })).toHaveAttribute(
+      expect(within(row).getByTestId('log-action')).toHaveTextContent(t.settings.log.actions.group_members)
+      expect(within(row).getByRole('link', { name: t.settings.log.refLabels.group({ id: 3 }) })).toHaveAttribute(
         'href',
         '/n/1/groups?focus=3',
       )
@@ -354,13 +362,13 @@ describe('操作记录', () => {
       renderWithApp(<LogTab />, { route: '/settings/log' })
       const row = await screen.findByTestId('log-row-15')
       const actor = within(row).getByTestId('log-actor')
-      expect(actor).toHaveTextContent(t.settings.log.actor.mcp('claude-code'))
+      expect(actor).toHaveTextContent(t.settings.log.actor.mcp({ name: 'claude-code' }))
       // 操作和对象照旧写。
-      expect(within(row).getByTestId('log-action')).toHaveTextContent(t.settings.log.actions['node.update'])
+      expect(within(row).getByTestId('log-action')).toHaveTextContent(t.settings.log.actions.node_update)
       expect(within(row).getByTestId('log-detail')).toHaveTextContent('节点 #2 laptop 改名')
       // 键盘聚焦和悬停一样弹出说明，不用等悬停的那一下延迟。
       act(() => actor.focus())
-      expect(await screen.findByRole('tooltip')).toHaveTextContent(t.settings.log.actor.jti('jti-claude'))
+      expect(await screen.findByRole('tooltip')).toHaveTextContent(t.settings.log.actor.jti({ jti: 'jti-claude' }))
       // 管理员自己签发、撤销令牌的那几条不注。
       for (const id of [14, 13, 12, 11, 10]) {
         expect(within(screen.getByTestId(`log-row-${id}`)).queryByTestId('log-actor')).not.toBeInTheDocument()
@@ -375,15 +383,15 @@ describe('操作记录', () => {
       const scopes = ['read', 'nodes:enroll'].join(t.common.listSeparator)
       const action = (id: number) => within(screen.getByTestId(`log-row-${id}`)).getByTestId('log-action')
       await screen.findByTestId('log-row-14')
-      expect(action(14)).toHaveTextContent(say.mcpTokenCreate(3, 'claude-code', scopes, 'home'))
-      expect(action(13)).toHaveTextContent(say.mcpTokenCreate(4, 'cursor', 'read', null))
-      expect(action(12)).toHaveTextContent(say.mcpTokenRevoke(4, 'cursor'))
-      expect(action(11)).toHaveTextContent(say.mcpKeyRotate(2))
+      expect(action(14)).toHaveTextContent(say.mcpTokenCreate({ id: 3, name: 'claude-code', scopes, network: 'home' }))
+      expect(action(13)).toHaveTextContent(say.mcpTokenCreateAnyNetwork({ id: 4, name: 'cursor', scopes: 'read' }))
+      expect(action(12)).toHaveTextContent(say.mcpTokenRevoke({ id: 4, name: 'cursor' }))
+      expect(action(11)).toHaveTextContent(say.mcpKeyRotate({ revoked: 2 }))
       for (const id of [14, 13, 12, 11]) {
         expect(within(screen.getByTestId(`log-row-${id}`)).queryByTestId('log-detail')).not.toBeInTheDocument()
       }
       // 没有参数的旧记录：写操作的名字，原话照旧作补充。
-      expect(action(10)).toHaveTextContent(t.settings.log.actions['mcp.token.revoke'])
+      expect(action(10)).toHaveTextContent(t.settings.log.actions.mcp_token_revoke)
       expect(within(screen.getByTestId('log-row-10')).getByTestId('log-detail')).toHaveTextContent(
         '撤销 MCP 令牌 #1（old）',
       )
@@ -392,22 +400,22 @@ describe('操作记录', () => {
 
   it('写出来的句子：只限一个网络的写网络的名字，不限的写不限', () => {
     const say = t.settings.log.sentences
-    expect(say.mcpTokenCreate(3, 'claude-code', 'read', 'home')).toBe(
+    expect(say.mcpTokenCreate({ id: 3, name: 'claude-code', scopes: 'read', network: 'home' })).toBe(
       '签发 MCP 令牌 #3（claude-code），权限 read，只限网络 home',
     )
-    expect(say.mcpTokenCreate(3, 'claude-code', 'read', null)).toBe(
+    expect(say.mcpTokenCreateAnyNetwork({ id: 3, name: 'claude-code', scopes: 'read' })).toBe(
       '签发 MCP 令牌 #3（claude-code），权限 read，不限网络',
     )
     setLocale('en', { remember: false })
-    expect(say.mcpTokenCreate(3, 'claude-code', 'read, nodes:enroll', 'home')).toBe(
+    expect(say.mcpTokenCreate({ id: 3, name: 'claude-code', scopes: 'read, nodes:enroll', network: 'home' })).toBe(
       'MCP token #3 issued (claude-code), scopes read, nodes:enroll, network home only',
     )
-    expect(say.mcpTokenCreate(3, 'claude-code', 'read', null)).toBe(
+    expect(say.mcpTokenCreateAnyNetwork({ id: 3, name: 'claude-code', scopes: 'read' })).toBe(
       'MCP token #3 issued (claude-code), scopes read, any network',
     )
-    expect(say.mcpTokenRevoke(3, 'claude-code')).toBe('MCP token #3 revoked (claude-code)')
-    expect(say.mcpKeyRotate(1)).toBe('MCP signing key changed; 1 token issued before is void')
-    expect(say.mcpKeyRotate(2)).toBe('MCP signing key changed; 2 tokens issued before are void')
+    expect(say.mcpTokenRevoke({ id: 3, name: 'claude-code' })).toBe('MCP token #3 revoked (claude-code)')
+    expect(say.mcpKeyRotate({ revoked: 1 })).toBe('MCP signing key changed; 1 token issued before is void')
+    expect(say.mcpKeyRotate({ revoked: 2 })).toBe('MCP signing key changed; 2 tokens issued before are void')
   })
 
   it('搜索找得到做这件事的令牌：按名字，按 jti（签发它的那一条也算）', async () => {
@@ -417,15 +425,15 @@ describe('操作记录', () => {
     await screen.findByTestId('log-row-15')
     const search = screen.getByRole('searchbox', { name: s.searchPlaceholder })
     await user.type(search, 'jti-claude')
-    expect(screen.getByTestId('log-count')).toHaveTextContent(`${t.common.rowsTotal(2)} / 6`)
+    expect(screen.getByTestId('log-count')).toHaveTextContent(`${t.common.rowsTotal({ n: 2 })} / 6`)
     expect(screen.getByTestId('log-row-15')).toBeVisible()
     expect(screen.getByTestId('log-row-14')).toBeVisible()
     await user.clear(search)
-    await user.type(search, s.actor.mcp('claude-code'))
-    expect(screen.getByTestId('log-count')).toHaveTextContent(`${t.common.rowsTotal(1)} / 6`)
+    await user.type(search, s.actor.mcp({ name: 'claude-code' }))
+    expect(screen.getByTestId('log-count')).toHaveTextContent(`${t.common.rowsTotal({ n: 1 })} / 6`)
     await user.clear(search)
     await user.type(search, 'nodes:enroll')
-    expect(screen.getByTestId('log-count')).toHaveTextContent(`${t.common.rowsTotal(1)} / 6`)
+    expect(screen.getByTestId('log-count')).toHaveTextContent(`${t.common.rowsTotal({ n: 1 })} / 6`)
     expect(screen.getByTestId('log-row-14')).toBeVisible()
   })
 
@@ -435,11 +443,11 @@ describe('操作记录', () => {
     renderWithApp(<LogTab />, { route: '/settings/log' })
     await screen.findByTestId('log-row-15')
     const select = screen.getByRole('combobox', { name: s.filterAction })
-    expect(within(select).getByRole('option', { name: s.actions['mcp.token.create'] })).toHaveValue('mcp.token.create')
-    expect(within(select).getByRole('option', { name: s.actions['mcp.key.rotate'] })).toHaveValue('mcp.key.rotate')
-    await user.selectOptions(select, s.kindAll(s.kinds.mcp))
+    expect(within(select).getByRole('option', { name: s.actions.mcp_token_create })).toHaveValue('mcp.token.create')
+    expect(within(select).getByRole('option', { name: s.actions.mcp_key_rotate })).toHaveValue('mcp.key.rotate')
+    await user.selectOptions(select, s.kindAll({ kind: s.kinds.mcp }))
     await waitFor(() => expect(api.callsTo('GET /log').at(-1)?.query.get('action')).toBe('mcp'))
-    expect(await screen.findByTestId('log-count')).toHaveTextContent(t.common.rowsTotal(5))
+    expect(await screen.findByTestId('log-count')).toHaveTextContent(t.common.rowsTotal({ n: 5 }))
     expect(screen.queryByTestId('log-row-15')).not.toBeInTheDocument()
   })
 

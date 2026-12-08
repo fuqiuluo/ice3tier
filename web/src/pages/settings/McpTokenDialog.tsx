@@ -11,7 +11,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogBody, DialogContent, DialogFooter } from '@/components/ui/dialog'
 import { Field } from '@/components/ui/field'
 import { Input, NativeSelect } from '@/components/ui/input'
-import { t } from '@/i18n'
+import { lookup, t } from '@/i18n'
 import { claudeMcpAddCommand } from '@/lib/commands'
 import { formatList } from '@/lib/format'
 import {
@@ -159,7 +159,11 @@ export function McpTokenDialog({ networks, onClose }: McpTokenDialogProps) {
             </NativeSelect>
           )}
         </Field>
-        <Field label={d.lifetime} hint={d.lifetimeHint(MCP_MAX_LIFETIME_DAYS)} error={fieldError(failure, 'lifetime')}>
+        <Field
+          label={d.lifetime}
+          hint={d.lifetimeHint({ days: MCP_MAX_LIFETIME_DAYS })}
+          error={fieldError(failure, 'lifetime')}
+        >
           {(props) => (
             <NativeSelect
               {...props}
@@ -171,7 +175,7 @@ export function McpTokenDialog({ networks, onClose }: McpTokenDialogProps) {
             >
               {MCP_LIFETIME_DAYS.map((choice) => (
                 <option key={choice} value={choice}>
-                  {t.time.days(choice)}
+                  {t.time.days({ n: choice })}
                 </option>
               ))}
             </NativeSelect>
@@ -197,13 +201,13 @@ export function McpTokenDialog({ networks, onClose }: McpTokenDialogProps) {
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-baseline gap-x-2">
                     <label htmlFor={id} className={cn('text-sm', blocked && 'text-muted-foreground')}>
-                      {m.scopeNames[scope]}
+                      {lookup(m.scopeNames, scope) ?? scope}
                     </label>
                     <code className="font-mono text-xs text-muted-foreground">{scope}</code>
                   </div>
                   {/* 不能勾的那两行写为什么不能，而不是它管什么。 */}
                   <p id={`${id}-hint`} className="text-[13px] text-muted-foreground">
-                    {blocked ? d.globalOnly : m.scopeHints[scope]}
+                    {blocked ? d.globalOnly : lookup(m.scopeHints, scope)}
                   </p>
                 </div>
               </div>
@@ -245,7 +249,20 @@ function IssuedDialog({ issued, networks, onClose }: IssuedDialogProps) {
     <Dialog open onOpenChange={(next) => (next ? undefined : onClose())}>
       <DialogContent
         title={i.title}
-        description={i.summary(info.name, formatList(info.scopes), network, formatDateTime(info.expires_at))}
+        description={
+          network === null
+            ? i.summaryAnyNetwork({
+                name: info.name,
+                scopes: formatList(info.scopes),
+                expires: formatDateTime(info.expires_at),
+              })
+            : i.summary({
+                name: info.name,
+                scopes: formatList(info.scopes),
+                network,
+                expires: formatDateTime(info.expires_at),
+              })
+        }
         dismissible={false}
         className="md:max-w-2xl"
       >
@@ -263,7 +280,7 @@ function IssuedDialog({ issued, networks, onClose }: IssuedDialogProps) {
             <CodeBlock copy={command} copyLabel={i.copyCommand} label={i.claude} testId="mcp-claude-command">
               {command}
             </CodeBlock>
-            <p className="text-[13px] break-words text-muted-foreground">{i.otherClients(endpoint)}</p>
+            <p className="text-[13px] break-words text-muted-foreground">{i.otherClients({ endpoint })}</p>
           </section>
         </DialogBody>
         <DialogFooter>

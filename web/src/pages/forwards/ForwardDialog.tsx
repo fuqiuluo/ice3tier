@@ -93,7 +93,7 @@ export function ForwardDialog({ network, forward, open, onClose }: ForwardDialog
   // 0.1.11 起目标是管理员的开关：没打开时这里就能打开，不用去节点上声明。
   const turnOn = useAction(network.id, {
     mutationFn: (id: NodeId) => api.updateNode(network.id, id, { forward_target: true }),
-    success: (_saved: unknown, id: NodeId) => t.nodes.detail.forwardOnToast(nodeName(all, id)),
+    success: (_saved: unknown, id: NodeId) => t.nodes.detail.forwardOnToast({ name: nodeName(all, id) }),
   })
   if (awaiting !== !targetDeclared) setAwaiting(!targetDeclared)
 
@@ -137,7 +137,9 @@ export function ForwardDialog({ network, forward, open, onClose }: ForwardDialog
       if (forward !== null) return d.saved
       if (!saved.enabled) return d.createdDisabled
       // 端口是节点挑的：这时还不知道是哪个，列表里那一行等它报上来再写出地址。
-      return parseSocketAddr(saved.bind)?.port === 0 ? d.createdPicked(listenName) : d.created(listenName, saved.bind)
+      return parseSocketAddr(saved.bind)?.port === 0
+        ? d.createdPicked({ listen: listenName })
+        : d.created({ listen: listenName, bind: saved.bind })
     },
     toastError: false,
   })
@@ -182,14 +184,16 @@ export function ForwardDialog({ network, forward, open, onClose }: ForwardDialog
       : scope === 'mesh'
         ? listen === undefined
           ? d.whoMeshDescNoNode
-          : d.whoMeshDesc(listen.virtual_ip)
+          : d.whoMeshDesc({ ip: listen.virtual_ip })
         : undefined
 
   return (
     <FormDialog
       open={open}
       onClose={onClose}
-      title={forward === null ? d.createTitle : d.editTitle(forward.name === '' ? forward.bind : forward.name)}
+      title={
+        forward === null ? d.createTitle : d.editTitle({ name: forward.name === '' ? forward.bind : forward.name })
+      }
       dirty={dirty}
       requireDirty={forward !== null}
       submitLabel={forward === null ? d.submitCreate : d.submitEdit}
@@ -308,11 +312,11 @@ export function ForwardDialog({ network, forward, open, onClose }: ForwardDialog
                   </Button>
                 }
               >
-                {d.targetOff(target.name)}
+                {d.targetOff({ name: target.name })}
               </Notice>
             ) : (
               <div>
-                <Notice tone="warn">{d.targetHowTo(target.name)}</Notice>
+                <Notice tone="warn">{d.targetHowTo({ name: target.name })}</Notice>
                 <DeclareHowTo capability="forward" nodeName={target.name} waiting className="mt-2" />
               </div>
             )
@@ -351,7 +355,11 @@ export function ForwardDialog({ network, forward, open, onClose }: ForwardDialog
           check.data.allowed ? (
             <p className="flex items-center gap-1.5 text-[13px] text-ok" data-testid="forward-check">
               <CircleCheck className="size-4 shrink-0" aria-hidden />
-              {d.checkAllowed(listen.name, target.name, formatList(check.data.rules.map(ruleLabel)))}
+              {d.checkAllowed({
+                listen: listen.name,
+                target: target.name,
+                rules: formatList(check.data.rules.map(ruleLabel)),
+              })}
             </p>
           ) : (
             <Notice
@@ -365,7 +373,7 @@ export function ForwardDialog({ network, forward, open, onClose }: ForwardDialog
                 </Link>
               }
             >
-              <span data-testid="forward-check">{d.checkDenied(listen.name, target.name)}</span>
+              <span data-testid="forward-check">{d.checkDenied({ listen: listen.name, target: target.name })}</span>
             </Notice>
           )
         ) : null}
@@ -390,7 +398,7 @@ export function ForwardDialog({ network, forward, open, onClose }: ForwardDialog
             <ClassSelect
               {...props}
               value={serviceClass}
-              inheritLabel={t.serviceClass.inheritNetwork(classLabel(network.class ?? 'auto'))}
+              inheritLabel={t.serviceClass.inheritNetwork({ value: classLabel(network.class ?? 'auto') })}
               onChange={change(setServiceClass)}
             />
           )}

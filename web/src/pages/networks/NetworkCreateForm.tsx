@@ -19,7 +19,7 @@ function overlapMessage(raw: string, networks: readonly Network[]): string | nul
   for (const other of networks) {
     const otherCidr = parseCidr(other.cidr)
     if (otherCidr !== null && cidrOverlaps(cidr, otherCidr)) {
-      return t.networks.cidrOverlaps(other.name, other.cidr)
+      return t.networks.cidrOverlaps({ other: other.name, otherCidr: other.cidr })
     }
   }
   return null
@@ -43,7 +43,7 @@ export function useNetworkCreateForm(onCreated: (network: Network) => void) {
 
   const create = useAction(null, {
     mutationFn: () => api.createNetwork({ name: nameValue.trim().toLowerCase(), cidr: cidrValue.trim() }),
-    success: (network) => t.networks.created(network.name),
+    success: (network) => t.networks.created({ name: network.name }),
     toastError: false,
   })
 
@@ -64,9 +64,9 @@ export function useNetworkCreateForm(onCreated: (network: Network) => void) {
     <>
       <Field
         label={t.networks.nameLabel}
-        hint={t.networks.nameHint(
-          nameValue.trim() === '' ? t.networks.namePlaceholder : nameValue.trim().toLowerCase(),
-        )}
+        hint={t.networks.nameHint({
+          suffix: nameValue.trim() === '' ? t.networks.namePlaceholder : nameValue.trim().toLowerCase(),
+        })}
         error={(touched || name !== null ? nameProblem : null) ?? fieldError(failure, 'name')}
       >
         {(props) => (

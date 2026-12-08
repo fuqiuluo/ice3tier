@@ -49,8 +49,8 @@ export function listenView(status: ListenStatus | null, context: ListenContext):
   const base = { local: null, picked: null, traffic: null, needsAttention: false, reported: null }
   if (status === null) {
     return context.online
-      ? { ...base, tone: 'idle', label: s.pending, detail: s.pendingDetail(node) }
-      : { ...base, tone: 'idle', label: s.offline, detail: s.offlineDetail(node) }
+      ? { ...base, tone: 'idle', label: s.pending, detail: s.pendingDetail({ node }) }
+      : { ...base, tone: 'idle', label: s.offline, detail: s.offlineDetail({ node }) }
   }
   const traffic: ListenTraffic = {
     connections: status.connections,
@@ -79,7 +79,7 @@ export function listenView(status: ListenStatus | null, context: ListenContext):
         ...base,
         tone: 'danger',
         label: s.portInUse,
-        detail: s.portInUseDetail(node, port),
+        detail: s.portInUseDetail({ node, port }),
         reported: status.detail,
         needsAttention: true,
       }
@@ -88,7 +88,7 @@ export function listenView(status: ListenStatus | null, context: ListenContext):
         ...base,
         tone: 'danger',
         label: s.failed,
-        detail: s.failedDetail(node, bind),
+        detail: s.failedDetail({ node, bind }),
         reported: status.detail,
         needsAttention: true,
       }
@@ -97,7 +97,7 @@ export function listenView(status: ListenStatus | null, context: ListenContext):
         ...base,
         tone: 'danger',
         label: s.unsupported,
-        detail: s.unsupportedDetail(node),
+        detail: s.unsupportedDetail({ node }),
         reported: status.detail,
         needsAttention: true,
       }

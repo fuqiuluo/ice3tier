@@ -129,7 +129,9 @@ function Direction({ leg, name, reverse }: { leg: PathLeg; name: (id: NodeId) =>
   return (
     <div data-testid={reverse ? 'path-reverse' : 'path-forward'} data-source={view.state}>
       <div className="flex min-w-0 items-baseline gap-2 text-[13px]">
-        <span className="shrink-0 text-xs text-muted-foreground">{p.forward(leg.from.name, leg.to.name)}</span>
+        <span className="shrink-0 text-xs text-muted-foreground">
+          {p.forward({ a: leg.from.name, b: leg.to.name })}
+        </span>
         <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
           <span aria-hidden className={cn('size-1.5 shrink-0 rounded-full', DOT[view.route?.tone ?? 'idle'])} />
           <span className={cn('truncate', view.route === null && 'text-muted-foreground')}>
@@ -230,7 +232,7 @@ export function PairRow({
                     ? p.querying
                     : queriedAgo === null
                       ? d.live
-                      : `${d.live} · ${p.queried(formatAge(queriedAgo))}`}
+                      : `${d.live} · ${p.queried({ age: formatAge(queriedAgo) })}`}
                 </span>
               </Tooltip>
               <span className="flex items-center">

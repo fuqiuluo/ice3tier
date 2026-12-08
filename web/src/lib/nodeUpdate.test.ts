@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { type ReleaseInfo, type UpdateStatus } from '@/api/types'
-import { setLocale, t } from '@/i18n'
-import { en } from '@/i18n/en'
+import { messagesIn, setLocale, t } from '@/i18n'
 import { makeNode, makeUpdate } from '@/test/fixtures'
 
 import { nodeIssues } from './nodeIssues'
@@ -18,6 +17,8 @@ import {
 } from './nodeUpdate'
 import { sourceKind, validateSource } from './releaseSource'
 
+const en = messagesIn('en')
+
 const u = t.updates
 
 const RELEASE: ReleaseInfo = {
@@ -30,7 +31,7 @@ const RELEASE: ReleaseInfo = {
 }
 const AUTO: UpdateContext = { release: RELEASE, autoUpdate: true, paused: [] }
 const MANUAL: UpdateContext = { release: RELEASE, autoUpdate: false, paused: [] }
-const when = () => t.time.minutesAgo(3)
+const when = () => t.time.minutesAgo({ n: 3 })
 
 const withStatus = (status: UpdateStatus) => makeNode(1, 'nas', { update: makeUpdate({ status }) })
 
@@ -45,14 +46,16 @@ describe('describeUpdate：节点的更新情况怎么说', () => {
     expect(describeUpdate(node, AUTO, when)).toMatchObject({
       kind: 'available',
       tone: 'warn',
-      label: u.state.available('0.3.0'),
+      label: u.state.available({ version: '0.3.0' }),
       detail: u.state.availableAuto,
     })
     expect(describeUpdate(node, MANUAL, when).detail).toBe(u.state.availableManual)
     // 设置里开关就在表的上面：不再每行都说"自动更新已关闭"。
     expect(describeUpdate(node, MANUAL, when, { autoSwitchShown: true }).detail).toBeNull()
     expect(describeUpdate({ ...node, online: false }, AUTO, when).detail).toBe(u.state.availableOffline)
-    expect(describeUpdate(node, { ...AUTO, paused: ['0.3.0'] }, when).detail).toBe(u.state.availablePaused('0.3.0'))
+    expect(describeUpdate(node, { ...AUTO, paused: ['0.3.0'] }, when).detail).toBe(
+      u.state.availablePaused({ version: '0.3.0' }),
+    )
   })
 
   it('有新版本但不能自己更新：灰色，写原因和做法', () => {
@@ -71,7 +74,11 @@ describe('describeUpdate：节点的更新情况怎么说', () => {
       AUTO,
       when,
     )
-    expect(downloading).toMatchObject({ kind: 'in_progress', tone: 'relay', label: u.state.downloading(25) })
+    expect(downloading).toMatchObject({
+      kind: 'in_progress',
+      tone: 'relay',
+      label: u.state.downloading({ percent: 25 }),
+    })
     expect(downloading.progress).toBeCloseTo(0.25)
     expect(describeUpdate(withStatus({ state: 'waiting_for_idle', version: '0.3.0' }), AUTO, when)).toMatchObject({
       kind: 'waiting',
@@ -94,7 +101,7 @@ describe('describeUpdate：节点的更新情况怎么说', () => {
     expect(rejected).toMatchObject({
       kind: 'failed',
       tone: 'danger',
-      detail: u.state.failedRejected('0.3.0'),
+      detail: u.state.failedRejected({ version: '0.3.0' }),
       reason: '自检没有通过',
     })
     const notInstalled = describeUpdate(
@@ -115,7 +122,7 @@ describe('describeUpdate：节点的更新情况怎么说', () => {
     expect(describeUpdate(node, AUTO, when)).toMatchObject({
       kind: 'failed',
       label: u.state.lastFailed,
-      detail: u.state.lastFailedDetail('0.3.0', t.time.minutesAgo(3)),
+      detail: u.state.lastFailedDetail({ version: '0.3.0', age: t.time.minutesAgo({ n: 3 }) }),
       reason: '连不上 controller',
     })
   })
@@ -124,12 +131,12 @@ describe('describeUpdate：节点的更新情况怎么说', () => {
     const ordered = makeNode(1, 'nas', {
       update: makeUpdate({ available: '0.3.0', ordered: { version: '0.3.0', timing: 'after_drain' } }),
     })
-    expect(describeUpdate(ordered, AUTO, when).detail).toBe(u.state.ordered('0.3.0', 'after_drain'))
+    expect(describeUpdate(ordered, AUTO, when).detail).toBe(u.state.ordered({ version: '0.3.0', when: 'after_drain' }))
     const pkg = makeNode(1, 'nas', { update: makeUpdate({ available: '0.3.0', waiting: 'package' }) })
     expect(describeUpdate(pkg, AUTO, when)).toMatchObject({
       kind: 'waiting',
       label: u.state.waitingPackage,
-      detail: u.state.waitingPackageDetail('linux-x86_64'),
+      detail: u.state.waitingPackageDetail({ platform: 'linux-x86_64' }),
     })
     const turn = makeNode(1, 'hk', { update: makeUpdate({ available: '0.3.0', waiting: 'relay_turn' }) })
     expect(describeUpdate(turn, AUTO, when).label).toBe(u.state.waitingRelayTurn)
@@ -140,12 +147,12 @@ describe('describeUpdate：节点的更新情况怎么说', () => {
     expect(describeUpdate(arm, AUTO, when)).toMatchObject({
       kind: 'behind',
       tone: 'warn',
-      label: u.state.behind('0.3.0'),
-      detail: u.state.behindNoPackage('0.3.0', 'linux-aarch64'),
+      label: u.state.behind({ version: '0.3.0' }),
+      detail: u.state.behindNoPackage({ version: '0.3.0', platform: 'linux-aarch64' }),
     })
     const tooOld = { ...AUTO, release: { ...RELEASE, controller_too_old: true } }
     expect(describeUpdate(makeNode(1, 'nas'), tooOld, when).detail).toBe(
-      u.state.behindControllerTooOld('0.3.0', '0.2.0'),
+      u.state.behindControllerTooOld({ version: '0.3.0', min: '0.2.0' }),
     )
   })
 

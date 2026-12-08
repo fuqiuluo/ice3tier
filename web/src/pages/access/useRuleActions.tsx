@@ -20,11 +20,11 @@ export function useRuleActions(network: Network, graph: AccessGraph) {
     mutationFn: ({ rule, enabled }: { rule: Rule; enabled: boolean }) =>
       api.updateRule(network.id, rule.id, { enabled }),
     success: (_data, { rule, enabled }) =>
-      enabled ? t.access.enabledToast(ruleLabel(rule)) : t.access.disabledToast(ruleLabel(rule)),
+      enabled ? t.access.enabledToast({ label: ruleLabel(rule) }) : t.access.disabledToast({ label: ruleLabel(rule) }),
   })
   const remove = useAction(network.id, {
     mutationFn: (rule: Rule) => api.deleteRule(network.id, rule.id),
-    success: (_data, rule) => t.access.deletedToast(ruleLabel(rule)),
+    success: (_data, rule) => t.access.deletedToast({ label: ruleLabel(rule) }),
   })
 
   const without = (rule: Rule) =>
@@ -41,8 +41,8 @@ export function useRuleActions(network: Network, graph: AccessGraph) {
         const isolates = diff.connectedAfter === 0
         const confirmed = await confirm({
           tone: isolates ? 'danger' : 'normal',
-          title: t.access.disableTitle(ruleLabel(rule)),
-          body: isolates ? t.access.lossAll : t.access.lossBody(diff.lost),
+          title: t.access.disableTitle({ label: ruleLabel(rule) }),
+          body: isolates ? t.access.lossAll : t.access.lossBody({ pairs: diff.lost }),
           confirmLabel: t.access.disableConfirm,
         })
         if (!confirmed) return
@@ -56,9 +56,13 @@ export function useRuleActions(network: Network, graph: AccessGraph) {
     const isolates = diff !== null && diff.lost > 0 && diff.connectedAfter === 0
     const confirmed = await confirm({
       tone: isolates ? 'danger' : 'normal',
-      title: t.access.deleteTitle(ruleLabel(rule)),
+      title: t.access.deleteTitle({ label: ruleLabel(rule) }),
       // 没有谁会因此失去访问时不写正文：标题已经说清了。
-      body: isolates ? t.access.lossAll : diff !== null && diff.lost > 0 ? t.access.lossBody(diff.lost) : undefined,
+      body: isolates
+        ? t.access.lossAll
+        : diff !== null && diff.lost > 0
+          ? t.access.lossBody({ pairs: diff.lost })
+          : undefined,
       confirmLabel: t.access.deleteConfirm,
     })
     if (confirmed) remove.mutate(rule)

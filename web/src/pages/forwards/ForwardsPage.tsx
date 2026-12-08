@@ -72,7 +72,7 @@ function ListenLine({ forward, view }: { forward: Forward; view: ForwardStatusVi
       {port === 0 && picked !== null && view.listen?.local != null ? (
         <Tooltip content={f.pickedHint}>
           <span tabIndex={0} className="cursor-help rounded-sm" data-testid={`forward-picked-${forward.id}`}>
-            <Address>{view.listen.local}</Address> · {f.picked(picked)}
+            <Address>{view.listen.local}</Address> · {f.picked({ port: picked })}
           </span>
         </Tooltip>
       ) : port === 0 ? (
@@ -108,11 +108,11 @@ export function ForwardsPage() {
     mutationFn: ({ forward, enabled }: { forward: Forward; enabled: boolean }) =>
       api.replaceForward(network.id, forward.id, toInput(forward, enabled)),
     success: (_data, { forward, enabled }) =>
-      enabled ? f.enabledToast(forwardLabel(forward)) : f.disabledToast(forwardLabel(forward)),
+      enabled ? f.enabledToast({ name: forwardLabel(forward) }) : f.disabledToast({ name: forwardLabel(forward) }),
   })
   const remove = useAction(network.id, {
     mutationFn: (forward: Forward) => api.deleteForward(network.id, forward.id),
-    success: (_data, forward) => f.deleted(forwardLabel(forward)),
+    success: (_data, forward) => f.deleted({ name: forwardLabel(forward) }),
   })
 
   const all = nodes.data ?? []
@@ -125,11 +125,11 @@ export function ForwardsPage() {
   const onDelete = async (forward: Forward) => {
     const connections = forward.listen?.connections ?? 0
     const confirmed = await confirm({
-      title: f.deleteTitle(forwardLabel(forward)),
+      title: f.deleteTitle({ name: forwardLabel(forward) }),
       body: (
         <>
-          <p>{f.deleteBody(nodeName(all, forward.listen_node), forward.bind)}</p>
-          {connections > 0 ? <p>{f.deleteActive(connections)}</p> : null}
+          <p>{f.deleteBody({ listen: nodeName(all, forward.listen_node), bind: forward.bind })}</p>
+          {connections > 0 ? <p>{f.deleteActive({ n: connections })}</p> : null}
         </>
       ),
       confirmLabel: f.deleteConfirm,
@@ -153,7 +153,7 @@ export function ForwardsPage() {
       />
       {focus.missing ? (
         <Notice className="mb-4" tone="warn">
-          {f.focusMissing(focus.focus ?? 0)}
+          {f.focusMissing({ id: focus.focus ?? 0 })}
         </Notice>
       ) : null}
       {forwards.isError ? (
@@ -234,7 +234,7 @@ export function ForwardsPage() {
                           <Tooltip content={blocked ? f.toggleBlocked : undefined}>
                             <span tabIndex={blocked ? 0 : undefined} className="inline-flex rounded-full">
                               <Switch
-                                aria-label={f.toggle(label)}
+                                aria-label={f.toggle({ name: label })}
                                 checked={forward.enabled}
                                 disabled={
                                   blocked || (setEnabled.isPending && setEnabled.variables.forward.id === forward.id)
@@ -294,7 +294,7 @@ export function ForwardsPage() {
                       />
                     </Td>
                     <Td cell="end" className="pl-0 text-right" data-keep>
-                      <RowActions label={t.common.actionsFor(label)}>
+                      <RowActions label={t.common.actionsFor({ name: label })}>
                         <DropdownMenuItem onSelect={() => setEditor({ forward })}>
                           <Pencil aria-hidden />
                           {f.menuEdit}

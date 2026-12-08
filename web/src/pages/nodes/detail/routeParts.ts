@@ -39,5 +39,5 @@ export function protocolText(route: Route, leg: Leg): string | null {
   if (route.via === 'none') return null
   const p = t.routes.protocol
   if (leg === 'tcp') return t.routes.legTransport.tcp
-  return leg === 'udp' ? p.over(p.quic, t.routes.legTransport.udp) : p.quic
+  return leg === 'udp' ? p.over({ app: p.quic, transport: t.routes.legTransport.udp }) : p.quic
 }

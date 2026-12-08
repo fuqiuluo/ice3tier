@@ -122,13 +122,14 @@ type Name = (id: string) => string
 
 const relayNames = (link: TopoLink, name: Name) =>
   link.relays.map((id) => name(pointId(id))).join(t.routes.hopSeparator)
-const rttText = (rtt: number | null) => (rtt === null ? null : t.routes.rtt(rtt))
+const rttText = (rtt: number | null) => (rtt === null ? null : t.routes.rtt({ ms: rtt }))
 
 function linkDescription(link: TopoLink, name: Name): string {
   if (link.stale) return g.linkStale
   const rtt = rttText(link.rtt) ?? t.routes.rttUnknown
-  if (link.kind === 'direct') return g.linkDirect(rtt)
-  if (link.kind === 'relay') return link.session ? `${g.session}，${rtt}` : g.linkRelay(relayNames(link, name), rtt)
+  if (link.kind === 'direct') return g.linkDirect({ rtt })
+  if (link.kind === 'relay')
+    return link.session ? `${g.session}，${rtt}` : g.linkRelay({ relays: relayNames(link, name), rtt })
   return g.linkLane
 }
 
@@ -139,14 +140,14 @@ function linkParts(link: TopoLink, name: Name): LabelPart[] {
   if (link.kind === 'direct') {
     parts.push({ text: g.udp, tone: 'ok' })
   } else if (link.kind === 'relay') {
-    parts.push({ text: link.session ? g.session : t.routes.via(relayNames(link, name)), tone: 'relay' })
+    parts.push({ text: link.session ? g.session : t.routes.via({ hops: relayNames(link, name) }), tone: 'relay' })
     if (link.transport === 'tcp') parts.push({ text: g.tcp, tone: 'warn' })
     else if (link.transport === 'udp') parts.push({ text: g.udp })
   } else {
     const inUse = link.lanes?.in_use ?? 0
     const idle = link.lanes?.idle ?? 0
     parts.push({ text: t.routes.protocol.lane, tone: 'lane' }, { text: g.tcp })
-    parts.push({ text: inUse > 0 ? g.laneInUse(inUse) : idle > 0 ? g.laneIdle(idle) : g.laneStandby })
+    parts.push({ text: inUse > 0 ? g.laneInUse({ n: inUse }) : idle > 0 ? g.laneIdle({ n: idle }) : g.laneStandby })
     return parts
   }
   if (rtt !== null) parts.push({ text: rtt })
@@ -157,7 +158,7 @@ function linkParts(link: TopoLink, name: Name): LabelPart[] {
 function briefParts(link: TopoLink): LabelPart[] | undefined {
   if (link.kind === 'lane') {
     const inUse = link.lanes?.in_use ?? 0
-    return inUse > 0 ? [{ text: g.laneInUse(inUse), tone: 'lane' }] : undefined
+    return inUse > 0 ? [{ text: g.laneInUse({ n: inUse }), tone: 'lane' }] : undefined
   }
   const rtt = rttText(link.rtt)
   if (rtt === null) return undefined
@@ -200,46 +201,50 @@ function LinkTip({ link, name }: { link: TopoLink; name: Name }) {
   const byId = (id: NodeId) => name(pointId(id))
   const title =
     link.kind === 'direct'
-      ? g.tipDirect(a, b)
+      ? g.tipDirect({ a, b })
       : link.kind === 'relay'
         ? link.session
-          ? g.tipSession(a, b)
-          : g.tipRelay(a, b, relayNames(link, name))
-        : g.tipLane(a, b)
+          ? g.tipSession({ a, b })
+          : g.tipRelay({ a, b, relays: relayNames(link, name) })
+        : g.tipLane({ a, b })
   // 中继会话：relay 是哪一端，另一端在它上面有会话。
   const relay = link.relays[0]
   const sessionHint =
-    link.session && relay !== undefined ? g.tipSessionHint(name(pointId(relay)) === a ? b : a, byId(relay)) : null
+    link.session && relay !== undefined
+      ? g.tipSessionHint({ peer: name(pointId(relay)) === a ? b : a, relay: byId(relay) })
+      : null
   return (
     <div className="space-y-1">
       <p className="font-medium">{title}</p>
       {sessionHint !== null ? <p>{sessionHint}</p> : null}
       {link.kind === 'lane' ? (
         <>
-          <p>{g.tipLaneCounts(link.lanes?.in_use ?? 0, link.lanes?.idle ?? 0)}</p>
-          <p>{g.tipLaneControl(link.lanes?.control ?? false)}</p>
+          <p>{g.tipLaneCounts({ inUse: link.lanes?.in_use ?? 0, idle: link.lanes?.idle ?? 0 })}</p>
+          <p>{link.lanes?.control === true ? g.tipLaneControlUp : g.tipLaneControlDown}</p>
         </>
       ) : (
         <>
           {link.entries.map((entry) => (
             <p key={`${entry.from}>${entry.to}`}>
-              {t.topology.forward(byId(entry.from), byId(entry.to))}：{entryText(entry, byId)}
+              {t.topology.forward({ a: byId(entry.from), b: byId(entry.to) })}：{entryText(entry, byId)}
             </p>
           ))}
           {link.legs.length > 0 ? (
             <p>
-              {g.tipLegs(
-                link.legs
-                  .map((leg) => g.tipLeg(byId(leg.from), byId(leg.to), rttText(leg.rtt) ?? t.routes.rttUnknown))
+              {g.tipLegs({
+                legs: link.legs
+                  .map((leg) =>
+                    g.tipLeg({ from: byId(leg.from), to: byId(leg.to), rtt: rttText(leg.rtt) ?? t.routes.rttUnknown }),
+                  )
                   .join(' · '),
-              )}
+              })}
             </p>
           ) : null}
           <p>
             {link.kind === 'direct'
               ? g.tipProtocolDirect
               : link.transport === 'tcp' || link.transport === 'udp'
-                ? g.tipProtocolRelay(link.transport === 'tcp' ? g.tcp : g.udp)
+                ? g.tipProtocolRelay({ transport: link.transport === 'tcp' ? g.tcp : g.udp })
                 : g.tipProtocolRelayUnknown}
           </p>
         </>
@@ -338,7 +343,7 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
         },
         // 卡片的大小是定的，直接告诉画图库：不然每拖一下都换了一份节点，它先把没量过的卡片藏起来、量完再显示，一闪一闪的。
         measured: { width: point.width, height: point.height },
-        ariaLabel: g.nodeLabel(point.node.name, point.relay, point.node.online),
+        ariaLabel: nodeLabel(point.node.name, point.relay, point.node.online),
         draggable: true,
         connectable: false,
       })),
@@ -407,7 +412,7 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
           opacity: focused ? 0.15 : 0.9,
         },
         focusable: false,
-        ariaLabel: g.linkLabel(name(source), name(target), linkDescription(link, name)),
+        ariaLabel: g.linkLabel({ a: name(source), b: name(target), what: linkDescription(link, name) }),
       }
     })
     const none: LineFlowEdge[] = shape.unreachable.map((pair) => ({
@@ -423,14 +428,14 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
         opacity: focused ? 0.15 : 0.85,
       },
       focusable: false,
-      ariaLabel: g.linkLabel(name(pair.source), name(pair.target), g.linkUnreachable),
+      ariaLabel: g.linkLabel({ a: name(pair.source), b: name(pair.target), what: g.linkUnreachable }),
     }))
     const highlight: LineFlowEdge[] = shape.highlight.map((hop: HighlightHop) => {
       const color = hop.stale ? colors.stale : hop.kind === 'direct' ? colors.direct : colors.relay
       const total = hop.direction === 'forward' ? rtt.forward : rtt.reverse
       const label =
         latency && hop.step === 0
-          ? `${hop.direction === 'forward' ? g.legendForward : g.legendReverse}${total === null ? '' : ` ${t.routes.rtt(total)}`}`
+          ? `${hop.direction === 'forward' ? g.legendForward : g.legendReverse}${total === null ? '' : ` ${t.routes.rtt({ ms: total })}`}`
           : null
       return {
         id: hop.id,
@@ -553,4 +558,11 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
       </Panel>
     </GraphCanvas>
   )
+}
+
+/** 节点卡片读出来的名字：中继还是普通节点、在不在线。 */
+function nodeLabel(name: string, relay: boolean, online: boolean): string {
+  const g = t.topology
+  if (relay) return online ? g.relayLabelOnline({ name }) : g.relayLabelOffline({ name })
+  return online ? g.nodeLabelOnline({ name }) : g.nodeLabelOffline({ name })
 }

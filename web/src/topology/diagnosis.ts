@@ -26,13 +26,13 @@ export interface DiagnosisInput {
   nodes: Named
 }
 
-const nameOf = (nodes: Named, id: NodeId) => nodes.find((node) => node.id === id)?.name ?? t.common.nodeMissing(id)
+const nameOf = (nodes: Named, id: NodeId) => nodes.find((node) => node.id === id)?.name ?? t.common.nodeMissing({ id })
 
 /** 一条路的一句话，和拓扑、路由矩阵一样的说法："直连"、"经 h1 → h2"，没有路时"没有能走的路"。 */
 export function routeName(route: Route | null | undefined, nodes: Named): string {
   if (route === null || route === undefined || route.via === 'none') return t.tests.noRoute
   if (route.via === 'direct') return t.routes.direct
-  return t.routes.via(route.relays.map((id) => nameOf(nodes, id)).join(t.routes.hopSeparator))
+  return t.routes.via({ hops: route.relays.map((id) => nameOf(nodes, id)).join(t.routes.hopSeparator) })
 }
 
 /** 测了的一条路，和它是不是直连那一条（路还不知道时靠这个起名字）。 */

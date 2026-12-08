@@ -9,7 +9,7 @@ type Named = Pick<Node, 'id' | 'name'> | NodeRef
 export function msText(us: number | null | undefined): string {
   if (us === null || us === undefined) return '—'
   const ms = us / 1000
-  return t.common.ms(ms < 10 ? Math.round(ms * 10) / 10 : Math.round(ms))
+  return t.common.ms({ n: ms < 10 ? Math.round(ms * 10) / 10 : Math.round(ms) })
 }
 
 /** 千分之几写成百分比：整数就不带小数。 */
@@ -33,12 +33,12 @@ export function problemText(problem: TestProblem, nodes: readonly Named[]): stri
   const known = Object.hasOwn(t.tests.problems, problem.code)
     ? t.tests.problems[problem.code as keyof typeof t.tests.problems]
     : problem.message || t.tests.problems.unknown
-  return problem.node === null ? known : t.tests.problemOf(nodeName(nodes, problem.node), known)
+  return problem.node === null ? known : t.tests.problemOf({ node: nodeName(nodes, problem.node), text: known })
 }
 
 /** 一条路的一句话：P2P、经 a → b，或者没有能走的路。 */
 export function routeText(route: Route | null | undefined, nodes: readonly Named[]): string {
   if (route === null || route === undefined || route.via === 'none') return t.tests.noRoute
   if (route.via === 'direct') return t.nodes.detail.routesP2P
-  return t.nodes.detail.viaRelay(route.relays.map((id: NodeId) => nodeName(nodes, id)).join(' → '))
+  return t.nodes.detail.viaRelay({ names: route.relays.map((id: NodeId) => nodeName(nodes, id)).join(' → ') })
 }

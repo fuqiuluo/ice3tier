@@ -25,7 +25,7 @@ export const MAX_TITLE_LEN = 64
 export function validateName(raw: string): string | null {
   const name = raw.trim().toLowerCase()
   if (name === '') return t.validate.nameRequired
-  if (name.length > MAX_NAME_LEN) return t.validate.nameTooLong(MAX_NAME_LEN)
+  if (name.length > MAX_NAME_LEN) return t.validate.nameTooLong({ max: MAX_NAME_LEN })
   if (!/^[a-z0-9-]+$/.test(name)) return t.validate.nameCharset
   if (name.startsWith('-') || name.endsWith('-')) return t.validate.nameHyphen
   if (/^\d+$/.test(name)) return t.validate.nameAllDigits
@@ -41,7 +41,7 @@ export function validateName(raw: string): string | null {
 export function validateGroupName(raw: string): string | null {
   const name = raw.trim()
   if (name === '') return t.validate.groupRequired
-  if (Array.from(name).length > MAX_GROUP_NAME_LEN) return t.validate.groupTooLong(MAX_GROUP_NAME_LEN)
+  if (Array.from(name).length > MAX_GROUP_NAME_LEN) return t.validate.groupTooLong({ max: MAX_GROUP_NAME_LEN })
   if (!/^[\p{Alphabetic}\p{N}_-]+$/u.test(name)) return t.validate.groupCharset
   return null
 }
@@ -50,7 +50,7 @@ export function validateGroupName(raw: string): string | null {
 export function validateTitle(raw: string, required: boolean): string | null {
   const title = raw.trim()
   if (required && title === '') return t.validate.titleRequired
-  if (Array.from(title).length > MAX_TITLE_LEN) return t.validate.titleTooLong(MAX_TITLE_LEN)
+  if (Array.from(title).length > MAX_TITLE_LEN) return t.validate.titleTooLong({ max: MAX_TITLE_LEN })
   return null
 }
 
@@ -59,7 +59,7 @@ export function validateNetworkCidr(raw: string): string | null {
   if (raw.trim() === '') return t.validate.cidrRequired
   const cidr = parseCidr(raw)
   if (cidr === null) return t.validate.cidrFormat
-  if (cidr.prefix > MAX_NETWORK_PREFIX) return t.validate.cidrTooSmall(MAX_NETWORK_PREFIX)
+  if (cidr.prefix > MAX_NETWORK_PREFIX) return t.validate.cidrTooSmall({ maxPrefix: MAX_NETWORK_PREFIX })
   return null
 }
 
@@ -69,7 +69,7 @@ export function validateVirtualIp(raw: string, networkCidr: string): string | nu
   if (address === null) return t.validate.ipFormat
   const cidr = parseCidr(networkCidr)
   if (cidr === null) return null
-  if (!cidrContainsAddress(cidr, address)) return t.validate.ipOutOfRange(networkCidr)
+  if (!cidrContainsAddress(cidr, address)) return t.validate.ipOutOfRange({ cidr: networkCidr })
   if (isNetworkOrBroadcast(cidr, address)) return t.validate.ipReserved
   return null
 }
@@ -103,7 +103,7 @@ export function validateCidrList(items: readonly string[]): string | null {
   for (const item of items) {
     const ok = item.includes('/') ? parseCidr(item) !== null : parseIpv4(item) !== null
     // IPv6 的写法这里不细查，交给 controller。
-    if (!ok && !item.includes(':')) return t.validate.cidrListItem(item)
+    if (!ok && !item.includes(':')) return t.validate.cidrListItem({ item })
   }
   return null
 }
@@ -117,7 +117,7 @@ export function normalizeCidrList(items: readonly string[]): string[] {
 export function parsePortList(raw: string): { ports: number[]; error: string | null } {
   const ports: number[] = []
   for (const item of splitList(raw)) {
-    if (validatePort(item) !== null) return { ports: [], error: t.validate.portListItem(item) }
+    if (validatePort(item) !== null) return { ports: [], error: t.validate.portListItem({ item }) }
     ports.push(Number(item))
   }
   if (ports.length === 0) return { ports: [], error: t.validate.portListEmpty }
@@ -150,6 +150,6 @@ export function parseResetDay(raw: string): { value: number; error: string | nul
   const text = raw.trim()
   const day = Number(text)
   if (!/^\d{1,2}$/.test(text) || day < 1 || day > MAX_QUOTA_RESET_DAY)
-    return { value: 1, error: t.validate.dayOfMonth(MAX_QUOTA_RESET_DAY) }
+    return { value: 1, error: t.validate.dayOfMonth({ max: MAX_QUOTA_RESET_DAY }) }
   return { value: day, error: null }
 }

@@ -154,8 +154,8 @@ test('出口配额：在节点详情里配上，下载之后出口页有本账�
   const exitRow = page.getByTestId('capability-exit')
   const d = t.nodes.detail
   // 打开开关就启用；设置在卡片里一项一项改，改了就保存。
-  await exitRow.getByRole('switch', { name: d.exitSwitch('gw') }).click()
-  await expectToast(page, d.exitEnabledToast('gw'))
+  await exitRow.getByRole('switch', { name: d.exitSwitch({ name: 'gw' }) }).click()
+  await expectToast(page, d.exitEnabledToast({ name: 'gw' }))
   await clearToasts(page)
   const quota = exitRow.getByRole('textbox', { name: new RegExp(`^${literal(d.exitFormQuota)}`) })
   await quota.fill('1')
@@ -190,7 +190,7 @@ test('出口配额：在节点详情里配上，下载之后出口页有本账�
   await add.getByRole('textbox', { name: px.dialog.name }).fill('laptop-gw')
   await expect(add.getByText(`socks5://e2e:e2e-password@<${px.lanHost}>:${proxyPort}`)).toBeVisible()
   await add.getByRole('button', { name: px.dialog.submitCreate }).click()
-  await expectToast(page, px.dialog.created('laptop-gw'))
+  await expectToast(page, px.dialog.created({ name: 'laptop-gw' }))
   const row = page.getByTestId('proxy-row-laptop-gw')
   await expect(row).toContainText(px.status.listening, { timeout: 30_000 })
   // 不带密码不行；带上就从 gw 出去。
@@ -203,11 +203,11 @@ test('出口配额：在节点详情里配上，下载之后出口页有本账�
   // 节点详情的出口标签：本账期的配额进度、健康，和用它的节点各自看到的量。
   await page.goto(`${controller.baseUrl}/n/1/nodes/${nodes.gw.id}?tab=exit`)
   const usage = page.getByTestId('exit-usage')
-  const meter = usage.getByRole('meter', { name: t.exits.quotaLabel('gw') })
+  const meter = usage.getByRole('meter', { name: t.exits.quotaLabel({ name: 'gw' }) })
   await expect(meter).toBeVisible({ timeout: 40_000 })
   await expect(usage).toContainText(/MB \/ 1\.0 GB/, { timeout: 40_000 })
-  await expect(usage).toContainText(t.exits.quotaResets('').trim())
-  await expect(page.getByTestId('exit-proxies')).toContainText(t.nodes.detail.exitProxies(1))
+  await expect(usage).toContainText(t.exits.quotaResets({ day: '' }).trim())
+  await expect(page.getByTestId('exit-proxies')).toContainText(t.nodes.detail.exitProxies({ n: 1 }))
 })
 
 test('端口写 0 的转发：节点挑一个端口，列表里写出来，真的能连', async () => {
@@ -228,13 +228,13 @@ test('端口写 0 的转发：节点挑一个端口，列表里写出来，真�
   await targetSide.getByRole('textbox', { name: d.targetPort }).fill(String(httpPort))
   await dialog.getByLabel(new RegExp(`^${literal(d.name)}`)).fill('picked')
   await dialog.getByRole('button', { name: d.submitCreate }).click()
-  await expectToast(page, d.createdPicked('laptop'))
+  await expectToast(page, d.createdPicked({ listen: 'laptop' }))
 
   const [forward] = await controller.api<{ id: number; bind: string }[]>('GET', `${NET}/forwards`)
   expect(forward?.bind).toBe('127.0.0.1:0')
   const picked = page.getByTestId(`forward-picked-${forward?.id ?? 0}`)
   // "节点挑的端口 N"：把端口那一段换成数字的模式，从文字里取出端口。
-  const pickedText = new RegExp(literal(f.picked(65535)).replace('65535', '(\\d+)'))
+  const pickedText = new RegExp(literal(f.picked({ port: 65535 })).replace('65535', '(\\d+)'))
   await expect(picked).toContainText(pickedText, { timeout: 40_000 })
   const port = Number(pickedText.exec((await picked.textContent()) ?? '')?.[1])
   expect(port).toBeGreaterThan(0)
@@ -256,7 +256,7 @@ test('监听在被占用的端口上的转发：显示端口被占用、是哪�
     target_addr: `127.0.0.1:${httpPort}`,
   })
   const row = page.getByTestId('forward-row-busy')
-  const detail = t.listen.portInUseDetail('laptop', String(busyPort))
+  const detail = t.listen.portInUseDetail({ node: 'laptop', port: String(busyPort) })
   await expect(row).toContainText(t.listen.portInUse, { timeout: 40_000 })
   await expect(page.getByText(detail)).toBeVisible()
 })
@@ -276,30 +276,30 @@ test('操作记录：按操作筛，记录里的对象是链接；点过去对�
 
   await goToAdmin(page, t.nav.settings)
   const l = t.settings.log
-  const forwardRef = (id: number) => l.refLabels.forward(id)
+  const forwardRef = (id: number) => l.refLabels.forward({ id })
   await page.getByRole('link', { name: t.settings.tabLog }).click()
   await page.getByRole('combobox', { name: l.filterAction }).selectOption('forward')
   await expect(page).toHaveURL(/action=forward/)
   const rows = page.locator('[data-testid^="log-row-"]')
   // 新的在前：删掉的那一条在最上面。
-  await expect(rows.first()).toContainText(l.actions['forward.delete'])
+  await expect(rows.first()).toContainText(l.actions.forward_delete)
   await expect(rows.first()).toContainText(forwardRef(gone.id))
 
   // 只看和这条转发有关的：建和删两条。
   await rows
     .first()
-    .getByRole('button', { name: l.filterByRef(forwardRef(gone.id)) })
+    .getByRole('button', { name: l.filterByRef({ label: forwardRef(gone.id) }) })
     .click()
   await expect(page).toHaveURL(new RegExp(`ref=forward%3A${gone.id}`))
-  await expect(page.getByTestId('log-ref-filter')).toContainText(l.refChip(forwardRef(gone.id)))
+  await expect(page.getByTestId('log-ref-filter')).toContainText(l.refChip({ label: forwardRef(gone.id) }))
   await expect(rows).toHaveCount(2)
 
   // 记录里的节点写名字，点了去节点详情。
   await page.getByRole('combobox', { name: l.filterAction }).selectOption('')
-  await page.getByRole('button', { name: l.refRemove(forwardRef(gone.id)) }).click()
+  await page.getByRole('button', { name: l.refRemove({ label: forwardRef(gone.id) }) }).click()
   await page.getByRole('combobox', { name: l.filterAction }).selectOption('node.exit.enable')
   await page
-    .getByRole('link', { name: l.refLabels.node(nodes.gw.id, 'gw') })
+    .getByRole('link', { name: l.refLabels.nodeNamed({ name: 'gw' }) })
     .first()
     .click()
   await expect(page).toHaveURL(new RegExp(`/n/1/nodes/${nodes.gw.id}$`))
@@ -311,5 +311,5 @@ test('操作记录：按操作筛，记录里的对象是链接；点过去对�
     .first()
     .click()
   await expect(page).toHaveURL(new RegExp(`/n/1/forwards\\?focus=${gone.id}`))
-  await expect(page.getByText(t.forwards.focusMissing(gone.id))).toBeVisible()
+  await expect(page.getByText(t.forwards.focusMissing({ id: gone.id }))).toBeVisible()
 })

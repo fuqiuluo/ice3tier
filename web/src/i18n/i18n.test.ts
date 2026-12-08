@@ -3,63 +3,55 @@ import { describe, expect, it } from 'vitest'
 import { formatBytes, formatList, formatNumber } from '@/lib/format'
 import { formatDuration, formatFullTime, formatRelative, formatUtcDay } from '@/lib/time'
 
-import { en } from './en'
-import { getLocale, initialLocale, LOCALES, matchLocale, type Messages, setLocale, t } from './index'
-import { zhCN } from './zh-CN'
+import { messagesOf } from './generate'
+import { getLocale, initialLocale, LOCALES, matchLocale, messagesIn, setLocale, t } from './index'
 
-type Tree = Record<string, unknown>
-
-/** 目录里每一项的路径和值。 */
-function leaves(tree: unknown, path = ''): [string, unknown][] {
-  if (typeof tree === 'object' && tree !== null && !Array.isArray(tree)) {
-    return Object.entries(tree as Tree).flatMap(([key, value]) => leaves(value, path === '' ? key : `${path}.${key}`))
-  }
-  return [[path, tree]]
-}
+const ZH_CN = import.meta.glob<string>('./locales/zh-CN.ftl', { query: '?raw', import: 'default', eager: true })
+const MESSAGES = messagesOf(Object.values(ZH_CN)[0] ?? '')
 
 /**
- * 每个参数都给 2：数字参数是 2，字符串参数写进句子里是"2"。只是为了看函数能不能写出一句话。
+ * 一种语言的每一句话：键、写出来的话。用到变量的消息每个变量都给 2：数是 2，写进句子里是"2"。
+ * 只是为了看每条消息都写得出一句话。
  */
-function sample(fn: (...args: unknown[]) => unknown): unknown {
-  return fn(...Array.from({ length: fn.length }, () => 2))
-}
-
-/** 一种语言的每一句话：字符串原样，函数用样例参数调一次。 */
-function sentences(messages: Messages): [string, unknown][] {
-  return leaves(messages).flatMap(([path, value]): [string, unknown][] => {
-    if (typeof value === 'function') return [[`${path}()`, sample(value as (...args: unknown[]) => unknown)]]
-    if (Array.isArray(value)) return value.map((item, index) => [`${path}[${index}]`, item])
-    return [[path, value]]
+function sentences(code: string): [string, string][] {
+  const messages = messagesIn(code) as unknown as Record<string, unknown>
+  return [...MESSAGES].map(([id, used]) => {
+    const value = id.split('-').reduce<unknown>((node, key) => (node as Record<string, unknown>)[key], messages)
+    const said =
+      typeof value === 'function'
+        ? (value as (args: Record<string, number>) => string)(Object.fromEntries(used.map((name) => [name, 2])))
+        : value
+    return [id, String(said)]
   })
 }
 
 const HAN = /\p{Script=Han}/u
 
-describe('每种语言的目录都是完整的', () => {
+describe('每种语言的文字', () => {
   for (const locale of LOCALES) {
-    it(`${locale.code}：没有空的字符串，函数都写得出一句话`, () => {
-      const empty = sentences(locale.messages).filter(([, value]) => typeof value !== 'string' || value.trim() === '')
-      // 有几个函数在没有可说的时候返回 null（例如没有关联配置时的删除说明），样例参数下它们也该有话。
-      expect(empty.map(([path]) => path)).toEqual([])
+    it(`${locale.code}：没有空的，每条都写得出一句话，没有漏给的变量`, () => {
+      const bad = sentences(locale.code).filter(([, said]) => said.trim() === '' || said.includes('{$'))
+      expect(bad).toEqual([])
     })
   }
 
-  it('各语言的键一样（类型管不到的 Record 也一样）', () => {
-    const keysOf = (messages: Messages) => leaves(messages).map(([path]) => path)
-    for (const locale of LOCALES) expect(keysOf(locale.messages)).toEqual(keysOf(zhCN))
-  })
-
-  it('英文目录里没有中文', () => {
-    const chinese = sentences(en).filter(([, value]) => typeof value === 'string' && HAN.test(value))
+  it('英文里没有中文', () => {
+    const chinese = sentences('en').filter(([, said]) => HAN.test(said))
     expect(chinese).toEqual([])
   })
 
   it('英文：冒号后面的状态短语不大写开头，缩写不动', () => {
-    expect(en.overview.proxyBroken('lan', en.proxies.status.port_in_use)).toBe('Proxy lan: port in use')
-    expect(en.overview.forwardBlocked('web', en.forwards.status.targetOffline)).toMatch(/^Port forward web: target /)
+    const en = messagesIn('en')
+    expect(en.overview.proxyBroken({ name: 'lan', state: en.proxies.status.port_in_use })).toBe(
+      'Proxy lan: port in use',
+    )
+    expect(en.overview.forwardBlocked({ name: 'web', state: en.forwards.status.targetOffline })).toMatch(
+      /^Port forward web: target /,
+    )
+    expect(en.overview.proxyBroken({ name: 'lan', state: 'UDP blocked' })).toBe('Proxy lan: UDP blocked')
   })
 
-  it('每种语言用它自己的文字写名字', () => {
+  it('每种语言用它自己的文字写名字，简体中文在最前', () => {
     expect(LOCALES.map((locale) => locale.name)).toEqual(['简体中文', 'English'])
   })
 })
@@ -89,6 +81,7 @@ describe('第一次打开时的语言', () => {
 
 describe('换语言', () => {
   it('就地改写目录：分区的简写跟着变', () => {
+    const [en, zhCN] = [messagesIn('en'), messagesIn('zh-CN')]
     const detail = t.nodes.detail
     const signIn = t.signIn
     setLocale('en')

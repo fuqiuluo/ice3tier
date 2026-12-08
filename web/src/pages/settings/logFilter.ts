@@ -1,5 +1,5 @@
 import { type LogEntry, type LogQuery, type LogRef, type LogRefKind, type NetworkId } from '@/api/types'
-import { t } from '@/i18n'
+import { lookup, t } from '@/i18n'
 import { formatList } from '@/lib/format'
 import { networkPath } from '@/pages/networks/context'
 
@@ -79,11 +79,68 @@ export function isFiltered(filter: LogFilter): boolean {
 }
 
 /**
+ * 界面认识的操作（记录的 `action`），筛选的下拉按这个顺序列。每一种在 `settings-log-actions-…` 下有名字
+ * （键里的 `.` 写成 `_`）。
+ */
+export const LOG_ACTIONS: readonly string[] = [
+  'admin.token',
+  'mcp.token.create',
+  'mcp.token.revoke',
+  'mcp.key.rotate',
+  'network.create',
+  'network.update',
+  'network.delete',
+  'node.enroll',
+  'node.update',
+  'node.delete',
+  'node.succeed',
+  'node.relay.enable',
+  'node.relay.disable',
+  'node.relay.withdrawn',
+  'node.exit.enable',
+  'node.exit.disable',
+  'node.exit.withdrawn',
+  'node.forward.withdrawn',
+  'token.create',
+  'token.delete',
+  'rule.create',
+  'rule.update',
+  'rule.delete',
+  'credential.create',
+  'credential.update',
+  'credential.revoke',
+  'credential.exhausted',
+  'credential.delete',
+  'listener.create',
+  'listener.update',
+  'listener.delete',
+  'proxy.create',
+  'proxy.update',
+  'proxy.delete',
+  'forward.create',
+  'forward.update',
+  'forward.delete',
+  'pair.set',
+  'pair.delete',
+  'group.create',
+  'group.rename',
+  'group.delete',
+  'group.members',
+  'update.settings',
+  'update.release',
+  'update.pause',
+  'update.failure',
+  'update.resume',
+  'update.force',
+  'update.force_all',
+]
+
+/**
  * 一种操作在界面上的名字，按当前的语言。比界面新的 controller 记下的、这里不认识的操作返回 `null`，
  * 调用的地方原样写操作的代码。
  */
 export function logActionLabel(action: string): string | null {
-  return t.settings.log.actions[action] ?? null
+  return lookup(t.settings.log.actions, action) ?? null
 }
 
 /** 参数里的一个数（编号、个数）：非负的整数才算。 */
@@ -116,16 +173,19 @@ export function logSentence(entry: LogEntry): string | null {
       const network = paramNumber(params, 'network')
       const limit = network === null ? null : (paramText(params, 'network_name') ?? `#${network}`)
       const codes = scopes.filter((scope): scope is string => typeof scope === 'string')
-      return say.mcpTokenCreate(id, name, formatList(codes), limit)
+      const scopeList = formatList(codes)
+      return limit === null
+        ? say.mcpTokenCreateAnyNetwork({ id, name, scopes: scopeList })
+        : say.mcpTokenCreate({ id, name, scopes: scopeList, network: limit })
     }
     case 'mcp.token.revoke': {
       const id = paramNumber(params, 'token')
       const name = paramText(params, 'name')
-      return id === null || name === null ? null : say.mcpTokenRevoke(id, name)
+      return id === null || name === null ? null : say.mcpTokenRevoke({ id, name })
     }
     case 'mcp.key.rotate': {
       const revoked = paramNumber(params, 'revoked')
-      return revoked === null ? null : say.mcpKeyRotate(revoked)
+      return revoked === null ? null : say.mcpKeyRotate({ revoked })
     }
     default:
       return null
@@ -139,7 +199,7 @@ export function logSentence(entry: LogEntry): string | null {
 export function actorLabel(entry: LogEntry): string | null {
   const actor = entry.actor
   if (actor === undefined || actor === null) return null
-  return actor.kind === 'mcp' ? t.settings.log.actor.mcp(actor.name) : `${actor.kind} ${actor.name}`
+  return actor.kind === 'mcp' ? t.settings.log.actor.mcp({ name: actor.name }) : `${actor.kind} ${actor.name}`
 }
 
 /**

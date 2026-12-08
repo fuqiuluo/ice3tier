@@ -94,7 +94,7 @@ const groups = (): Group[] => [
           const system = done(side)?.system
           if (system === null || system === undefined) return null
           return (
-            [system.cpu_model, system.cores === null ? null : h.cores(system.cores), system.arch]
+            [system.cpu_model, system.cores === null ? null : h.cores({ n: system.cores }), system.arch]
               .filter((part) => part !== null)
               .join(' · ') || null
           )
@@ -122,7 +122,7 @@ const groups = (): Group[] => [
           const cpu = done(side)?.cpu
           return cpu === null || cpu === undefined
             ? null
-            : h.cpuValue(pct(cpu.system_percent), pct(cpu.process_percent))
+            : h.cpuValue({ system: pct(cpu.system_percent), process: pct(cpu.process_percent) })
         },
       },
       {
@@ -131,7 +131,7 @@ const groups = (): Group[] => [
         value: (side) => {
           const peak = done(side)?.cpu_peak
           if (peak === null || peak === undefined) return null
-          const text = h.cpuValue(pct(peak.system_percent), pct(peak.process_percent))
+          const text = h.cpuValue({ system: pct(peak.system_percent), process: pct(peak.process_percent) })
           return peak.process_percent !== null && peak.process_percent >= 85 ? warn(text) : text
         },
       },
@@ -150,7 +150,7 @@ const groups = (): Group[] => [
           const memory = done(side)?.memory
           return memory === null || memory === undefined
             ? null
-            : h.memoryValue(formatBytes(memory.available_bytes), formatBytes(memory.total_bytes))
+            : h.memoryValue({ available: formatBytes(memory.available_bytes), total: formatBytes(memory.total_bytes) })
         },
       },
       {
@@ -196,22 +196,24 @@ const groups = (): Group[] => [
           const inUse = done(side)?.connections?.lanes_in_use
           const idle = done(side)?.connections?.lanes_idle
           if (inUse !== null && inUse !== undefined && idle !== null && idle !== undefined) {
-            return h.lanesValue(inUse, idle)
+            return h.lanesValue({ inUse, idle })
           }
           const lanes = side.detail?.lanes
           return lanes === null || lanes === undefined
             ? null
-            : h.lanesValue(
-                lanes.total.in_use,
-                lanes.peers.reduce((total, lane) => total + lane.idle + lane.ready, 0),
-              )
+            : h.lanesValue({
+                inUse: lanes.total.in_use,
+                idle: lanes.peers.reduce((total, lane) => total + lane.idle + lane.ready, 0),
+              })
         },
       },
       {
         key: 'traffic',
         label: h.traffic,
         value: ({ detail }) =>
-          detail === undefined ? null : h.trafficValue(formatBytes(detail.tx_bytes), formatBytes(detail.rx_bytes)),
+          detail === undefined
+            ? null
+            : h.trafficValue({ tx: formatBytes(detail.tx_bytes), rx: formatBytes(detail.rx_bytes) }),
       },
     ],
   },
@@ -235,7 +237,7 @@ const groups = (): Group[] => [
           const rtt = done(side)?.to_peer?.rtt_us
           if (rtt !== null && rtt !== undefined) return msText(rtt)
           const reported = side.toPeer?.rtt_ms
-          return reported === null || reported === undefined ? null : t.common.ms(reported)
+          return reported === null || reported === undefined ? null : t.common.ms({ n: reported })
         },
       },
       {
@@ -268,7 +270,7 @@ const groups = (): Group[] => [
           const lost = done(side)?.to_peer?.lost_packets
           if (sent === null || sent === undefined || lost === null || lost === undefined) return null
           const loss = sent === 0 ? 0 : Math.round((lost / sent) * 1000)
-          const text = h.packetsValue(String(sent), String(lost), permilleText(loss))
+          const text = h.packetsValue({ sent: String(sent), lost: String(lost), loss: permilleText(loss) })
           return loss >= 100 ? <span className="font-medium text-danger">{text}</span> : loss >= 20 ? warn(text) : text
         },
       },
@@ -281,7 +283,7 @@ const groups = (): Group[] => [
           const received = done(side)?.to_peer?.bytes_received
           return sent === null || sent === undefined || received === null || received === undefined
             ? null
-            : h.trafficValue(formatBytes(sent), formatBytes(received))
+            : h.trafficValue({ tx: formatBytes(sent), rx: formatBytes(received) })
         },
       },
       {
@@ -307,7 +309,7 @@ const groups = (): Group[] => [
           toPeer.rx_bytes === null ||
           toPeer.rx_bytes === undefined
             ? null
-            : h.trafficValue(formatBytes(toPeer.tx_bytes), formatBytes(toPeer.rx_bytes)),
+            : h.trafficValue({ tx: formatBytes(toPeer.tx_bytes), rx: formatBytes(toPeer.rx_bytes) }),
       },
     ],
   },
@@ -372,8 +374,8 @@ const groups = (): Group[] => [
         value: ({ detail }, nodes) => {
           if (detail === undefined) return null
           if (detail.attached.length === 0) return h.none
-          const name = (id: number) => nodes.find((node) => node.id === id)?.name ?? t.common.nodeMissing(id)
-          return detail.attached.map((relay) => `${name(relay.relay)} ${t.common.ms(relay.rtt_ms)}`).join(' · ')
+          const name = (id: number) => nodes.find((node) => node.id === id)?.name ?? t.common.nodeMissing({ id })
+          return detail.attached.map((relay) => `${name(relay.relay)} ${t.common.ms({ n: relay.rtt_ms })}`).join(' · ')
         },
       },
     ],

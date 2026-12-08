@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { type LaneEffect, type LaneSide } from '@/api/types'
-import { setLocale, t } from '@/i18n'
-import { en } from '@/i18n/en'
+import { messagesIn, setLocale, t } from '@/i18n'
 import { makeNode, makePeerLanes } from '@/test/fixtures'
 
 import {
@@ -17,6 +16,8 @@ import {
   proxyLane,
   relayCandidate,
 } from './lanes'
+
+const en = messagesIn('en')
 
 const l = t.proxies.lane
 
@@ -52,7 +53,7 @@ describe('代理上的 ice3proxy', () => {
     expect(laneEffectView(effect({ effective: true, dialers: [1] }), ENDS, [], NODES)).toEqual({
       kind: 'effective',
       label: l.effective,
-      detail: l.dials('laptop'),
+      detail: l.dials({ name: 'laptop' }),
     })
     const sides: LaneSide[] = [{ node: 1, lanes: makePeerLanes(2, { in_use: 2 }) }]
     expect(laneEffectView(effect({ effective: true, dialers: [1, 2] }), ENDS, sides, NODES)).toEqual({
@@ -74,9 +75,9 @@ describe('代理上的 ice3proxy', () => {
       label: l.blocked,
       reasons: [
         {
-          text: l.reason.noRelay('laptop', 'nas'),
+          text: l.reason.noRelay({ a: 'laptop', b: 'nas' }),
           fix: { kind: 'enable_relay', node: 1 },
-          fixLabel: l.fix.enableRelay('laptop'),
+          fixLabel: l.fix.enableRelay({ node: 'laptop' }),
         },
       ],
     })
@@ -104,10 +105,18 @@ describe('代理上的 ice3proxy', () => {
     expect(view.kind).toBe('blocked')
     if (view.kind !== 'blocked') return
     expect(view.reasons).toEqual([
-      { text: l.reason.noTcpAddress('hk'), fix: { kind: 'tcp_address', node: 3 }, fixLabel: l.fix.tcpAddress('hk') },
-      { text: l.reason.nodeTooOld('laptop'), fix: { kind: 'update', node: 1 }, fixLabel: l.fix.update('laptop') },
       {
-        text: l.reason.notConnected('laptop', 'hk'),
+        text: l.reason.noTcpAddress({ node: 'hk' }),
+        fix: { kind: 'tcp_address', node: 3 },
+        fixLabel: l.fix.tcpAddress({ node: 'hk' }),
+      },
+      {
+        text: l.reason.nodeTooOld({ node: 'laptop' }),
+        fix: { kind: 'update', node: 1 },
+        fixLabel: l.fix.update({ node: 'laptop' }),
+      },
+      {
+        text: l.reason.notConnected({ a: 'laptop', b: 'hk' }),
         fix: { kind: 'access', from: 1, to: 3 },
         fixLabel: l.fix.access,
       },
@@ -123,7 +132,7 @@ describe('代理上的 ice3proxy', () => {
       NODES,
     )
     expect(view.kind === 'blocked' ? view.reasons.map((reason) => [reason.text, reason.fix]) : null).toEqual([
-      [l.reason.noRelay('laptop', 'nas'), { kind: 'enable_relay', node: 1 }],
+      [l.reason.noRelay({ a: 'laptop', b: 'nas' }), { kind: 'enable_relay', node: 1 }],
       [summary, null],
     ])
   })
@@ -133,12 +142,12 @@ describe('代理上的 ice3proxy', () => {
     const view = laneEffectView(effect({ blocked: [{ reason: 'no_relay' }] }), ENDS, [], NODES)
     expect(view).toMatchObject({ label: en.proxies.lane.blocked })
     expect(view.kind === 'blocked' ? view.reasons[0] : null).toMatchObject({
-      text: en.proxies.lane.reason.noRelay('laptop', 'nas'),
-      fixLabel: en.proxies.lane.fix.enableRelay('laptop'),
+      text: en.proxies.lane.reason.noRelay({ a: 'laptop', b: 'nas' }),
+      fixLabel: en.proxies.lane.fix.enableRelay({ node: 'laptop' }),
     })
     expect(laneEffectView(effect({ effective: true, dialers: [1] }), ENDS, [], NODES)).toMatchObject({
       label: en.proxies.lane.effective,
-      detail: en.proxies.lane.dials('laptop'),
+      detail: en.proxies.lane.dials({ name: 'laptop' }),
     })
   })
 })
@@ -170,14 +179,14 @@ describe('ice3proxy 的计数', () => {
     const failures = { deadline: 0, unknown_key: 2, tls: 0, protocol: 1, busy: 0 }
     expect(handshakeTotal(failures)).toBe(3)
     expect(handshakeParts(failures)).toEqual([
-      l.causeCount(l.handshakeCause.unknown_key, 2),
-      l.causeCount(l.handshakeCause.protocol, 1),
+      l.causeCount({ cause: l.handshakeCause.unknown_key, n: 2 }),
+      l.causeCount({ cause: l.handshakeCause.protocol, n: 1 }),
     ])
     setLocale('en', { remember: false })
     const e = en.proxies.lane
     expect(handshakeParts(failures)).toEqual([
-      e.causeCount(e.handshakeCause.unknown_key, 2),
-      e.causeCount(e.handshakeCause.protocol, 1),
+      e.causeCount({ cause: e.handshakeCause.unknown_key, n: 2 }),
+      e.causeCount({ cause: e.handshakeCause.protocol, n: 1 }),
     ])
   })
 })

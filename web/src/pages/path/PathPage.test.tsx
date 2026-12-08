@@ -51,9 +51,9 @@ describe('路径诊断', () => {
     const forward = await screen.findByTestId('leg-forward')
     expect(api.callsTo('GET /networks/1/path')[0]?.query.toString()).toBe('from=2&to=1')
     expect(forward).toHaveAttribute('data-source', 'query')
-    expect(forward).toHaveTextContent(p.forward('laptop', 'nas'))
+    expect(forward).toHaveTextContent(p.forward({ a: 'laptop', b: 'nas' }))
     expect(forward).toHaveTextContent('12 ms')
-    expect(forward).toHaveTextContent(t.time.minutesAgo(5))
+    expect(forward).toHaveTextContent(t.time.minutesAgo({ n: 5 }))
     // 换路的原因是节点的原话，原样写在下面那行灰字里。
     expect(forward).toHaveTextContent('直连打通了')
     // 顶上那一行现问到的"实时"只给读屏。
@@ -61,10 +61,10 @@ describe('路径诊断', () => {
 
     const reverse = screen.getByTestId('leg-reverse')
     expect(reverse).toHaveAttribute('data-source', 'report')
-    expect(reverse).toHaveTextContent(t.routes.via('hk'))
-    expect(reverse).toHaveTextContent(p.age(t.time.secondsAgo(6)))
+    expect(reverse).toHaveTextContent(t.routes.via({ hops: 'hk' }))
+    expect(reverse).toHaveTextContent(p.age({ age: t.time.secondsAgo({ n: 6 }) }))
     // nas 不在线：说清楚它那个方向是离线之前的数据。
-    expect(screen.getByText(p.offline('nas'))).toBeVisible()
+    expect(screen.getByText(p.offline({ name: 'nas' }))).toBeVisible()
   })
 
   it('"重新查询"重新问两端', async () => {
@@ -108,16 +108,16 @@ describe('路径诊断', () => {
     renderWithApp(<PathPage />, { network: NETWORK, route: '/n/1/diagnosis' })
     const grid = await screen.findByTestId('node-grid')
     await user.click(await within(grid).findByRole('button', { name: 'laptop' }))
-    expect(within(grid).getByRole('button', { name: `laptop，${t.diagnosis.picked('A')}` })).toHaveAttribute(
+    expect(within(grid).getByRole('button', { name: `laptop，${t.diagnosis.picked({ label: 'A' })}` })).toHaveAttribute(
       'aria-pressed',
       'true',
     )
     // 再点一次是取消。
-    await user.click(within(grid).getByRole('button', { name: `laptop，${t.diagnosis.picked('A')}` }))
+    await user.click(within(grid).getByRole('button', { name: `laptop，${t.diagnosis.picked({ label: 'A' })}` }))
     expect(within(grid).getByRole('button', { name: 'laptop' })).toHaveAttribute('aria-pressed', 'false')
     await user.click(within(grid).getByRole('button', { name: 'laptop' }))
     await user.click(within(grid).getByRole('button', { name: 'nas' }))
-    expect(await screen.findByTestId('path-forward')).toHaveTextContent(p.forward('laptop', 'nas'))
+    expect(await screen.findByTestId('path-forward')).toHaveTextContent(p.forward({ a: 'laptop', b: 'nas' }))
     expect(api.callsTo('GET /networks/1/path')[0]?.query.toString()).toBe('from=2&to=1')
     expect(screen.queryByTestId('node-grid')).not.toBeInTheDocument()
   })
@@ -187,13 +187,13 @@ describe('现问到时的细节：方式、模式、原因、候选路径', () =
     expect(screen.getByTestId('leg-reverse')).toHaveTextContent(t.routes.legTransport.tcp)
 
     const candidates = screen.getByTestId('candidates-forward')
-    expect(candidates).toHaveTextContent(p.forward('laptop', 'nas'))
+    expect(candidates).toHaveTextContent(p.forward({ a: 'laptop', b: 'nas' }))
     const current = within(candidates).getByTestId('candidate-current')
     expect(current).toHaveTextContent(t.diagnosis.chart.current)
-    expect(current).toHaveTextContent(t.common.ms(13))
+    expect(current).toHaveTextContent(t.common.ms({ n: 13 }))
     // 现在走的那条，代价的条是主色。
     expect(current.querySelector('.bg-primary')).not.toBeNull()
-    expect(candidates).toHaveTextContent(t.routes.via('hk'))
+    expect(candidates).toHaveTextContent(t.routes.via({ hops: 'hk' }))
     // 上报来的方向不知道考虑过哪些路：没有它那一张。
     expect(screen.queryByTestId('candidates-reverse')).not.toBeInTheDocument()
   })

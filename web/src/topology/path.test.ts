@@ -35,7 +35,7 @@ describe('describeLeg：路径诊断里一个方向怎么说', () => {
       sourceTone: 'ok',
       rtt: '12 ms',
       age: null,
-      since: t.time.minutesAgo(5),
+      since: t.time.minutesAgo({ n: 5 }),
       sinceReason: '直连打通了',
     })
     expect(view.route).toEqual({
@@ -62,14 +62,14 @@ describe('describeLeg：路径诊断里一个方向怎么说', () => {
       state: 'report',
       sourceLabel: p.source.report,
       sourceTone: 'idle',
-      age: p.age(t.time.secondsAgo(6)),
+      age: p.age({ age: t.time.secondsAgo({ n: 6 }) }),
       since: null,
       sinceReason: null,
     })
     expect(view.route).toMatchObject({
       cls: 'relay',
       tone: 'relay',
-      text: t.routes.via('hk'),
+      text: t.routes.via({ hops: 'hk' }),
       hops: ['laptop', 'hk', 'nas'],
     })
   })
@@ -158,11 +158,11 @@ describe('describeCandidates：考虑过的路', () => {
     if (view.state !== 'list') throw new Error('应该是一张表')
     expect(view.rows.map((row) => [row.text, row.cost, row.load, row.current])).toEqual([
       [t.routes.direct, '12.9 ms', '—', true],
-      [t.routes.via('hk'), '49.5 ms', '12%', false],
+      [t.routes.via({ hops: 'hk' }), '49.5 ms', '12%', false],
     ])
     expect(view.rows[1]?.legs).toEqual([
-      p.legLine('laptop', 'hk', '21.3 ms', '0.40 ms', '0.2%'),
-      p.legLine('hk', 'nas', '26.0 ms', '0.00 ms', '0%'),
+      p.legLine({ from: 'laptop', to: 'hk', rtt: '21.3 ms', jitter: '0.40 ms', loss: '0.2%' }),
+      p.legLine({ from: 'hk', to: 'nas', rtt: '26.0 ms', jitter: '0.00 ms', loss: '0%' }),
     ])
     expect(view.rows[0]?.tone).toBe('ok')
     expect(view.rows[1]?.tone).toBe('relay')

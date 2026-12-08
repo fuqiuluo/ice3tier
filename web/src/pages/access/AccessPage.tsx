@@ -86,7 +86,7 @@ function NodeView({ network, graph, focus, onFocus }: NodeViewProps) {
       {focus !== null && access.data !== undefined ? (
         <dl className="grid grid-cols-2 gap-x-6 pt-4 text-[13px]">
           <div>
-            <dt className="font-medium">{g.reachableBy(access.data.reachable_by.length)}</dt>
+            <dt className="font-medium">{g.reachableBy({ n: access.data.reachable_by.length })}</dt>
             <dd className="mt-0.5 text-muted-foreground">
               {access.data.reachable_by.length === 0
                 ? g.nobody
@@ -94,7 +94,7 @@ function NodeView({ network, graph, focus, onFocus }: NodeViewProps) {
             </dd>
           </div>
           <div>
-            <dt className="font-medium">{g.canReach(access.data.can_reach.length)}</dt>
+            <dt className="font-medium">{g.canReach({ n: access.data.can_reach.length })}</dt>
             <dd className="mt-0.5 text-muted-foreground">
               {access.data.can_reach.length === 0
                 ? g.nobody
@@ -225,7 +225,7 @@ export function AccessPage() {
                 <GroupChip name={filterGroup.name} builtin={filterGroup.builtin} />
                 <button
                   type="button"
-                  aria-label={t.access.clearGroupFilter(filterGroup.name)}
+                  aria-label={t.access.clearGroupFilter({ group: filterGroup.name })}
                   className="rounded-sm text-muted-foreground hover:text-foreground"
                   onClick={() => update({ group: null })}
                 >
@@ -248,17 +248,17 @@ export function AccessPage() {
           <div className="mb-4 space-y-2 empty:hidden">
             {/* 离线的节点上线时才拿新配置，不算"没确认"：只说在线却还没确认的。 */}
             {pending.length > 0 ? (
-              <Notice tone="warn">{g.unacked(formatList(pending.map((node) => node.name)))}</Notice>
+              <Notice tone="warn">{g.unacked({ names: formatList(pending.map((node) => node.name)) })}</Notice>
             ) : null}
             {allOpen && othersEnabled ? <Notice tone="warn">{t.access.allOpenNotice}</Notice> : null}
             {/* 只在有节点没被任何策略连通时出现：它们互相到不了，也到不了别人。 */}
             {data.unconnected.length > 0 ? (
               <div data-testid="unconnected">
                 <Notice tone="warn">
-                  {t.access.unconnectedNotice(
-                    data.unconnected.length,
-                    formatList(data.unconnected.map((node) => node.name)),
-                  )}
+                  {t.access.unconnectedNotice({
+                    n: data.unconnected.length,
+                    names: formatList(data.unconnected.map((node) => node.name)),
+                  })}
                 </Notice>
               </div>
             ) : null}

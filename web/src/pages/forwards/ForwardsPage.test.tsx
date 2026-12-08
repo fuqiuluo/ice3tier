@@ -29,10 +29,10 @@ describe('端口转发的监听状态', () => {
     renderWithApp(<ForwardsPage />, { network: NETWORK })
     const picked = await screen.findByTestId('forward-picked-4')
     expect(picked).toHaveTextContent('127.0.0.1:41873')
-    expect(picked).toHaveTextContent(f.picked(41873))
+    expect(picked).toHaveTextContent(f.picked({ port: 41873 }))
     const row = screen.getByTestId('forward-row-db')
-    expect(row).toHaveTextContent(t.listen.connections(2))
-    expect(row).toHaveTextContent(t.common.trafficUpDown('512 B', '8.0 KB'))
+    expect(row).toHaveTextContent(t.listen.connections({ n: 2 }))
+    expect(row).toHaveTextContent(t.common.trafficUpDown({ up: '512 B', down: '8.0 KB' }))
   })
 
   it('端口写 0、还没挑定：说在等', async () => {
@@ -55,9 +55,12 @@ describe('端口转发的监听状态', () => {
     renderWithApp(<ForwardsPage />, { network: NETWORK })
     const row = await screen.findByTestId('forward-row-web')
     expect(within(row).getByText(t.listen.portInUse)).toBeVisible()
-    const detail = screen.getByText(t.listen.portInUseDetail('laptop', '8080'))
+    const detail = screen.getByText(t.listen.portInUseDetail({ node: 'laptop', port: '8080' }))
     expect(detail).toBeVisible()
-    expect(detail).toHaveAttribute('title', `${t.listen.portInUseDetail('laptop', '8080')}\nAddress already in use`)
+    expect(detail).toHaveAttribute(
+      'title',
+      `${t.listen.portInUseDetail({ node: 'laptop', port: '8080' })}\nAddress already in use`,
+    )
   })
 
   it('开关的时候把服务等级原样带上（PUT 是整个替换）', async () => {
@@ -72,7 +75,7 @@ describe('端口转发的监听状态', () => {
       'PUT /networks/1/forwards/6': () => ({ ...forward, enabled: false, status: 'disabled' }),
     })
     renderWithApp(<ForwardsPage />, { network: NETWORK })
-    await user.click(await screen.findByRole('switch', { name: f.toggle('web') }))
+    await user.click(await screen.findByRole('switch', { name: f.toggle({ name: 'web' }) }))
     await waitFor(() => expect(api.callsTo('PUT /networks/1/forwards/6')).toHaveLength(1))
     expect(api.callsTo('PUT /networks/1/forwards/6')[0]?.body).toMatchObject({ enabled: false, class: 'bulk' })
   })
@@ -126,7 +129,7 @@ describe('英文', () => {
     })
     renderWithApp(<ForwardsPage />, { network: NETWORK })
     await screen.findByTestId('forward-row-web')
-    expect(screen.getByText(t.listen.portInUseDetail('laptop', '8080'))).toHaveAttribute(
+    expect(screen.getByText(t.listen.portInUseDetail({ node: 'laptop', port: '8080' }))).toHaveAttribute(
       'title',
       expect.stringContaining('Address already in use') as string,
     )

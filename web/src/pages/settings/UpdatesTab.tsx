@@ -24,7 +24,7 @@ import { Switch } from '@/components/ui/switch'
 import { Tooltip } from '@/components/ui/tooltip'
 import { t } from '@/i18n'
 import { formatBytes, formatList } from '@/lib/format'
-import { forceAbility, groupPaused, isUpdating, type PausedGroup } from '@/lib/nodeUpdate'
+import { forceAbility, groupPaused, isUpdating, type PausedGroup, updateSummary } from '@/lib/nodeUpdate'
 import { LIVE_INTERVAL, WAITING_INTERVAL } from '@/lib/polling'
 import { type SourceKind, sourceKind, validateSource } from '@/lib/releaseSource'
 import { formatFullTime, formatRelative } from '@/lib/time'
@@ -67,30 +67,32 @@ function PausedBanner({ group, networks }: { group: PausedGroup; networks: reado
   const reasonId = useId()
   const { version, entries } = group
   const networkName = (id: number | null) =>
-    id === null ? '—' : (networks.find((network) => network.id === id)?.name ?? u.paused.networkGone(id))
+    id === null ? '—' : (networks.find((network) => network.id === id)?.name ?? u.paused.networkGone({ id }))
   const names = formatList([...new Set(entries.map((entry) => networkName(entry.network)))])
   const [first] = entries
   const resume = useAction('all', {
     mutationFn: () => api.resumeUpdate({ version }),
-    success: u.paused.resumed(version),
+    success: u.paused.resumed({ version }),
   })
   const onResume = async () => {
     const ok = await confirm({
-      title: u.paused.resumeTitle(version),
+      title: u.paused.resumeTitle({ version }),
       body:
         entries.length === 1
-          ? u.paused.resumeBody(version, first?.node?.name ?? null)
-          : u.paused.resumeBodyMany(version, names),
+          ? first?.node == null
+            ? u.paused.resumeBody({ version })
+            : u.paused.resumeBodyNode({ version, node: first.node.name })
+          : u.paused.resumeBodyMany({ version, networks: names }),
       confirmLabel: u.paused.resumeConfirm,
     })
     if (ok) resume.mutate()
   }
   const title =
     entries.length > 1
-      ? u.paused.titleMany(version, entries.length)
+      ? u.paused.titleMany({ version, networks: entries.length })
       : first?.node == null
-        ? u.paused.titleNodeGone(version)
-        : u.paused.title(version, first.node.name)
+        ? u.paused.titleNodeGone({ version })
+        : u.paused.title({ version, node: first.node.name })
   return (
     <Notice
       tone="danger"
@@ -106,14 +108,14 @@ function PausedBanner({ group, networks }: { group: PausedGroup; networks: reado
         </div>
       }
     >
-      <p data-testid={`paused-scope-${version}`}>{u.paused.scope(names)}</p>
+      <p data-testid={`paused-scope-${version}`}>{u.paused.scope({ networks: names })}</p>
       <ul id={reasonId} hidden={!open} data-testid={`paused-reason-${version}`} className="mt-1.5 space-y-2">
         {entries.map((entry) => (
           <li key={`${entry.network ?? 0}:${entry.at}`}>
             <p>
               {entry.node === null
-                ? u.paused.entryNodeGone(networkName(entry.network))
-                : u.paused.entry(networkName(entry.network), entry.node.name)}
+                ? u.paused.entryNodeGone({ network: networkName(entry.network) })
+                : u.paused.entry({ network: networkName(entry.network), node: entry.node.name })}
               {' · '}
               <RelativeTime at={entry.at} />
             </p>
@@ -131,7 +133,7 @@ function checkResult(checked: UpdateOverview | null): string | null {
   const { nodes, release } = checked
   const behind = nodes.outdated + nodes.failed + nodes.manual + nodes.updating
   if (release === null) return u.release.nothingPublished
-  return behind === 0 ? u.release.upToDate : u.release.found(release.version, behind)
+  return behind === 0 ? u.release.upToDate : u.release.found({ version: release.version, n: behind })
 }
 
 function ReleaseCard({ overview }: { overview: UpdateOverview }) {
@@ -157,10 +159,10 @@ function ReleaseCard({ overview }: { overview: UpdateOverview }) {
       <CardBody className="space-y-3">
         <div>
           <p className="text-base font-semibold tabular" data-testid="release-version">
-            {release === null ? u.release.none : u.release.latest(release.version)}
+            {release === null ? u.release.none : u.release.latest({ version: release.version })}
           </p>
           <p className="mt-0.5 text-[13px] text-muted-foreground">
-            {release === null ? null : <>{u.release.published(formatRelative(release.published, now))} · </>}
+            {release === null ? null : <>{u.release.published({ age: formatRelative(release.published, now) })} · </>}
             {overview.checked_at === null ? (
               u.release.neverChecked
             ) : (
@@ -170,7 +172,7 @@ function ReleaseCard({ overview }: { overview: UpdateOverview }) {
                   dateTime={new Date(overview.checked_at * 1000).toISOString()}
                   className="rounded-sm whitespace-nowrap"
                 >
-                  {u.release.checkedAt(formatRelative(overview.checked_at, now))}
+                  {u.release.checkedAt({ age: formatRelative(overview.checked_at, now) })}
                 </time>
               </Tooltip>
             )}
@@ -193,10 +195,12 @@ function ReleaseCard({ overview }: { overview: UpdateOverview }) {
         ) : null}
         {release?.controller_too_old === true ? (
           <Notice tone="danger">
-            {u.release.controllerTooOld(release.min_controller, overview.controller_version)}
+            {u.release.controllerTooOld({ min: release.min_controller, controller: overview.controller_version })}
           </Notice>
         ) : release?.newer_than_controller === true ? (
-          <Notice tone="warn">{u.release.controllerNewer(overview.controller_version, release.version)}</Notice>
+          <Notice tone="warn">
+            {u.release.controllerNewer({ controller: overview.controller_version, version: release.version })}
+          </Notice>
         ) : null}
       </CardBody>
       {release !== null && release.packages.length > 0 ? (
@@ -294,8 +298,8 @@ function SourceCard({ overview }: { overview: UpdateOverview }) {
     initialKind === 'default'
       ? u.source.summaryDefault
       : initialKind === 'url'
-        ? u.source.summaryUrl(overview.source)
-        : u.source.summaryDir(overview.source)
+        ? u.source.summaryUrl({ url: overview.source })
+        : u.source.summaryDir({ dir: overview.source })
 
   return (
     <Card>
@@ -395,7 +399,7 @@ function NodeRow({ row, showNetwork, onForce }: { row: Row; showNetwork: boolean
             size="sm"
             reason={ability.ok ? null : ability.reason}
             onClick={() => onForce(node)}
-            aria-label={u.force.buttonFor(node.name)}
+            aria-label={u.force.buttonFor({ name: node.name })}
           >
             <CircleArrowUp aria-hidden />
             {u.force.button}
@@ -449,7 +453,7 @@ function NodesCard({ overview, onForceAll }: { overview: UpdateOverview; onForce
     <Card>
       <CardHeader
         title={u.nodes.title}
-        description={<span data-testid="update-summary">{u.nodes.summary(overview.nodes)}</span>}
+        description={<span data-testid="update-summary">{updateSummary(overview.nodes)}</span>}
         action={
           <ReasonButton size="sm" reason={forceAllReason} onClick={onForceAll}>
             <CircleArrowUp aria-hidden />
@@ -473,7 +477,7 @@ function NodesCard({ overview, onForceAll }: { overview: UpdateOverview; onForce
               onChange={setFilter}
               options={[
                 { value: 'all', label: u.nodes.filterAll },
-                { value: 'behind', label: u.nodes.filterBehind(behind.length) },
+                { value: 'behind', label: u.nodes.filterBehind({ n: behind.length }) },
               ]}
             />
           </div>

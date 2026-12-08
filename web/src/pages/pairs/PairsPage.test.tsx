@@ -47,14 +47,16 @@ describe('节点对页', () => {
     setup()
     renderWithApp(<PairsPage />, { network: NETWORK })
     const custom = await screen.findByTestId('pair-row-hk-laptop')
-    expect(within(custom).getByRole('switch', { name: p.toggle('hk', 'laptop') })).toBeChecked()
-    expect(within(custom).getByRole('combobox', { name: p.congestionSelect('hk', 'laptop') })).toHaveValue('cubic')
+    expect(within(custom).getByRole('switch', { name: p.toggle({ a: 'hk', b: 'laptop' }) })).toBeChecked()
+    expect(within(custom).getByRole('combobox', { name: p.congestionSelect({ a: 'hk', b: 'laptop' }) })).toHaveValue(
+      'cubic',
+    )
     expect(screen.getByTestId('pair-setting-hk-laptop')).toHaveTextContent(p.settingCustom)
-    expect(within(custom).getByRole('button', { name: p.removeFor('hk', 'laptop') })).toBeVisible()
+    expect(within(custom).getByRole('button', { name: p.removeFor({ a: 'hk', b: 'laptop' }) })).toBeVisible()
 
     const plain = screen.getByTestId('pair-row-laptop-nas')
     expect(screen.getByTestId('pair-setting-laptop-nas')).toHaveTextContent(p.settingDefault)
-    expect(within(plain).queryByRole('button', { name: p.removeFor('laptop', 'nas') })).toBeNull()
+    expect(within(plain).queryByRole('button', { name: p.removeFor({ a: 'laptop', b: 'nas' }) })).toBeNull()
     expect(screen.getAllByTestId(/^pair-row-/)).toHaveLength(3)
     expect(screen.queryByText('ice3proxy')).toBeNull()
     // 不用先添加：没有添加的按钮。
@@ -68,7 +70,7 @@ describe('节点对页', () => {
     expect(screen.getByTestId('pair-setting-hk-nas')).toHaveTextContent(p.settingDefault)
     expect(screen.getByTestId('pair-setting-hk-laptop')).toHaveTextContent(p.settingCustom)
     // 不写拥塞控制的是默认。
-    expect(screen.getByRole('combobox', { name: p.congestionSelect('hk', 'laptop') })).toHaveValue('')
+    expect(screen.getByRole('combobox', { name: p.congestionSelect({ a: 'hk', b: 'laptop' }) })).toHaveValue('')
   })
 
   it('默认的一对直接改：只发改的那一项', async () => {
@@ -77,14 +79,14 @@ describe('节点对页', () => {
     })
     renderWithApp(<PairsPage />, { network: NETWORK })
     await userEvent.selectOptions(
-      await screen.findByRole('combobox', { name: p.congestionSelect('laptop', 'nas') }),
+      await screen.findByRole('combobox', { name: p.congestionSelect({ a: 'laptop', b: 'nas' }) }),
       'bbr',
     )
     await waitFor(() => expect(api.callsTo('PUT /networks/1/pairs/2/3')).toHaveLength(1))
     expect(api.callsTo('PUT /networks/1/pairs/2/3')[0]?.body).toEqual({ congestion: 'bbr' })
-    expect(await screen.findByText(p.congestionChanged('laptop', 'nas', 'BBR'))).toBeVisible()
+    expect(await screen.findByText(p.congestionChanged({ a: 'laptop', b: 'nas', value: 'BBR' }))).toBeVisible()
 
-    await userEvent.click(screen.getByRole('switch', { name: p.toggle('laptop', 'nas') }))
+    await userEvent.click(screen.getByRole('switch', { name: p.toggle({ a: 'laptop', b: 'nas' }) }))
     await waitFor(() => expect(api.callsTo('PUT /networks/1/pairs/2/3')).toHaveLength(2))
     expect(api.callsTo('PUT /networks/1/pairs/2/3')[1]?.body).toEqual({ keep_alive: true })
   })
@@ -92,7 +94,10 @@ describe('节点对页', () => {
   it('改回默认值：拥塞控制写 null', async () => {
     const api = setup(ALL, { 'PUT /networks/1/pairs/1/2': (call) => ({ ...ALL[0], ...(call.body as object) }) })
     renderWithApp(<PairsPage />, { network: NETWORK })
-    await userEvent.selectOptions(await screen.findByRole('combobox', { name: p.congestionSelect('hk', 'laptop') }), '')
+    await userEvent.selectOptions(
+      await screen.findByRole('combobox', { name: p.congestionSelect({ a: 'hk', b: 'laptop' }) }),
+      '',
+    )
     await waitFor(() => expect(api.callsTo('PUT /networks/1/pairs/1/2')).toHaveLength(1))
     expect(api.callsTo('PUT /networks/1/pairs/1/2')[0]?.body).toEqual({ congestion: null })
   })
@@ -100,9 +105,9 @@ describe('节点对页', () => {
   it('恢复默认：删掉这一对的设置', async () => {
     const api = setup(ALL, { 'DELETE /networks/1/pairs/1/2': undefined })
     renderWithApp(<PairsPage />, { network: NETWORK })
-    await userEvent.click(await screen.findByRole('button', { name: p.removeFor('hk', 'laptop') }))
+    await userEvent.click(await screen.findByRole('button', { name: p.removeFor({ a: 'hk', b: 'laptop' }) }))
     await waitFor(() => expect(api.callsTo('DELETE /networks/1/pairs/1/2')).toHaveLength(1))
-    expect(await screen.findByText(p.removed('hk', 'laptop'))).toBeVisible()
+    expect(await screen.findByText(p.removed({ a: 'hk', b: 'laptop' }))).toBeVisible()
   })
 
   it('按节点名搜索，或者只看有设置的；一对也不剩时能清除', async () => {

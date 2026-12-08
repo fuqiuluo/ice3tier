@@ -198,7 +198,7 @@ function TargetView({ data }: NodeProps<TargetNode>) {
       <button
         type="button"
         onClick={() => data.onOpen(target.group.id)}
-        aria-label={m.groupLabel(target.group.name, target.members)}
+        aria-label={m.groupLabel({ group: target.group.name, n: target.members })}
         className={cn(
           'nodrag nopan pointer-events-auto flex size-full items-center rounded-xl border bg-card text-left shadow-card transition-colors hover:border-border-strong',
           data.width < MAP_SIZE.target.width ? 'gap-2.5 px-2.5' : 'gap-3 px-3',
@@ -209,7 +209,7 @@ function TargetView({ data }: NodeProps<TargetNode>) {
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm leading-5 font-medium">{target.group.name}</span>
           <span className="block truncate text-[13px] leading-[18px] text-muted-foreground tabular">
-            {m.members(target.members)}
+            {m.members({ n: target.members })}
           </span>
         </span>
       </button>
@@ -359,7 +359,7 @@ function buildFlow(
       : graph.groups.map((entry) => ({
           key: String(entry.id),
           title: entry.name,
-          subtitle: m.members(entry.nodes.length),
+          subtitle: m.members({ n: entry.nodes.length }),
           online: null,
           selected: entry.id === group,
         }))
@@ -373,7 +373,7 @@ function buildFlow(
       width: layout.subject.width,
       narrow: narrow !== null,
       title: subjectName,
-      subtitle: view === 'node' ? (node?.virtual_ip ?? '') : m.members(subjectGroup?.nodes.length ?? 0),
+      subtitle: view === 'node' ? (node?.virtual_ip ?? '') : m.members({ n: subjectGroup?.nodes.length ?? 0 }),
       online: view === 'node' ? (node?.online ?? false) : null,
       options,
       onPick: pick,
@@ -384,10 +384,10 @@ function buildFlow(
 
   const flowText = (entry: MapRule) =>
     entry.flow === 'both'
-      ? m.flowBoth(subjectName, entry.other.name)
+      ? m.flowBoth({ a: subjectName, b: entry.other.name })
       : entry.flow === 'out'
-        ? m.flowOut(subjectName, entry.other.name)
-        : m.flowIn(subjectName, entry.other.name)
+        ? m.flowOut({ a: subjectName, b: entry.other.name })
+        : m.flowIn({ a: subjectName, b: entry.other.name })
 
   const pills: PillNode[] = map.rules.map((entry) => {
     const place = layout.pills.get(entry.id) ?? { x: 0, y: 0, width: MAP_SIZE.pill.min }
@@ -398,7 +398,7 @@ function buildFlow(
       data: {
         entry,
         width: place.width,
-        label: m.ruleLabel(entry.rule.name, entry.rule.enabled ? flowText(entry) : m.disabled),
+        label: m.ruleLabel({ rule: entry.rule.name, how: entry.rule.enabled ? flowText(entry) : m.disabled }),
         href: networkPath(network.id, 'access'),
       },
       draggable: false,

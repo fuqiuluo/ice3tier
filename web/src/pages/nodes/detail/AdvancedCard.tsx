@@ -58,7 +58,7 @@ export function AdvancedCard({ network, node }: { network: Network; node: NodeDe
               save.mutate({ routing: event.target.value === INHERIT ? null : (event.target.value as RoutingMode) })
             }
           >
-            <option value={INHERIT}>{d.routingInherit(routingLabel(network.routing))}</option>
+            <option value={INHERIT}>{d.routingInherit({ value: routingLabel(network.routing) })}</option>
             <option value="direct_first">{d.routingDirectFirst}</option>
             <option value="lowest_cost">{d.routingLowestCost}</option>
           </NativeSelect>
@@ -74,7 +74,7 @@ export function AdvancedCard({ network, node }: { network: Network; node: NodeDe
               save.mutate({ reach: event.target.value === INHERIT ? null : (event.target.value as Reach) })
             }
           >
-            <option value={INHERIT}>{d.reachInherit(reachLabel(network.reach))}</option>
+            <option value={INHERIT}>{d.reachInherit({ value: reachLabel(network.reach) })}</option>
             <option value="any">{d.reachAny}</option>
             <option value="direct_only">{d.reachDirectOnly}</option>
             <option value="relay_only">{d.reachRelayOnly}</option>
@@ -91,7 +91,7 @@ export function AdvancedCard({ network, node }: { network: Network; node: NodeDe
           />
         </SettingRow>
 
-        <SettingRow label={d.pinnedLabel} hint={d.pinnedHint(MAX_PINNED_RELAYS)} htmlFor={pinnedId}>
+        <SettingRow label={d.pinnedLabel} hint={d.pinnedHint({ max: MAX_PINNED_RELAYS })} htmlFor={pinnedId}>
           <RelayPicker
             id={pinnedId}
             nodes={nodes.data ?? []}

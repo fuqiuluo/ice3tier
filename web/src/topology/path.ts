@@ -86,7 +86,7 @@ export function describeLeg(leg: PathLeg, name: (id: NodeId) => string): LegView
           detail: routeDetail(leg.route, leg),
           detailHint: routeDetailHint(leg.route, leg),
         }
-  const age = leg.age_secs === null || state === 'query' ? null : p.age(formatAge(leg.age_secs))
+  const age = leg.age_secs === null || state === 'query' ? null : p.age({ age: formatAge(leg.age_secs) })
   let since: string | null = null
   if (leg.since !== null) since = formatAge(leg.since.secs_ago)
   else if (state === 'query' && route !== null) since = p.sinceUnknown
@@ -101,7 +101,7 @@ export function describeLeg(leg: PathLeg, name: (id: NodeId) => string): LegView
     sourceTone: SOURCE_TONE[state],
     sourceHint: textFor(p.sourceHint, state) ?? p.sourceHint.unknown,
     route,
-    rtt: leg.rtt_ms === null ? null : t.routes.rtt(leg.rtt_ms),
+    rtt: leg.rtt_ms === null ? null : t.routes.rtt({ ms: leg.rtt_ms }),
     age,
     since,
     sinceReason,
@@ -146,15 +146,15 @@ export function describeCandidates(leg: PathLeg, name: (id: NodeId) => string): 
         legs: candidate.legs.map((segment) =>
           unmeasured && segment.rtt_us >= UNMEASURED_US
             ? `${name(segment.from)} → ${name(segment.to)}：${t.routes.unmeasured}`
-            : p.legLine(
-                name(segment.from),
-                name(segment.to),
-                formatMicros(segment.rtt_us),
-                formatMicros(segment.jitter_us),
-                formatPermille(segment.loss_permille),
-              ),
+            : p.legLine({
+                from: name(segment.from),
+                to: name(segment.to),
+                rtt: formatMicros(segment.rtt_us),
+                jitter: formatMicros(segment.jitter_us),
+                loss: formatPermille(segment.loss_permille),
+              }),
         ),
-        load: candidate.route.via === 'relay' ? t.routes.percent(String(candidate.load_percent)) : '—',
+        load: candidate.route.via === 'relay' ? t.routes.percent({ value: String(candidate.load_percent) }) : '—',
         current: candidate.current,
       }
     }),

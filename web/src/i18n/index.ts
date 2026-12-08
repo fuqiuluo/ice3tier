@@ -2,35 +2,35 @@ import { useSyncExternalStore } from 'react'
 
 import { readStored, writeStored } from '@/lib/storage'
 
-import { en } from './en'
+import { catalog, FALLBACK, type Locale } from './catalog'
 import { type Messages } from './messages'
-import { zhCN } from './zh-CN'
 
-export type { Messages }
+export { lookup } from './catalog'
+export type { Locale, Messages }
 
 /**
- * 界面上的文字都在 `src/i18n/` 下面，组件里不直接写界面文字。每种语言一个目录，导出一个 {@link Messages}。
+ * 界面上的文字都在 `src/i18n/locales/` 下面，一种语言一个 Fluent 文件（`<BCP 47 标记>.ftl`），组件里不直接写界面文字。
+ * 以 `zh-CN.ftl` 为准，`t` 的类型由它生成（`messages.ts`，改了键或变量之后运行 `pnpm i18n`）。
  *
- * 加一种语言：照着 `en/` 写一个目录，在下面的表里加一行，写上它用自己的文字写的名字。
+ * 加一种语言：照着 `zh-CN.ftl` 写一个文件放进去，重新构建。语言菜单里的名字是文件里的 `language-name`。
  */
-export const LOCALES = [
-  { code: 'zh-CN', name: '简体中文', messages: zhCN },
-  { code: 'en', name: 'English', messages: en },
-] as const satisfies readonly { code: string; name: string; messages: Messages }[]
-
-/** 语言的代码，同时也是 `<html lang>` 和 `Intl` 用的 BCP 47 标记。 */
-export type Locale = (typeof LOCALES)[number]['code']
-
-/** 浏览器想要的语言一个也没有时用英文。 */
-const FALLBACK: Locale = 'en'
+const FILES = import.meta.glob<string>('./locales/*.ftl', { query: '?raw', import: 'default', eager: true })
 
 /** 记在浏览器里的选择（`localStorage` 的 `i3t.locale`）。 */
 const STORAGE_KEY = 'locale'
 
+const CATALOG = catalog(FILES, {
+  warn: import.meta.env.DEV ? (locale, errors) => console.warn(`${locale}：`, ...errors) : undefined,
+})
+
+/** 每种语言：代码和它用自己的文字写的名字。 */
+export const LOCALES = CATALOG.locales
+
 const isLocale = (value: unknown): value is Locale => LOCALES.some((locale) => locale.code === value)
 
-function messagesOf(code: Locale): Messages {
-  return LOCALES.find((locale) => locale.code === code)?.messages ?? en
+/** 一种语言的全部文字，新建的一份，换语言时不跟着变。测试里要对照某种语言的文字时用。 */
+export function messagesIn(code: Locale): Messages {
+  return CATALOG.messages(code)
 }
 
 /**
@@ -61,7 +61,7 @@ type Tree = Record<string, unknown>
 const isTree = (value: unknown): value is Tree => typeof value === 'object' && value !== null && !Array.isArray(value)
 
 /**
- * 把一种语言的目录逐项写进 `target`，不换掉里面的对象。模块里常有 `const d = t.nodes.detail` 这样的简写，
+ * 把一种语言的文字逐项写进 `target`，不换掉里面的对象。模块里常有 `const d = t.nodes.detail` 这样的简写，
  * 它们拿着的是 `t` 里面的对象；就地改写，这些简写换了语言之后读到的也是新的文字。
  */
 function copyInto(target: Tree, source: Tree): void {
@@ -77,10 +77,8 @@ function copyInto(target: Tree, source: Tree): void {
         copyInto(fresh, value)
         target[key] = fresh
       }
-    } else if (Array.isArray(value) && Array.isArray(existing)) {
-      existing.splice(0, existing.length, ...(value as unknown[]))
     } else {
-      target[key] = Array.isArray(value) ? [...(value as unknown[])] : value
+      target[key] = value
     }
   }
 }
@@ -93,7 +91,7 @@ let current: Locale = initialLocale()
  */
 export const t: Messages = (() => {
   const live: Tree = {}
-  copyInto(live, messagesOf(current))
+  copyInto(live, CATALOG.messages(current) as unknown as Tree)
   return live as unknown as Messages
 })()
 
@@ -117,7 +115,7 @@ export function setLocale(code: Locale, { remember = true }: { remember?: boolea
   if (remember) writeStored(STORAGE_KEY, code)
   if (code === current) return
   current = code
-  copyInto(t, messagesOf(code))
+  copyInto(t as unknown as Tree, CATALOG.messages(code) as unknown as Tree)
   applyDocument()
   for (const listener of listeners) listener()
 }

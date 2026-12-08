@@ -27,6 +27,7 @@ import { Input } from '@/components/ui/input'
 import { toast } from '@/components/ui/toast'
 import { Tooltip } from '@/components/ui/tooltip'
 import { t } from '@/i18n'
+import { deleteImpact } from '@/lib/groups'
 import { FOCUSED_ROW, useFocusRow } from '@/lib/useFocusRow'
 import { useDocumentTitle } from '@/lib/useDocumentTitle'
 import { cn } from '@/lib/utils'
@@ -55,7 +56,8 @@ function NameDialog({ network, group, onClose, onSaved }: NameDialogProps) {
       group === null
         ? api.createGroup(network.id, { name: name.trim() })
         : api.updateGroup(network.id, group.id, { name: name.trim() }),
-    success: (saved) => (group === null ? g.created(saved.name) : g.renamed(group.name, saved.name)),
+    success: (saved) =>
+      group === null ? g.created({ name: saved.name }) : g.renamed({ from: group.name, to: saved.name }),
     toastError: false,
   })
   const failure = groupNameFailure(save.error)
@@ -65,7 +67,7 @@ function NameDialog({ network, group, onClose, onSaved }: NameDialogProps) {
     <FormDialog
       open
       onClose={onClose}
-      title={group === null ? g.createTitle : g.renameTitle(group.name)}
+      title={group === null ? g.createTitle : g.renameTitle({ name: group.name })}
       size="sm"
       dirty={group === null ? name !== '' : name.trim() !== group.name}
       requireDirty={group !== null}
@@ -108,11 +110,11 @@ interface MembersProps {
 function Members({ network, group, nodes }: MembersProps) {
   const add = useAction(network.id, {
     mutationFn: (node: Node) => api.addGroupMember(network.id, group.id, node.id),
-    success: (_data, node) => g.added(node.name, group.name),
+    success: (_data, node) => g.added({ node: node.name, group: group.name }),
   })
   const remove = useAction(network.id, {
     mutationFn: (member: NodeRef) => api.removeGroupMember(network.id, group.id, member.id),
-    success: (_data, member) => g.removed(member.name, group.name),
+    success: (_data, member) => g.removed({ node: member.name, group: group.name }),
   })
   const pending = add.isPending || remove.isPending
   const members = new Set(group.nodes.map((member) => member.id))
@@ -124,7 +126,7 @@ function Members({ network, group, nodes }: MembersProps) {
       {group.nodes.length === 0 ? (
         <p className="text-[13px] text-muted-foreground">{g.noMembers}</p>
       ) : (
-        <ul aria-label={g.membersOf(group.name)} className="flex flex-wrap gap-1.5">
+        <ul aria-label={g.membersOf({ name: group.name })} className="flex flex-wrap gap-1.5">
           {group.nodes.map((member) => (
             <li
               key={member.id}
@@ -144,7 +146,7 @@ function Members({ network, group, nodes }: MembersProps) {
                   type="button"
                   disabled={pending}
                   onClick={() => remove.mutate(member)}
-                  aria-label={g.removeMember(member.name, group.name)}
+                  aria-label={g.removeMember({ node: member.name, group: group.name })}
                   className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
                 >
                   <X className="size-3.5" aria-hidden />
@@ -165,7 +167,7 @@ function Members({ network, group, nodes }: MembersProps) {
             }}
             placeholder={candidates.length === 0 ? g.noCandidates : g.addMember}
             disabled={candidates.length === 0 || pending}
-            aria-label={g.addMemberTo(group.name)}
+            aria-label={g.addMemberTo({ name: group.name })}
           />
         </div>
       )}
@@ -177,7 +179,7 @@ function Members({ network, group, nodes }: MembersProps) {
 function MembersDialog({ network, group, nodes, onClose }: MembersProps & { onClose: () => void }) {
   return (
     <Dialog open onOpenChange={(next) => (next ? undefined : onClose())}>
-      <DialogContent title={g.membersOf(group.name)} size="sm">
+      <DialogContent title={g.membersOf({ name: group.name })} size="sm">
         <DialogBody>
           <Members network={network} group={group} nodes={nodes} />
         </DialogBody>
@@ -209,7 +211,7 @@ export function GroupsPage() {
 
   const remove = useAction(network.id, {
     mutationFn: (group: Group) => api.deleteGroup(network.id, group.id),
-    success: (deleted) => g.deleted(deleted.name),
+    success: (deleted) => g.deleted({ name: deleted.name }),
   })
 
   const onDelete = async (listed: Group) => {
@@ -223,8 +225,8 @@ export function GroupsPage() {
     }
     const confirmed = await confirm({
       tone: 'danger',
-      title: g.deleteTitle(group.name),
-      body: g.deleteImpact(group.nodes.length, group.rules.length) ?? undefined,
+      title: g.deleteTitle({ name: group.name }),
+      body: deleteImpact(group.nodes.length, group.rules.length) ?? undefined,
       confirmLabel: g.deleteConfirm,
     })
     if (confirmed) remove.mutate(group)
@@ -251,7 +253,7 @@ export function GroupsPage() {
       />
       {focus.missing ? (
         <Notice className="mb-4" tone="warn">
-          {g.focusMissing(focus.focus ?? 0)}
+          {g.focusMissing({ id: focus.focus ?? 0 })}
         </Notice>
       ) : null}
       <Toolbar>
@@ -300,7 +302,7 @@ export function GroupsPage() {
                     ) : (
                       <CellButton
                         onClick={() => setMembers(group.id)}
-                        aria-label={g.membersOf(group.name)}
+                        aria-label={g.membersOf({ name: group.name })}
                         className={cn(group.nodes.length === 0 && 'text-[13px] text-muted-foreground')}
                       >
                         {group.nodes.length === 0 ? (
@@ -317,7 +319,7 @@ export function GroupsPage() {
                   <Td cell="row" label={g.colRules} className="[--stack-label-top:0.3rem]">
                     <Link
                       to={`${networkPath(network.id, 'access')}?group=${group.id}`}
-                      aria-label={g.rulesOf(group.name)}
+                      aria-label={g.rulesOf({ name: group.name })}
                       className="-mx-1.5 inline-block rounded-md px-1.5 py-1 hover:bg-muted"
                     >
                       <PolicyList rules={group.rules} empty={g.noRules} />
@@ -326,7 +328,7 @@ export function GroupsPage() {
                   <Td cell="end" className="pl-0 text-right">
                     {/* All 不能改名、删除、增减成员，没有菜单。 */}
                     {group.builtin ? null : (
-                      <RowActions label={t.common.actionsFor(group.name)}>
+                      <RowActions label={t.common.actionsFor({ name: group.name })}>
                         <DropdownMenuItem onSelect={() => setMembers(group.id)}>
                           <Server aria-hidden />
                           {g.menuMembers}
