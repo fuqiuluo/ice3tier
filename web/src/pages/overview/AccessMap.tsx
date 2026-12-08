@@ -116,7 +116,7 @@ function SubjectView({ data }: NodeProps<SubjectNode>) {
     <div style={{ width: data.width, height: MAP_SIZE.subject.height }}>
       <DropdownMenu>
         <DropdownMenuTrigger
-          aria-label={`${data.view === 'node' ? m.pickNode : m.pickGroup}（${data.title}）`}
+          aria-label={t.common.paren({ text: data.view === 'node' ? m.pickNode : m.pickGroup, note: data.title })}
           className="nodrag nopan pointer-events-auto flex size-full items-center gap-3 rounded-xl border bg-card px-3 text-left shadow-card transition-colors outline-none hover:border-border-strong focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:border-border-strong"
         >
           <IconBox kind={data.view} online={data.online} />

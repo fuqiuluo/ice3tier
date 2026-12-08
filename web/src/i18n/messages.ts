@@ -80,6 +80,9 @@ export interface Messages {
     reportedAgo: (args: { age: Arg }) => string
     listSeparator: string
     sentences: (args: { first: Arg; second: Arg }) => string
+    colon: (args: { label: Arg; text: Arg }) => string
+    paren: (args: { note: Arg; text: Arg }) => string
+    comma: (args: { first: Arg; second: Arg }) => string
   }
   errors: {
     network: string
@@ -2558,6 +2561,9 @@ export const PARAMETERIZED: ReadonlySet<string> = new Set([
   'common-usageOf',
   'common-reportedAgo',
   'common-sentences',
+  'common-colon',
+  'common-paren',
+  'common-comma',
   'errors-http',
   'confirm-typeName',
   'validate-nameTooLong',

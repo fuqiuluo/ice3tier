@@ -78,6 +78,9 @@ common-usageOf = { $used } / { $limit }
 common-reportedAgo = Updated { $age }
 common-listSeparator = {", "}
 common-sentences = { $first }. { $second }
+common-colon = { $label }: { $text }
+common-paren = { $text } ({ $note })
+common-comma = { $first }, { $second }
 
 ## errors
 

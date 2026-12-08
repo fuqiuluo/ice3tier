@@ -437,7 +437,7 @@ function ExitUsageCard({ network, node }: { network: Network; node: NodeDetail }
         tip={e.usageTip}
         action={
           health === null ? null : (
-            <Tooltip content={`${health.detail}。${e.health.rule}`}>
+            <Tooltip content={t.common.sentences({ first: health.detail, second: e.health.rule })}>
               <span tabIndex={0} className="rounded-sm">
                 <StatusText tone={health.tone} className="gap-1.5 text-[13px]">
                   {health.label}

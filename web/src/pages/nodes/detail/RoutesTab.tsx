@@ -85,7 +85,9 @@ interface Alternative {
 function modeHint(entry: NodeRoute): string | undefined {
   if (entry.route.via === 'direct') {
     const kind = entry.direct ?? null
-    return kind === null ? undefined : `${t.routes.directKind[kind]}：${t.routes.directKindHint[kind]}`
+    return kind === null
+      ? undefined
+      : t.common.colon({ label: t.routes.directKind[kind], text: t.routes.directKindHint[kind] })
   }
   if (entry.route.via !== 'relay') return undefined
   const status = entry.direct_status ?? null

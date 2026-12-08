@@ -80,6 +80,12 @@ common-reportedAgo = 更新于 { $age }
 common-listSeparator = 、
 # 两句话接成一段：前一句没有句号时用。
 common-sentences = { $first }。{ $second }
+# 一个标签接它的内容（"状态：原因"）。
+common-colon = { $label }：{ $text }
+# 一段话后面括号里补一句。
+common-paren = { $text }（{ $note }）
+# 两小段话并列，读屏时读成一句。
+common-comma = { $first }，{ $second }
 
 ## errors
 

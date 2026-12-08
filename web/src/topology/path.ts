@@ -145,7 +145,7 @@ export function describeCandidates(leg: PathLeg, name: (id: NodeId) => string): 
         cost: unmeasured ? t.routes.unmeasured : formatMicros(candidate.cost_us),
         legs: candidate.legs.map((segment) =>
           unmeasured && segment.rtt_us >= UNMEASURED_US
-            ? `${name(segment.from)} → ${name(segment.to)}：${t.routes.unmeasured}`
+            ? t.common.colon({ label: `${name(segment.from)} → ${name(segment.to)}`, text: t.routes.unmeasured })
             : p.legLine({
                 from: name(segment.from),
                 to: name(segment.to),

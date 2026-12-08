@@ -129,7 +129,9 @@ function linkDescription(link: TopoLink, name: Name): string {
   const rtt = rttText(link.rtt) ?? t.routes.rttUnknown
   if (link.kind === 'direct') return g.linkDirect({ rtt })
   if (link.kind === 'relay')
-    return link.session ? `${g.session}，${rtt}` : g.linkRelay({ relays: relayNames(link, name), rtt })
+    return link.session
+      ? t.common.comma({ first: g.session, second: rtt })
+      : g.linkRelay({ relays: relayNames(link, name), rtt })
   return g.linkLane
 }
 

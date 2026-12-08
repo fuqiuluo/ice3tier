@@ -27,10 +27,10 @@ export function ItemState({
       </div>
     )
   }
+  const label = state === 'skipped' ? s.skipped : s.failed
   return (
     <p className="text-[13px] text-muted-foreground">
-      {state === 'skipped' ? s.skipped : s.failed}
-      {problem !== null ? `：${problemText(problem, nodes)}` : null}
+      {problem === null ? label : t.common.colon({ label, text: problemText(problem, nodes) })}
     </p>
   )
 }
