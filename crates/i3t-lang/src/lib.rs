@@ -58,17 +58,21 @@ impl Lang {
     /// 按环境变量和系统的设置挑语言，规矩见模块文档。
     #[must_use]
     pub fn detect() -> Self {
-        Self::detect_from(|name| std::env::var(name).ok(), system_locale)
+        detected_tag().map_or(Self::English, |tag| Self::from_tag(&tag))
     }
+}
 
-    /// [`detect`](Self::detect) 的全部逻辑，环境变量和系统的设置从参数来，测试用。
-    fn detect_from(var: impl Fn(&str) -> Option<String>, system: impl FnOnce() -> Option<String>) -> Self {
-        let set = |name: &str| var(name).filter(|value| !value.trim().is_empty());
-        set(LANG_ENV)
-            .or_else(|| LOCALE_ENV.iter().find_map(|name| set(name)))
-            .or_else(system)
-            .map_or(Self::English, |tag| Self::from_tag(&tag))
-    }
+/// [`Lang::detect`] 看到的那个语言标记，原样（`ja_JP.UTF-8`、`zh-Hans`、`C`……）：按模块文档里的顺序第一个不是空的，
+/// 都没有时是 `None`。只认中英两种的程序用 [`Lang::detect`]；桌面程序语言多，拿它自己去配。
+#[must_use]
+pub fn detected_tag() -> Option<String> {
+    tag_from(|name| std::env::var(name).ok(), system_locale)
+}
+
+/// [`detected_tag`] 的全部逻辑，环境变量和系统的设置从参数来，测试用。
+fn tag_from(var: impl Fn(&str) -> Option<String>, system: impl FnOnce() -> Option<String>) -> Option<String> {
+    let set = |name: &str| var(name).filter(|value| !value.trim().is_empty());
+    set(LANG_ENV).or_else(|| LOCALE_ENV.iter().find_map(|name| set(name))).or_else(system)
 }
 
 static CURRENT: OnceLock<Lang> = OnceLock::new();
@@ -119,9 +123,21 @@ mod tests {
 
     use super::*;
 
-    fn detect(vars: &[(&str, &str)], system: Option<&str>) -> Lang {
+    fn tag(vars: &[(&str, &str)], system: Option<&str>) -> Option<String> {
         let vars: HashMap<String, String> = vars.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
-        Lang::detect_from(|name| vars.get(name).cloned(), || system.map(str::to_owned))
+        tag_from(|name| vars.get(name).cloned(), || system.map(str::to_owned))
+    }
+
+    fn detect(vars: &[(&str, &str)], system: Option<&str>) -> Lang {
+        tag(vars, system).map_or(Lang::English, |tag| Lang::from_tag(&tag))
+    }
+
+    #[test]
+    fn the_detected_tag_is_handed_out_as_it_was_written() {
+        assert_eq!(tag(&[("LANG", "ja_JP.UTF-8")], Some("zh-CN")).as_deref(), Some("ja_JP.UTF-8"));
+        assert_eq!(tag(&[("I3T_LANG", "ja"), ("LC_ALL", "zh_CN.UTF-8")], None).as_deref(), Some("ja"));
+        assert_eq!(tag(&[("LC_ALL", " ")], Some("ja_JP")).as_deref(), Some("ja_JP"), "空的不算，问系统");
+        assert_eq!(tag(&[], None), None);
     }
 
     #[test]

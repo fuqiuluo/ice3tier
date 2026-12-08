@@ -1,0 +1,119 @@
+# デスクトップアプリの文言、日本語。基準は zh-CN.ftl です（冒頭の説明を参照）。
+
+language-name = 日本語
+
+## 言語メニュー
+
+language-menu = 言語
+language-system = システムに合わせる
+
+## Core とノードの状態を短く：ウィンドウの上部、メニューバーのメニューの 1 行目。
+
+status-connecting = 接続中…
+status-not-installed = サービス未インストール
+status-stopped = サービス停止中
+status-unreachable = サービスに接続できません
+status-not-allowed = 権限がありません
+status-running = 接続済み
+status-down = 切断済み
+status-unjoined = ネットワーク未参加
+status-revoked = 失効
+status-rejected = ネットワークに認識されていません
+status-joining = 参加中…
+status-starting = 起動中…
+status-restarting = 再起動中…
+status-stopping = 停止中…
+status-config-error = 設定エラー
+status-backoff = 起動に失敗、再試行待ち
+status-unknown = 不明な状態
+
+## ノードが動いていないときのページ。
+
+page-connecting = ice3tier サービスに接続しています…
+page-install-title = ice3tier サービスをインストール
+page-install-body = ノードはシステムサービスとしてバックグラウンドで動き、コンピューターの起動時に自動で開始します。インストールには一度だけ管理者の承認が必要です。その後は、このアカウントから権限を昇格せずに管理できます。
+page-install = サービスをインストール
+page-start-title = ice3tier サービスは停止しています
+page-start-body = 起動には管理者の承認が必要です。
+page-start = サービスを起動
+page-unreachable-title = ice3tier サービスに接続できません
+page-no-endpoint = サービスは動いていますが、ローカルインターフェースが開いていません。管理者のターミナルで { $logs } を実行して原因を確認してください。
+page-not-found = { $endpoint } で動いているノードはありません。
+page-retry = 再試行
+page-allow-title = このアカウントはまだ ice3tier を使えません
+page-allow-me = 管理者権限で自分を追加
+page-join-title = ネットワークに参加
+page-join-body = ネットワーク管理者が WebUI で発行した登録トークンを貼り付けてください。
+page-token = 登録トークン
+page-join = 参加
+page-revoked-body = このノードはネットワーク管理者によって失効されました。新しいトークンで参加し直すか、ネットワークから離脱してください。
+page-rejected-body = ネットワークがこのノードを認識していません。管理者に削除された可能性があります。新しいトークンで参加し直すか、ネットワークから離脱してください。
+page-config-error-title = 設定ファイルにエラーがあります
+page-config-path = 設定ファイル：{ $path }
+page-reload = 設定を読み込み直す
+page-backoff-title = ノードを起動できませんでした
+page-retry-in = { $seconds } 秒後に自動で再試行します。
+page-retry-now = 今すぐ再試行
+page-down-body = ノードは停止しています。ネットワーク内のデバイスからこのコンピューターに接続できません。
+page-read-only = このアカウントは閲覧のみで、変更はできません。
+
+## ノードが動いているとき：このデバイスとネットワーク内のデバイス。
+
+device-this-device = このデバイス
+device-devices = デバイス · { $count }
+device-no-devices = ネットワークにはまだ他のデバイスがありません。
+device-direct = 直接
+device-relay = 中継
+device-unreachable = 到達不可
+device-copied = { $address } をコピーしました
+
+## メニュー、ボタン、確認ダイアログ。
+
+menu-connect = 接続
+menu-leave = ネットワークから離脱…
+menu-leave-question = このネットワークから離脱しますか？
+menu-leave-detail = ノードは切断され、ネットワークへの参加情報は削除されます。鍵は残ります。参加し直すには新しい登録トークンが必要です。
+menu-leave-confirm = 離脱
+menu-uninstall = サービスをアンインストール…
+menu-uninstall-question = ice3tier サービスをアンインストールしますか？
+menu-uninstall-detail = ノードは停止し、プログラムとサービスの定義はこのコンピューターから削除されます。ID と設定は状態ディレクトリに残り、インストールし直した後も使われます。
+menu-uninstall-confirm = アンインストール
+menu-cancel = キャンセル
+menu-why-install = ice3tier がシステムサービスをインストールしようとしています。
+menu-why-start = ice3tier がシステムサービスを起動しようとしています。
+menu-why-allow = ice3tier がこのアカウントにこのコンピューターのノードの利用を許可しようとしています。
+menu-why-uninstall = ice3tier がシステムサービスをアンインストールしようとしています。
+menu-version = デスクトップ { $desktop }
+menu-version-with-core = デスクトップ { $desktop } · ノード { $core }
+
+## メニューバーのメニューだけにあるもの。
+
+tray-disconnect = 切断
+tray-this-device = このデバイス：{ $name }（{ $address }）
+tray-network-devices = ネットワークのデバイス
+tray-open = ice3tier を開く…
+tray-quit = ice3tier を終了
+
+## うまくいかなかったとき。
+
+error-not-connected = まだ ice3tier サービスに接続していません。
+error-closed = ice3tier サービスとの接続が切れました。
+error-timeout = ice3tier サービスから応答がありません。
+error-restarting = ice3tier サービスは再起動中です。しばらくしてからもう一度お試しください。
+error-stopping = ice3tier サービスは停止中です。
+error-unreadable = ice3tier サービスの応答を読み取れませんでした。
+error-unreachable = ローカルインターフェース { $endpoint } に接続できません：{ $error }
+error-impostor = { $endpoint } の相手は ice3tier サービスではありません（所有者：{ $who }）。何も送信していません。
+error-core-older = ice3tier サービスがこのアプリより古いバージョンです。サービスをインストールし直すと更新されます。
+error-core-newer = ice3tier サービスがこのアプリより新しいバージョンです。アプリを更新してください。
+error-refused = ice3tier サービスが接続を拒否しました：{ $message }
+error-internal = ice3tier サービスでエラーが発生しました（{ $code }）：{ $message }
+error-no-seed = このアプリに付属の i3t が見つかりません：{ $path }
+error-no-driver = 仮想ネットワークアダプターのドライバーが見つかりません：{ $path }。これがないと、インストールしたノードは仮想アダプターを作れません。リリースパッケージの wintun.dll をこのアプリと i3t.exe と同じフォルダーに置いてから、もう一度インストールしてください。
+error-elevated-failed = 失敗しました。
+error-elevated-failed-said = 失敗しました：{ $said }
+error-elevated-failed-code = 失敗しました（終了コード { $code }）。
+error-elevated-failed-code-said = 失敗しました（終了コード { $code }）：{ $said }
+error-no-pkexec = このコンピューターには pkexec がありません。ターミナルで次を実行してください：{ $command }
+error-no-account = 現在のアカウントを特定できません：{ $error }
+error-settings = 言語の選択を保存できませんでした（{ $path }）：{ $error }

@@ -19,6 +19,7 @@ mod icon;
 #[cfg(windows)]
 mod instance;
 mod service;
+mod settings;
 mod texts;
 #[cfg(any(target_os = "macos", windows))]
 mod tray;
@@ -31,6 +32,7 @@ use i3t_local::Endpoint;
 
 use crate::core::Target;
 use crate::desk::Desk;
+use crate::texts::Choice;
 
 actions!(ice3tier, [Quit]);
 
@@ -47,7 +49,9 @@ fn main() {
     // Windows 上已经有一个在运行：叫它打开窗口，这个退出。
     #[cfg(windows)]
     let Some(reopens) = instance::claim(&instance::name(&endpoint)) else { return };
-    let application = gpui_kit::application().with_quit_mode(if HAS_TRAY { QuitMode::Explicit } else { QuitMode::LastWindowClosed });
+    let quit_mode = if HAS_TRAY { QuitMode::Explicit } else { QuitMode::LastWindowClosed };
+    // 组件库的图标（转圈、关掉提示的叉、菜单里的勾、语言菜单的地球）要自己交给 GPUI，不交就是空的。
+    let application = gpui_kit::application().with_assets(gpui_kit::assets::Assets).with_quit_mode(quit_mode);
     // macOS 上用户又从 Finder、启动台打开它：系统不起第二个进程，告诉这一个。
     application.on_reopen(reopen);
     application.run(move |cx| {
@@ -79,9 +83,13 @@ fn start(endpoint: &Endpoint, cx: &mut App) {
     cx.bind_keys([KeyBinding::new(quit, Quit, None), KeyBinding::new(close, window::CloseWindow, None)]);
     cx.on_action(|_: &Quit, cx| cx.quit());
 
+    // 先定下语言：和 Core 握手时就要告诉它。
+    let settings = settings::path();
+    let language = Choice::of(settings.as_deref().and_then(settings::language).as_deref());
+    texts::choose(language);
     let (updates, received) = smol::channel::unbounded();
     let requests = core::spawn(Target::new(endpoint.clone()), updates);
-    let desk = Desk::new(requests, received, endpoint.is_system(), cx);
+    let desk = Desk::new(requests, received, endpoint.is_system(), language, settings, cx);
     cx.set_global(Shared(desk.clone()));
     #[cfg(any(target_os = "macos", windows))]
     tray::install(&desk, cx);

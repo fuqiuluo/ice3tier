@@ -1,0 +1,133 @@
+# 桌面程序的文字，简体中文。以这一份为准：别的语言的键和它一样，用到的变量不能比它多（`cargo test -p i3t-desktop` 检查）。
+# 代码里用 `t!("键", 变量 = 值)` 取一句话，键和变量对不上这一份时编译不过。
+#
+# 加一种语言：照着这个文件写 `<BCP 47 标记>.ftl`（比如 `ko.ftl`），放在同一个目录里，重新构建。
+# 一条消息写在一行里：Fluent 会保留多行消息里的换行。
+
+# 语言菜单里显示的名字，用这种语言自己的文字写。
+language-name = 简体中文
+
+## 语言菜单
+
+language-menu = 语言
+language-system = 跟随系统
+
+## Core 和节点在哪个阶段，一个短语：窗口顶上、菜单栏菜单的第一行。
+
+status-connecting = 正在连接…
+status-not-installed = 服务未安装
+status-stopped = 服务已停止
+status-unreachable = 连不上服务
+status-not-allowed = 没有权限
+status-running = 已连接
+status-down = 已断开
+status-unjoined = 未加入网络
+status-revoked = 已被吊销
+status-rejected = 网络不认识这个节点
+status-joining = 正在加入…
+status-starting = 正在启动…
+status-restarting = 正在重启…
+status-stopping = 正在停止…
+status-config-error = 配置有误
+status-backoff = 没能启动，稍后重试
+status-unknown = 未知状态
+
+## 窗口里节点不在运行时的那一页。
+
+page-connecting = 正在连接 ice3tier 服务…
+page-install-title = 安装 ice3tier 服务
+page-install-body = 节点作为系统服务在后台运行，开机自动启动。安装要管理员授权一次，之后这个账户不用再提权就能管理它。
+page-install = 安装服务
+page-start-title = ice3tier 服务已停止
+page-start-body = 启动它要管理员授权。
+page-start = 启动服务
+page-unreachable-title = 连不上 ice3tier 服务
+# 服务在运行，端点却没有人在听。$logs 是看日志的命令。
+page-no-endpoint = 服务在运行，可是本机接口没有打开。用管理员终端执行 { $logs } 看看原因。
+# 不是系统服务的状态目录（`--state-dir`），那里没有节点在运行。
+page-not-found = 没有节点在 { $endpoint } 上运行。
+page-retry = 重试
+page-allow-title = 这个账户还不能使用 ice3tier
+page-allow-me = 用管理员权限把我加进来
+page-join-title = 加入网络
+page-join-body = 粘贴网络管理员在 WebUI 里生成的注册令牌。
+page-token = 注册令牌
+page-join = 加入
+page-revoked-body = 这个节点被网络管理员吊销了。可以用新的令牌重新加入，或者离开网络。
+page-rejected-body = 网络不认识这个节点，它可能被管理员删掉了。可以用新的令牌重新加入，或者离开网络。
+page-config-error-title = 配置文件有误
+page-config-path = 配置文件：{ $path }
+page-reload = 重新读取配置
+page-backoff-title = 节点没能启动
+page-retry-in = { $seconds } 秒后自动重试。
+page-retry-now = 立即重试
+page-down-body = 节点停下了，网络里的设备连不到这台电脑。
+page-read-only = 这个账户只能查看，不能更改。
+
+## 节点在运行时：本机和网络里的设备。
+
+device-this-device = 本机
+device-devices = 设备 · { $count }
+device-no-devices = 网络里还没有别的设备。
+device-direct = 直连
+device-relay = 中继
+device-unreachable = 不通
+device-copied = 已复制 { $address }
+
+## 菜单、按钮和确认框。
+
+menu-connect = 连接
+menu-leave = 离开网络…
+menu-leave-question = 离开这个网络？
+menu-leave-detail = 节点会断开，删掉加入网络的记录，密钥留着。重新加入要新的注册令牌。
+menu-leave-confirm = 离开
+menu-uninstall = 卸载服务…
+menu-uninstall-question = 卸载 ice3tier 服务？
+menu-uninstall-detail = 节点会停下，程序和服务的定义从这台电脑上删掉。身份和设置留在状态目录里，重新安装之后还在。
+menu-uninstall-confirm = 卸载
+menu-cancel = 取消
+# 提权时系统的对话框上写的为什么（macOS）。
+menu-why-install = ice3tier 要安装系统服务。
+menu-why-start = ice3tier 要启动系统服务。
+menu-why-allow = ice3tier 要允许这个账户使用本机的节点。
+menu-why-uninstall = ice3tier 要卸载系统服务。
+# 窗口底下的版本：还没连上 Core 时只有桌面程序的，连上了还有 Core 的。
+menu-version = 桌面程序 { $desktop }
+menu-version-with-core = 桌面程序 { $desktop } · 节点 { $core }
+
+## 菜单栏菜单里才有的（Linux 上没有菜单栏图标）。
+
+tray-disconnect = 断开
+tray-this-device = 本机：{ $name }（{ $address }）
+tray-network-devices = 网络设备
+tray-open = 打开 ice3tier…
+tray-quit = 退出 ice3tier
+
+## 做不成的时候。
+
+error-not-connected = 还没有连上 ice3tier 服务。
+error-closed = 和 ice3tier 服务的连接断开了。
+error-timeout = ice3tier 服务没有回答。
+error-restarting = ice3tier 服务正在重启，稍后再试。
+error-stopping = ice3tier 服务正在停止。
+error-unreadable = ice3tier 服务返回的内容读不懂。
+error-unreachable = 连不上本机接口 { $endpoint }：{ $error }
+error-impostor = 本机接口 { $endpoint } 的另一端不是 ice3tier 服务（属于 { $who }），没有和它说话。
+error-core-older = ice3tier 服务比桌面程序旧，重新安装服务就会更新它。
+error-core-newer = ice3tier 服务比桌面程序新，请更新桌面程序。
+error-refused = ice3tier 服务拒绝了连接：{ $message }
+error-internal = ice3tier 服务出错（{ $code }）：{ $message }
+# 找不到随附的 `i3t`。
+error-no-seed = 找不到随桌面程序附带的 i3t：{ $path }
+# Windows 上种子旁边没有虚拟网卡的驱动（`wintun.dll`）。
+error-no-driver = 找不到虚拟网卡的驱动：{ $path }。没有它，装好的节点建不起虚拟网卡。请把发布包里的 wintun.dll 放到桌面程序和 i3t.exe 旁边，再安装。
+# 提权执行的命令失败了。有退出码时写上退出码，命令说了什么时写上它说的。
+error-elevated-failed = 没有做成。
+error-elevated-failed-said = 没有做成：{ $said }
+error-elevated-failed-code = 没有做成（退出码 { $code }）。
+error-elevated-failed-code-said = 没有做成（退出码 { $code }）：{ $said }
+# Linux 上没有 pkexec：把命令给人去终端执行。
+error-no-pkexec = 这台电脑上没有 pkexec。请在终端里执行：{ $command }
+error-no-account = 不知道当前是哪个账户：{ $error }
+# 选的语言记不进 `desktop.json`：这次照样换，下次启动时还是原来的。
+error-settings = 语言的选择没能记下来（{ $path }）：{ $error }

@@ -7,7 +7,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::texts::texts;
+use crate::texts::t;
 
 /// 服务管理器说 ice3tier 的服务怎么样。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,13 +42,12 @@ impl Elevated {
     }
 
     /// 系统的授权对话框上写的为什么（只有 macOS 写得上去）。
-    fn why(self) -> &'static str {
-        let t = &texts().menu;
+    fn why(self) -> String {
         match self {
-            Self::Install => t.why_install,
-            Self::Start => t.why_start,
-            Self::AllowMe => t.why_allow,
-            Self::Uninstall => t.why_uninstall,
+            Self::Install => t!("menu-why-install"),
+            Self::Start => t!("menu-why-start"),
+            Self::AllowMe => t!("menu-why-allow"),
+            Self::Uninstall => t!("menu-why-uninstall"),
         }
     }
 }
@@ -103,32 +102,42 @@ pub fn run(action: Elevated) -> Outcome {
         Ok(prepared) => prepared,
         Err(said) => return Outcome::Failed(said),
     };
-    let outcome = platform::elevate(&seed, &args, action.why());
+    let outcome = platform::elevate(&seed, &args, &action.why());
     // 授权的时候驱动被挪走了、安装器没读出来：它照样装好，只在提权的窗口里警告。
     if outcome == Outcome::Done
         && action == Elevated::Install
         && let Some(missing) = installed().and_then(|program| missing_beside(&program, BESIDE_SEED))
     {
-        return Outcome::Failed((texts().error.no_driver)(&missing.display().to_string()));
+        return Outcome::Failed(t!("error-no-driver", path = missing.display().to_string()));
     }
     outcome
+}
+
+/// 提权执行的命令没有做成：有退出码时写上退出码，命令说了什么时写上它说的。
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
+fn elevated_failed(code: Option<i32>, said: &str) -> String {
+    match (code, said.is_empty()) {
+        (None, true) => t!("error-elevated-failed"),
+        (None, false) => t!("error-elevated-failed-said", said = said),
+        (Some(code), true) => t!("error-elevated-failed-code", code = code),
+        (Some(code), false) => t!("error-elevated-failed-code-said", code = code, said = said),
+    }
 }
 
 /// 提权之前能看的都先看：种子在不在，安装时驱动在不在，当前是哪个账户。返回种子和要它执行的参数，或者按当前语言写好的
 /// 为什么不行。
 fn prepare(action: Elevated, seed: io::Result<PathBuf>) -> Result<(PathBuf, Vec<String>), String> {
-    let t = &texts().error;
     let seed = match seed {
         Ok(seed) if seed.is_file() => seed,
-        Ok(seed) => return Err((t.no_seed)(&seed.display().to_string())),
-        Err(error) => return Err((t.no_seed)(&error.to_string())),
+        Ok(seed) => return Err(t!("error-no-seed", path = seed.display().to_string())),
+        Err(error) => return Err(t!("error-no-seed", path = error.to_string())),
     };
     if action == Elevated::Install
         && let Some(missing) = missing_beside(&seed, BESIDE_SEED)
     {
-        return Err((t.no_driver)(&missing.display().to_string()));
+        return Err(t!("error-no-driver", path = missing.display().to_string()));
     }
-    let account = account().map_err(|error| (t.no_account)(&error.to_string()))?;
+    let account = account().map_err(|error| t!("error-no-account", error = error.to_string()))?;
     let args = action.args(&account);
     Ok((seed, args))
 }
@@ -188,8 +197,7 @@ mod platform {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{Outcome, Service, value};
-    use crate::texts::texts;
+    use super::{Outcome, Service, elevated_failed, value};
 
     const DOMAIN_LABEL: &str = "system/com.github.fuqiuluo.ice3tier";
     const PLIST: &str = "/Library/LaunchDaemons/com.github.fuqiuluo.ice3tier.plist";
@@ -213,7 +221,7 @@ mod platform {
     }
 
     /// 参数：为什么、语言、程序、程序的参数。每个词都用 `quoted form of` 括起来，再以 root 执行；语言经 `I3T_LANG`
-    /// 传过去，`i3t` 的报错和桌面程序说同一种语言。
+    /// 传过去，`i3t` 的报错和桌面程序说同一种语言（`i3t` 只会中英两种，别的语言它写英文）。
     const SCRIPT: &str = r#"on run argv
 set command to "I3T_LANG=" & quoted form of (item 2 of argv)
 repeat with i from 3 to count of argv
@@ -224,11 +232,10 @@ end run"#;
 
     /// 用 `osascript` 的 `with administrator privileges` 执行：系统弹出要管理员密码（或者指纹）的对话框。
     pub(super) fn elevate(program: &Path, args: &[String], why: &str) -> Outcome {
-        let t = &texts().error;
-        let lang = i3t_lang::current().code();
+        let lang = crate::texts::code();
         let output = Command::new("/usr/bin/osascript").arg("-e").arg(SCRIPT).arg(why).arg(lang).arg(program).args(args).output();
         match output {
-            Err(error) => Outcome::Failed((t.elevated_failed)(None, &error.to_string())),
+            Err(error) => Outcome::Failed(elevated_failed(None, &error.to_string())),
             Ok(output) if output.status.success() => Outcome::Done,
             Ok(output) => {
                 let said = String::from_utf8_lossy(&output.stderr);
@@ -240,12 +247,11 @@ end run"#;
 
     /// `osascript` 把命令的报错写成 `0:42: execution error: <命令的报错> (<退出码>)`。
     fn failure(said: &str) -> String {
-        let t = &texts().error;
         let said = said.trim();
-        let Some((_, rest)) = said.split_once("execution error: ") else { return (t.elevated_failed)(None, said) };
+        let Some((_, rest)) = said.split_once("execution error: ") else { return elevated_failed(None, said) };
         match rest.rsplit_once(" (") {
-            Some((message, code)) => (t.elevated_failed)(code.trim_end_matches(')').parse().ok(), message.trim()),
-            None => (t.elevated_failed)(None, rest),
+            Some((message, code)) => elevated_failed(code.trim_end_matches(')').parse().ok(), message.trim()),
+            None => elevated_failed(None, rest),
         }
     }
 
@@ -255,12 +261,11 @@ end run"#;
 
         #[test]
         fn the_command_s_own_words_come_out_of_the_osascript_error() {
-            let t = &texts().error;
             assert_eq!(
                 failure("0:243: execution error: service install: no such account (1)\n"),
-                (t.elevated_failed)(Some(1), "service install: no such account")
+                elevated_failed(Some(1), "service install: no such account")
             );
-            assert_eq!(failure("something else"), (t.elevated_failed)(None, "something else"));
+            assert_eq!(failure("something else"), elevated_failed(None, "something else"));
         }
     }
 }
@@ -270,8 +275,8 @@ mod platform {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::{Outcome, Service, shell_words, value};
-    use crate::texts::texts;
+    use super::{Outcome, Service, elevated_failed, shell_words, value};
+    use crate::texts::t;
 
     pub(super) fn probe() -> Service {
         match Command::new("systemctl").args(["show", "i3t.service", "--property=LoadState,ActiveState"]).output() {
@@ -292,16 +297,15 @@ mod platform {
     /// 用 `pkexec` 执行：桌面的 polkit 代理弹出要管理员密码的对话框。没有 `pkexec` 时不替人调 `sudo`（没有终端，
     /// 输不了密码），把命令给人去终端里执行。
     pub(super) fn elevate(program: &Path, args: &[String], _why: &str) -> Outcome {
-        let t = &texts().error;
         let Some(pkexec) = find("pkexec") else {
-            return Outcome::Failed((t.no_pkexec)(&format!("sudo {}", shell_words(program, args))));
+            return Outcome::Failed(t!("error-no-pkexec", command = format!("sudo {}", shell_words(program, args))));
         };
         match Command::new(pkexec).arg(program).args(args).output() {
-            Err(error) => Outcome::Failed((t.elevated_failed)(None, &error.to_string())),
+            Err(error) => Outcome::Failed(elevated_failed(None, &error.to_string())),
             Ok(output) if output.status.success() => Outcome::Done,
             // 126：对话框被关掉了；127：没有通过授权（pkexec 自己说了原因）。
             Ok(output) if output.status.code() == Some(126) => Outcome::Cancelled,
-            Ok(output) => Outcome::Failed((t.elevated_failed)(output.status.code(), String::from_utf8_lossy(&output.stderr).trim())),
+            Ok(output) => Outcome::Failed(elevated_failed(output.status.code(), String::from_utf8_lossy(&output.stderr).trim())),
         }
     }
 
@@ -341,8 +345,7 @@ mod platform {
     use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    use super::{Outcome, Service};
-    use crate::texts::texts;
+    use super::{Outcome, Service, elevated_failed};
 
     /// 服务的名字（`bins/i3t/src/service/windows.rs` 的 `NAME`）。
     const NAME: &str = "i3t";
@@ -385,8 +388,7 @@ mod platform {
 
     /// 用 `ShellExecuteExW` 的 `runas` 执行：系统弹出 UAC 对话框。看不到它的输出，失败时只有退出码。
     pub(super) fn elevate(program: &Path, args: &[String], _why: &str) -> Outcome {
-        let t = &texts().error;
-        let failed = |error: std::io::Error| Outcome::Failed((t.elevated_failed)(None, &error.to_string()));
+        let failed = |error: std::io::Error| Outcome::Failed(elevated_failed(None, &error.to_string()));
         let [verb, file, parameters] = match command_line(program, args) {
             Ok(strings) => strings,
             Err(error) => return failed(error),
@@ -424,7 +426,7 @@ mod platform {
         };
         match (read, code) {
             (true, 0) => Outcome::Done,
-            (true, code) => Outcome::Failed((t.elevated_failed)(i32::try_from(code).ok(), "")),
+            (true, code) => Outcome::Failed(elevated_failed(i32::try_from(code).ok(), "")),
             (false, _) => failed(std::io::Error::last_os_error()),
         }
     }
@@ -500,14 +502,14 @@ mod platform {
     use std::path::Path;
 
     use super::{Outcome, Service, shell_words};
-    use crate::texts::texts;
+    use crate::texts::t;
 
     pub(super) fn probe() -> Service {
         Service::Unknown
     }
 
     pub(super) fn elevate(program: &Path, args: &[String], _why: &str) -> Outcome {
-        Outcome::Failed((texts().error.no_pkexec)(&format!("sudo {}", shell_words(program, args))))
+        Outcome::Failed(t!("error-no-pkexec", command = format!("sudo {}", shell_words(program, args))))
     }
 }
 
@@ -534,14 +536,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("i3t-desktop-beside-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let seed = dir.join(if cfg!(windows) { "i3t.exe" } else { "i3t" });
-        let t = &texts().error;
-        assert_eq!(prepare(Elevated::Install, Ok(seed.clone())), Err((t.no_seed)(&seed.display().to_string())));
+        assert_eq!(prepare(Elevated::Install, Ok(seed.clone())), Err(t!("error-no-seed", path = seed.display().to_string())));
         std::fs::write(&seed, b"").unwrap();
         let driver = dir.join("wintun.dll");
         assert_eq!(missing_beside(&seed, &["wintun.dll"]), Some(driver.clone()));
         let install = prepare(Elevated::Install, Ok(seed.clone()));
         if cfg!(windows) {
-            assert_eq!(install, Err((t.no_driver)(&driver.display().to_string())), "Windows 上没有驱动不装");
+            assert_eq!(install, Err(t!("error-no-driver", path = driver.display().to_string())), "Windows 上没有驱动不装");
         } else {
             assert_eq!(install.map(|(_, args)| args[..2].to_vec()), Ok(vec!["service".to_owned(), "install".to_owned()]));
         }
@@ -550,6 +551,15 @@ mod tests {
         assert_eq!(missing_beside(&seed, &["wintun.dll"]), None);
         assert!(prepare(Elevated::Install, Ok(seed)).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_command_tells_its_exit_code_and_words_when_it_has_them() {
+        crate::texts::choose(crate::texts::Choice::Language("en"));
+        assert_eq!(elevated_failed(None, ""), "It did not work.");
+        assert_eq!(elevated_failed(Some(1), ""), "It did not work (exit code 1).");
+        assert_eq!(elevated_failed(None, "no such account"), "It did not work: no such account");
+        assert_eq!(elevated_failed(Some(-2), "no such account"), "It did not work (exit code -2): no such account");
     }
 
     #[test]

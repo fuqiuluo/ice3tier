@@ -1,389 +1,362 @@
-//! 桌面程序的文字，两种语言各一份，跟着系统的语言走（[`i3t_lang::current`]）。少写一项编译不过。
+//! 桌面程序的文字。每种语言一个 Fluent 文件（`desktop/locales/<BCP 47 标记>.ftl`），构建时编进程序（`build.rs`），
+//! 加一种语言只要放一个文件。
 //!
-//! Core 回的错误说明已经是握手时要的那种语言（[`crate::core`] 告诉它），原样显示，不在这里。
+//! 以简体中文为准。代码里用 [`t!`] 取一句话：键不在 `zh-CN.ftl` 里、给的变量和那一条用的不一样，编译不过。别的语言
+//! 少了、多了键，用了简体中文那条没有的变量，测试不过（见下面的测试）。万一运行时某种语言缺了一条，用英文的。
+//!
+//! 说哪种语言由人在语言菜单里选（[`Choice`]，记在 `desktop.json` 里，见 [`crate::settings`]），默认跟随系统：拿
+//! [`i3t_lang::detected_tag`] 给的标记挑一种有的语言，都不像时用英文。
+//!
+//! Core 回的说明已经是握手时要的那种语言（[`crate::core`] 告诉它），原样显示，不在这里。Core 只会中英两种，选了别的
+//! 语言时它回英文。
 
-use i3t_lang::Lang;
+use std::sync::LazyLock;
 
-#[derive(Debug)]
-pub struct Texts {
-    /// Core 和节点在哪个阶段，一个短语：窗口顶上、菜单栏菜单的第一行。
-    pub status: Status,
-    pub page: Page,
-    pub device: Device,
-    pub menu: Menu,
-    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
-    pub tray: Tray,
-    pub error: Error,
+use fluent_bundle::concurrent::FluentBundle;
+use fluent_bundle::{FluentArgs, FluentResource, FluentValue};
+use unic_langid::LanguageIdentifier;
+
+/// 一种语言的文件，`build.rs` 列出来的。
+pub struct File {
+    /// BCP 47 标记，也就是文件名。
+    pub code: &'static str,
+    pub source: &'static str,
+    /// 每条消息和它用到的变量，都排好序。
+    pub messages: &'static [(&'static str, &'static [&'static str])],
 }
 
-pub fn texts() -> &'static Texts {
-    texts_in(i3t_lang::current())
+include!(concat!(env!("OUT_DIR"), "/locales.rs"));
+
+/// 某种语言缺了一条时用它的。
+const FALLBACK: &str = "en";
+
+/// 按现在的语言取一句话：`t!("page-retry")`、`t!("page-retry-in", seconds = left)`。键和变量在编译时对照 `zh-CN.ftl`。
+/// 变量的值是 [`FluentValue`] 收得下的：字符串、数。
+macro_rules! t {
+    ($id:literal $(, $name:ident = $value:expr)* $(,)?) => {{
+        const _: () = assert!(
+            $crate::texts::known($id, &[$(stringify!($name)),*]),
+            concat!("zh-CN.ftl 里没有 ", $id, "，或者它用的变量和这里给的不一样")
+        );
+        $crate::texts::format($id, &[$((stringify!($name), ::fluent_bundle::FluentValue::from($value))),*])
+    }};
+}
+pub(crate) use t;
+
+/// 简体中文里有这条消息，用到的变量正好是 `variables`（不论顺序）。[`t!`] 在编译时调它。
+pub const fn known(id: &str, variables: &[&str]) -> bool {
+    let messages = FILES[REFERENCE].messages;
+    let mut index = 0;
+    while index < messages.len() {
+        let (name, wanted) = messages[index];
+        if same(name, id) {
+            return covers(wanted, variables) && covers(variables, wanted);
+        }
+        index += 1;
+    }
+    false
 }
 
-pub const fn texts_in(lang: Lang) -> &'static Texts {
-    match lang {
-        Lang::ZhCn => &ZH,
-        Lang::English => &EN,
+/// `inner` 里的每一个都在 `outer` 里。
+const fn covers(outer: &[&str], inner: &[&str]) -> bool {
+    let mut i = 0;
+    while i < inner.len() {
+        let mut j = 0;
+        while j < outer.len() && !same(outer[j], inner[i]) {
+            j += 1;
+        }
+        if j == outer.len() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < a.len() {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// 人在语言菜单里选的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// 跟随系统。
+    System,
+    /// 一种有的语言，写的是它的标记。
+    Language(&'static str),
+}
+
+impl Choice {
+    /// 设置文件里记的标记对应的选择：没记、记的语言这一版没有，都是跟随系统。
+    pub fn of(code: Option<&str>) -> Self {
+        code.and_then(|code| CATALOG.find(code)).map_or(Self::System, |index| Self::Language(CATALOG.languages[index].code))
+    }
+
+    /// 要记进设置文件的标记；跟随系统时没有。
+    pub const fn code(self) -> Option<&'static str> {
+        match self {
+            Self::System => None,
+            Self::Language(code) => Some(code),
+        }
     }
 }
 
-#[derive(Debug)]
-pub struct Status {
-    pub connecting: &'static str,
-    pub not_installed: &'static str,
-    pub stopped: &'static str,
-    pub unreachable: &'static str,
-    pub not_allowed: &'static str,
-    pub running: &'static str,
-    pub down: &'static str,
-    pub unjoined: &'static str,
-    pub revoked: &'static str,
-    pub rejected: &'static str,
-    pub joining: &'static str,
-    pub starting: &'static str,
-    pub restarting: &'static str,
-    pub stopping: &'static str,
-    pub config_error: &'static str,
-    pub backoff: &'static str,
-    pub unknown: &'static str,
+/// 换成 `choice` 说的语言，返回现在说的语言的标记。
+pub fn choose(choice: Choice) -> &'static str {
+    let index = match choice {
+        Choice::System => *SYSTEM,
+        Choice::Language(code) => CATALOG.find(code).unwrap_or(*SYSTEM),
+    };
+    current::set(index);
+    CATALOG.languages[index].code
 }
 
-/// 窗口里节点不在运行时的那一页。
-#[derive(Debug)]
-pub struct Page {
-    pub connecting: &'static str,
-    pub install_title: &'static str,
-    pub install_body: &'static str,
-    pub install: &'static str,
-    pub start_title: &'static str,
-    pub start_body: &'static str,
-    pub start: &'static str,
-    pub unreachable_title: &'static str,
-    /// 服务在运行，端点却没有人在听。参数是看日志的命令。
-    pub no_endpoint: fn(&str) -> String,
-    /// 不是系统服务的状态目录（`--state-dir`），那里没有节点在运行。参数是端点。
-    pub not_found: fn(&str) -> String,
-    pub retry: &'static str,
-    pub allow_title: &'static str,
-    pub allow_me: &'static str,
-    pub join_title: &'static str,
-    pub join_body: &'static str,
-    pub token: &'static str,
-    pub join: &'static str,
-    pub revoked_body: &'static str,
-    pub rejected_body: &'static str,
-    pub config_error_title: &'static str,
-    pub config_path: fn(&str) -> String,
-    pub reload: &'static str,
-    pub backoff_title: &'static str,
-    /// 还有几秒再试。
-    pub retry_in: fn(u64) -> String,
-    pub retry_now: &'static str,
-    pub down_body: &'static str,
-    pub read_only: &'static str,
+/// 现在说的语言的标记（`zh-CN`、`en`、`ja`……）：握手时告诉 Core，提权时经 `I3T_LANG` 传给 `i3t`。
+pub fn code() -> &'static str {
+    CATALOG.languages[current::get()].code
 }
 
-/// 节点在运行时：本机和网络里的设备。
-#[derive(Debug)]
-pub struct Device {
-    pub this_device: &'static str,
-    pub devices: fn(usize) -> String,
-    pub no_devices: &'static str,
-    pub direct: &'static str,
-    pub relay: &'static str,
-    pub unreachable: &'static str,
-    pub copied: fn(&str) -> String,
+/// 语言菜单里的每种语言：标记，和它用自己的文字写的名字（文件里的 `language-name`）。
+pub fn languages() -> Vec<(&'static str, String)> {
+    (0..CATALOG.languages.len()).map(|index| (CATALOG.languages[index].code, CATALOG.format(index, "language-name", None))).collect()
 }
 
-/// 菜单、按钮和确认框。
-#[derive(Debug)]
-pub struct Menu {
-    pub connect: &'static str,
-    pub leave: &'static str,
-    pub leave_question: &'static str,
-    pub leave_detail: &'static str,
-    pub leave_confirm: &'static str,
-    pub uninstall: &'static str,
-    pub uninstall_question: &'static str,
-    pub uninstall_detail: &'static str,
-    pub uninstall_confirm: &'static str,
-    pub cancel: &'static str,
-    /// 提权时系统的对话框上写的为什么（macOS）。
-    pub why_install: &'static str,
-    pub why_start: &'static str,
-    pub why_allow: &'static str,
-    pub why_uninstall: &'static str,
-    /// 窗口底下的版本：桌面程序的，连上了时还有 Core 的。
-    pub version: fn(&str, Option<&str>) -> String,
+/// [`t!`] 用的：按现在的语言写一句话。
+pub fn format(id: &str, variables: &[(&str, FluentValue<'_>)]) -> String {
+    if variables.is_empty() {
+        return CATALOG.format(current::get(), id, None);
+    }
+    let mut args = FluentArgs::with_capacity(variables.len());
+    for (name, value) in variables {
+        args.set(*name, value.clone());
+    }
+    CATALOG.format(current::get(), id, Some(&args))
 }
 
-/// 菜单栏菜单里才有的（Linux 上没有菜单栏图标）。
-#[derive(Debug)]
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
-pub struct Tray {
-    pub disconnect: &'static str,
-    /// 本机：名字和地址。
-    pub this_device: fn(&str, &str) -> String,
-    pub network_devices: &'static str,
-    pub open: &'static str,
-    pub quit: &'static str,
+/// 现在说的语言：[`Catalog::languages`] 里的位置。还没选过时跟随系统。
+#[cfg(not(test))]
+mod current {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CURRENT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    pub fn get() -> usize {
+        match CURRENT.load(Ordering::Relaxed) {
+            usize::MAX => *super::SYSTEM,
+            index => index,
+        }
+    }
+
+    pub fn set(index: usize) {
+        CURRENT.store(index, Ordering::Relaxed);
+    }
 }
 
-/// 做不成的时候。
-#[derive(Debug)]
-pub struct Error {
-    pub not_connected: &'static str,
-    pub closed: &'static str,
-    pub timeout: &'static str,
-    pub restarting: &'static str,
-    pub stopping: &'static str,
-    pub unreadable: &'static str,
-    pub unreachable: fn(&str, &str) -> String,
-    pub impostor: fn(&str, &str) -> String,
-    pub core_older: &'static str,
-    pub core_newer: &'static str,
-    pub refused: fn(&str) -> String,
-    pub internal: fn(&str, &str) -> String,
-    /// 找不到随附的 `i3t`。
-    pub no_seed: fn(&str) -> String,
-    /// Windows 上种子旁边没有虚拟网卡的驱动（`wintun.dll`）。
-    pub no_driver: fn(&str) -> String,
-    /// 提权执行的命令失败了：退出码和它说的。
-    pub elevated_failed: fn(Option<i32>, &str) -> String,
-    /// Linux 上没有 pkexec：把命令给人去终端执行。
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub no_pkexec: fn(&str) -> String,
-    pub no_account: fn(&str) -> String,
+/// 测试里每个线程各记各的：测试在同一个进程的几个线程上同时跑，一个测试换了语言，同时在跑的、比对文字的测试不能看到。
+#[cfg(test)]
+mod current {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CURRENT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub fn get() -> usize {
+        CURRENT.get().unwrap_or(*super::SYSTEM)
+    }
+
+    pub fn set(index: usize) {
+        CURRENT.set(Some(index));
+    }
 }
 
-const ZH: Texts = Texts {
-    status: Status {
-        connecting: "正在连接…",
-        not_installed: "服务未安装",
-        stopped: "服务已停止",
-        unreachable: "连不上服务",
-        not_allowed: "没有权限",
-        running: "已连接",
-        down: "已断开",
-        unjoined: "未加入网络",
-        revoked: "已被吊销",
-        rejected: "网络不认识这个节点",
-        joining: "正在加入…",
-        starting: "正在启动…",
-        restarting: "正在重启…",
-        stopping: "正在停止…",
-        config_error: "配置有误",
-        backoff: "没能启动，稍后重试",
-        unknown: "未知状态",
-    },
-    page: Page {
-        connecting: "正在连接 ice3tier 服务…",
-        install_title: "安装 ice3tier 服务",
-        install_body: "节点作为系统服务在后台运行，开机自动启动。安装要管理员授权一次，之后这个账户不用再提权就能管理它。",
-        install: "安装服务",
-        start_title: "ice3tier 服务已停止",
-        start_body: "启动它要管理员授权。",
-        start: "启动服务",
-        unreachable_title: "连不上 ice3tier 服务",
-        no_endpoint: |logs| format!("服务在运行，可是本机接口没有打开。用管理员终端执行 {logs} 看看原因。"),
-        not_found: |endpoint| format!("没有节点在 {endpoint} 上运行。"),
-        retry: "重试",
-        allow_title: "这个账户还不能使用 ice3tier",
-        allow_me: "用管理员权限把我加进来",
-        join_title: "加入网络",
-        join_body: "粘贴网络管理员在 WebUI 里生成的注册令牌。",
-        token: "注册令牌",
-        join: "加入",
-        revoked_body: "这个节点被网络管理员吊销了。可以用新的令牌重新加入，或者离开网络。",
-        rejected_body: "网络不认识这个节点，它可能被管理员删掉了。可以用新的令牌重新加入，或者离开网络。",
-        config_error_title: "配置文件有误",
-        config_path: |path| format!("配置文件：{path}"),
-        reload: "重新读取配置",
-        backoff_title: "节点没能启动",
-        retry_in: |seconds| format!("{seconds} 秒后自动重试。"),
-        retry_now: "立即重试",
-        down_body: "节点停下了，网络里的设备连不到这台电脑。",
-        read_only: "这个账户只能查看，不能更改。",
-    },
-    device: Device {
-        this_device: "本机",
-        devices: |count| format!("设备 · {count}"),
-        no_devices: "网络里还没有别的设备。",
-        direct: "直连",
-        relay: "中继",
-        unreachable: "不通",
-        copied: |address| format!("已复制 {address}"),
-    },
-    menu: Menu {
-        connect: "连接",
-        leave: "离开网络…",
-        leave_question: "离开这个网络？",
-        leave_detail: "节点会断开，删掉加入网络的记录，密钥留着。重新加入要新的注册令牌。",
-        leave_confirm: "离开",
-        uninstall: "卸载服务…",
-        uninstall_question: "卸载 ice3tier 服务？",
-        uninstall_detail: "节点会停下，程序和服务的定义从这台电脑上删掉。身份和设置留在状态目录里，重新安装之后还在。",
-        uninstall_confirm: "卸载",
-        cancel: "取消",
-        why_install: "ice3tier 要安装系统服务。",
-        why_start: "ice3tier 要启动系统服务。",
-        why_allow: "ice3tier 要允许这个账户使用本机的节点。",
-        why_uninstall: "ice3tier 要卸载系统服务。",
-        version: |desktop, core| match core {
-            Some(core) => format!("桌面程序 {desktop} · 节点 {core}"),
-            None => format!("桌面程序 {desktop}"),
-        },
-    },
-    tray: Tray {
-        disconnect: "断开",
-        this_device: |name, address| format!("本机：{name}（{address}）"),
-        network_devices: "网络设备",
-        open: "打开 ice3tier…",
-        quit: "退出 ice3tier",
-    },
-    error: Error {
-        not_connected: "还没有连上 ice3tier 服务。",
-        closed: "和 ice3tier 服务的连接断开了。",
-        timeout: "ice3tier 服务没有回答。",
-        restarting: "ice3tier 服务正在重启，稍后再试。",
-        stopping: "ice3tier 服务正在停止。",
-        unreadable: "ice3tier 服务返回的内容读不懂。",
-        unreachable: |endpoint, error| format!("连不上本机接口 {endpoint}：{error}"),
-        impostor: |endpoint, who| format!("本机接口 {endpoint} 的另一端不是 ice3tier 服务（属于 {who}），没有和它说话。"),
-        core_older: "ice3tier 服务比桌面程序旧，重新安装服务就会更新它。",
-        core_newer: "ice3tier 服务比桌面程序新，请更新桌面程序。",
-        refused: |message| format!("ice3tier 服务拒绝了连接：{message}"),
-        internal: |code, message| format!("ice3tier 服务出错（{code}）：{message}"),
-        no_seed: |path| format!("找不到随桌面程序附带的 i3t：{path}"),
-        no_driver: |path| {
-            format!(
-                "找不到虚拟网卡的驱动：{path}。没有它，装好的节点建不起虚拟网卡。请把发布包里的 wintun.dll 放到桌面程序和 i3t.exe 旁边，再安装。"
-            )
-        },
-        elevated_failed: |code, said| {
-            let code = code.map_or_else(String::new, |code| format!("（退出码 {code}）"));
-            if said.is_empty() { format!("没有做成{code}。") } else { format!("没有做成{code}：{said}") }
-        },
-        no_pkexec: |command| format!("这台电脑上没有 pkexec。请在终端里执行：{command}"),
-        no_account: |error| format!("不知道当前是哪个账户：{error}"),
-    },
-};
+/// 跟随系统时说的语言。问一次就记住：macOS 上要执行一次 `defaults`。
+static SYSTEM: LazyLock<usize> =
+    LazyLock::new(|| i3t_lang::detected_tag().and_then(|tag| CATALOG.matching(&tag)).or(CATALOG.fallback).unwrap_or(0));
 
-const EN: Texts = Texts {
-    status: Status {
-        connecting: "Connecting…",
-        not_installed: "Service not installed",
-        stopped: "Service stopped",
-        unreachable: "Cannot reach the service",
-        not_allowed: "Not allowed",
-        running: "Connected",
-        down: "Disconnected",
-        unjoined: "Not in a network",
-        revoked: "Revoked",
-        rejected: "Unknown to the network",
-        joining: "Joining…",
-        starting: "Starting…",
-        restarting: "Restarting…",
-        stopping: "Stopping…",
-        config_error: "Configuration error",
-        backoff: "Failed to start, retrying",
-        unknown: "Unknown state",
-    },
-    page: Page {
-        connecting: "Connecting to the ice3tier service…",
-        install_title: "Install the ice3tier service",
-        install_body: "The node runs in the background as a system service and starts with the computer. Installing needs an \
-                       administrator once; after that this account can manage it without elevating.",
-        install: "Install service",
-        start_title: "The ice3tier service is stopped",
-        start_body: "Starting it needs an administrator.",
-        start: "Start service",
-        unreachable_title: "Cannot reach the ice3tier service",
-        no_endpoint: |logs| {
-            format!("The service is running but its local interface is not open. Run {logs} as an administrator to see why.")
-        },
-        not_found: |endpoint| format!("No node is running on {endpoint}."),
-        retry: "Retry",
-        allow_title: "This account cannot use ice3tier yet",
-        allow_me: "Add me with administrator rights",
-        join_title: "Join a network",
-        join_body: "Paste the enrollment token your network admin created in the WebUI.",
-        token: "Enrollment token",
-        join: "Join",
-        revoked_body: "A network admin revoked this node. Join again with a new token, or leave the network.",
-        rejected_body: "The network does not know this node; an admin may have deleted it. Join again with a new token, or leave the network.",
-        config_error_title: "The configuration file has an error",
-        config_path: |path| format!("Configuration file: {path}"),
-        reload: "Read configuration again",
-        backoff_title: "The node failed to start",
-        retry_in: |seconds| format!("Retrying in {seconds} s."),
-        retry_now: "Retry now",
-        down_body: "The node is stopped; devices in the network cannot reach this computer.",
-        read_only: "This account can look but not change anything.",
-    },
-    device: Device {
-        this_device: "This device",
-        devices: |count| format!("Devices · {count}"),
-        no_devices: "No other devices in the network yet.",
-        direct: "Direct",
-        relay: "Relayed",
-        unreachable: "Unreachable",
-        copied: |address| format!("Copied {address}"),
-    },
-    menu: Menu {
-        connect: "Connect",
-        leave: "Leave network…",
-        leave_question: "Leave this network?",
-        leave_detail: "The node disconnects and forgets the network; its key stays. Joining again needs a new enrollment token.",
-        leave_confirm: "Leave",
-        uninstall: "Uninstall service…",
-        uninstall_question: "Uninstall the ice3tier service?",
-        uninstall_detail: "The node stops, and its program and service definition are removed from this computer. Its identity and \
-                           settings stay in the state directory for a later install.",
-        uninstall_confirm: "Uninstall",
-        cancel: "Cancel",
-        why_install: "ice3tier wants to install its system service.",
-        why_start: "ice3tier wants to start its system service.",
-        why_allow: "ice3tier wants to let this account use the node on this computer.",
-        why_uninstall: "ice3tier wants to uninstall its system service.",
-        version: |desktop, core| match core {
-            Some(core) => format!("Desktop {desktop} · Node {core}"),
-            None => format!("Desktop {desktop}"),
-        },
-    },
-    tray: Tray {
-        disconnect: "Disconnect",
-        this_device: |name, address| format!("This device: {name} ({address})"),
-        network_devices: "Network devices",
-        open: "Open ice3tier…",
-        quit: "Quit ice3tier",
-    },
-    error: Error {
-        not_connected: "Not connected to the ice3tier service yet.",
-        closed: "The connection to the ice3tier service closed.",
-        timeout: "The ice3tier service did not answer.",
-        restarting: "The ice3tier service is restarting; try again in a moment.",
-        stopping: "The ice3tier service is stopping.",
-        unreadable: "Could not read the answer of the ice3tier service.",
-        unreachable: |endpoint, error| format!("Cannot connect to the local interface {endpoint}: {error}"),
-        impostor: |endpoint, who| {
-            format!("The other end of {endpoint} is not the ice3tier service (it belongs to {who}); nothing was sent.")
-        },
-        core_older: "The ice3tier service is older than this app. Installing the service again updates it.",
-        core_newer: "The ice3tier service is newer than this app. Please update the app.",
-        refused: |message| format!("The ice3tier service refused the connection: {message}"),
-        internal: |code, message| format!("The ice3tier service failed ({code}): {message}"),
-        no_seed: |path| format!("The i3t program that comes with this app is missing: {path}"),
-        no_driver: |path| {
-            format!(
-                "The virtual network adapter driver is missing: {path}. Without it the node cannot create its virtual adapter. Put wintun.dll from the release package next to this app and i3t.exe, then install again."
-            )
-        },
-        elevated_failed: |code, said| {
-            let code = code.map_or_else(String::new, |code| format!(" (exit code {code})"));
-            if said.is_empty() { format!("It did not work{code}.") } else { format!("It did not work{code}: {said}") }
-        },
-        no_pkexec: |command| format!("pkexec is not installed. Run this in a terminal: {command}"),
-        no_account: |error| format!("Cannot tell which account this is: {error}"),
-    },
-};
+static CATALOG: LazyLock<Catalog> = LazyLock::new(|| Catalog::new(FILES));
+
+/// 编进程序的全部语言。
+struct Catalog {
+    languages: Vec<Language>,
+    /// 英文在 [`Catalog::languages`] 里的位置。
+    fallback: Option<usize>,
+}
+
+struct Language {
+    code: &'static str,
+    bundle: FluentBundle<FluentResource>,
+}
+
+impl Catalog {
+    fn new(files: &[File]) -> Self {
+        let languages: Vec<Language> = files
+            .iter()
+            .map(|file| {
+                let id: LanguageIdentifier = file.code.parse().unwrap_or_default();
+                let mut bundle = FluentBundle::new_concurrent(vec![id]);
+                // 不要 Fluent 默认在变量两边加的双向隔离符（U+2068、U+2069）：界面上的字体画不出来时是方框。
+                bundle.set_use_isolating(false);
+                // 写错的条目跳过，别的照用；同一个键写了两遍时用第一个。这两种 `build.rs` 都不让编过去。
+                let resource = FluentResource::try_new(file.source.to_owned()).unwrap_or_else(|(resource, _)| resource);
+                let _ = bundle.add_resource(resource);
+                Language { code: file.code, bundle }
+            })
+            .collect();
+        let fallback = languages.iter().position(|language| language.code == FALLBACK);
+        Self { languages, fallback }
+    }
+
+    fn find(&self, code: &str) -> Option<usize> {
+        self.languages.iter().position(|language| language.code == code)
+    }
+
+    /// 系统的语言标记（`ja_JP.UTF-8`、`zh-Hans`、`en-US`、`C`……）像哪一种有的语言：先找完全一样的，再只比主语言
+    /// （`zh-TW` 也用简体中文，`en-GB` 用英文），和 WebUI 挑语言的规矩一样。
+    fn matching(&self, tag: &str) -> Option<usize> {
+        let tag = tag.split(['.', '@']).next().unwrap_or_default().trim().replace('_', "-");
+        let primary = |code: &str| code.split('-').next().unwrap_or_default().to_ascii_lowercase();
+        self.languages
+            .iter()
+            .position(|language| language.code.eq_ignore_ascii_case(&tag))
+            .or_else(|| self.languages.iter().position(|language| primary(language.code) == primary(&tag)))
+    }
+
+    /// 用第 `index` 种语言写 `id` 这一条；它没有时用英文的，英文也没有时就是键本身。
+    fn format(&self, index: usize, id: &str, args: Option<&FluentArgs<'_>>) -> String {
+        let found = |index: usize| {
+            let language = self.languages.get(index)?;
+            Some((language, language.bundle.get_message(id)?.value()?))
+        };
+        let Some((language, pattern)) = found(index).or_else(|| found(self.fallback?)) else { return id.to_owned() };
+        let mut errors = Vec::new();
+        language.bundle.format_pattern(pattern, args, &mut errors).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn reference() -> &'static File {
+        &FILES[REFERENCE]
+    }
+
+    #[test]
+    fn every_file_loads_without_errors() {
+        assert!(FILES.len() >= 3, "至少有简体中文、英文、日文");
+        for file in FILES {
+            let resource = match FluentResource::try_new(file.source.to_owned()) {
+                Ok(resource) => resource,
+                Err((_, errors)) => panic!("{}.ftl 写错了：{errors:?}", file.code),
+            };
+            let mut bundle = FluentBundle::new_concurrent(vec![file.code.parse().expect("文件名是语言标记")]);
+            if let Err(errors) = bundle.add_resource(resource) {
+                panic!("{}.ftl 有重复的键：{errors:?}", file.code);
+            }
+        }
+    }
+
+    #[test]
+    fn every_language_has_exactly_the_messages_of_zh_cn() {
+        let ids = |file: &File| file.messages.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
+        let wanted = ids(reference());
+        for file in FILES {
+            let have = ids(file);
+            let missing: Vec<_> = wanted.difference(&have).collect();
+            let extra: Vec<_> = have.difference(&wanted).collect();
+            assert!(missing.is_empty() && extra.is_empty(), "{}.ftl 少了 {missing:?}，多了 {extra:?}", file.code);
+        }
+    }
+
+    #[test]
+    fn translations_use_no_variable_zh_cn_does_not_have() {
+        for file in FILES {
+            for (id, variables) in file.messages {
+                let Some((_, wanted)) = reference().messages.iter().find(|(name, _)| name == id) else { continue };
+                let extra: Vec<_> = variables.iter().filter(|name| !wanted.contains(name)).collect();
+                assert!(extra.is_empty(), "{}.ftl 的 {id} 用了简体中文那条没有的变量 {extra:?}", file.code);
+            }
+        }
+    }
+
+    #[test]
+    fn every_language_names_itself_differently() {
+        let names: Vec<String> = languages().into_iter().map(|(_, name)| name).collect();
+        assert!(names.iter().all(|name| !name.is_empty() && name != "language-name"), "{names:?}");
+        assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), names.len(), "{names:?}");
+    }
+
+    #[test]
+    fn the_chosen_language_is_what_t_writes_and_the_core_is_told() {
+        assert_eq!(choose(Choice::Language("ja")), "ja");
+        assert_eq!(code(), "ja");
+        assert_eq!(t!("page-retry"), "再試行");
+        assert_eq!(t!("page-retry-in", seconds = 5), "5 秒後に自動で再試行します。");
+        choose(Choice::Language("zh-CN"));
+        assert_eq!(t!("page-retry-in", seconds = 5), "5 秒后自动重试。");
+        choose(Choice::Language("en"));
+        assert_eq!(
+            t!("error-impostor", who = "root", endpoint = "/run/i3t.sock"),
+            "The other end of /run/i3t.sock is not the ice3tier service (it belongs to root); nothing was sent.",
+            "变量按名字给，不论顺序"
+        );
+    }
+
+    #[test]
+    fn no_bidi_isolation_marks_around_variables() {
+        choose(Choice::Language("zh-CN"));
+        let said = t!("device-copied", address = "10.66.0.1");
+        assert_eq!(said, "已复制 10.66.0.1");
+        assert!(!said.contains(['\u{2068}', '\u{2069}']));
+    }
+
+    #[test]
+    fn a_saved_language_that_is_gone_means_following_the_system() {
+        assert_eq!(Choice::of(Some("ja")), Choice::Language("ja"));
+        assert_eq!(Choice::of(Some("tlh")), Choice::System);
+        assert_eq!(Choice::of(None), Choice::System);
+        assert_eq!(Choice::System.code(), None);
+    }
+
+    #[test]
+    fn the_system_s_tag_picks_the_closest_language() {
+        let picked = |tag: &str| CATALOG.matching(tag).map(|index| CATALOG.languages[index].code);
+        assert_eq!(picked("ja_JP.UTF-8"), Some("ja"));
+        assert_eq!(picked("ja-JP"), Some("ja"));
+        assert_eq!(picked("zh_CN.GB18030"), Some("zh-CN"));
+        assert_eq!(picked("zh-Hans"), Some("zh-CN"));
+        assert_eq!(picked("zh_TW"), Some("zh-CN"), "只有简体中文，繁体的系统也用它");
+        assert_eq!(picked("en_GB"), Some("en"));
+        assert_eq!(picked("EN"), Some("en"));
+        assert_eq!(picked("de_DE@euro"), None, "没有的语言由调用的地方退回英文");
+        assert_eq!(picked("C"), None);
+        assert_eq!(picked(""), None);
+    }
+
+    #[test]
+    fn a_message_missing_in_one_language_falls_back_to_english() {
+        let catalog = Catalog::new(&[
+            File { code: "en", source: "a = A\nb = B { $n }\n", messages: &[] },
+            File { code: "ja", source: "a = あ\n", messages: &[] },
+        ]);
+        let mut args = FluentArgs::new();
+        args.set("n", 3);
+        assert_eq!(catalog.format(1, "a", None), "あ");
+        assert_eq!(catalog.format(1, "b", Some(&args)), "B 3");
+        assert_eq!(catalog.format(1, "c", None), "c", "英文也没有时是键");
+    }
+}

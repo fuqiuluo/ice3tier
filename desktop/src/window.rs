@@ -4,21 +4,22 @@
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, FontWeight, Global, Hsla, InteractiveElement,
-    IntoElement, ParentElement, PromptLevel, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, actions, div, px, size,
+    Anchor, AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, FontWeight, Global, Hsla,
+    InteractiveElement, IntoElement, ParentElement, PromptLevel, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Task, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, px, size,
 };
 use i3t_model::local::CoreState;
 
 use crate::core::{Action, Kind, Link, Node, Path};
 use crate::desk::{Desk, Joined, Notice, Tone, headline, node_headline};
 use crate::service::{Elevated, Service};
-use crate::texts::texts;
+use crate::texts::{self, Choice, t};
 
 actions!(ice3tier, [CloseWindow]);
 
@@ -83,6 +84,8 @@ fn snapshots(handle: AnyWindowHandle, cx: &mut App) {
 pub struct Panel {
     desk: Entity<Desk>,
     token: Entity<InputState>,
+    /// 画的时候用的语言：换了语言时输入框的提示跟着换。
+    language: &'static str,
     /// 节点在退避时，按时重画倒计时：后台只在 Core 的回答变了时才交来更新，退避时它每次都一样。
     countdown: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -90,9 +93,15 @@ pub struct Panel {
 
 impl Panel {
     fn new(desk: Entity<Desk>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let token = cx.new(|cx| InputState::new(window, cx).placeholder(texts().page.token));
+        let token = cx.new(|cx| InputState::new(window, cx).placeholder(t!("page-token")));
         let subscriptions = vec![
-            cx.observe(&desk, |_, _, cx| cx.notify()),
+            cx.observe_in(&desk, window, |this, _, window, cx| {
+                if this.language != texts::code() {
+                    this.language = texts::code();
+                    this.token.update(cx, |state, cx| state.set_placeholder(t!("page-token"), window, cx));
+                }
+                cx.notify();
+            }),
             // 加入成功了才清掉令牌：它只能用一次，已经用掉了。没成时留着，改一改再试。
             // 不按"加入过网络"来清：被吊销、被拒绝的节点还记着原来的网络，那时清掉就把刚贴进去的令牌丢了。
             cx.subscribe_in(&desk, window, |this, _, _: &Joined, window, cx| {
@@ -104,7 +113,7 @@ impl Panel {
                 }
             }),
         ];
-        Self { desk, token, countdown: None, _subscriptions: subscriptions }
+        Self { desk, token, language: texts::code(), countdown: None, _subscriptions: subscriptions }
     }
 
     fn act(&self, action: Action, cx: &mut Context<Self>) {
@@ -139,12 +148,13 @@ impl Panel {
 
     fn copy(&self, address: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(address.to_owned()));
-        self.desk.update(cx, |desk, cx| desk.note((texts().device.copied)(address), cx));
+        self.desk.update(cx, |desk, cx| desk.note(t!("device-copied", address = address), cx));
     }
 
     /// 先问一句，确定了才做。
     fn confirm(&self, question: &str, detail: &str, yes: &str, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = window.prompt(PromptLevel::Warning, question, Some(detail), &[yes, texts().menu.cancel], cx);
+        let cancel = t!("menu-cancel");
+        let answer = window.prompt(PromptLevel::Warning, question, Some(detail), &[yes, &cancel], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| this.act(action, cx));
@@ -210,8 +220,7 @@ impl Panel {
     }
 
     fn body(&self, link: &Link, busy: Option<Kind>, system: bool, cx: &mut Context<Self>) -> AnyElement {
-        let t = &texts().page;
-        let elevated = |id: &'static str, label: &'static str, elevated: Elevated, cx: &mut Context<Self>| {
+        let elevated = |id: &'static str, label: String, elevated: Elevated, cx: &mut Context<Self>| {
             Button::new(id)
                 .primary()
                 .label(label)
@@ -220,21 +229,31 @@ impl Panel {
                 .on_click(cx.listener(move |this, _, _, cx| this.act(Action::Elevated(elevated), cx)))
         };
         let retry = |cx: &mut Context<Self>| {
-            Button::new("retry").label(t.retry).on_click(cx.listener(|this, _, _, cx| this.desk.update(cx, |desk, cx| desk.refresh(cx))))
+            Button::new("retry")
+                .label(t!("page-retry"))
+                .on_click(cx.listener(|this, _, _, cx| this.desk.update(cx, |desk, cx| desk.refresh(cx))))
         };
         match link {
-            Link::Connecting => waiting(t.connecting),
+            Link::Connecting => waiting(&t!("page-connecting")),
             Link::Absent(Service::NotInstalled | Service::Unknown) => {
-                page(t.install_title, t.install_body, Some(elevated("install", t.install, Elevated::Install, cx)), cx)
+                let install = elevated("install", t!("page-install"), Elevated::Install, cx);
+                page(&t!("page-install-title"), t!("page-install-body"), Some(install), cx)
             }
-            Link::Absent(Service::Stopped) => page(t.start_title, t.start_body, Some(elevated("start", t.start, Elevated::Start, cx)), cx),
-            Link::Absent(Service::Running) => page(t.unreachable_title, (t.no_endpoint)(SERVICE_LOGS), Some(retry(cx)), cx),
-            Link::Missing(endpoint) => page(t.unreachable_title, (t.not_found)(endpoint), Some(retry(cx)), cx),
-            Link::Failed(said) => page(t.unreachable_title, said.clone(), Some(retry(cx)), cx),
+            Link::Absent(Service::Stopped) => {
+                let start = elevated("start", t!("page-start"), Elevated::Start, cx);
+                page(&t!("page-start-title"), t!("page-start-body"), Some(start), cx)
+            }
+            Link::Absent(Service::Running) => {
+                page(&t!("page-unreachable-title"), t!("page-no-endpoint", logs = SERVICE_LOGS), Some(retry(cx)), cx)
+            }
+            Link::Missing(endpoint) => {
+                page(&t!("page-unreachable-title"), t!("page-not-found", endpoint = endpoint.as_str()), Some(retry(cx)), cx)
+            }
+            Link::Failed(said) => page(&t!("page-unreachable-title"), said.clone(), Some(retry(cx)), cx),
             // 只有系统服务才替人提权加进去；`--state-dir` 指定的节点是自己在终端里运行的。
             Link::Unauthorized(said) => {
-                let allow = system.then(|| elevated("allow", t.allow_me, Elevated::AllowMe, cx));
-                page(t.allow_title, said.clone(), allow, cx)
+                let allow = system.then(|| elevated("allow", t!("page-allow-me"), Elevated::AllowMe, cx));
+                page(&t!("page-allow-title"), said.clone(), allow, cx)
             }
             Link::Connected(node) => self.node(node, busy, cx),
         }
@@ -242,9 +261,8 @@ impl Panel {
 
     /// 连上了：按节点的阶段。
     fn node(&self, node: &Node, busy: Option<Kind>, cx: &mut Context<Self>) -> AnyElement {
-        let t = &texts().page;
         let operate = node.can_operate() && busy.is_none();
-        let restart = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
+        let restart = |id: &'static str, label: String, cx: &mut Context<Self>| {
             Button::new(id)
                 .primary()
                 .label(label)
@@ -254,47 +272,50 @@ impl Panel {
         };
         let page = match &node.state {
             CoreState::Running => return self.devices(node, cx),
-            CoreState::Unjoined => self.join_form(t.join_title, t.join_body, node, busy, cx),
-            CoreState::Revoked => self.join_form(texts().status.revoked, t.revoked_body, node, busy, cx),
-            CoreState::Rejected => self.join_form(texts().status.rejected, t.rejected_body, node, busy, cx),
+            CoreState::Unjoined => self.join_form(&t!("page-join-title"), &t!("page-join-body"), node, busy, cx),
+            CoreState::Revoked => self.join_form(&t!("status-revoked"), &t!("page-revoked-body"), node, busy, cx),
+            CoreState::Rejected => self.join_form(&t!("status-rejected"), &t!("page-rejected-body"), node, busy, cx),
             CoreState::Down => {
                 let up = Button::new("up")
                     .primary()
-                    .label(texts().menu.connect)
+                    .label(t!("menu-connect"))
                     .loading(busy == Some(Kind::Up))
                     .disabled(!operate)
                     .on_click(cx.listener(|this, _, _, cx| this.act(Action::Up, cx)));
-                page(texts().status.down, t.down_body, Some(up), cx)
+                page(&t!("status-down"), t!("page-down-body"), Some(up), cx)
             }
             CoreState::ConfigError { message, path } => {
                 // Core 的说明里一般已经写了是哪个文件。
-                let said =
-                    if message.contains(path.as_str()) { message.clone() } else { format!("{message}\n\n{}", (t.config_path)(path)) };
-                page(t.config_error_title, said, Some(restart("reload", t.reload, cx)), cx)
+                let said = if message.contains(path.as_str()) {
+                    message.clone()
+                } else {
+                    format!("{message}\n\n{}", t!("page-config-path", path = path.as_str()))
+                };
+                page(&t!("page-config-error-title"), said, Some(restart("reload", t!("page-reload"), cx)), cx)
             }
             CoreState::Backoff { message, retry_at } => {
                 let left = i3t_model::local::parse_timestamp(retry_at)
                     .and_then(|at| at.duration_since(std::time::SystemTime::now()).ok())
-                    .map(|left| (t.retry_in)(left.as_secs().max(1)));
+                    .map(|left| t!("page-retry-in", seconds = left.as_secs().max(1)));
                 let said = left.map_or_else(|| message.clone(), |left| format!("{message}\n\n{left}"));
-                page(t.backoff_title, said, Some(restart("retry-now", t.retry_now, cx)), cx)
+                page(&t!("page-backoff-title"), said, Some(restart("retry-now", t!("page-retry-now"), cx)), cx)
             }
             CoreState::Starting | CoreState::Joining | CoreState::Restarting { .. } | CoreState::Stopping | CoreState::Unknown => {
-                return waiting(node_headline(node).0);
+                return waiting(&node_headline(node).0);
             }
         };
         if node.can_operate() {
             page
         } else {
-            v_flex().child(page).child(div().px_4().text_xs().text_color(cx.theme().muted_foreground).child(t.read_only)).into_any_element()
+            let read_only = div().px_4().text_xs().text_color(cx.theme().muted_foreground).child(t!("page-read-only"));
+            v_flex().child(page).child(read_only).into_any_element()
         }
     }
 
     fn join_form(&self, title: &str, body: &str, node: &Node, busy: Option<Kind>, cx: &mut Context<Self>) -> AnyElement {
-        let t = &texts().page;
         let button = Button::new("join")
             .primary()
-            .label(t.join)
+            .label(t!("page-join"))
             .loading(busy == Some(Kind::Join))
             .disabled(!node.can_operate() || busy.is_some())
             .on_click(cx.listener(|this, _, _, cx| this.join(cx)));
@@ -310,7 +331,6 @@ impl Panel {
 
     /// 节点在运行：本机，和网络里的设备。点一行复制它的地址。
     fn devices(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
-        let t = &texts().device;
         let name = node.identity.node.clone().unwrap_or_default();
         let this_device = node.identity.virtual_ip.map(|address| {
             let detail = node.identity.fqdn.clone().unwrap_or_default();
@@ -322,11 +342,11 @@ impl Panel {
             .enumerate()
             .map(|(index, peer)| {
                 let route = match (peer.path, peer.rtt_ms) {
-                    (Path::Direct, Some(rtt)) => format!("{} · {rtt} ms", t.direct),
-                    (Path::Relay, Some(rtt)) => format!("{} · {rtt} ms", t.relay),
-                    (Path::Direct, None) => t.direct.to_owned(),
-                    (Path::Relay, None) => t.relay.to_owned(),
-                    (Path::None, _) => t.unreachable.to_owned(),
+                    (Path::Direct, Some(rtt)) => format!("{} · {rtt} ms", t!("device-direct")),
+                    (Path::Relay, Some(rtt)) => format!("{} · {rtt} ms", t!("device-relay")),
+                    (Path::Direct, None) => t!("device-direct"),
+                    (Path::Relay, None) => t!("device-relay"),
+                    (Path::None, _) => t!("device-unreachable"),
                 };
                 let address = peer.address.map(|address| address.to_string()).unwrap_or_default();
                 self.row("peer", index, &peer.name, &route, address, Some(peer.path), cx)
@@ -336,10 +356,10 @@ impl Panel {
         v_flex()
             .gap_1()
             .p_2()
-            .child(section(t.this_device, muted))
+            .child(section(&t!("device-this-device"), muted))
             .children(this_device)
-            .child(section(&(t.devices)(rows.len()), muted))
-            .when(rows.is_empty(), |this| this.child(div().px_2().py_1().text_sm().text_color(muted).child(t.no_devices)))
+            .child(section(&t!("device-devices", count = rows.len()), muted))
+            .when(rows.is_empty(), |this| this.child(div().px_2().py_1().text_sm().text_color(muted).child(t!("device-no-devices"))))
             .children(rows)
             .into_any_element()
     }
@@ -387,12 +407,11 @@ impl Panel {
     }
 
     fn footer(&self, link: &Link, busy: Option<Kind>, system: bool, cx: &mut Context<Self>) -> AnyElement {
-        let t = &texts().menu;
-        let core = match link {
-            Link::Connected(node) => Some(node.version.as_str()),
-            _ => None,
+        let desktop = env!("CARGO_PKG_VERSION");
+        let version = match link {
+            Link::Connected(node) => t!("menu-version-with-core", desktop = desktop, core = node.version.as_str()),
+            _ => t!("menu-version", desktop = desktop),
         };
-        let version = (t.version)(env!("CARGO_PKG_VERSION"), core);
         let leave = matches!(link, Link::Connected(node) if node.can_leave());
         // 服务装着（连得上，或者服务管理器说它在）时才谈得上卸载。
         let installed =
@@ -406,19 +425,44 @@ impl Panel {
             .border_color(theme.border)
             .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(version))
             .when(leave, |this| {
-                this.child(Button::new("leave").ghost().xsmall().label(t.leave).disabled(busy.is_some()).on_click(cx.listener(
-                    |this, _, window, cx| this.confirm(t.leave_question, t.leave_detail, t.leave_confirm, Action::Leave, window, cx),
-                )))
-            })
-            .when(installed, |this| {
-                this.child(Button::new("uninstall").ghost().xsmall().label(t.uninstall).disabled(busy.is_some()).on_click(cx.listener(
+                this.child(Button::new("leave").ghost().xsmall().label(t!("menu-leave")).disabled(busy.is_some()).on_click(cx.listener(
                     |this, _, window, cx| {
-                        let action = Action::Elevated(Elevated::Uninstall);
-                        this.confirm(t.uninstall_question, t.uninstall_detail, t.uninstall_confirm, action, window, cx);
+                        let (question, detail, yes) = (t!("menu-leave-question"), t!("menu-leave-detail"), t!("menu-leave-confirm"));
+                        this.confirm(&question, &detail, &yes, Action::Leave, window, cx);
                     },
                 )))
             })
+            .when(installed, |this| {
+                this.child(Button::new("uninstall").ghost().xsmall().label(t!("menu-uninstall")).disabled(busy.is_some()).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        let (question, detail) = (t!("menu-uninstall-question"), t!("menu-uninstall-detail"));
+                        let yes = t!("menu-uninstall-confirm");
+                        this.confirm(&question, &detail, &yes, Action::Elevated(Elevated::Uninstall), window, cx);
+                    }),
+                ))
+            })
+            .child(self.language_menu(cx))
             .into_any_element()
+    }
+
+    /// 语言菜单：地球的图标，点开是"跟随系统"和每种语言（用它自己的文字写的名字），勾着的是选的那一项。Linux 上没有
+    /// 菜单栏图标，只有这里能换；macOS、Windows 上菜单栏菜单里也有一个。
+    fn language_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chosen = self.desk.read(cx).language;
+        let desk = self.desk.clone();
+        Button::new("language").ghost().xsmall().icon(IconName::Globe).tooltip(t!("language-menu")).dropdown_menu_with_anchor(
+            Anchor::BottomRight,
+            move |menu, _, _| {
+                let item = |label: String, choice: Choice| {
+                    let desk = desk.clone();
+                    PopupMenuItem::new(label)
+                        .checked(chosen == choice)
+                        .on_click(move |_, _, cx| desk.update(cx, |desk, cx| desk.choose_language(choice, cx)))
+                };
+                let menu = menu.item(item(t!("language-system"), Choice::System)).separator();
+                texts::languages().into_iter().fold(menu, |menu, (code, name)| menu.item(item(name, Choice::Language(code))))
+            },
+        )
     }
 }
 
@@ -512,10 +556,19 @@ mod tests {
         cx: &mut TestAppContext,
         link: Link,
     ) -> (Entity<Panel>, &mut VisualTestContext, mpsc::UnboundedReceiver<Request>, smol::channel::Sender<Update>) {
+        open_with_settings(cx, link, None)
+    }
+
+    /// 同 [`open_live`]，选了语言时记进 `settings`。
+    fn open_with_settings(
+        cx: &mut TestAppContext,
+        link: Link,
+        settings: Option<std::path::PathBuf>,
+    ) -> (Entity<Panel>, &mut VisualTestContext, mpsc::UnboundedReceiver<Request>, smol::channel::Sender<Update>) {
         cx.update(gpui_kit::init);
         let (requests, sent) = mpsc::unbounded_channel();
         let (updates, received) = smol::channel::unbounded();
-        let desk = cx.update(|cx| Desk::new(requests, received, true, cx));
+        let desk = cx.update(|cx| Desk::new(requests, received, true, Choice::System, settings, cx));
         updates.try_send(Update::Link(link)).unwrap();
         let (panel, window) = cx.add_window_view(|window, cx| Panel::new(desk, window, cx));
         window.run_until_parked();
@@ -686,6 +739,47 @@ mod tests {
         for state in [broken, CoreState::Starting, restarting, CoreState::Joining, CoreState::Stopping, CoreState::Unknown] {
             window_has_leave(cx, connected(state, Role::Operator), false);
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_chosen_language_redraws_the_window_is_remembered_and_reaches_the_core(cx: &mut TestAppContext) {
+        texts::choose(Choice::Language("zh-CN"));
+        let dir = std::env::temp_dir().join(format!("i3t-desktop-language-{}", std::process::id()));
+        let path = dir.join("desktop.json");
+        let (panel, window, mut sent, _) = open_with_settings(cx, connected(CoreState::Unjoined, Role::Operator), Some(path.clone()));
+        window.update(|window, _| assert!(window.try_find("language").is_some(), "窗口里有语言菜单"));
+        let token = window.read(|cx| panel.read(cx).token.clone());
+        let placeholder = |window: &mut VisualTestContext| window.read(|cx| token.read(cx).presentation().placeholder().to_string());
+        assert_eq!(placeholder(window), "注册令牌");
+
+        let desk = window.read(|cx| panel.read(cx).desk.clone());
+        window.update(|_, cx| desk.update(cx, |desk, cx| desk.choose_language(Choice::Language("ja"), cx)));
+        window.run_until_parked();
+        assert_eq!(placeholder(window), "登録トークン", "输入框的提示跟着换");
+        assert!(matches!(sent.try_recv(), Ok(Request::Language("ja"))), "和 Core 重新握手");
+        assert_eq!(crate::settings::language(&path).as_deref(), Some("ja"));
+
+        // 选的还是现在说的那种：不用重新握手。
+        window.update(|_, cx| desk.update(cx, |desk, cx| desk.choose_language(Choice::Language("ja"), cx)));
+        window.run_until_parked();
+        assert!(sent.try_recv().is_err());
+        window.update(|_, cx| desk.update(cx, |desk, cx| desk.choose_language(Choice::System, cx)));
+        window.run_until_parked();
+        assert_eq!(crate::settings::language(&path), None, "跟随系统时不记语言");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_language_menu_in_the_window_switches_the_language(cx: &mut TestAppContext) {
+        texts::choose(Choice::Language("zh-CN"));
+        let (panel, window, mut sent) = open(cx, Link::Absent(Service::NotInstalled));
+        click(window, "language");
+        // 菜单是"跟随系统"、分隔线、按标记排的每种语言（en、ja、zh-CN）。第一下选中第一项，再往下两项是日文。
+        window.simulate_keystrokes("down down down enter");
+        window.run_until_parked();
+        assert_eq!(window.read(|cx| panel.read(cx).desk.read(cx).language), Choice::Language("ja"));
+        assert_eq!(texts::code(), "ja");
+        assert!(matches!(sent.try_recv(), Ok(Request::Language("ja"))));
     }
 
     fn window_has_leave(cx: &mut TestAppContext, link: Link, expected: bool) {

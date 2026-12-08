@@ -1,5 +1,6 @@
 //! 界面这一侧的状态：后台最新交来的 [`Link`]、哪件事正在做、要给人看的一句话。窗口和菜单栏图标都看着它。
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Task};
@@ -8,7 +9,8 @@ use tokio::sync::mpsc;
 
 use crate::core::{Action, Kind, Link, Node, Request, Update};
 use crate::service::Service;
-use crate::texts::texts;
+use crate::settings;
+use crate::texts::{self, Choice, t};
 
 /// 一句"已复制"之类的话显示多久。
 const NOTE: Duration = Duration::from_secs(2);
@@ -33,19 +35,26 @@ pub struct Desk {
     pub notice: Option<Notice>,
     /// 端点是系统服务的：没人在听时才谈得上安装、启动服务。
     pub system: bool,
+    /// 语言菜单里选的。
+    pub language: Choice,
+    /// 设置文件（[`settings::path`]）；没有时选了语言也不记。
+    settings: Option<PathBuf>,
     requests: mpsc::UnboundedSender<Request>,
     fading: Option<Task<()>>,
 }
 
 impl Desk {
-    /// 开始听后台交来的更新。
+    /// 开始听后台交来的更新。`language` 已经用 [`texts::choose`] 定下了。
     pub fn new(
         requests: mpsc::UnboundedSender<Request>,
         updates: smol::channel::Receiver<Update>,
         system: bool,
+        language: Choice,
+        settings: Option<PathBuf>,
         cx: &mut App,
     ) -> Entity<Self> {
-        let desk = cx.new(|_| Self { link: Link::Connecting, busy: None, notice: None, system, requests, fading: None });
+        let desk =
+            cx.new(|_| Self { link: Link::Connecting, busy: None, notice: None, system, language, settings, requests, fading: None });
         let weak = desk.downgrade();
         cx.spawn(async move |cx| {
             while let Ok(update) = updates.recv().await {
@@ -84,7 +93,7 @@ impl Desk {
         self.notice = None;
         if self.requests.send(Request::Act(action)).is_err() {
             self.busy = None;
-            self.notice = Some(Notice::Error(texts().error.not_connected.to_owned()));
+            self.notice = Some(Notice::Error(t!("error-not-connected")));
         }
         cx.notify();
     }
@@ -115,6 +124,23 @@ impl Desk {
         self.notice = None;
         cx.notify();
     }
+
+    /// 换一种语言（语言菜单）：窗口和菜单栏菜单马上用它重画，选择记进设置文件；和 Core 重新握手，之后 Core 回的说明
+    /// 也是这种语言（Core 只会中英两种，别的语言回英文）。记不下来时这次照样换，说一句。
+    pub fn choose_language(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        let before = texts::code();
+        self.language = choice;
+        let now = texts::choose(choice);
+        if let Some(path) = &self.settings
+            && let Err(error) = settings::set_language(path, choice.code())
+        {
+            self.notice = Some(Notice::Error(t!("error-settings", path = path.display().to_string(), error = error.to_string())));
+        }
+        if now != before {
+            let _ = self.requests.send(Request::Language(now));
+        }
+        cx.notify();
+    }
 }
 
 impl EventEmitter<Joined> for Desk {}
@@ -133,33 +159,31 @@ pub enum Tone {
 }
 
 /// 一个短语说清现在怎么样：窗口顶上、菜单栏菜单的第一行。
-pub fn headline(link: &Link) -> (&'static str, Tone) {
-    let t = &texts().status;
+pub fn headline(link: &Link) -> (String, Tone) {
     match link {
-        Link::Connecting => (t.connecting, Tone::Busy),
-        Link::Absent(Service::NotInstalled) => (t.not_installed, Tone::Quiet),
-        Link::Absent(Service::Stopped) => (t.stopped, Tone::Quiet),
-        Link::Absent(Service::Running | Service::Unknown) | Link::Missing(_) | Link::Failed(_) => (t.unreachable, Tone::Bad),
-        Link::Unauthorized(_) => (t.not_allowed, Tone::Bad),
+        Link::Connecting => (t!("status-connecting"), Tone::Busy),
+        Link::Absent(Service::NotInstalled) => (t!("status-not-installed"), Tone::Quiet),
+        Link::Absent(Service::Stopped) => (t!("status-stopped"), Tone::Quiet),
+        Link::Absent(Service::Running | Service::Unknown) | Link::Missing(_) | Link::Failed(_) => (t!("status-unreachable"), Tone::Bad),
+        Link::Unauthorized(_) => (t!("status-not-allowed"), Tone::Bad),
         Link::Connected(node) => node_headline(node),
     }
 }
 
 /// 连上了时，按节点的阶段。
-pub fn node_headline(node: &Node) -> (&'static str, Tone) {
-    let t = &texts().status;
+pub fn node_headline(node: &Node) -> (String, Tone) {
     match &node.state {
-        CoreState::Running => (t.running, Tone::Good),
-        CoreState::Down => (t.down, Tone::Quiet),
-        CoreState::Unjoined => (t.unjoined, Tone::Quiet),
-        CoreState::Revoked => (t.revoked, Tone::Bad),
-        CoreState::Rejected => (t.rejected, Tone::Bad),
-        CoreState::Joining => (t.joining, Tone::Busy),
-        CoreState::Starting => (t.starting, Tone::Busy),
-        CoreState::Restarting { .. } => (t.restarting, Tone::Busy),
-        CoreState::Stopping => (t.stopping, Tone::Busy),
-        CoreState::ConfigError { .. } => (t.config_error, Tone::Bad),
-        CoreState::Backoff { .. } => (t.backoff, Tone::Bad),
-        CoreState::Unknown => (t.unknown, Tone::Quiet),
+        CoreState::Running => (t!("status-running"), Tone::Good),
+        CoreState::Down => (t!("status-down"), Tone::Quiet),
+        CoreState::Unjoined => (t!("status-unjoined"), Tone::Quiet),
+        CoreState::Revoked => (t!("status-revoked"), Tone::Bad),
+        CoreState::Rejected => (t!("status-rejected"), Tone::Bad),
+        CoreState::Joining => (t!("status-joining"), Tone::Busy),
+        CoreState::Starting => (t!("status-starting"), Tone::Busy),
+        CoreState::Restarting { .. } => (t!("status-restarting"), Tone::Busy),
+        CoreState::Stopping => (t!("status-stopping"), Tone::Busy),
+        CoreState::ConfigError { .. } => (t!("status-config-error"), Tone::Bad),
+        CoreState::Backoff { .. } => (t!("status-backoff"), Tone::Bad),
+        CoreState::Unknown => (t!("status-unknown"), Tone::Quiet),
     }
 }

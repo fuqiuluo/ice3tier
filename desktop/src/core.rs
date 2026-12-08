@@ -13,7 +13,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::service::{self, Elevated, Outcome, Service};
-use crate::texts::texts;
+use crate::texts::{self, t};
 
 /// 连上了多久问一次。
 const POLL: Duration = Duration::from_millis(1500);
@@ -141,6 +141,8 @@ pub enum Request {
     Act(Action),
     /// 马上再问一次（重试按钮、提权的命令做完之后）。
     Refresh,
+    /// 换了语言（写的是它的标记）：重新握手，之后 Core 回的说明是这种语言。
+    Language(&'static str),
 }
 
 /// 后台发给界面的。
@@ -160,8 +162,7 @@ pub struct Target {
 
 impl Target {
     pub fn new(endpoint: Endpoint) -> Self {
-        let greeting =
-            Greeting { client: format!("i3t-desktop/{}", env!("CARGO_PKG_VERSION")), lang: Some(i3t_lang::current().code().to_owned()) };
+        let greeting = Greeting { client: format!("i3t-desktop/{}", env!("CARGO_PKG_VERSION")), lang: Some(texts::code().to_owned()) };
         Self { endpoint, greeting }
     }
 }
@@ -201,16 +202,25 @@ struct Worker {
 /// 界面关掉了：线程该结束了。
 struct Closed;
 
+/// 连着的连接为什么不用了。
+enum Ended {
+    /// 断了（Core 在停、在重启）。
+    Lost,
+    /// 换了语言，要重新握手。
+    Language,
+}
+
 impl Worker {
     async fn run(mut self) {
         loop {
             let link = match Client::open(&self.target.endpoint, &self.target.greeting).await {
                 Ok(client) => match self.serve(client).await {
                     // 连接断了（Core 在停、在重启）：稍等再连，别在握手、告别之间空转。
-                    Ok(()) => {
+                    Ok(Ended::Lost) => {
                         tokio::time::sleep(RECONNECT).await;
                         continue;
                     }
+                    Ok(Ended::Language) => continue,
                     Err(Closed) => return,
                 },
                 Err(error) => self.unreachable(error).await,
@@ -221,8 +231,8 @@ impl Worker {
         }
     }
 
-    /// 连上了：轮询，做界面要做的事，直到连接断了（返回之后重新连）。
-    async fn serve(&mut self, mut client: Client) -> Result<(), Closed> {
+    /// 连上了：轮询，做界面要做的事，直到连接断了、换了语言（返回之后重新连）。
+    async fn serve(&mut self, mut client: Client) -> Result<Ended, Closed> {
         let mut tick = tokio::time::interval(POLL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -231,10 +241,14 @@ impl Worker {
                     Ok(node) => self.publish(Link::Connected(Box::new(node)))?,
                     // 连接断了、Core 重启了：重新连。读不懂的、阶段不对的回答不算，下一轮再问。
                     Err(CallError::Failed(_) | CallError::Unreadable(_)) => {}
-                    Err(_) => return Ok(()),
+                    Err(_) => return Ok(Ended::Lost),
                 },
                 request = self.requests.recv() => match request.ok_or(Closed)? {
                     Request::Refresh => tick.reset_immediately(),
+                    Request::Language(code) => {
+                        self.speak(code);
+                        return Ok(Ended::Language);
+                    }
                     Request::Act(Action::Elevated(elevated)) => self.elevate(elevated),
                     Request::Act(action) => {
                         let kind = action.kind();
@@ -247,7 +261,7 @@ impl Worker {
         }
     }
 
-    /// 连不上：等一会儿再试，其间提权的事照做，别的事回"还没有连上"。
+    /// 连不上：等一会儿再试，其间提权的事照做，别的事回"还没有连上"。换了语言时马上再试：连不上的说明要换成新的语言。
     async fn wait(&mut self) -> Result<(), Closed> {
         let pause = tokio::time::sleep(RETRY);
         tokio::pin!(pause);
@@ -256,11 +270,20 @@ impl Worker {
                 () = &mut pause => return Ok(()),
                 request = self.requests.recv() => match request.ok_or(Closed)? {
                     Request::Refresh => return Ok(()),
+                    Request::Language(code) => {
+                        self.speak(code);
+                        return Ok(());
+                    }
                     Request::Act(Action::Elevated(elevated)) => self.elevate(elevated),
-                    Request::Act(action) => self.send(Update::Done(action.kind(), Err(texts().error.not_connected.to_owned())))?,
+                    Request::Act(action) => self.send(Update::Done(action.kind(), Err(t!("error-not-connected"))))?,
                 },
             }
         }
+    }
+
+    /// 之后握手时要这种语言。
+    fn speak(&mut self, code: &str) {
+        self.target.greeting.lang = Some(code.to_owned());
     }
 
     /// 提权的命令要等用户在系统的对话框上授权，在别的线程上做；做完马上重新问 Core。
@@ -281,7 +304,6 @@ impl Worker {
 
     /// 端点上没有人在听、连不上、被拒绝时，说清楚是哪一种。
     async fn unreachable(&self, error: OpenError) -> Link {
-        let t = &texts().error;
         let endpoint = self.target.endpoint.to_string();
         match error {
             OpenError::NotRunning if self.target.endpoint.is_system() => {
@@ -289,13 +311,15 @@ impl Worker {
             }
             OpenError::NotRunning => Link::Missing(endpoint),
             OpenError::Refused(refused) if refused.code == ErrorCode::Unauthorized => Link::Unauthorized(refused.message),
-            OpenError::Refused(refused) => Link::Failed((t.refused)(&refused.message)),
-            OpenError::Unreachable(error) | OpenError::Io(error) => Link::Failed((t.unreachable)(&endpoint, &error.to_string())),
-            OpenError::Impostor(who) => Link::Failed((t.impostor)(&endpoint, &who)),
-            OpenError::Timeout => Link::Failed(t.timeout.to_owned()),
-            OpenError::Closed => Link::Failed(t.closed.to_owned()),
-            OpenError::CoreOlder(_) => Link::Failed(t.core_older.to_owned()),
-            OpenError::CoreNewer(_) => Link::Failed(t.core_newer.to_owned()),
+            OpenError::Refused(refused) => Link::Failed(t!("error-refused", message = refused.message)),
+            OpenError::Unreachable(error) | OpenError::Io(error) => {
+                Link::Failed(t!("error-unreachable", endpoint = endpoint, error = error.to_string()))
+            }
+            OpenError::Impostor(who) => Link::Failed(t!("error-impostor", endpoint = endpoint, who = who)),
+            OpenError::Timeout => Link::Failed(t!("error-timeout")),
+            OpenError::Closed => Link::Failed(t!("error-closed")),
+            OpenError::CoreOlder(_) => Link::Failed(t!("error-core-older")),
+            OpenError::CoreNewer(_) => Link::Failed(t!("error-core-newer")),
         }
     }
 
@@ -368,19 +392,18 @@ async fn act(client: &mut Client, action: Action) -> Result<(), CallError> {
 
 /// 一次调用为什么没成，按当前语言说。
 fn explain(error: CallError) -> String {
-    let t = &texts().error;
     match error {
         CallError::Failed(failure) => match failure.code {
-            ErrorCode::Internal | ErrorCode::Unknown => (t.internal)(failure.code.spelling(), &failure.message),
+            ErrorCode::Internal | ErrorCode::Unknown => t!("error-internal", code = failure.code.spelling(), message = failure.message),
             // 别的都是 Core 按这个语言写好的、给人看的说明。
             _ => failure.message,
         },
-        CallError::Bye(ByeReason::Restarting) => t.restarting.to_owned(),
-        CallError::Bye(_) => t.stopping.to_owned(),
-        CallError::Closed => t.closed.to_owned(),
-        CallError::Timeout => t.timeout.to_owned(),
+        CallError::Bye(ByeReason::Restarting) => t!("error-restarting"),
+        CallError::Bye(_) => t!("error-stopping"),
+        CallError::Closed => t!("error-closed"),
+        CallError::Timeout => t!("error-timeout"),
         CallError::Io(error) => error.to_string(),
-        CallError::Unreadable(_) => t.unreadable.to_owned(),
+        CallError::Unreadable(_) => t!("error-unreadable"),
     }
 }
 
@@ -412,7 +435,7 @@ mod tests {
             |code| explain(CallError::Failed(i3t_model::local::Failure { id: Some(1), code, message: "core says".into(), state: None }));
         assert_eq!(failed(ErrorCode::InvalidToken), "core says");
         assert!(failed(ErrorCode::Internal).contains("internal"));
-        assert_eq!(explain(CallError::Timeout), texts().error.timeout);
+        assert_eq!(explain(CallError::Timeout), t!("error-timeout"));
     }
 
     /// 界面丢掉发请求的那一头，后台线程就结束、交更新的通道跟着关上，哪怕 Core 的样子一直没变、没有什么要交的。

@@ -14,6 +14,10 @@ description = "ice3tier 的桌面程序：菜单栏图标加一个小窗口，�
 snapshot = ["gpui-kit/test-support"]
 
 [dependencies]
+# 设置文件放在用户的配置目录里（settings.rs）。
+dirs = "6"
+# 界面文字：locales/ 下每种语言一个 Fluent 文件（texts.rs）。
+fluent-bundle = "0.16"
 gpui-kit = "0.12"
 i3t-lang = { path = "../crates/i3t-lang" }
 i3t-local = { path = "../crates/i3t-local" }
@@ -21,6 +25,11 @@ i3t-model = { path = "../crates/i3t-model" }
 serde_json.workspace = true
 smol = "2"
 tokio.workspace = true
+unic-langid = "0.9"
+
+[build-dependencies]
+# 构建时读 locales/ 下的文件，记下每条消息用到的变量（build.rs）。
+fluent-syntax = "0.12"
 
 # Linux 上的托盘要 GTK 的事件循环，和 GPUI 的不是一个：第一版不做，Linux 上只有窗口。
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
