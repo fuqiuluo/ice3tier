@@ -4321,6 +4321,7 @@ dependencies = [
  "resvg",
  "serde_json",
  "smol",
+ "tempfile",
  "tokio",
  "tray-icon",
  "unic-langid",

@@ -477,7 +477,8 @@
   - 窗口底下和菜单栏菜单里各有一个语言菜单："跟随系统"加上每种语言（用它自己的文字写名字）。Linux 上只有窗口里的。
   - 选择记在用户的配置目录里：macOS `~/Library/Application Support/ice3tier/desktop.json`，Windows
     `%APPDATA%\ice3tier\desktop.json`，Linux `$XDG_CONFIG_HOME/ice3tier/desktop.json`。一个 JSON 对象，`language` 是标记，
-    没有这一项是跟随系统；改的时候留着不认识的键。记不下来时这次照样换，说一句。
+    没有这一项是跟随系统；改的时候留着不认识的键。每次存都在同一个目录里独占新建一个临时文件，落盘后原子地换上去：
+    同时开着的几个桌面程序一起存，各写各的，最后换上去的那一份赢。记不下来时这次照样换，说一句。
   - 跟随系统：检测的顺序和命令行一样（`I3T_LANG`、`LC_ALL`/`LC_MESSAGES`/`LANG`、系统设置），拿原始的标记
     （`i3t_lang::detected_tag`）去配有的语言：先找完全一样的，再只比主语言，所以 `ja_JP` 是日文、`zh_TW` 是简体中文，
     都不像时用英文。

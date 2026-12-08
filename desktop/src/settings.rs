@@ -6,7 +6,7 @@
 //!
 //! 文件是一个 JSON 对象。没有、读不了、写得不对时当作什么也没选；改的时候留着不认识的键（以后的版本写的）。
 
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -42,16 +42,24 @@ fn read(path: &Path) -> io::Result<Map<String, Value>> {
     }
 }
 
-/// 先写进旁边的临时文件再改名：写到一半断了电，也不会留下半个文件。
+/// 先写进同一个目录里的临时文件、落了盘，再原子地换上去：写到一半断了电，也不会留下半个文件。
+///
+/// 临时文件每次另建一个（独占创建，名字随机）：同时开着的几个桌面程序（不同的 `--state-dir`）一起存时，
+/// 各写各的，不会截断别人正在写的、也不会把别人的抢先换上去。最后换上去的那一份赢。
 fn write(path: &Path, settings: &Map<String, Value>) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(dir)?;
     let mut text = serde_json::to_vec_pretty(settings)?;
     text.push(b'\n');
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, path)
+    let mut temporary = tempfile::Builder::new().prefix(".desktop.").suffix(".json.tmp").tempfile_in(dir)?;
+    temporary.write_all(&text)?;
+    temporary.as_file().sync_all()?;
+    // 没换上去时临时文件随 `temporary` 一起删掉。
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -74,6 +82,29 @@ mod tests {
         assert_eq!(language(&path), None);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
         std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    /// 几个桌面程序（不同的 `--state-dir`）同时存：每一次都完整地换上去，不会读到半个文件，也不留下临时文件。
+    #[test]
+    fn programs_saving_at_the_same_time_never_leave_a_broken_file() {
+        let path = scratch("together");
+        let codes = ["zh-CN", "en", "ja", "ko"];
+        std::thread::scope(|scope| {
+            for code in codes {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        set_language(path, Some(code)).unwrap();
+                        let written: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                        assert!(codes.contains(&written[LANGUAGE].as_str().unwrap()));
+                    }
+                });
+            }
+        });
+        let dir = path.parent().unwrap();
+        let left: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["desktop.json"], "临时文件都换上去了，没有留下");
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]

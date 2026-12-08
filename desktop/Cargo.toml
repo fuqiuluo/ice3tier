@@ -24,6 +24,8 @@ i3t-local = { path = "../crates/i3t-local" }
 i3t-model = { path = "../crates/i3t-model" }
 serde_json.workspace = true
 smol = "2"
+# 存设置时每次另建一个临时文件，写完原子地换上去（settings.rs）。
+tempfile.workspace = true
 tokio.workspace = true
 unic-langid = "0.9"
 
