@@ -8,11 +8,15 @@
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Map, Value};
 
 /// 选的语言（BCP 47 标记）。没有这一项是跟随系统。
 const LANGUAGE: &str = "language";
+
+/// [`patiently`] 最多等到第几次：5 ms 起每次翻倍，加起来一秒多。
+const LONGEST_WAIT: Duration = Duration::from_millis(640);
 
 /// 设置文件在哪里。不知道用户的配置目录时没有，那就不记。
 pub fn path() -> Option<PathBuf> {
@@ -27,7 +31,7 @@ pub fn language(path: &Path) -> Option<String> {
 /// 记下选的语言，`None` 是跟随系统。
 pub fn set_language(path: &Path, code: Option<&str>) -> io::Result<()> {
     // 读不了的、写得不对的文件换掉：里面没有能留的。
-    let mut settings = read(path).unwrap_or_default();
+    let mut settings = patiently(|| read(path)).unwrap_or_default();
     match code {
         Some(code) => settings.insert(LANGUAGE.to_owned(), Value::from(code)),
         None => settings.remove(LANGUAGE),
@@ -57,9 +61,27 @@ fn write(path: &Path, settings: &Map<String, Value>) -> io::Result<()> {
     let mut temporary = tempfile::Builder::new().prefix(".desktop.").suffix(".json.tmp").tempfile_in(dir)?;
     temporary.write_all(&text)?;
     temporary.as_file().sync_all()?;
-    // 没换上去时临时文件随 `temporary` 一起删掉。
-    temporary.persist(path).map_err(|error| error.error)?;
+    // 关掉写的那个句柄再换；没换上去时临时文件随 `temporary` 一起删掉。
+    let temporary = temporary.into_temp_path();
+    patiently(|| std::fs::rename(&temporary, path))?;
+    // 已经换上去了：不要再去删它原来的名字。
+    let _ = temporary.keep();
     Ok(())
+}
+
+/// Windows 上文件正被别人打开或者替换（另一个桌面程序在读、在存，杀毒软件、索引在扫）时，打开它、换掉它会暂时被
+/// 拒绝（`ERROR_ACCESS_DENIED`，正被换掉的旧文件在别人放手之前也打不开）：稍等再试。别的系统上不会这样，不等。
+fn patiently<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut wait = Duration::from_millis(5);
+    loop {
+        match attempt() {
+            Err(error) if cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied && wait <= LONGEST_WAIT => {
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            done => return done,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -95,7 +117,7 @@ mod tests {
                 scope.spawn(move || {
                     for _ in 0..50 {
                         set_language(path, Some(code)).unwrap();
-                        let written: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                        let written: Value = serde_json::from_str(&patiently(|| std::fs::read_to_string(path)).unwrap()).unwrap();
                         assert!(codes.contains(&written[LANGUAGE].as_str().unwrap()));
                     }
                 });

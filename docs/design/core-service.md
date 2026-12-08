@@ -478,7 +478,8 @@
   - 选择记在用户的配置目录里：macOS `~/Library/Application Support/ice3tier/desktop.json`，Windows
     `%APPDATA%\ice3tier\desktop.json`，Linux `$XDG_CONFIG_HOME/ice3tier/desktop.json`。一个 JSON 对象，`language` 是标记，
     没有这一项是跟随系统；改的时候留着不认识的键。每次存都在同一个目录里独占新建一个临时文件，落盘后原子地换上去：
-    同时开着的几个桌面程序一起存，各写各的，最后换上去的那一份赢。记不下来时这次照样换，说一句。
+    同时开着的几个桌面程序一起存，各写各的，最后换上去的那一份赢。Windows 上目标正被别人打开、替换时，读和换会暂时被拒绝
+    （`ERROR_ACCESS_DENIED`），稍等再试，最多一秒多。记不下来时这次照样换，说一句。
   - 跟随系统：检测的顺序和命令行一样（`I3T_LANG`、`LC_ALL`/`LC_MESSAGES`/`LANG`、系统设置），拿原始的标记
     （`i3t_lang::detected_tag`）去配有的语言：先找完全一样的，再只比主语言，所以 `ja_JP` 是日文、`zh_TW` 是简体中文，
     都不像时用英文。
