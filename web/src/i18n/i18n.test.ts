@@ -40,6 +40,12 @@ describe('每种语言的文字', () => {
     expect(chinese).toEqual([])
   })
 
+  it('日文里没有中文的逗号，也没有只有简体中文才用的字（多半是漏翻）', () => {
+    const SIMPLIFIED =
+      /[，这们个设删节络组码时发无为从应页认证务网选显运输开关连换处测试题错误请达过还么样产备执线签让该项对级览启动态终]/
+    expect(sentences('ja').filter(([, said]) => SIMPLIFIED.test(said))).toEqual([])
+  })
+
   it('英文：冒号后面的状态短语不大写开头，缩写不动', () => {
     const en = messagesIn('en')
     expect(en.overview.proxyBroken({ name: 'lan', state: en.proxies.status.port_in_use })).toBe(
@@ -52,7 +58,7 @@ describe('每种语言的文字', () => {
   })
 
   it('每种语言用它自己的文字写名字，简体中文在最前', () => {
-    expect(LOCALES.map((locale) => locale.name)).toEqual(['简体中文', 'English'])
+    expect(LOCALES.map((locale) => locale.name)).toEqual(['简体中文', 'English', '日本語'])
   })
 })
 
@@ -62,10 +68,12 @@ describe('第一次打开时的语言', () => {
     expect(matchLocale(['en-US', 'zh-CN'])).toBe('en')
     expect(matchLocale(['fr-FR', 'zh-TW'])).toBe('zh-CN')
     expect(matchLocale(['EN-gb'])).toBe('en')
+    expect(matchLocale(['ja-JP', 'en'])).toBe('ja')
+    expect(matchLocale(['fr-FR', 'ja'])).toBe('ja')
   })
 
   it('一种也没有时用英文', () => {
-    expect(matchLocale(['de-DE', 'ja'])).toBe('en')
+    expect(matchLocale(['de-DE', 'ko'])).toBe('en')
     expect(matchLocale([])).toBe('en')
   })
 

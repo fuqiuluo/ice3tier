@@ -294,7 +294,7 @@ describe('登录页的语言', () => {
 
     await user.click(screen.getByRole('button', { name: `${zhCN.common.language}: 简体中文` }))
     const items = screen.getAllByRole('menuitemradio')
-    expect(items.map((item) => item.textContent)).toEqual(['简体中文', 'English'])
+    expect(items.map((item) => item.textContent)).toEqual(['简体中文', 'English', '日本語'])
     expect(items[0]).toHaveAttribute('aria-checked', 'true')
     await user.click(screen.getByRole('menuitemradio', { name: 'English' }))
 
