@@ -599,6 +599,7 @@ impl DirectPath {
         self.learn(from, now);
         self.candidate_mut(from)?.proven = Some(now);
         let shunned = self.is_shunned(from, now);
+        let lan_over_public = self.is_lan(from) && !self.active.as_ref().is_some_and(|active| self.is_lan(active.addr));
         match &mut self.active {
             Some(active) if active.addr == from => {
                 active.rtt.update(sample);
@@ -610,8 +611,10 @@ impl DirectPath {
                 }
                 None
             }
-            // 局域网直连无条件优先：已经在用公网地址时，局域网地址验证通过就换过去。别的情况先到先得。
-            Some(active) if !ifaddr::is_private(from.ip()) || ifaddr::is_private(active.addr.ip()) => None,
+            // 局域网直连无条件优先：已经在用的不是局域网地址时，局域网地址验证通过就换过去。别的情况先到先得。
+            // 只凭"是私有地址"不算局域网（见 `is_lan`）：本机的 Tailscale、EasyTier 给对端所在网段配了子网路由时，
+            // 对端真实的局域网地址也探测得通，但走的是那个工具的隧道。
+            Some(_) if !lan_over_public => None,
             // 因丢包过高处于暂避期的地址：忽略其延迟返回的旧探测应答。
             None if shunned => None,
             Some(_) | None => {
@@ -1513,6 +1516,8 @@ mod tests {
         let start = Instant::now();
         let (public, lan) = (addr("203.0.113.7:4000"), addr("192.168.1.5:20330"));
         let mut path = DirectPath::new();
+        // 两边在同一个 NAT 后面：对端的私有地址就在本机的局域网里。
+        path.set_same_nat(true);
         path.set_reported(&[public, lan], start);
         let step = path.poll(start, &policy(&[]));
         let probes = pings(&step.actions);
@@ -1522,12 +1527,37 @@ mod tests {
         assert_eq!(path.on_pong(lan, &nonce_of(lan), start + 40 * MS), Some(Change::Up { addr: lan }), "局域网地址优先");
 
         let mut path = DirectPath::new();
+        path.set_same_nat(true);
         path.set_reported(&[public, lan], start);
         let probes = pings(&path.poll(start, &policy(&[])).actions);
         let nonce_of = |target: SocketAddr| probes.iter().find(|(to, _)| *to == target).unwrap().1;
         assert_eq!(path.on_pong(lan, &nonce_of(lan), start + 30 * MS), Some(Change::Up { addr: lan }));
         assert_eq!(path.on_pong(public, &nonce_of(public), start + 40 * MS), None, "已经在用局域网地址就不换");
         assert_eq!(path.sources(start + 40 * MS).count(), 2, "两个地址来的包都认");
+    }
+
+    #[test]
+    fn a_private_address_that_is_not_known_to_be_on_the_lan_does_not_replace_a_public_one() {
+        let start = Instant::now();
+        let (public, private) = (addr("203.0.113.7:4000"), addr("192.168.1.5:20330"));
+        // 本机的 Tailscale 给对端所在的 192.168.1.0/24 配了子网路由：对端真实的局域网地址经那个工具的隧道也探测得通。
+        // 两边不在同一个 NAT 后面，也没有见过从它来的信标，它不是本机局域网里的地址。
+        let mut path = DirectPath::new();
+        path.set_reported(&[public, private], start);
+        let probes = pings(&path.poll(start, &policy(&[])).actions);
+        let nonce_of = |target: SocketAddr| probes.iter().find(|(to, _)| *to == target).unwrap().1;
+        assert_eq!(path.on_pong(public, &nonce_of(public), start + 30 * MS), Some(Change::Up { addr: public }));
+        assert_eq!(path.on_pong(private, &nonce_of(private), start + 40 * MS), None, "先到先得，不换");
+        assert_eq!(path.active().map(|(addr, _)| addr), Some(public));
+
+        // 见过从它来的信标：是局域网地址，照旧换过去。
+        let mut path = DirectPath::new();
+        path.set_reported(&[public, private], start);
+        let probes = pings(&path.poll(start, &policy(&[])).actions);
+        let nonce_of = |target: SocketAddr| probes.iter().find(|(to, _)| *to == target).unwrap().1;
+        assert_eq!(path.on_pong(public, &nonce_of(public), start + 30 * MS), Some(Change::Up { addr: public }));
+        path.on_lan_sighting(private, start + 35 * MS, &policy(&[]));
+        assert_eq!(path.on_pong(private, &nonce_of(private), start + 40 * MS), Some(Change::Up { addr: private }), "局域网地址优先");
     }
 
     /// 让一条通着的直连一直通到 `until`：每秒推进一次，保活探测都有回答。
