@@ -811,7 +811,8 @@ impl Control {
             .filter_map(|entry| entry.link.observed(now))
             .chain(self.addr_query.observations(now).map(|observation| observation.observed));
         let observed = from_outside(seen, &self.withheld, &self.netmap);
-        self.mapping_varies = mapping_varies(&observed);
+        let loopback = self.shared.port.local_addr().ip().is_loopback();
+        self.mapping_varies = mapping_varies(&public_observations(&observed, loopback));
         self.diverted = diverted(self.egress_on_tunnel, &observed);
         let mapping = self.portmap.as_ref().map(PortMapper::mapped).unwrap_or_default();
         let mapped = from_outside(mapping.udp, &self.withheld, &self.netmap);
@@ -1176,6 +1177,14 @@ fn from_outside(seen: impl IntoIterator<Item = SocketAddr>, withheld: &[IpAddr],
         .collect()
 }
 
+/// 拿来判断映射随不随对端变化的观察：公网上的观察点看到的。局域网里的 relay 看到的是本机的私有地址，运营商网络里面的
+/// 看到的是运营商级 NAT 的地址，和公网上看到的比，像是"随对端变化"，其实各自在 NAT 的里面和外面。报错的观察点给的
+/// 不是单播地址，也不算。端口绑在回环上时（测试里几个节点在同一台机器上），回环地址算。
+fn public_observations(observed: &[SocketAddr], loopback: bool) -> Vec<SocketAddr> {
+    let outside = |ip: IpAddr| (loopback && ip.is_loopback()) || (ifaddr::is_candidate(ip) && !ifaddr::is_internal(ip));
+    observed.iter().copied().filter(|addr| outside(addr.ip().to_canonical())).collect()
+}
+
 /// 判断 NAT 映射端口是否随对端地址变化（需至少两个观察点看到同一地址族的地址；IPv4 映射的写法按 IPv4 算）。
 fn mapping_varies(observed: &[SocketAddr]) -> Option<bool> {
     let observed: Vec<SocketAddr> = observed.iter().map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port())).collect();
@@ -1412,6 +1421,21 @@ mod tests {
         // 一个 relay 经 Tailscale 连上、一个经公网连上：去掉前者之后，不再误报"映射随对端变化"。
         let observed = from_outside([addr("203.0.113.7:4000"), addr("100.101.102.103:20330")], &withheld, &netmap);
         assert_eq!(mapping_varies(&observed), None);
+    }
+
+    #[test]
+    fn only_observers_out_on_the_internet_decide_whether_the_mapping_varies() {
+        // 局域网里的 relay 看到的是本机的私有地址，运营商网络里面的看到的是运营商级 NAT 的地址：和公网上看到的比，
+        // 不是"映射随对端变化"。
+        let seen = [addr("192.168.1.5:20330"), addr("100.64.3.4:4000"), addr("203.0.113.7:4000"), addr("0.0.0.0:4000")];
+        assert_eq!(public_observations(&seen, false), [addr("203.0.113.7:4000")]);
+        assert_eq!(mapping_varies(&public_observations(&seen, false)), None, "只剩一个，比不了");
+        let two = [addr("192.168.1.5:20330"), addr("203.0.113.7:4000"), addr("[::ffff:203.0.113.7]:4000")];
+        assert_eq!(mapping_varies(&public_observations(&two, false)), Some(false));
+        // 测试里几个节点都绑在回环上：回环地址算。
+        let local = [addr("127.0.0.1:4000"), addr("127.0.0.1:4000")];
+        assert_eq!(public_observations(&local, true), local);
+        assert!(public_observations(&local, false).is_empty());
     }
 
     #[tokio::test]
