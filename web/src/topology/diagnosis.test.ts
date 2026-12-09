@@ -240,48 +240,130 @@ describe('逐项检查', () => {
     expect(value(list, 'nat')).toBe([d.value.udpBlocked({ name: 'b' }), d.value.symmetric({ name: 'b' })].join(' · '))
   })
 
-  const side = (diverted: DirectSide['diverted'], mappingVaries = false): DirectSide => ({
-    node: 2,
-    ok: false,
+  const side = (
+    node: number,
+    diverted: DirectSide['diverted'],
+    extra: Partial<Omit<DirectSide, 'node' | 'diverted'>> = {},
+  ): DirectSide => ({
+    node,
+    ok: true,
     already: false,
-    kind: null,
-    elapsed_ms: null,
+    kind: 'reachable',
+    elapsed_ms: 40,
     failure: null,
     udp: true,
-    mapping_varies: mappingVaries,
+    mapping_varies: false,
     diverted,
     candidates: 1,
+    ...extra,
   })
+  const failedSide = (node: number, diverted: DirectSide['diverted'], extra: Partial<DirectSide> = {}) =>
+    side(node, diverted, { ok: false, kind: null, elapsed_ms: null, failure: 'timeout', ...extra })
+  const nat = (list: Check[]) => list.find((item) => item.key === 'nat')
 
-  it('各处看到的公网地址不一样（有流量经梯子或 VPN 出去）：NAT 与 UDP 要注意，先说它，建议在梯子里加直连规则', () => {
-    const test: TestView = { ...TEST, direct: { ...DIRECT, ok: false, kind: null, sides: [side('addresses', true)] } }
+  it('各处看到的公网地址不一样（可能有流量经梯子或 VPN 出去）：NAT 与 UDP 要注意，先说它，建议在梯子里加直连规则', () => {
+    const sides = [failedSide(2, 'addresses', { mapping_varies: true, failure: 'mapping_varies' })]
+    const test: TestView = { ...TEST, direct: { ...DIRECT, ok: false, kind: null, sides } }
     const list = checks(input({ test }))
     expect(status(list, 'nat')).toBe('warn')
     expect(value(list, 'nat')).toBe([d.value.diverted({ name: 'b' }), d.value.symmetric({ name: 'b' })].join(' · '))
-    expect(list.find((item) => item.key === 'nat')?.advice).toBe(d.advice.diverted({ name: 'b' }))
+    expect(nat(list)?.advice).toBe(d.advice.diverted({ name: 'b' }))
     // 没有测过直连时，看节点上报的。
     const reported = checks(input({ test: undefined, b: { ...B, diverted: 'addresses' } }))
     expect(value(reported, 'nat')).toBe(d.value.diverted({ name: 'b' }))
     expect(reportText(input({ test }), 1_794_000_100)).toContain(t.tests.divertedAddresses)
   })
 
-  it('只是默认路由在梯子或 VPN 上：直连通着就只是说明，不影响总评；直连没通才算可能的原因', () => {
+  it('只是默认路由在梯子或 VPN 上：直连通着就只是说明，不影响总评；直连真的没打通才算可能的原因', () => {
     // 在梯子里给 i3t 加了直连规则之后就是这样：包照样先进梯子的网卡，直连照样通。
-    const fine: TestView = { ...TEST, direct: { ...DIRECT, sides: [side('default_route')] } }
+    const fine: TestView = { ...TEST, direct: { ...DIRECT, sides: [side(2, 'default_route')] } }
     const list = checks(input({ test: fine }))
     expect(status(list, 'nat')).toBe('pass')
-    expect(list.find((item) => item.key === 'nat')?.note).toBe(d.note.defaultRoute({ name: 'b' }))
+    expect(nat(list)?.note).toBe(d.note.defaultRoute({ name: 'b' }))
     expect(verdict(list, fine)).toEqual(verdict(checks(input()), TEST))
     expect(reportText(input({ test: fine }), 1_794_000_100)).toContain(t.tests.divertedDefaultRoute)
     // 没有测过直连，节点报的也只是这一条：一样只是说明。
     const reported = checks(input({ test: undefined, b: { ...B, diverted: 'default_route' } }))
     expect(status(reported, 'nat')).toBe('pass')
 
-    const failed: TestView = { ...TEST, direct: { ...DIRECT, ok: false, kind: null, sides: [side('default_route')] } }
+    const failed: TestView = {
+      ...TEST,
+      direct: {
+        ...DIRECT,
+        ok: false,
+        kind: null,
+        problem: { code: 'timeout', node: 2, message: '' },
+        sides: [failedSide(2, 'default_route')],
+      },
+    }
     const failing = checks(input({ test: failed }))
     expect(status(failing, 'nat')).toBe('warn')
     expect(value(failing, 'nat')).toBe(d.value.defaultRoute({ name: 'b' }))
-    expect(failing.find((item) => item.key === 'nat')?.advice).toBe(d.advice.diverted({ name: 'b' }))
+    expect(nat(failing)?.advice).toBe(d.advice.diverted({ name: 'b' }))
+  })
+
+  it('直连没有真的试完、或者是配置挡住的：默认路由在梯子上照样只是说明', () => {
+    const reported = { b: { ...B, diverted: 'default_route' as const } }
+    const directs: DirectResult[] = [
+      // 测试还在进行、跳过了（只经中继）、没有上报：ok 都是 false，但没有试过。
+      { ...DIRECT, state: 'pending', ok: false, kind: null, already: false, sides: [] },
+      {
+        ...DIRECT,
+        state: 'skipped',
+        ok: false,
+        kind: null,
+        already: false,
+        problem: { code: 'relay_only', node: 2, message: '' },
+        sides: [],
+      },
+      {
+        ...DIRECT,
+        state: 'failed',
+        ok: false,
+        kind: null,
+        already: false,
+        problem: { code: 'no_report', node: 2, message: '' },
+        sides: [],
+      },
+      // 试完了，但两个节点都只主动连接：不是梯子的事。
+      {
+        ...DIRECT,
+        ok: false,
+        kind: null,
+        already: false,
+        problem: { code: 'dial_out_only', node: 1, message: '' },
+        sides: [failedSide(2, 'default_route', { failure: 'dial_out_only' })],
+      },
+    ]
+    for (const result of directs) {
+      const list = checks(input({ ...reported, test: { ...TEST, direct: result } }))
+      expect(status(list, 'nat'), result.state).toBe('pass')
+      expect(nat(list)?.note, result.state).toBe(d.note.defaultRoute({ name: 'b' }))
+    }
+  })
+
+  it('有别的问题时，默认路由在梯子上的说明不丢；建议先给更确定的问题，不管它在哪一端', () => {
+    // a 只是默认路由在梯子上（已经加了直连规则），b 在对称型 NAT 后面。
+    const sides = [side(1, 'default_route'), failedSide(2, 'no', { mapping_varies: true, failure: 'mapping_varies' })]
+    const test: TestView = {
+      ...TEST,
+      direct: { ...DIRECT, ok: false, kind: null, problem: { code: 'mapping_varies', node: 2, message: '' }, sides },
+    }
+    const list = checks(input({ test }))
+    expect(status(list, 'nat')).toBe('warn')
+    expect(value(list, 'nat')).toBe([d.value.defaultRoute({ name: 'a' }), d.value.symmetric({ name: 'b' })].join(' · '))
+    // 对称型 NAT 比只是默认路由在梯子上确定：建议给它的。
+    expect(nat(list)?.advice).toBe(d.advice.nat({ name: 'b' }))
+    // 没有测直连：a 的说明和 b 的告警一起写。
+    const untested = checks(
+      input({ test: undefined, a: { ...A, diverted: 'default_route' }, b: { ...B, mapping_varies: true } }),
+    )
+    expect(status(untested, 'nat')).toBe('warn')
+    expect(nat(untested)?.note).toBe(d.note.defaultRoute({ name: 'a' }))
+    expect(nat(untested)?.advice).toBe(d.advice.nat({ name: 'b' }))
+    // UDP 不通排在最前，哪怕它在 b。
+    const blocked = checks(input({ test: undefined, a: { ...A, diverted: 'addresses' }, b: { ...B, no_udp: true } }))
+    expect(nat(blocked)?.advice).toBe(d.advice.udp({ name: 'b' }))
   })
 
   it('丢包到 1% 注意，到 5% 异常；抖动到 10 ms 注意', () => {

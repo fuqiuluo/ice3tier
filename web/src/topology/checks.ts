@@ -286,14 +286,24 @@ function transport({ path }: DiagnosisInput): Check {
   return check('transport', 'pass', v.udp, { section: 'path' })
 }
 
+/** 直连没成、但不是因为打不通的原因：配置挡住了（只主动连接、只经中继、访问规则不让连）。 */
+const CONFIGURED_OFF = new Set(['dial_out_only', 'relay_only', 'not_connected'])
+
+/** "NAT 与 UDP"的建议先给哪一端的哪个问题：数小的先。确定的问题在前，只是默认路由在梯子、VPN 上的排最后。 */
+const ADVICE_RANK = { udp: 0, addresses: 1, symmetric: 2, defaultRoute: 3 } as const
+
 function nat({ a, b, test, nodes }: DiagnosisInput): Check {
   const problems: string[] = []
   const notes: string[] = []
-  let advice: string | null = null
+  const advices: { rank: number; text: string }[] = []
   let known = false
+  // 直连确实试过、没有成，也不是配置挡住的。测试还在进行、跳过了、没有上报时都不算。
+  const direct = test?.direct
+  const directFailed =
+    direct?.state === 'done' && direct.ok === false && !CONFIGURED_OFF.has(direct.problem?.code ?? '')
   for (const node of [a, b]) {
     if (node === undefined) continue
-    const side = test?.direct?.sides.find((candidate) => candidate.node === node.id)
+    const side = direct?.sides.find((candidate) => candidate.node === node.id)
     const udp = side?.udp ?? (node.no_udp === true ? false : node.online ? true : null)
     const varies = side?.mapping_varies ?? node.mapping_varies
     const diverted = side?.diverted ?? node.diverted ?? null
@@ -301,28 +311,30 @@ function nat({ a, b, test, nodes }: DiagnosisInput): Check {
     const name = nameOf(nodes, node.id)
     if (udp === false) {
       problems.push(v.udpBlocked({ name }))
-      advice ??= a_.udp({ name })
+      advices.push({ rank: ADVICE_RANK.udp, text: a_.udp({ name }) })
     }
-    // 有流量经梯子、VPN 出去时，映射"随对端变化"多半是它造成的：先说它，建议也先给它的。
+    // 有流量可能经梯子、VPN 出去时，映射"随对端变化"多半是它造成的：先说它。
     if (diverted === 'addresses') {
       problems.push(v.diverted({ name }))
-      advice ??= a_.diverted({ name })
+      advices.push({ rank: ADVICE_RANK.addresses, text: a_.diverted({ name }) })
     } else if (diverted === 'default_route') {
-      // 只是默认路由在梯子、VPN 上：给 i3t 加了直连规则之后也这样，单凭它说明不了有问题。直连没通时才算可能的原因。
-      if (test?.direct?.ok === false) {
+      // 只是默认路由在梯子、VPN 上：给 i3t 加了直连规则之后也这样，单凭它说明不了有问题。直连没打通时才算可能的原因。
+      if (directFailed) {
         problems.push(v.defaultRoute({ name }))
-        advice ??= a_.diverted({ name })
+        advices.push({ rank: ADVICE_RANK.defaultRoute, text: a_.diverted({ name }) })
       } else {
         notes.push(d.note.defaultRoute({ name }))
       }
     }
     if (varies === true) {
       problems.push(v.symmetric({ name }))
-      advice ??= a_.nat({ name })
+      advices.push({ rank: ADVICE_RANK.symmetric, text: a_.nat({ name }) })
     }
   }
-  if (problems.length > 0) return check('nat', 'warn', join(problems), { advice, section: 'hosts' })
+  // 排序是稳定的：同一种问题两端都有时，先给 a 的。
+  const advice = advices.sort((x, y) => x.rank - y.rank)[0]?.text ?? null
   const note = notes.length > 0 ? join(notes) : null
+  if (problems.length > 0) return check('nat', 'warn', join(problems), { advice, note, section: 'hosts' })
   return known ? check('nat', 'pass', v.natOk, { note, section: 'hosts' }) : check('nat', 'skip', d.note.notTested)
 }
 
