@@ -241,7 +241,8 @@ impl UdpPort {
         self.local
     }
 
-    /// 本端口对外可能可达的候选地址：绑定在具体地址时返回该地址；绑定在未指定地址时返回各本机网络接口地址与端口的组合。
+    /// 本端口对外可能可达的候选地址：绑定在具体地址时返回该地址；绑定在未指定地址时返回本机网卡上能当候选的地址
+    /// （[`candidate_addresses`](crate::ifaddr::candidate_addresses)）与端口的组合。
     #[must_use]
     pub fn local_candidates(&self) -> Vec<SocketAddr> {
         let port = self.local.port();
@@ -249,7 +250,7 @@ impl UdpPort {
             return vec![self.local];
         }
         let reachable = |ip: &IpAddr| self.local.is_ipv6() || ip.is_ipv4();
-        crate::ifaddr::local_addresses().into_iter().filter(reachable).map(|ip| SocketAddr::new(ip, port)).collect()
+        crate::ifaddr::candidate_addresses().into_iter().filter(reachable).map(|ip| SocketAddr::new(ip, port)).collect()
     }
 
     /// 发送，不等待。给有人在等"可写"的调用方用（连接层）。

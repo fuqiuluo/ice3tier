@@ -26,6 +26,8 @@ if-addrs.workspace = true
 [dev-dependencies]
 # 合并小包的窗口按毫秒算：测试里时间要能停住、一步一步地走。
 tokio = { workspace = true, features = ["test-util"] }
+# 真建一块网卡时，看它被认成隧道类网卡（不当直连候选）。
+i3t-underlay = { path = "../i3t-underlay" }
 
 [lints]
 workspace = true

@@ -1,30 +1,45 @@
 //! 本机网卡地址。
+//!
+//! 挑候选地址的规则写成只看网卡列表的函数（[`candidates`]、[`is_tunnel`]），列表本身由 [`interface_addresses`] 向系统要。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-/// 本机网卡上能拿来当候选端点的地址。
+/// Linux 上 TUN 和 WireGuard 网卡的类型（`ARPHRD_NONE`）。PPPoE 拨号的 `ppp0` 是 `ARPHRD_PPP`（512），不算。
+const ARPHRD_NONE: u32 = 65534;
+/// Windows 上 Wintun 网卡的类型（`IF_TYPE_PROP_VIRTUAL`）：Tailscale、WireGuard、梯子的 TUN 模式都用它。
+/// PPPoE 拨号是 23，Hyper-V、WSL 的虚拟网卡是 6，都不算。
+const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+
+/// 查"默认路由从哪块网卡出去"时问系统的目的地址（文档用的地址段，不会是哪块网卡直连的网段）。只查路由，不往那里发包。
+const PUBLIC_V4: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+const PUBLIC_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+
+/// 本机网卡上能用的地址，包括隧道类网卡（[`is_tunnel`]）上的。去掉了回环地址和链路本地地址：前者无法从其他主机访问，
+/// 后者需指定接口索引才有效。当直连的候选端点用的是 [`candidate_addresses`]。
 ///
-/// 已过滤回环地址和链路本地地址：前者无法从其他主机访问，后者需指定接口索引才有效。
 /// 无法获取网络接口列表时记录警告并返回空列表，节点可继续运行，仅缺少局域网候选地址。
 #[must_use]
 pub fn local_addresses() -> Vec<IpAddr> {
-    let interfaces = match if_addrs::get_if_addrs() {
-        Ok(interfaces) => interfaces,
-        Err(error) => {
-            tracing::warn!(%error, "无法获取本机网络接口地址，候选端点将不包含局域网地址");
-            return Vec::new();
-        }
-    };
-    let mut addresses: Vec<IpAddr> =
-        interfaces.iter().filter(|interface| interface.is_oper_up()).map(if_addrs::Interface::ip).filter(|&ip| is_candidate(ip)).collect();
+    let mut addresses: Vec<IpAddr> = listed().iter().map(|interface| interface.ip).filter(|&ip| is_candidate(ip)).collect();
     addresses.sort_unstable();
     addresses.dedup();
     addresses
 }
 
+/// 本机网卡上能当直连候选端点的地址，规则见 [`candidates`]。无法获取网络接口列表时记录警告并返回空列表。
+#[must_use]
+pub fn candidate_addresses() -> Vec<IpAddr> {
+    candidates(&listed())
+}
+
 /// 本机一块启用着的网卡上的一个地址。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterfaceAddr {
+    /// 网卡的名字。
+    pub name: String,
+    /// 系统给的网卡类型。
+    pub link: LinkType,
     pub ip: IpAddr,
     /// 网卡的编号。IPv6 的组播要靠它指明从哪块网卡收发；系统没有给时是 `None`。
     pub index: Option<u32>,
@@ -32,11 +47,82 @@ pub struct InterfaceAddr {
     pub prefix: u8,
 }
 
+impl InterfaceAddr {
+    /// 这个地址是不是在隧道类的网卡上（见 [`is_tunnel`]）。
+    #[must_use]
+    pub fn on_tunnel(&self) -> bool {
+        is_tunnel(&self.name, self.link)
+    }
+}
+
+/// 系统给的网卡类型。各个系统的编号不通用，所以带着是哪个系统给的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkType {
+    /// Linux：`/sys/class/net/<网卡>/type`，也就是内核的 `ARPHRD_*`。
+    Linux(u32),
+    /// Windows：网卡的 IANA ifType（`MIB_IF_ROW2::Type`）。
+    Windows(u32),
+    /// macOS、iOS：不看编号，按网卡的名字认。
+    Apple,
+    /// 别的系统，或者没有读到。
+    Unknown,
+}
+
+/// 一块网卡是不是隧道类的虚拟网卡：别的组网工具（Tailscale、EasyTier、WireGuard）、梯子的 TUN 模式、本节点自己的虚拟网卡
+/// 都是。它们上面的非公网地址只在那个工具的网络里通，拿来当直连候选，节点之间的流量就会套进那个工具的隧道里。
+///
+/// 按系统给的网卡类型认，不按"点对点网卡"认：PPPoE 拨号也是点对点的，国内很多宽带拨号拿到的是运营商级 NAT 的
+/// `100.64.0.0/10` 或者私有地址，同一个运营商里面有时能直接互通，不能去掉。以太网类型的虚拟网卡（ZeroTier、OpenVPN 的 TAP）
+/// 认不出来。
+#[must_use]
+pub fn is_tunnel(name: &str, link: LinkType) -> bool {
+    match link {
+        LinkType::Linux(kind) => kind == ARPHRD_NONE,
+        LinkType::Windows(kind) => kind == IF_TYPE_PROP_VIRTUAL,
+        // macOS 上 TUN 类的网卡都叫 `utun<N>`：Tailscale、WireGuard、梯子、本节点自己的虚拟网卡都是。
+        LinkType::Apple => name.starts_with("utun"),
+        LinkType::Unknown => false,
+    }
+}
+
+/// 网卡上的地址里，哪些能当直连的候选端点：[`is_candidate`] 收的地址，去掉隧道类网卡（[`is_tunnel`]）上的非公网地址
+/// （[`is_internal`]）。同一块隧道类网卡上的公网地址留着：它不靠那个工具的网络也连得上。结果排好序、去掉了重复的。
+#[must_use]
+pub fn candidates(interfaces: &[InterfaceAddr]) -> Vec<IpAddr> {
+    let usable = |interface: &&InterfaceAddr| is_candidate(interface.ip) && !(interface.on_tunnel() && is_internal(interface.ip));
+    let mut addresses: Vec<IpAddr> = interfaces.iter().filter(usable).map(|interface| interface.ip).collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
 /// 本机已启用网络接口上的全部地址（不做筛选，包含回环与链路本地地址）。无法获取接口列表时返回空列表。
 #[must_use]
 pub fn interface_addresses() -> Vec<InterfaceAddr> {
-    let Ok(interfaces) = if_addrs::get_if_addrs() else { return Vec::new() };
-    interfaces
+    list().unwrap_or_default()
+}
+
+/// 同 [`interface_addresses`]，拿不到列表时记一条警告。
+fn listed() -> Vec<InterfaceAddr> {
+    list().unwrap_or_else(|error| {
+        tracing::warn!(%error, "无法获取本机网络接口地址，候选端点将不包含局域网地址");
+        Vec::new()
+    })
+}
+
+fn list() -> io::Result<Vec<InterfaceAddr>> {
+    let interfaces = if_addrs::get_if_addrs()?;
+    // 一块网卡上常有好几个地址，类型每块网卡只问一次系统。
+    let mut links: Vec<(String, LinkType)> = Vec::new();
+    let mut link_of = |interface: &if_addrs::Interface| {
+        if let Some((_, link)) = links.iter().find(|(name, _)| *name == interface.name) {
+            return *link;
+        }
+        let link = link_type(&interface.name, interface.index);
+        links.push((interface.name.clone(), link));
+        link
+    };
+    Ok(interfaces
         .iter()
         .filter(|interface| interface.is_oper_up())
         .map(|interface| {
@@ -44,9 +130,80 @@ pub fn interface_addresses() -> Vec<InterfaceAddr> {
                 if_addrs::IfAddr::V4(addr) => addr.prefixlen,
                 if_addrs::IfAddr::V6(addr) => addr.prefixlen,
             };
-            InterfaceAddr { ip: interface.ip(), index: interface.index, prefix }
+            InterfaceAddr { name: interface.name.clone(), link: link_of(interface), ip: interface.ip(), index: interface.index, prefix }
         })
-        .collect()
+        .collect())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn link_type(name: &str, _index: Option<u32>) -> LinkType {
+    // 带标签的 IPv4 地址（`ip addr add … label eth0:1`）报的名字是标签，网卡名是冒号前面那段；网卡名里不会有冒号。
+    let name = name.split(':').next().unwrap_or(name);
+    std::fs::read_to_string(format!("/sys/class/net/{name}/type"))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .map_or(LinkType::Unknown, LinkType::Linux)
+}
+
+#[cfg(windows)]
+fn link_type(_name: &str, index: Option<u32>) -> LinkType {
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2};
+
+    let Some(index) = index else { return LinkType::Unknown };
+    // SAFETY: MIB_IF_ROW2 里只有整数、整数数组、GUID 和由整数组成的联合体，全零是合法的值。
+    let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+    row.InterfaceIndex = index;
+    // SAFETY: 指针指向栈上的 `row`。InterfaceLuid 是零，GetIfEntry2 按 InterfaceIndex 找网卡，把结果写回这个结构体；
+    // 调用结束后不再用这个指针。
+    let result = unsafe { GetIfEntry2(&raw mut row) };
+    if result == NO_ERROR { LinkType::Windows(row.Type) } else { LinkType::Unknown }
+}
+
+#[cfg(target_vendor = "apple")]
+const fn link_type(_name: &str, _index: Option<u32>) -> LinkType {
+    LinkType::Apple
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", windows, target_vendor = "apple")))]
+const fn link_type(_name: &str, _index: Option<u32>) -> LinkType {
+    LinkType::Unknown
+}
+
+/// 发往 `to` 的包是不是从隧道类网卡（[`is_tunnel`]）出去。系统没有到它的路由，或者出口地址不在任何一块网卡上时是 `None`。
+#[must_use]
+pub fn route_on_tunnel(to: IpAddr) -> Option<bool> {
+    on_tunnel(source_for(to)?, &interface_addresses())
+}
+
+/// 默认路由是不是在隧道类网卡（[`is_tunnel`]）上。梯子的 TUN 模式、VPN 的全局模式都会接管默认路由，节点自己的 UDP
+/// 也就跟着进了那个工具，按它的规则走。
+///
+/// 看的是发往公网地址时系统挑的出口，所以经策略路由接管的（WireGuard 的 `wg-quick`、Tailscale 的出口节点）也算上。
+/// IPv4、IPv6 有一个在隧道类网卡上就算；两个都查不到是 `None`。
+#[must_use]
+pub fn default_route_on_tunnel() -> Option<bool> {
+    let interfaces = interface_addresses();
+    let v4 = source_for(IpAddr::V4(PUBLIC_V4)).and_then(|source| on_tunnel(source, &interfaces));
+    let v6 = source_for(IpAddr::V6(PUBLIC_V6)).and_then(|source| on_tunnel(source, &interfaces));
+    match (v4, v6) {
+        (None, None) => None,
+        (v4, v6) => Some(v4 == Some(true) || v6 == Some(true)),
+    }
+}
+
+/// 出口地址 `source` 所在的网卡是不是隧道类的。`source` 不在列表里的网卡上时是 `None`。
+fn on_tunnel(source: IpAddr, interfaces: &[InterfaceAddr]) -> Option<bool> {
+    interfaces.iter().find(|interface| interface.ip == source).map(InterfaceAddr::on_tunnel)
+}
+
+/// 发往 `to` 的包系统会用哪个本机地址发出：UDP 套接字 `connect` 只查路由、不发包。没有路由时是 `None`。
+fn source_for(to: IpAddr) -> Option<IpAddr> {
+    let unspecified = if to.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+    let socket = std::net::UdpSocket::bind(SocketAddr::new(unspecified, 0)).ok()?;
+    socket.connect(SocketAddr::new(to, 9)).ok()?;
+    let source = socket.local_addr().ok()?.ip();
+    (!source.is_unspecified()).then_some(source)
 }
 
 /// 一个地址能不能当候选端点。
@@ -68,12 +225,25 @@ fn is_candidate_v6(ip: Ipv6Addr) -> bool {
 
 /// 一个地址是不是只在本地网络里有意义（私有地址、唯一本地地址、回环）。
 ///
-/// 路径层用它实现"局域网直连无条件优先"：同一个对端有一个这样的地址和一个公网地址都通时，用这一个。
+/// 路径层拿它和"在同一个 NAT 后面、或者见过信标"一起认局域网地址，局域网直连无条件优先。
 #[must_use]
 pub fn is_private(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local(),
+    }
+}
+
+/// 一个地址是不是非公网地址：[`is_private`] 的那些，加上运营商级 NAT 的地址段 `100.64.0.0/10`（Tailscale 也用它）
+/// 和 `198.18.0.0/15`（梯子的 TUN 模式常用）。它们只在某一个网络里面通，换一个网络，同一个地址可能是别人。
+#[must_use]
+pub fn is_internal(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [first, second, ..] = v4.octets();
+            is_private(IpAddr::V4(v4)) || (first == 100 && second & 0xc0 == 64) || (first == 198 && second & 0xfe == 18)
+        }
+        IpAddr::V6(v6) => is_private(IpAddr::V6(v6)),
     }
 }
 
@@ -102,7 +272,109 @@ mod tests {
     }
 
     #[test]
+    fn internal_ranges_include_carrier_grade_nat_and_the_range_proxies_use() {
+        for ip in ["10.0.0.1", "192.168.1.5", "100.64.0.1", "100.127.255.254", "198.18.0.1", "198.19.255.254", "fd7a:115c:a1e0::1"] {
+            assert!(is_internal(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["100.63.255.255", "100.128.0.1", "198.17.255.255", "198.20.0.1", "203.0.113.7", "2001:db8::1", "240e::1"] {
+            assert!(!is_internal(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    fn nic(name: &str, link: LinkType, ip: &str) -> InterfaceAddr {
+        InterfaceAddr { name: name.to_owned(), link, ip: ip.parse().unwrap(), index: Some(1), prefix: 24 }
+    }
+
+    fn ips(list: &[&str]) -> Vec<IpAddr> {
+        let mut ips: Vec<IpAddr> = list.iter().map(|ip| ip.parse().unwrap()).collect();
+        ips.sort_unstable();
+        ips
+    }
+
+    #[test]
+    fn tunnel_adapters_are_recognised_by_the_type_the_system_gives() {
+        // Linux：TUN、WireGuard 是 ARPHRD_NONE；以太网 1，PPPoE 512。
+        assert!(is_tunnel("tailscale0", LinkType::Linux(65534)));
+        assert!(is_tunnel("wg0", LinkType::Linux(65534)));
+        assert!(!is_tunnel("eth0", LinkType::Linux(1)));
+        assert!(!is_tunnel("ppp0", LinkType::Linux(512)));
+        // Windows：Wintun 53；PPP 23，Hyper-V、WSL 的 vEthernet 6，无线 71。名字不算数。
+        assert!(is_tunnel("Tailscale", LinkType::Windows(53)));
+        assert!(is_tunnel("Mihomo", LinkType::Windows(53)));
+        assert!(!is_tunnel("宽带连接", LinkType::Windows(23)));
+        assert!(!is_tunnel("vEthernet (WSL)", LinkType::Windows(6)));
+        assert!(!is_tunnel("utun3", LinkType::Windows(71)));
+        // macOS：看名字。
+        assert!(is_tunnel("utun4", LinkType::Apple));
+        assert!(!is_tunnel("en0", LinkType::Apple));
+        assert!(!is_tunnel("ppp0", LinkType::Apple));
+        // 不知道类型的一律不算。
+        assert!(!is_tunnel("utun4", LinkType::Unknown));
+        assert!(!is_tunnel("tun0", LinkType::Unknown));
+    }
+
+    #[test]
+    fn internal_addresses_on_tunnel_adapters_are_not_candidates_but_public_ones_are() {
+        // 问题里那台 Windows 机器：无线网卡，Tailscale 和 Clash Verge Rev（Mihomo）的 Wintun 网卡，WSL 的虚拟网卡。
+        let windows = [
+            nic("WLAN", LinkType::Windows(71), "192.168.1.20"),
+            nic("WLAN", LinkType::Windows(71), "240e:3b0:1::20"),
+            nic("Tailscale", LinkType::Windows(53), "100.101.102.103"),
+            nic("Tailscale", LinkType::Windows(53), "fd7a:115c:a1e0::1234"),
+            nic("Mihomo", LinkType::Windows(53), "198.18.0.1"),
+            nic("Mihomo", LinkType::Windows(53), "fdfe:dcba:9876::1"),
+            nic("vEthernet (WSL)", LinkType::Windows(6), "172.20.0.1"),
+        ];
+        assert_eq!(candidates(&windows), ips(&["192.168.1.20", "240e:3b0:1::20", "172.20.0.1"]));
+
+        // Linux：EasyTier、WireGuard 的私有地址不要，WireGuard 上一个公网地址要；回环照旧不要。
+        let linux = [
+            nic("lo", LinkType::Linux(772), "127.0.0.1"),
+            nic("eth0", LinkType::Linux(1), "10.0.0.5"),
+            nic("eth0", LinkType::Linux(1), "203.0.113.7"),
+            nic("et0", LinkType::Linux(65534), "10.144.144.1"),
+            nic("wg0", LinkType::Linux(65534), "10.8.0.2"),
+            nic("wg0", LinkType::Linux(65534), "198.51.100.9"),
+            nic("tailscale0", LinkType::Linux(65534), "100.64.1.2"),
+        ];
+        assert_eq!(candidates(&linux), ips(&["10.0.0.5", "203.0.113.7", "198.51.100.9"]));
+
+        // macOS：utun 上的 Tailscale 地址不要。
+        let mac = [nic("en0", LinkType::Apple, "192.168.1.30"), nic("utun5", LinkType::Apple, "100.70.0.1")];
+        assert_eq!(candidates(&mac), ips(&["192.168.1.30"]));
+    }
+
+    #[test]
+    fn carrier_grade_nat_and_private_addresses_on_dial_up_stay_candidates() {
+        // PPPoE 拨号拿到的运营商级 NAT 地址、私有地址：Linux 的 ppp0、Windows 的 PPP、macOS 的 ppp0 都留着。
+        let dial_up = [
+            nic("ppp0", LinkType::Linux(512), "100.65.3.4"),
+            nic("ppp1", LinkType::Linux(512), "10.22.0.9"),
+            nic("宽带连接", LinkType::Windows(23), "100.66.7.8"),
+            nic("ppp0", LinkType::Apple, "10.33.0.1"),
+        ];
+        assert_eq!(candidates(&dial_up), ips(&["100.65.3.4", "10.22.0.9", "100.66.7.8", "10.33.0.1"]));
+    }
+
+    #[test]
+    fn the_adapter_a_route_leaves_by_decides_whether_it_is_on_a_tunnel() {
+        let interfaces = [nic("WLAN", LinkType::Windows(71), "192.168.1.20"), nic("Mihomo", LinkType::Windows(53), "198.18.0.1")];
+        assert_eq!(on_tunnel("198.18.0.1".parse().unwrap(), &interfaces), Some(true));
+        assert_eq!(on_tunnel("192.168.1.20".parse().unwrap(), &interfaces), Some(false));
+        assert_eq!(on_tunnel("192.168.9.9".parse().unwrap(), &interfaces), None, "不在任何网卡上");
+    }
+
+    #[test]
     fn listing_never_contains_unusable_addresses() {
-        assert!(local_addresses().into_iter().all(is_candidate));
+        let local = local_addresses();
+        assert!(local.iter().all(|ip| is_candidate(*ip)));
+        assert!(candidate_addresses().iter().all(|ip| local.contains(ip)), "候选是网卡地址里的一部分");
+    }
+
+    #[test]
+    fn looking_up_routes_never_panics() {
+        // 测试机器上有没有默认路由、在不在隧道类网卡上都可以。
+        let _ = default_route_on_tunnel();
+        assert_ne!(route_on_tunnel(IpAddr::V4(Ipv4Addr::LOCALHOST)), Some(true), "回环不是隧道");
     }
 }

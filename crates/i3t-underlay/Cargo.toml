@@ -26,3 +26,7 @@ workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+# 网卡的类型（GetIfEntry2）：认出 Wintun 这类隧道网卡。
+windows-sys = { workspace = true, features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }

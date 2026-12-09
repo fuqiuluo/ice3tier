@@ -456,6 +456,14 @@ mod tests {
         let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         probe.connect("10.66.0.9:9").unwrap();
         assert_eq!(probe.local_addr().unwrap().ip(), std::net::IpAddr::V4(own), "地址段经这块网卡走");
+        // 别的节点看本机的这块网卡，就和本机看 Tailscale、梯子的网卡一样：真的网卡（Linux 的 TUN、Windows 的 Wintun、
+        // macOS 的 utun）要被认成隧道类的，上面的私有地址不当直连候选。
+        let listed = i3t_underlay::ifaddr::interface_addresses();
+        let entry = listed.iter().find(|interface| interface.ip == std::net::IpAddr::V4(own)).expect("列出的网卡里有这个地址");
+        println!("网卡类型 {:?}", entry.link);
+        assert!(entry.on_tunnel(), "认成隧道类网卡：{entry:?}");
+        assert!(!i3t_underlay::ifaddr::candidate_addresses().contains(&std::net::IpAddr::V4(own)), "不当直连候选");
+        assert_eq!(i3t_underlay::ifaddr::route_on_tunnel("10.66.0.9".parse().unwrap()), Some(true), "经它走的路由在隧道类网卡上");
         let name = tun.name().to_owned();
         drop(tun);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;

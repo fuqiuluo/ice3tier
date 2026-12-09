@@ -4555,6 +4555,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4581,6 +4582,7 @@ dependencies = [
  "i3t-conn",
  "i3t-model",
  "i3t-proto",
+ "i3t-underlay",
  "if-addrs",
  "ipnet",
  "libc",

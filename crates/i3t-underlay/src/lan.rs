@@ -12,7 +12,8 @@
 //!
 //! 从哪些地址发：每块网卡上的私有 IPv4 地址，以及不是链路本地的 IPv6 地址。公网 IPv4 地址所在的网段（机房里的
 //! 二层网络）不发，那里没有要找的对端。IPv6 的信标从全球地址或者唯一本地地址发出，收的一方直接拿来源地址当候选；
-//! 链路本地地址要带网卡编号才能用，不拿它当候选。
+//! 链路本地地址要带网卡编号才能用，不拿它当候选。隧道类网卡（别的组网工具、梯子的 TUN，见 [`ifaddr::is_tunnel`]）上
+//! 不发也不听：那一头没有局域网，那个工具要是转发组播，对端会把只有经它的隧道才通的地址当成局域网地址。
 
 use std::collections::HashSet;
 use std::future;
@@ -277,11 +278,7 @@ impl Subnet {
 impl Inner {
     /// 本机上收发信标的那些地址。
     fn chosen(&self) -> Vec<InterfaceAddr> {
-        let all = ifaddr::interface_addresses();
-        match &self.config.interfaces {
-            Interfaces::Auto => all.into_iter().filter(|interface| announces_on(interface.ip)).collect(),
-            Interfaces::Only(ips) => all.into_iter().filter(|interface| ips.contains(&interface.ip)).collect(),
-        }
+        pick(&self.config.interfaces, ifaddr::interface_addresses())
     }
 
     fn segments(&self, chosen: &[InterfaceAddr]) -> Vec<Segment> {
@@ -357,7 +354,15 @@ impl Inner {
     }
 }
 
-/// 自动挑地址时，这个地址所在的网段发不发信标。
+/// 从本机网卡上的地址 `all` 里挑出收发信标的那些。
+fn pick(interfaces: &Interfaces, all: Vec<InterfaceAddr>) -> Vec<InterfaceAddr> {
+    match interfaces {
+        Interfaces::Auto => all.into_iter().filter(|interface| !interface.on_tunnel() && announces_on(interface.ip)).collect(),
+        Interfaces::Only(ips) => all.into_iter().filter(|interface| ips.contains(&interface.ip)).collect(),
+    }
+}
+
+/// 自动挑地址时，这个地址所在的网段发不发信标（隧道类网卡另外去掉，见 [`pick`]）。
 fn announces_on(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(_) => ifaddr::is_candidate(ip) && ifaddr::is_private(ip),
@@ -704,6 +709,33 @@ mod tests {
         for ip in ["203.0.113.7", "127.0.0.1", "169.254.1.2", "fe80::1", "::1"] {
             assert!(!announces_on(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    #[test]
+    fn beacons_are_neither_sent_nor_heard_on_tunnel_adapters() {
+        use ifaddr::LinkType;
+        let nic = |name: &str, link: LinkType, ip: &str| InterfaceAddr {
+            name: name.to_owned(),
+            link,
+            ip: ip.parse().unwrap(),
+            index: Some(1),
+            prefix: 24,
+        };
+        let all = vec![
+            nic("eth0", LinkType::Linux(1), "192.168.1.5"),
+            nic("eth0", LinkType::Linux(1), "2001:db8:0:1::5"),
+            nic("ppp0", LinkType::Linux(512), "10.22.0.9"),
+            nic("et0", LinkType::Linux(65534), "10.144.144.1"),
+            nic("tailscale0", LinkType::Linux(65534), "fd7a:115c:a1e0::1"),
+            nic("tailscale0", LinkType::Linux(65534), "2001:db8:9::1"),
+            nic("Mihomo", LinkType::Windows(53), "198.18.0.1"),
+            nic("utun4", LinkType::Apple, "fdfe:dcba:9876::1"),
+        ];
+        let ips = |chosen: Vec<InterfaceAddr>| chosen.into_iter().map(|interface| interface.ip.to_string()).collect::<Vec<_>>();
+        assert_eq!(ips(pick(&Interfaces::Auto, all.clone())), ["192.168.1.5", "2001:db8:0:1::5", "10.22.0.9"]);
+        // 指定了地址（测试）就照办，不看网卡的类型。
+        let only = Interfaces::Only(vec!["10.144.144.1".parse().unwrap()]);
+        assert_eq!(ips(pick(&only, all)), ["10.144.144.1"]);
     }
 
     #[test]
