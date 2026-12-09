@@ -469,6 +469,10 @@ impl DirectPath {
         if self.active.as_ref().is_some_and(|active| inside(active.addr)) {
             self.active = None;
         }
+        // 正搁着不用的地址也落进来了：它不会再是候选，没有什么可搁的，照常重试。
+        if matches!(self.punch, Punch::Shunned { addr, .. } if inside(addr)) {
+            self.punch = Punch::Idle;
+        }
     }
 
     /// netmap 里对端上报的端点。每次 netmap 更新都调用。返回里面有没有新的候选地址。
@@ -1604,6 +1608,12 @@ mod tests {
         path.set_overlay("10.64.0.0/14".parse().unwrap());
         assert_eq!(path.active(), None);
         assert_eq!(path.candidate_count(), 0);
+
+        // 因为丢包正搁着的地址落进了新地址段：不再搁着，照常重试别的地址。
+        let (mut lossy, _down, _) = taken_down_for_loss(peer);
+        assert!(matches!(lossy.punch, Punch::Shunned { .. }));
+        lossy.set_overlay("10.64.0.0/14".parse().unwrap());
+        assert_eq!(lossy.punch, Punch::Idle);
     }
 
     #[test]

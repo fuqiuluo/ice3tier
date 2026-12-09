@@ -49,6 +49,12 @@ impl Control {
         if ping.dst != me || !self.allow_direct {
             return;
         }
+        // 来源落在本网络的地址段里：对端在经虚拟网卡探测本节点的虚拟 IP（版本不一致、实现有错）。不回 PONG，
+        // 回了它就会验证通过，在它那一侧建起一条套在本网络自己里面的直连；也不花验签的额度。
+        if self.netmap.network.is_overlay_address(from.ip().to_canonical()) {
+            tracing::trace!(%from, src = %ping.src, "PING 来自本网络的地址段，已丢弃");
+            return;
+        }
         let Some(peer) = self.peers.get_mut(&ping.src) else {
             tracing::trace!(%from, src = %ping.src, "收到来源节点不在 netmap 中的 PING，已丢弃");
             return;

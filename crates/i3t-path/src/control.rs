@@ -1533,6 +1533,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_ping_from_inside_the_network_range_gets_no_pong_and_uses_no_budget() {
+        let c_new = Socket::new().await;
+        let mut harness = Harness::new(&[(2, &[])]);
+        let now = Instant::now();
+        // 签名真实的 PING，来源是本网段（10.66.0.0/16）里的地址：经两边的虚拟网卡来的。回了 PONG，对端就会验证通过。
+        // 这样的来源不是候选地址，要回答就得花陌生地址的额度（每个对端一阵最多 10 个）：这里发的比那多。
+        for index in 0..30u8 {
+            harness.control.on_ping(SocketAddr::from(([10, 66, 0, 2], 20330 + u16::from(index))), &harness.ping(2, [index; 8]), now);
+        }
+        assert_eq!(harness.control.peers[&node(2)].direct.candidate_count(), 0);
+        // 一个额度都没有花掉：2 从一个真的新地址发来的 PING 照样有回答。
+        harness.control.on_ping(c_new.addr(), &harness.ping(2, [0xee; 8]), now);
+        assert_eq!(c_new.drain().await.0.len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_forged_path_probe_costs_its_peer_the_answering_slot_before_the_signature_is_checked() {
         let mut harness = Harness::new(&[(2, &[])]);
         let now = Instant::now();
