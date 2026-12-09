@@ -352,7 +352,8 @@ const UI: Ui = Ui {
     nat: "NAT",
     mapping_varies: "端口映射随对端变化，无法 NAT 打洞",
     diverted_label: "梯子/VPN",
-    diverted: "可能有梯子或 VPN 接管了这个节点的流量，它自己的 UDP 也会绕它走",
+    diverted_addresses: "各处看到的这个节点的公网地址不一样：它的 UDP 有一部分经梯子或 VPN 出去了",
+    diverted_default_route: "默认路由在 VPN 类的网卡上（梯子的 TUN 模式或者 VPN 的全局模式）；给 i3t 加了直连规则的话可以不管",
     no_udp: "UDP 不可用：可达中继均仅经 TCP 连接",
     reported: "上报",
 

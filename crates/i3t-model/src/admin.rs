@@ -23,9 +23,9 @@ use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::control::{
-    BackboneLink, BindCause, Declared, DirectCause, DirectKind, DirectState, ExitObservation, ExitReport, LaneReport, LegTransport,
-    ListenState, ListenTraffic, PathCandidate, PeerLanes, PerformanceReport, RelayState, RelayUse, Route, RouteAlternative, RouteCause,
-    RouteSince, SelfUpdate, TargetCause, TryOutcome, VnetReport,
+    BackboneLink, BindCause, Declared, DirectCause, DirectKind, DirectState, Diverted, ExitObservation, ExitReport, LaneReport,
+    LegTransport, ListenState, ListenTraffic, PathCandidate, PeerLanes, PerformanceReport, RelayState, RelayUse, Route, RouteAlternative,
+    RouteCause, RouteSince, SelfUpdate, TargetCause, TryOutcome, VnetReport,
 };
 use crate::netmap::{
     Attachment, Congestion, DEFAULT_ACK_ELICITING_THRESHOLD, DEFAULT_BUNDLE_SMALL_PACKETS, DEFAULT_MAX_ACK_DELAY_MS, DEFAULT_VNET_MTU,
@@ -731,10 +731,9 @@ pub struct NodeDetail {
     // 挂靠的 relay（`attached`）原来在这里，现在在 `Node` 里，JSON 里还是同一层的同一个字段。
     /// 映射端口是否随对端变化。为 `true` 时该主机所在网络通常无法打洞。节点离线或尚未探测时为 `null`。
     pub mapping_varies: Option<bool>,
-    /// 可能有梯子或 VPN 接管了这个节点的流量：默认路由在隧道类网卡上，或者各处看到的它的公网地址不一样。
-    /// 节点离线、旧版本、或者还不知道时为 `null`。
+    /// 有没有梯子或 VPN 接管这个节点流量的迹象。节点离线、旧版本、或者还不知道时为 `null`。
     #[serde(default)]
-    pub diverted: Option<bool>,
+    pub diverted: Option<Diverted>,
     /// 下面三项是节点本次连接期间最近一次上报的值，不在线时是 0。
     pub flows: u32,
     pub tx_bytes: u64,

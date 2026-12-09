@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   type DirectResult,
+  type DirectSide,
   type HostReport,
   type NodeDetail,
   type PathResult,
@@ -239,28 +240,48 @@ describe('逐项检查', () => {
     expect(value(list, 'nat')).toBe([d.value.udpBlocked({ name: 'b' }), d.value.symmetric({ name: 'b' })].join(' · '))
   })
 
-  it('可能有梯子或 VPN 接管了流量：NAT 与 UDP 要注意，先说它，建议在梯子里加直连规则', () => {
-    const side = {
-      node: 2,
-      ok: false,
-      already: false,
-      kind: null,
-      elapsed_ms: null,
-      failure: null,
-      udp: true,
-      mapping_varies: true,
-      diverted: true,
-      candidates: 1,
-    }
-    const test: TestView = { ...TEST, direct: { ...DIRECT, ok: false, kind: null, sides: [side] } }
+  const side = (diverted: DirectSide['diverted'], mappingVaries = false): DirectSide => ({
+    node: 2,
+    ok: false,
+    already: false,
+    kind: null,
+    elapsed_ms: null,
+    failure: null,
+    udp: true,
+    mapping_varies: mappingVaries,
+    diverted,
+    candidates: 1,
+  })
+
+  it('各处看到的公网地址不一样（有流量经梯子或 VPN 出去）：NAT 与 UDP 要注意，先说它，建议在梯子里加直连规则', () => {
+    const test: TestView = { ...TEST, direct: { ...DIRECT, ok: false, kind: null, sides: [side('addresses', true)] } }
     const list = checks(input({ test }))
     expect(status(list, 'nat')).toBe('warn')
     expect(value(list, 'nat')).toBe([d.value.diverted({ name: 'b' }), d.value.symmetric({ name: 'b' })].join(' · '))
     expect(list.find((item) => item.key === 'nat')?.advice).toBe(d.advice.diverted({ name: 'b' }))
     // 没有测过直连时，看节点上报的。
-    const reported = checks(input({ test: undefined, b: { ...B, diverted: true } }))
+    const reported = checks(input({ test: undefined, b: { ...B, diverted: 'addresses' } }))
     expect(value(reported, 'nat')).toBe(d.value.diverted({ name: 'b' }))
-    expect(reportText(input({ test }), 1_794_000_100)).toContain(t.tests.diverted)
+    expect(reportText(input({ test }), 1_794_000_100)).toContain(t.tests.divertedAddresses)
+  })
+
+  it('只是默认路由在梯子或 VPN 上：直连通着就只是说明，不影响总评；直连没通才算可能的原因', () => {
+    // 在梯子里给 i3t 加了直连规则之后就是这样：包照样先进梯子的网卡，直连照样通。
+    const fine: TestView = { ...TEST, direct: { ...DIRECT, sides: [side('default_route')] } }
+    const list = checks(input({ test: fine }))
+    expect(status(list, 'nat')).toBe('pass')
+    expect(list.find((item) => item.key === 'nat')?.note).toBe(d.note.defaultRoute({ name: 'b' }))
+    expect(verdict(list, fine)).toEqual(verdict(checks(input()), TEST))
+    expect(reportText(input({ test: fine }), 1_794_000_100)).toContain(t.tests.divertedDefaultRoute)
+    // 没有测过直连，节点报的也只是这一条：一样只是说明。
+    const reported = checks(input({ test: undefined, b: { ...B, diverted: 'default_route' } }))
+    expect(status(reported, 'nat')).toBe('pass')
+
+    const failed: TestView = { ...TEST, direct: { ...DIRECT, ok: false, kind: null, sides: [side('default_route')] } }
+    const failing = checks(input({ test: failed }))
+    expect(status(failing, 'nat')).toBe('warn')
+    expect(value(failing, 'nat')).toBe(d.value.defaultRoute({ name: 'b' }))
+    expect(failing.find((item) => item.key === 'nat')?.advice).toBe(d.advice.diverted({ name: 'b' }))
   })
 
   it('丢包到 1% 注意，到 5% 异常；抖动到 10 ms 注意', () => {

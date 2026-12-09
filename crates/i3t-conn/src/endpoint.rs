@@ -202,9 +202,9 @@ impl Endpoint {
         self.paths.mapping_varies()
     }
 
-    /// 可能有梯子或 VPN 接管了本节点的流量（见 [`Paths::diverted`](i3t_path::Paths::diverted)）。
+    /// 有没有梯子或 VPN 接管本节点流量的迹象（见 [`Paths::diverted`](i3t_path::Paths::diverted)）。
     #[must_use]
-    pub fn diverted(&self) -> Option<bool> {
+    pub fn diverted(&self) -> Option<i3t_model::control::Diverted> {
         self.paths.diverted()
     }
 

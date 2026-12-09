@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use i3t_crypto::NodeKey;
 use i3t_model::Netmap;
-use i3t_model::control::{RouteCause, RouteHint, Signal};
+use i3t_model::control::{Diverted, RouteCause, RouteHint, Signal};
 use i3t_model::netmap::{Attachment, Reach, RoutingMode};
 use i3t_proto::backbone::RelayState;
 use i3t_proto::datagram::{MAX_RELAY_HOPS, RelayPath};
@@ -350,8 +350,8 @@ pub(crate) struct Control {
     mapping_varies: Option<bool>,
     /// 本节点发往公网的包是不是从隧道类网卡出去（[`i3t_underlay::port::LocalView::via_tunnel`]），和网卡地址一起刷新。
     egress_on_tunnel: Option<bool>,
-    /// 可能有梯子或 VPN 接管了本节点的流量（见 [`diverted`]）。
-    diverted: Option<bool>,
+    /// 有没有梯子或 VPN 接管本节点流量的迹象（见 [`diverted`]）。
+    diverted: Option<Diverted>,
     /// 陌生地址来的 PING 全体的验签额度。
     verify_budget: Budget,
     /// 各个 relay 的矩阵行的验签额度和转发的节奏。只有 netmap 里的 relay 在这里。
@@ -1167,23 +1167,29 @@ fn mapping_varies(observed: &[SocketAddr]) -> Option<bool> {
     verdict(SocketAddr::is_ipv4).or_else(|| verdict(SocketAddr::is_ipv6))
 }
 
-/// 可能有梯子或 VPN 接管了本节点的流量：默认路由在隧道类网卡上（`default_on_tunnel`），或者公网上的观察点看到的本节点
-/// IPv4 地址不止一个。梯子按规则分流时，走代理的那些观察点看到的是代理服务器的地址，直连的看到的是本机的公网地址；
-/// 这时端口映射也"随对端变化"，但原因是梯子，不是 NAT。两样都不知道时是 `None`。
+/// 有没有梯子或 VPN 接管本节点流量的迹象。
+///
+/// - 公网上的观察点看到的本节点 IPv4 地址不止一个：[`Diverted::Addresses`]。梯子按规则分流时，走代理的那些观察点看到
+///   的是代理服务器的地址，直连的看到的是本机的公网地址；这时端口映射也"随对端变化"，但原因是梯子，不是 NAT。
+/// - 不然，发往公网的包从隧道类网卡出去（`egress_on_tunnel`）：[`Diverted::DefaultRoute`]。在梯子里给 i3t 加了直连规则
+///   之后，包照样先进梯子的网卡，所以单凭这一条说明不了有问题。
+/// - 两样都不知道时是 `None`。
 ///
 /// 只比 IPv4：一台机器常有几个 IPv6 地址，系统按目的地址挑，观察点看到的不一样说明不了什么。私有地址之类的观察
-/// （局域网里的 relay 看到的）不算。
-fn diverted(default_on_tunnel: Option<bool>, observed: &[SocketAddr]) -> Option<bool> {
-    let mut public = observed.iter().map(|addr| addr.ip().to_canonical()).filter(|ip| ip.is_ipv4() && !ifaddr::is_internal(*ip));
+/// （局域网里的 relay 看到的），以及不是单播地址的（报错的观察点）不算。
+fn diverted(egress_on_tunnel: Option<bool>, observed: &[SocketAddr]) -> Option<Diverted> {
+    let usable = |ip: &IpAddr| ip.is_ipv4() && ifaddr::is_candidate(*ip) && !ifaddr::is_internal(*ip);
+    let mut public = observed.iter().map(|addr| addr.ip().to_canonical()).filter(usable);
     let address_varies = public.next().and_then(|first| {
         let mut rest = public.peekable();
         rest.peek()?;
         Some(rest.any(|ip| ip != first))
     });
-    match (default_on_tunnel, address_varies) {
-        (Some(true), _) | (_, Some(true)) => Some(true),
+    match (egress_on_tunnel, address_varies) {
+        (_, Some(true)) => Some(Diverted::Addresses),
+        (Some(true), _) => Some(Diverted::DefaultRoute),
         (None, None) => None,
-        _ => Some(false),
+        _ => Some(Diverted::No),
     }
 }
 
@@ -1356,20 +1362,26 @@ mod tests {
     }
 
     #[test]
-    fn a_proxy_or_vpn_is_suspected_when_the_default_route_is_on_a_tunnel_or_observers_disagree_on_the_address() {
+    fn a_proxy_or_vpn_is_suspected_when_observers_disagree_on_the_address_or_traffic_leaves_through_a_tunnel() {
         let home = addr("203.0.113.7:4000");
         assert_eq!(diverted(None, &[]), None, "什么都不知道");
-        assert_eq!(diverted(Some(false), &[]), Some(false));
-        assert_eq!(diverted(Some(true), &[]), Some(true), "默认路由在梯子、VPN 的网卡上");
+        assert_eq!(diverted(Some(false), &[]), Some(Diverted::No));
+        assert_eq!(diverted(Some(true), &[]), Some(Diverted::DefaultRoute), "默认路由在梯子、VPN 的网卡上");
         assert_eq!(diverted(None, &[home]), None, "一个观察点比不了");
-        assert_eq!(diverted(None, &[home, addr("203.0.113.7:4001")]), Some(false), "只有端口不同：是 NAT，不是梯子");
+        assert_eq!(diverted(None, &[home, addr("203.0.113.7:4001")]), Some(Diverted::No), "只有端口不同：是 NAT，不是梯子");
         // 梯子按规则分流：去国内的直连，看到家里的公网地址；去海外的走代理，看到的是代理服务器的地址。
-        assert_eq!(diverted(Some(false), &[home, addr("198.51.100.9:31000")]), Some(true));
-        assert_eq!(diverted(None, &[home, addr("[::ffff:198.51.100.9]:31000")]), Some(true), "IPv4 映射的写法一样");
-        // 局域网里的 relay 看到的是本机的私有地址，不算另一个公网地址。
-        assert_eq!(diverted(Some(false), &[home, addr("192.168.1.5:4000"), addr("100.64.3.4:4000")]), Some(false));
+        let proxied = addr("198.51.100.9:31000");
+        assert_eq!(diverted(Some(false), &[home, proxied]), Some(Diverted::Addresses));
+        assert_eq!(diverted(Some(true), &[home, proxied]), Some(Diverted::Addresses), "两样都有时说强的那个");
+        assert_eq!(diverted(None, &[home, addr("[::ffff:198.51.100.9]:31000")]), Some(Diverted::Addresses), "IPv4 映射的写法一样");
+        // 在梯子里给 i3t 加了直连规则：包照样从梯子的网卡出去，但各处看到的都是家里的地址。
+        assert_eq!(diverted(Some(true), &[home, addr("203.0.113.7:4001")]), Some(Diverted::DefaultRoute));
+        // 局域网里的 relay 看到的是本机的私有地址，报错的观察点给的不是单播地址：都不算另一个公网地址。
+        let odd = [home, addr("192.168.1.5:4000"), addr("100.64.3.4:4000"), addr("0.0.0.0:4000"), addr("255.255.255.255:4000")];
+        assert_eq!(diverted(Some(false), &odd), Some(Diverted::No));
+        assert_eq!(diverted(Some(false), &[home, addr("224.0.0.1:4000")]), Some(Diverted::No));
         // 一台机器有好几个 IPv6 地址，按目的地址挑：IPv6 的地址不同不算。
-        assert_eq!(diverted(Some(false), &[addr("[2001:db8::1]:4000"), addr("[2001:db8::2]:4000")]), Some(false));
+        assert_eq!(diverted(Some(false), &[addr("[2001:db8::1]:4000"), addr("[2001:db8::2]:4000")]), Some(Diverted::No));
     }
 
     /// 一个只有控制任务、没有收包路径的节点：测试直接调用它处理帧的方法，看它发出了什么、表里记了什么。

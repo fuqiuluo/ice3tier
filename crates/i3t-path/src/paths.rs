@@ -377,11 +377,10 @@ impl Paths {
         self.status().mapping_varies
     }
 
-    /// 可能有梯子或 VPN 接管了本节点的流量：默认路由在隧道类网卡上，或者公网上的观察点看到的本节点 IPv4 地址不止一个。
-    /// 这时节点自己的 UDP 也按那个工具的规则走，被代理的那部分绕代理服务器走，端口映射"随对端变化"的原因也多半在这里。
-    /// 两样都还不知道时是 `None`。
+    /// 有没有梯子或 VPN 接管本节点流量的迹象：公网上的观察点看到的本节点 IPv4 地址不止一个（有流量经代理出去了），
+    /// 或者发往公网的包从隧道类网卡出去（默认路由在梯子、VPN 上）。都还不知道时是 `None`。
     #[must_use]
-    pub fn diverted(&self) -> Option<bool> {
+    pub fn diverted(&self) -> Option<i3t_model::control::Diverted> {
         self.status().diverted
     }
 

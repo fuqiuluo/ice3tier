@@ -379,10 +379,9 @@ pub struct Report {
     /// 映射端口是否随对端变化。仅在查询过两个以上观测点后才可判定；若为 `true`，该主机所在网络通常无法打洞。
     #[serde(default)]
     pub mapping_varies: Option<bool>,
-    /// 可能有梯子或 VPN 接管了本节点的流量：默认路由在隧道类网卡上，或者公网上的观察点看到的本节点 IPv4 地址不止一个。
-    /// 还不知道、旧版本节点不报时是 `None`。
+    /// 有没有梯子或 VPN 接管本节点流量的迹象。还不知道、旧版本节点不报时是 `None`。
     #[serde(default)]
-    pub diverted: Option<bool>,
+    pub diverted: Option<Diverted>,
     /// 本节点挂靠的 relay 和到它们的延迟。
     #[serde(default)]
     pub attached: Vec<Attachment>,
@@ -454,6 +453,22 @@ pub struct Report {
     /// 上一次上报之后的换路，最多 [`MAX_REPORTED_SWITCHES`] 条，早的在前。报过就不再报。旧版本的节点不报。
     #[serde(default)]
     pub switches: Vec<RouteSwitch>,
+}
+
+/// 有没有梯子或 VPN 接管节点流量的迹象，从强到弱。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Diverted {
+    /// 没有发现。
+    No,
+    /// 发往公网的包从隧道类网卡出去（梯子的 TUN 模式、VPN 的全局模式），各处看到的本节点公网地址没有不一样。
+    /// 节点自己的 UDP 也进了那个工具；在梯子里给 i3t 加了直连规则之后照样是这样，所以只是说明，不是问题。
+    DefaultRoute,
+    /// 公网上的观察点看到的本节点 IPv4 地址不止一个：有一部分流量确实经代理或者 VPN 出去了。
+    Addresses,
+    /// 比这个版本新的节点报的、这里还不认识的。
+    #[serde(other)]
+    Unknown,
 }
 
 /// [`Report::peer_use`] 最多报几个对端。
@@ -1300,6 +1315,16 @@ pub enum Signal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_signs_of_a_proxy_or_vpn_are_written_in_snake_case_and_unknown_ones_are_kept_apart() {
+        let written = serde_json::to_string(&[Diverted::No, Diverted::DefaultRoute, Diverted::Addresses]).unwrap();
+        assert_eq!(written, r#"["no","default_route","addresses"]"#);
+        let newer: Diverted = serde_json::from_str(r#""something_new""#).unwrap();
+        assert_eq!(newer, Diverted::Unknown, "比这个版本新的节点报的");
+        let old: Report = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.diverted, None, "旧版本的节点不报");
+    }
 
     #[test]
     fn enroll_token_round_trips_and_hides_its_secret() {

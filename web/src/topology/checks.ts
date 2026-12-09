@@ -288,6 +288,7 @@ function transport({ path }: DiagnosisInput): Check {
 
 function nat({ a, b, test, nodes }: DiagnosisInput): Check {
   const problems: string[] = []
+  const notes: string[] = []
   let advice: string | null = null
   let known = false
   for (const node of [a, b]) {
@@ -302,10 +303,18 @@ function nat({ a, b, test, nodes }: DiagnosisInput): Check {
       problems.push(v.udpBlocked({ name }))
       advice ??= a_.udp({ name })
     }
-    // 梯子、VPN 接管了流量时，映射"随对端变化"多半是它造成的：先说它，建议也先给它的。
-    if (diverted === true) {
+    // 有流量经梯子、VPN 出去时，映射"随对端变化"多半是它造成的：先说它，建议也先给它的。
+    if (diverted === 'addresses') {
       problems.push(v.diverted({ name }))
       advice ??= a_.diverted({ name })
+    } else if (diverted === 'default_route') {
+      // 只是默认路由在梯子、VPN 上：给 i3t 加了直连规则之后也这样，单凭它说明不了有问题。直连没通时才算可能的原因。
+      if (test?.direct?.ok === false) {
+        problems.push(v.defaultRoute({ name }))
+        advice ??= a_.diverted({ name })
+      } else {
+        notes.push(d.note.defaultRoute({ name }))
+      }
     }
     if (varies === true) {
       problems.push(v.symmetric({ name }))
@@ -313,7 +322,8 @@ function nat({ a, b, test, nodes }: DiagnosisInput): Check {
     }
   }
   if (problems.length > 0) return check('nat', 'warn', join(problems), { advice, section: 'hosts' })
-  return known ? check('nat', 'pass', v.natOk, { section: 'hosts' }) : check('nat', 'skip', d.note.notTested)
+  const note = notes.length > 0 ? join(notes) : null
+  return known ? check('nat', 'pass', v.natOk, { note, section: 'hosts' }) : check('nat', 'skip', d.note.notTested)
 }
 
 function hostChecks({ test, nodes }: DiagnosisInput): Check[] {

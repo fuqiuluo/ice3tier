@@ -501,7 +501,8 @@ nodes-detail-configPendingOffline = 上线后同步
 nodes-detail-configPendingOnline = 等待节点确认
 nodes-detail-mappingVaries = 所在网络无法打洞，到它的连接经中继
 nodes-detail-mappingVariesNoRelay = 所在网络无法打洞，且网络中没有中继：可能与其他节点不可达
-nodes-detail-diverted = 可能有梯子或 VPN 接管了这个节点的流量（默认路由在 VPN 类的网卡上，或者各处看到的它的公网地址不一样），它自己的 UDP 也会绕代理走。开着梯子的 TUN 模式时，在梯子里给 i3t 加一条直连规则
+nodes-detail-divertedAddresses = 各处看到的这个节点的公网地址不一样：它的 UDP 有一部分经梯子或 VPN 出去了，直连容易打不通。在梯子里给 i3t 加一条直连规则
+nodes-detail-divertedDefaultRoute = 默认路由在 VPN 类的网卡上（梯子的 TUN 模式或者 VPN 的全局模式），节点的 UDP 也经过它。已经给 i3t 加了直连规则的话可以不管
 nodes-detail-groups = 分组
 nodes-detail-groupsDesc = 用分组控制这个节点能访问谁、被谁访问
 nodes-detail-advanced = 高级
@@ -1987,7 +1988,8 @@ tests-udpOk = UDP 通
 tests-udpBlocked = UDP 不通
 tests-udpUnknown = UDP 不明
 tests-natVaries = 对称型 NAT
-tests-diverted = 可能经梯子或 VPN
+tests-divertedAddresses = 公网地址各处不一样（梯子或 VPN）
+tests-divertedDefaultRoute = 默认路由在 VPN 网卡上
 tests-candidates = { $n } 个候选地址
 tests-qualityTitle = 各条路
 tests-qualityDirect = 直连
@@ -2172,7 +2174,8 @@ diagnosis-host-udp = UDP
 diagnosis-host-udpOk = 可用
 diagnosis-host-udpNo = 不可用：经中继的 TCP
 diagnosis-host-proxy = 梯子/VPN
-diagnosis-host-diverted = 可能接管了流量
+diagnosis-host-divertedAddresses = 有流量经它出去（各处看到的公网地址不一样）
+diagnosis-host-divertedDefaultRoute = 默认路由在它上面
 diagnosis-host-attached = 挂靠的中继
 diagnosis-host-none = 无
 
@@ -2233,7 +2236,8 @@ diagnosis-value-tcp = { $direction } 走 TCP
 diagnosis-value-natOk = 两端 UDP 通，端口映射不随对端变
 diagnosis-value-udpBlocked = { $name } UDP 不通
 diagnosis-value-symmetric = { $name } 对称型 NAT
-diagnosis-value-diverted = { $name } 可能开着梯子或 VPN
+diagnosis-value-diverted = { $name } 有流量经梯子或 VPN 出去（各处看到的公网地址不一样）
+diagnosis-value-defaultRoute = { $name } 的默认路由在 VPN 类的网卡上，直连没打通
 diagnosis-value-side = { $name } { $value }
 diagnosis-value-sent = { $name } 发出丢 { $loss }
 diagnosis-value-memory = { $name } 可用 { $free } / { $total }
@@ -2251,6 +2255,7 @@ diagnosis-note-memory = 内存不够时系统会回收、变慢
 diagnosis-note-connection = 诊断期间从这一端发出的包丢得多：这个方向的线路不好
 diagnosis-note-version = 版本不同时有的诊断项做不了
 diagnosis-note-stale = 上报慢了，节点的数据可能过时
+diagnosis-note-defaultRoute = { $name } 的默认路由在 VPN 类的网卡上（梯子的 TUN 模式或者 VPN 的全局模式）；给 i3t 加了直连规则的话可以不管
 
 # diagnosis-groups：检查的分组和建议
 

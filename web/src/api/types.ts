@@ -388,15 +388,19 @@ export interface RelayEnabled extends Node {
   reachability: Reachability[]
 }
 
+/**
+ * 有没有梯子或 VPN 接管节点流量的迹象，从强到弱：`addresses` 各处看到的它的公网地址不一样，有流量确实经代理出去了；
+ * `default_route` 只是默认路由在 VPN 类的网卡上（梯子的 TUN 模式、VPN 的全局模式），给 i3t 加了直连规则之后也是这样；
+ * `no` 没有发现；`unknown` 是比界面新的节点报的。
+ */
+export type Diverted = 'no' | 'default_route' | 'addresses' | 'unknown'
+
 export interface NodeDetail extends Node {
   endpoints: string[]
   observed_endpoint: string | null
   mapping_varies: boolean | null
-  /**
-   * 0.2.2 起：可能有梯子或 VPN 接管了这个节点的流量（默认路由在 VPN 类网卡上，或者各处看到的它的公网地址不一样）。
-   * 不在线、版本太旧、还不知道是 `null`；比界面旧的 controller 不写。
-   */
-  diverted?: boolean | null
+  /** 0.2.2 起：有没有梯子或 VPN 接管这个节点流量的迹象。不在线、版本太旧、还不知道是 `null`；比界面旧的 controller 不写。 */
+  diverted?: Diverted | null
   flows: number
   tx_bytes: number
   rx_bytes: number
@@ -1301,8 +1305,8 @@ export interface DirectSide {
   /** 这一端的 UDP 通不通；不知道是 `null`。 */
   udp: boolean | null
   mapping_varies: boolean | null
-  /** 0.2.2 起：这一端可能有梯子或 VPN 接管了流量；不知道、旧版本的节点是 `null`，比界面旧的 controller 不写。 */
-  diverted?: boolean | null
+  /** 0.2.2 起：这一端有没有梯子或 VPN 接管流量的迹象；不知道、旧版本的节点是 `null`，比界面旧的 controller 不写。 */
+  diverted?: Diverted | null
   candidates: number | null
 }
 

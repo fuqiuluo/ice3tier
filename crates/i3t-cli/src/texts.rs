@@ -238,9 +238,10 @@ pub struct Ui {
     pub endpoints: &'static str,
     pub nat: &'static str,
     pub mapping_varies: &'static str,
-    /// 可能有梯子或 VPN 接管了流量时多写的一行：标签和内容。
+    /// 有梯子或 VPN 接管流量的迹象时多写的一行：标签，和两种迹象各自的内容。
     pub diverted_label: &'static str,
-    pub diverted: &'static str,
+    pub diverted_addresses: &'static str,
+    pub diverted_default_route: &'static str,
     pub attached: &'static str,
     pub relay_counts: fn(u64, u64, &str, u64) -> String,
     pub update: &'static str,
@@ -541,7 +542,8 @@ static ZH: Texts = Texts {
         nat: "NAT",
         mapping_varies: "端口映射随对端变化，无法 NAT 打洞",
         diverted_label: "梯子/VPN",
-        diverted: "可能有梯子或 VPN 接管了流量，节点自己的 UDP 也会绕它走。开着梯子的 TUN 模式时，给 i3t 加一条直连规则",
+        diverted_addresses: "各处看到的本机公网地址不一样：节点的 UDP 有一部分经梯子或 VPN 出去了。在梯子里给 i3t 加一条直连规则",
+        diverted_default_route: "默认路由在 VPN 类的网卡上（梯子的 TUN 模式或者 VPN 的全局模式），节点的 UDP 也经过它。已经给 i3t 加了直连规则的话可以不管",
         attached: "挂靠",
         relay_counts: |sessions, packets, bytes, dropped| format!("{sessions} 个会话，转发 {packets} 个包（{bytes}），丢弃 {dropped} 个"),
         update: "更新",
@@ -866,7 +868,8 @@ static EN: Texts = Texts {
         nat: "NAT",
         mapping_varies: "Port mapping varies by peer; no hole punching",
         diverted_label: "Proxy/VPN",
-        diverted: "A proxy or VPN may have taken over the traffic, the node's own UDP included. With a proxy in TUN mode, add a DIRECT rule for i3t",
+        diverted_addresses: "The public address looks different from different places: part of the node's UDP goes out through a proxy or VPN. Add a DIRECT rule for i3t in the proxy",
+        diverted_default_route: "The default route is on a VPN-type adapter (a proxy in TUN mode or a full-tunnel VPN), so the node's UDP goes through it too. If i3t already has a DIRECT rule, this can be ignored",
         attached: "Attached",
         relay_counts: |sessions, packets, bytes, dropped| {
             format!("sessions {sessions}, packets forwarded {packets} ({bytes}), dropped {dropped}")

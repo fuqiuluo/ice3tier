@@ -352,7 +352,8 @@ const UI: Ui = Ui {
     nat: "NAT",
     mapping_varies: "Port mapping varies by peer; no hole punching",
     diverted_label: "Proxy/VPN",
-    diverted: "A proxy or VPN may have taken over this node's traffic, its own UDP included",
+    diverted_addresses: "Its public address looks different from different places: part of its UDP goes out through a proxy or VPN",
+    diverted_default_route: "The default route is on a VPN-type adapter (a proxy in TUN mode or a full-tunnel VPN); fine if i3t has a DIRECT rule",
     no_udp: "No UDP: every relay it reaches is reached over TCP only",
     reported: "Reported",
 

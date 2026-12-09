@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use i3t_lang::table::{Fields, Table};
 use i3t_lang::{Lang, NONE, optional};
-use i3t_model::control::{BindCause, LaneReport, Route, VnetReport, VnetState};
+use i3t_model::control::{BindCause, Diverted, LaneReport, Route, VnetReport, VnetState};
 use i3t_model::local::{
     DEFAULT_LANE_POOL, Identity, Link, ListenerState, LiveListener, LiveStatus, PingOutcome, PingReport, RelayName, Settings,
 };
@@ -85,8 +85,10 @@ pub fn status(live: &LiveStatus) {
     if live.mapping_varies == Some(true) {
         fields.add(t.nat, t.mapping_varies.to_owned());
     }
-    if live.diverted == Some(true) {
-        fields.add(t.diverted_label, t.diverted.to_owned());
+    match live.diverted {
+        Some(Diverted::Addresses) => fields.add(t.diverted_label, t.diverted_addresses.to_owned()),
+        Some(Diverted::DefaultRoute) => fields.add(t.diverted_label, t.diverted_default_route.to_owned()),
+        Some(Diverted::No | Diverted::Unknown) | None => {}
     }
     let attached =
         live.attached.iter().map(|attachment| format!("{} {} ms", relay_name(&live.relays, attachment.relay), attachment.rtt_ms));

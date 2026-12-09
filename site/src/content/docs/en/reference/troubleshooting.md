@@ -28,7 +28,7 @@ They have no direct path and no relay both can reach: see [Set up a relay](../..
 
 ## With a proxy (Clash and the like) in TUN mode, direct connections never come up
 
-A proxy in TUN mode takes over the default route, so the node's own UDP goes into the proxy as well and follows its rules: traffic to other countries is proxied, the other side sees the proxy server's address, and hole punching rarely works. `sudo i3t status` then shows a "Proxy/VPN" line, and the node details and path diagnosis in the WebUI say the same.
+A proxy in TUN mode takes over the default route, so the node's own UDP goes into the proxy as well and follows its rules: traffic to other countries is proxied, the other side sees the proxy server's address, and hole punching rarely works. `sudo i3t status` then shows a "Proxy/VPN" line saying the public address looks different from different places, and the node details and path diagnosis in the WebUI say the same.
 
 Add a DIRECT rule for the `i3t` program in the proxy, ahead of the other rules. For Mihomo (Clash Meta, Clash Verge Rev):
 
@@ -39,6 +39,8 @@ rules:
 ```
 
 Other proxies write it differently; look for a per-process direct or bypass setting. The same goes for a VPN in full-tunnel mode: exclude `i3t`.
+
+After adding the rule, close the existing connections in the proxy (or restart it) and run `sudo i3t restart`: connections already going through the proxy do not switch to direct by themselves. Within two or three minutes the line changes to "the default route is on a VPN-type adapter": packets still enter the proxy's adapter, but the proxy sends them out directly and every place sees the same address. That can be ignored.
 
 Nodes do not use the internal addresses on virtual adapters such as Tailscale, EasyTier, WireGuard or a proxy's TUN as direct addresses, so traffic between nodes does not end up inside another tool's tunnel. They can run alongside i3t.
 
