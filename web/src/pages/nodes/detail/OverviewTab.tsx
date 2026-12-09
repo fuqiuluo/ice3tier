@@ -161,7 +161,7 @@ function InfoCard({ network, node, onEditIp }: TabProps & { onEditIp: () => void
           <Notice tone={hasRelay ? 'relay' : 'warn'}>{hasRelay ? d.mappingVaries : d.mappingVariesNoRelay}</Notice>
         </div>
       ) : null}
-      {/* 有流量确实经梯子、VPN 出去了：要用户在梯子里加一条规则，是告警。只是默认路由在它上面：加了规则之后也这样，只是说明。 */}
+      {/* 可能有流量经梯子、VPN 出去：多半要用户在梯子里加一条规则，是告警。只是默认路由在它上面：加了规则之后也这样，只是说明。 */}
       {node.diverted === 'addresses' ? (
         <div className="border-t px-5 py-4">
           <Notice tone="warn">{d.divertedAddresses}</Notice>

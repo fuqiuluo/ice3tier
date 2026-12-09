@@ -542,7 +542,7 @@ static ZH: Texts = Texts {
         nat: "NAT",
         mapping_varies: "端口映射随对端变化，无法 NAT 打洞",
         diverted_label: "梯子/VPN",
-        diverted_addresses: "各处看到的本机公网地址不一样：节点的 UDP 有一部分经梯子或 VPN 出去了。在梯子里给 i3t 加一条直连规则",
+        diverted_addresses: "各处看到的本机公网地址不一样：可能有梯子或 VPN 把节点的一部分 UDP 带出去了（多线出口、刚重新拨号也会这样）。开着梯子的话，给 i3t 加一条直连规则",
         diverted_default_route: "默认路由在 VPN 类的网卡上（梯子的 TUN 模式或者 VPN 的全局模式），节点的 UDP 也经过它。已经给 i3t 加了直连规则的话可以不管",
         attached: "挂靠",
         relay_counts: |sessions, packets, bytes, dropped| format!("{sessions} 个会话，转发 {packets} 个包（{bytes}），丢弃 {dropped} 个"),
@@ -868,7 +868,7 @@ static EN: Texts = Texts {
         nat: "NAT",
         mapping_varies: "Port mapping varies by peer; no hole punching",
         diverted_label: "Proxy/VPN",
-        diverted_addresses: "The public address looks different from different places: part of the node's UDP goes out through a proxy or VPN. Add a DIRECT rule for i3t in the proxy",
+        diverted_addresses: "The public address looks different from different places: a proxy or VPN may be carrying part of the node's UDP (multiple uplinks or a fresh redial can do this too). With a proxy, add a DIRECT rule for i3t",
         diverted_default_route: "The default route is on a VPN-type adapter (a proxy in TUN mode or a full-tunnel VPN), so the node's UDP goes through it too. If i3t already has a DIRECT rule, this can be ignored",
         attached: "Attached",
         relay_counts: |sessions, packets, bytes, dropped| {

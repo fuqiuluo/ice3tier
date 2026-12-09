@@ -389,7 +389,8 @@ export interface RelayEnabled extends Node {
 }
 
 /**
- * 有没有梯子或 VPN 接管节点流量的迹象，从强到弱：`addresses` 各处看到的它的公网地址不一样，有流量确实经代理出去了；
+ * 有没有梯子或 VPN 接管节点流量的迹象，从强到弱：`addresses` 各处看到的它的公网地址不一样，可能有流量经代理出去了
+ * （多线出口、刚重新拨号也会这样）；
  * `default_route` 只是默认路由在 VPN 类的网卡上（梯子的 TUN 模式、VPN 的全局模式），给 i3t 加了直连规则之后也是这样；
  * `no` 没有发现；`unknown` 是比界面新的节点报的。
  */

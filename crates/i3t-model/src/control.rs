@@ -455,7 +455,7 @@ pub struct Report {
     pub switches: Vec<RouteSwitch>,
 }
 
-/// 有没有梯子或 VPN 接管节点流量的迹象，从强到弱。
+/// 有没有梯子或 VPN 接管节点流量的迹象，从弱到强。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Diverted {
@@ -464,7 +464,8 @@ pub enum Diverted {
     /// 发往公网的包从隧道类网卡出去（梯子的 TUN 模式、VPN 的全局模式），各处看到的本节点公网地址没有不一样。
     /// 节点自己的 UDP 也进了那个工具；在梯子里给 i3t 加了直连规则之后照样是这样，所以只是说明，不是问题。
     DefaultRoute,
-    /// 公网上的观察点看到的本节点 IPv4 地址不止一个：有一部分流量确实经代理或者 VPN 出去了。
+    /// 公网上的观察点看到的本节点 IPv4 地址不止一个：多半是梯子或者 VPN 把一部分流量带出去了。运营商的地址池、
+    /// 多线出口、刚重新拨号（观察的有效期两分钟）也会这样，所以只说"可能"。
     Addresses,
     /// 比这个版本新的节点报的、这里还不认识的。
     #[serde(other)]
