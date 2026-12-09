@@ -4467,6 +4467,7 @@ dependencies = [
  "i3t-model",
  "i3t-proto",
  "i3t-underlay",
+ "ipnet",
  "serde",
  "serde_json",
  "socket2",

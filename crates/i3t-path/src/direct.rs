@@ -12,7 +12,8 @@
 //! - PING 可能被截获并从伪造地址重放，且签名仍然有效。因此仅凭收到 PING 得知的地址仅在极短时间（[`PINGED_TTL`]）内临时采信，
 //!   需由本端发出的 PING 收到应答后方视为验证通过。
 //! - 对端候选地址由其自身上报或通过信令携带，可能包含任意地址。无法发送或不合法的地址将被过滤忽略
-//!   （回环、组播、广播、链路本地；本节点绑定回环的测试场景除外）；信令触发的探测最高每 [`PUNCH_ATTEMPT`] 执行一轮，
+//!   （回环、组播、广播、链路本地；本节点绑定回环的测试场景除外），落在本网络虚拟地址段里的也忽略
+//!   （[`DirectPath::set_overlay`]）；信令触发的探测最高每 [`PUNCH_ATTEMPT`] 执行一轮，
 //!   重试退避按常规推进，防止对端驱使本节点持续向任意地址发送探测。
 //! - 每个候选地址独立维护 PING 验签配额，伪造探测无法消耗其他地址的配额。
 //! - 任何知晓对端公钥的节点都可伪造局域网信标，因此信标提供的地址仅作为线索（[`DirectPath::on_lan_sighting`]）：
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant};
 use i3t_model::control::{RouteHint, Signal};
 use i3t_proto::session::Nonce;
 use i3t_underlay::ifaddr;
+use ipnet::Ipv4Net;
 
 use crate::budget::Budget;
 use crate::estimate::{Estimate, Quality, Train};
@@ -285,6 +287,8 @@ pub(crate) struct DirectPath {
     sighting_probes: Option<Budget>,
     /// 回环地址可以当候选：本节点自己就绑在回环上（测试里几个节点在同一台机器上）。
     loopback: bool,
+    /// 本网络的虚拟地址段（[`set_overlay`](Self::set_overlay)）。还不知道时是 `None`。
+    overlay: Option<Ipv4Net>,
     /// 最近一次尝试开始的时刻，和最近一次失败的原因：只记下来给界面看（[`DirectPath::status`]），不影响什么时候去试。
     attempted: Option<Instant>,
     failure: Option<DirectFailureCause>,
@@ -304,6 +308,7 @@ impl DirectPath {
             signal_volley: None,
             sighting_probes: None,
             loopback: false,
+            overlay: None,
             attempted: None,
             failure: None,
         }
@@ -447,6 +452,23 @@ impl DirectPath {
         let within = move |at: Option<Instant>, ttl: Duration| at.is_some_and(|at| now.saturating_duration_since(at) < ttl);
         let fresh = move |candidate: &&Candidate| within(candidate.proven, CANDIDATE_TTL) || within(candidate.pinged, PINGED_TTL);
         self.candidates.iter().filter(fresh).map(|candidate| candidate.addr)
+    }
+
+    /// 本网络的虚拟地址段。每次 netmap 更新都调用，在 [`set_reported`](Self::set_reported) 之前。
+    ///
+    /// 落在里面的地址只有经本节点自己的虚拟网卡才到得了，向它探测就是自己套自己，所以不当候选（见 [`can_probe`](Self::can_probe)）。
+    /// 地址段变了的话，原来记下的、落进新地址段的地址一并丢掉，在用的直连也是。
+    pub(crate) fn set_overlay(&mut self, overlay: Ipv4Net) {
+        if self.overlay == Some(overlay) {
+            return;
+        }
+        self.overlay = Some(overlay);
+        let inside = |addr: SocketAddr| in_range(addr, overlay);
+        self.candidates.retain(|candidate| !inside(candidate.addr));
+        self.pending.retain(|pending| !inside(pending.addr));
+        if self.active.as_ref().is_some_and(|active| inside(active.addr)) {
+            self.active = None;
+        }
     }
 
     /// netmap 里对端上报的端点。每次 netmap 更新都调用。返回里面有没有新的候选地址。
@@ -730,7 +752,9 @@ impl DirectPath {
         Action::Ping { to, nonce }
     }
 
-    /// 判断是否允许向 `addr` 发送探测。对端上报的端点与信令可能包含任意地址，不可发送或不合法的地址将被过滤。
+    /// 判断是否允许向 `addr` 发送探测。对端上报的端点、信令、信标的来源和 PING 的来源都经过这里，可能是任意地址：
+    /// 不可发送或不合法的地址过滤掉；落在本网络虚拟地址段里的也过滤掉（对端不该报，版本不一致或者实现有错时才会有），
+    /// 向它探测的包会进本节点自己的虚拟网卡。
     ///
     /// 私有地址仍予接纳：两节点可能处于同一局域网，或通过站点间隧道以私有地址互通，此处无法区分。
     fn can_probe(&self, addr: SocketAddr) -> bool {
@@ -739,7 +763,8 @@ impl DirectPath {
             IpAddr::V4(ip) => ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || ip.is_link_local(),
             IpAddr::V6(ip) => ip.is_unspecified() || ip.is_multicast() || ip.is_unicast_link_local(),
         };
-        addr.port() != 0 && !unusable && (self.loopback || !ip.is_loopback())
+        let own_network = self.overlay.is_some_and(|overlay| in_range(addr, overlay));
+        addr.port() != 0 && !unusable && !own_network && (self.loopback || !ip.is_loopback())
     }
 
     /// 记下一个候选地址。返回它是不是新的：原来没有，或者原来只在信标里见过。
@@ -827,6 +852,11 @@ impl DirectPath {
             }
         }
     }
+}
+
+/// `addr` 是不是落在虚拟地址段 `overlay` 里（IPv4 映射的 IPv6 地址按 IPv4 算）。
+fn in_range(addr: SocketAddr, overlay: Ipv4Net) -> bool {
+    matches!(addr.ip().to_canonical(), IpAddr::V4(ip) if overlay.contains(&ip))
 }
 
 #[cfg(test)]
@@ -1509,6 +1539,41 @@ mod tests {
                 path.on_pong(to, &nonce, now);
             }
         }
+    }
+
+    #[test]
+    fn addresses_inside_the_network_range_are_never_probed() {
+        let start = Instant::now();
+        let public = addr("203.0.113.7:20330");
+        let mut path = DirectPath::new();
+        path.set_overlay("10.66.0.0/16".parse().unwrap());
+        // 对端上报的端点里夹着本网段的地址（版本不一致、实现有错）：探测它的包会进本节点自己的虚拟网卡。IPv4 映射的写法一样。
+        path.set_reported(&[addr("10.66.0.7:20330"), addr("[::ffff:10.66.0.8]:20330"), public], start);
+        assert_eq!(path.candidate_count(), 1);
+        let probed = |actions: &[Action]| pings(actions).iter().map(|(to, _)| *to).collect::<Vec<_>>();
+        assert_eq!(probed(&path.poll(start, &policy(&[])).actions), [public]);
+        // 打洞信令里的。
+        let signal = Signal::PunchRequest { endpoints: vec![addr("10.66.0.9:20330"), public] };
+        assert_eq!(probed(&path.on_signal(&signal, start + 10 * MS, &policy(&[]))), [public]);
+        // 信标的来源。
+        assert_eq!(path.on_lan_sighting(addr("10.66.1.1:20330"), start + 20 * MS, &policy(&[])), None);
+        // PING 的来源：不反过来验证。
+        assert_eq!(path.on_ping(addr("10.66.1.2:20330"), start + 30 * MS), None);
+        assert_eq!(path.candidate_count(), 1);
+        // 地址段外面的私有地址照旧是候选。
+        path.set_reported(&[addr("10.67.0.7:20330"), public], start + 40 * MS);
+        assert_eq!(path.candidate_count(), 2);
+    }
+
+    #[test]
+    fn a_new_network_range_drops_the_addresses_that_fall_inside_it() {
+        let peer = addr("10.67.0.7:20330");
+        let (mut path, _up) = established(peer);
+        path.set_overlay("10.66.0.0/16".parse().unwrap());
+        assert_eq!(path.active().map(|(addr, _)| addr), Some(peer), "不在地址段里的不动");
+        path.set_overlay("10.64.0.0/14".parse().unwrap());
+        assert_eq!(path.active(), None);
+        assert_eq!(path.candidate_count(), 0);
     }
 
     #[test]

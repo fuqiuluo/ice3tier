@@ -684,6 +684,7 @@ impl Control {
             peer.endpoints.clone_from(&info.endpoints);
             peer.is_relay = netmap.relay(info.id).is_some();
             peer.dial_out_only = info.dial_out_only;
+            peer.direct.set_overlay(netmap.network.cidr);
             let new_addresses = peer.direct.set_reported(&info.endpoints, now);
             // 小网络里不等流量就试直连：新的对端、对端有了新的地址、刚变得可以这样试时，在一小段时间里错开开始。
             peer.eager_from = match (eager.contains(&info.id), peer.eager_from) {
@@ -1260,6 +1261,13 @@ mod tests {
         });
         let ids: Vec<u32> = eager_direct(&picky, EAGER_DIRECT_PEERS).iter().map(|id| id.get()).collect();
         assert_eq!(ids, [5]);
+    }
+
+    #[tokio::test]
+    async fn a_peer_endpoint_inside_the_network_range_is_not_a_candidate() {
+        // 对端报来本网段（10.66.0.0/16）里的地址：探测它的包会进本节点自己的虚拟网卡，不当候选。
+        let harness = Harness::new(&[(2, &[addr("10.66.0.2:20330"), addr("203.0.113.2:20330")])]);
+        assert_eq!(harness.control.peers[&node(2)].direct.candidate_count(), 1);
     }
 
     #[tokio::test]
