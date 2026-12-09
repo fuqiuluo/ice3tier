@@ -348,8 +348,8 @@ pub(crate) struct Control {
     /// 别人看到的本节点地址（见 [`crate::Paths::public_addresses`]），不管用不用直连。
     public_addresses: Vec<SocketAddr>,
     mapping_varies: Option<bool>,
-    /// 默认路由在不在隧道类网卡上（[`ifaddr::default_route_on_tunnel`]），和网卡地址一起刷新。
-    default_on_tunnel: Option<bool>,
+    /// 本节点发往公网的包是不是从隧道类网卡出去（[`i3t_underlay::port::LocalView::via_tunnel`]），和网卡地址一起刷新。
+    egress_on_tunnel: Option<bool>,
     /// 可能有梯子或 VPN 接管了本节点的流量（见 [`diverted`]）。
     diverted: Option<bool>,
     /// 陌生地址来的 PING 全体的验签额度。
@@ -453,7 +453,7 @@ impl Control {
             endpoints: Vec::new(),
             public_addresses: Vec::new(),
             mapping_varies: None,
-            default_on_tunnel: None,
+            egress_on_tunnel: None,
             diverted: None,
             verify_budget: Budget::new(STRANGER_VERIFIES_PER_SEC, STRANGER_VERIFIES_PER_SEC, now),
             row_gates: HashMap::new(),
@@ -777,7 +777,9 @@ impl Control {
     /// 本节点的候选端点：网卡地址，relay 和地址查询服务器看到的地址，路由器上映射出来的地址。
     fn refresh_endpoints(&mut self, now: Instant) {
         if self.local_refreshed.is_none_or(|at| now.saturating_duration_since(at) >= LOCAL_ADDRESS_REFRESH) {
-            let local = outside_overlay(self.shared.port.local_candidates(), &self.netmap);
+            let view = self.shared.port.local_view();
+            self.egress_on_tunnel = view.via_tunnel;
+            let local = outside_overlay(view.candidates, &self.netmap);
             if local != self.local_candidates {
                 // 本机接口地址变更通常意味着网络环境切换：网关可能变更，需重新申请端口映射。首次采集地址不视为变更。
                 if let (Some(mapper), true) = (&self.portmap, self.local_refreshed.is_some()) {
@@ -789,7 +791,6 @@ impl Control {
                     entry.link.set_own(&own);
                 }
             }
-            self.default_on_tunnel = ifaddr::default_route_on_tunnel();
             self.local_refreshed = Some(now);
         }
         // 只有公网上的观察点才拿来判断"映射出来的端口是否随对端变化"。
@@ -800,7 +801,7 @@ impl Control {
             .chain(self.addr_query.observations(now).map(|observation| observation.observed))
             .collect();
         self.mapping_varies = mapping_varies(&observed);
-        self.diverted = diverted(self.default_on_tunnel, &observed);
+        self.diverted = diverted(self.egress_on_tunnel, &observed);
         let mapping = self.portmap.as_ref().map(PortMapper::mapped).unwrap_or_default();
         let mapped = mapping.udp;
         let mut public: Vec<SocketAddr> = observed.iter().chain(&mapping.udp).chain(&mapping.tcp).copied().collect();

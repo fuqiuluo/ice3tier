@@ -177,6 +177,15 @@ impl Throttle {
     }
 }
 
+/// 从本机网卡看一个端口（[`UdpPort::local_view`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LocalView {
+    /// 候选地址。
+    pub candidates: Vec<SocketAddr>,
+    /// 发往公网的包是不是从隧道类网卡出去（梯子的 TUN 模式、VPN 的全局模式）。不知道时是 `None`。
+    pub via_tunnel: Option<bool>,
+}
+
 impl UdpPort {
     /// 绑定 `addr`。
     ///
@@ -242,15 +251,42 @@ impl UdpPort {
     }
 
     /// 本端口对外可能可达的候选地址：绑定在具体地址时返回该地址；绑定在未指定地址时返回本机网卡上能当候选的地址
-    /// （[`candidate_addresses`](crate::ifaddr::candidate_addresses)）与端口的组合。
+    /// （[`candidates`](crate::ifaddr::candidates)）与端口的组合。
     #[must_use]
     pub fn local_candidates(&self) -> Vec<SocketAddr> {
-        let port = self.local.port();
         if !self.local.ip().is_unspecified() {
             return vec![self.local];
         }
+        self.candidates_among(&crate::ifaddr::listed())
+    }
+
+    /// 从本机网卡看本端口：候选地址（同 [`local_candidates`](Self::local_candidates)），和发往公网的包是不是从隧道类网卡
+    /// 出去。网卡只列一次。
+    ///
+    /// 绑在未指定地址上时看默认路由（[`default_route_on_tunnel`](crate::ifaddr::default_route_on_tunnel)），端口收发 IPv6
+    /// 时连 IPv6 的一起看。绑在具体地址上时，系统还是按目的地址挑网卡，绑定的地址说明不了包从哪块网卡出去：只有地址本身
+    /// 就在隧道类网卡上时才知道（是）。绑在回环上（测试）不看。
+    #[must_use]
+    pub fn local_view(&self) -> LocalView {
+        let ip = self.local.ip();
+        if ip.is_loopback() {
+            return LocalView { candidates: vec![self.local], via_tunnel: None };
+        }
+        let interfaces = crate::ifaddr::listed();
+        if !ip.is_unspecified() {
+            let via_tunnel = crate::ifaddr::on_tunnel(ip, &interfaces).filter(|&on_tunnel| on_tunnel);
+            return LocalView { candidates: vec![self.local], via_tunnel };
+        }
+        LocalView {
+            candidates: self.candidates_among(&interfaces),
+            via_tunnel: crate::ifaddr::default_route_on_tunnel(&interfaces, self.local.is_ipv6()),
+        }
+    }
+
+    fn candidates_among(&self, interfaces: &[crate::ifaddr::InterfaceAddr]) -> Vec<SocketAddr> {
+        let port = self.local.port();
         let reachable = |ip: &IpAddr| self.local.is_ipv6() || ip.is_ipv4();
-        crate::ifaddr::candidate_addresses().into_iter().filter(reachable).map(|ip| SocketAddr::new(ip, port)).collect()
+        crate::ifaddr::candidates(interfaces).into_iter().filter(reachable).map(|ip| SocketAddr::new(ip, port)).collect()
     }
 
     /// 发送，不等待。给有人在等"可写"的调用方用（连接层）。
@@ -541,6 +577,16 @@ mod tests {
         let port = bind();
         assert_eq!(port.local_candidates(), [port.local_addr()]);
         assert_ne!(port.local_addr().port(), 0);
+        // 绑在回环上（测试里的节点）：不去看这台机器的默认路由，开着梯子的开发机上也一样。
+        assert_eq!(port.local_view(), LocalView { candidates: vec![port.local_addr()], via_tunnel: None });
+    }
+
+    #[tokio::test]
+    async fn the_local_view_of_a_wildcard_port_has_the_same_candidates() {
+        let port = UdpPort::bind("0.0.0.0:0".parse().unwrap()).unwrap();
+        let view = port.local_view();
+        assert!(view.candidates.iter().all(|candidate| candidate.port() == port.local_addr().port()));
+        assert!(view.candidates.iter().all(|candidate| port.local_candidates().contains(candidate)), "{view:?}");
     }
 
     #[tokio::test]
