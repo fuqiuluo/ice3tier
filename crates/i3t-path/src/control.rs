@@ -348,6 +348,10 @@ pub(crate) struct Control {
     /// 别人看到的本节点地址（见 [`crate::Paths::public_addresses`]），不管用不用直连。
     public_addresses: Vec<SocketAddr>,
     mapping_varies: Option<bool>,
+    /// 默认路由在不在隧道类网卡上（[`ifaddr::default_route_on_tunnel`]），和网卡地址一起刷新。
+    default_on_tunnel: Option<bool>,
+    /// 可能有梯子或 VPN 接管了本节点的流量（见 [`diverted`]）。
+    diverted: Option<bool>,
     /// 陌生地址来的 PING 全体的验签额度。
     verify_budget: Budget,
     /// 各个 relay 的矩阵行的验签额度和转发的节奏。只有 netmap 里的 relay 在这里。
@@ -449,6 +453,8 @@ impl Control {
             endpoints: Vec::new(),
             public_addresses: Vec::new(),
             mapping_varies: None,
+            default_on_tunnel: None,
+            diverted: None,
             verify_budget: Budget::new(STRANGER_VERIFIES_PER_SEC, STRANGER_VERIFIES_PER_SEC, now),
             row_gates: HashMap::new(),
             next_conn: 1,
@@ -783,6 +789,7 @@ impl Control {
                     entry.link.set_own(&own);
                 }
             }
+            self.default_on_tunnel = ifaddr::default_route_on_tunnel();
             self.local_refreshed = Some(now);
         }
         // 只有公网上的观察点才拿来判断"映射出来的端口是否随对端变化"。
@@ -793,6 +800,7 @@ impl Control {
             .chain(self.addr_query.observations(now).map(|observation| observation.observed))
             .collect();
         self.mapping_varies = mapping_varies(&observed);
+        self.diverted = diverted(self.default_on_tunnel, &observed);
         let mapping = self.portmap.as_ref().map(PortMapper::mapped).unwrap_or_default();
         let mapped = mapping.udp;
         let mut public: Vec<SocketAddr> = observed.iter().chain(&mapping.udp).chain(&mapping.tcp).copied().collect();
@@ -1158,6 +1166,26 @@ fn mapping_varies(observed: &[SocketAddr]) -> Option<bool> {
     verdict(SocketAddr::is_ipv4).or_else(|| verdict(SocketAddr::is_ipv6))
 }
 
+/// 可能有梯子或 VPN 接管了本节点的流量：默认路由在隧道类网卡上（`default_on_tunnel`），或者公网上的观察点看到的本节点
+/// IPv4 地址不止一个。梯子按规则分流时，走代理的那些观察点看到的是代理服务器的地址，直连的看到的是本机的公网地址；
+/// 这时端口映射也"随对端变化"，但原因是梯子，不是 NAT。两样都不知道时是 `None`。
+///
+/// 只比 IPv4：一台机器常有几个 IPv6 地址，系统按目的地址挑，观察点看到的不一样说明不了什么。私有地址之类的观察
+/// （局域网里的 relay 看到的）不算。
+fn diverted(default_on_tunnel: Option<bool>, observed: &[SocketAddr]) -> Option<bool> {
+    let mut public = observed.iter().map(|addr| addr.ip().to_canonical()).filter(|ip| ip.is_ipv4() && !ifaddr::is_internal(*ip));
+    let address_varies = public.next().and_then(|first| {
+        let mut rest = public.peekable();
+        rest.peek()?;
+        Some(rest.any(|ip| ip != first))
+    });
+    match (default_on_tunnel, address_varies) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (None, None) => None,
+        _ => Some(false),
+    }
+}
+
 /// 对端上报的端点里有没有和本节点相同的公网地址（端口不算）。有的话两个节点在同一个 NAT 后面。
 /// `public` 是别人看到的本节点的公网地址。
 fn shares_public_address(public: &[IpAddr], peer_endpoints: &[SocketAddr]) -> bool {
@@ -1324,6 +1352,23 @@ mod tests {
         assert_eq!(mapping_varies(&[addr("203.0.113.7:4000"), addr("203.0.113.8:4000")]), Some(true));
         let v6 = [addr("[2001:db8::1]:4000"), addr("[2001:db8::1]:4000")];
         assert_eq!(mapping_varies(&v6), Some(false));
+    }
+
+    #[test]
+    fn a_proxy_or_vpn_is_suspected_when_the_default_route_is_on_a_tunnel_or_observers_disagree_on_the_address() {
+        let home = addr("203.0.113.7:4000");
+        assert_eq!(diverted(None, &[]), None, "什么都不知道");
+        assert_eq!(diverted(Some(false), &[]), Some(false));
+        assert_eq!(diverted(Some(true), &[]), Some(true), "默认路由在梯子、VPN 的网卡上");
+        assert_eq!(diverted(None, &[home]), None, "一个观察点比不了");
+        assert_eq!(diverted(None, &[home, addr("203.0.113.7:4001")]), Some(false), "只有端口不同：是 NAT，不是梯子");
+        // 梯子按规则分流：去国内的直连，看到家里的公网地址；去海外的走代理，看到的是代理服务器的地址。
+        assert_eq!(diverted(Some(false), &[home, addr("198.51.100.9:31000")]), Some(true));
+        assert_eq!(diverted(None, &[home, addr("[::ffff:198.51.100.9]:31000")]), Some(true), "IPv4 映射的写法一样");
+        // 局域网里的 relay 看到的是本机的私有地址，不算另一个公网地址。
+        assert_eq!(diverted(Some(false), &[home, addr("192.168.1.5:4000"), addr("100.64.3.4:4000")]), Some(false));
+        // 一台机器有好几个 IPv6 地址，按目的地址挑：IPv6 的地址不同不算。
+        assert_eq!(diverted(Some(false), &[addr("[2001:db8::1]:4000"), addr("[2001:db8::2]:4000")]), Some(false));
     }
 
     /// 一个只有控制任务、没有收包路径的节点：测试直接调用它处理帧的方法，看它发出了什么、表里记了什么。

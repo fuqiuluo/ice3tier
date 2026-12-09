@@ -31,6 +31,9 @@ pub struct LiveStatus {
     /// 本节点的 UDP 候选端点。
     pub endpoints: Vec<SocketAddr>,
     pub mapping_varies: Option<bool>,
+    /// 可能有梯子或 VPN 接管了本节点的流量（默认路由在隧道类网卡上，或者各处看到的本节点公网地址不一样）。
+    /// 不知道、旧版本的节点不给时是 `None`。
+    pub diverted: Option<bool>,
     /// 挂靠的 relay 和到它们的延迟。
     pub attached: Vec<Attachment>,
     pub routes: Vec<LiveRoute>,

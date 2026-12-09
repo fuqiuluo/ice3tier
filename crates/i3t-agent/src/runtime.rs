@@ -194,6 +194,7 @@ impl Runtime {
             endpoints: self.endpoint.endpoints(),
             local_addresses: Some(local_addresses),
             mapping_varies: self.endpoint.mapping_varies(),
+            diverted: self.endpoint.diverted(),
             attached: self.endpoint.attached(),
             flows: u32::try_from(*self.flows.borrow()).unwrap_or(u32::MAX),
             // 入口一侧客户端发出的、出口一侧发往目标的，都算本节点经流发出的字节；反过来是收到的。

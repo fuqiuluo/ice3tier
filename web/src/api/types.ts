@@ -392,6 +392,11 @@ export interface NodeDetail extends Node {
   endpoints: string[]
   observed_endpoint: string | null
   mapping_varies: boolean | null
+  /**
+   * 0.2.2 起：可能有梯子或 VPN 接管了这个节点的流量（默认路由在 VPN 类网卡上，或者各处看到的它的公网地址不一样）。
+   * 不在线、版本太旧、还不知道是 `null`；比界面旧的 controller 不写。
+   */
+  diverted?: boolean | null
   flows: number
   tx_bytes: number
   rx_bytes: number
@@ -399,7 +404,7 @@ export interface NodeDetail extends Node {
   lanes?: LaneReport | null
   /** 0.1.11 起，这个节点是中继时：各个节点连它连得上没有、用的什么。不是中继时是 `null`。 */
   reached_by?: ReachEntry[] | null
-  /** 节点最近一次上报是多少秒之前；`lanes`、`flows`、流量、`mapping_varies` 都是那一次报的。没报过、不在线是 `null`。 */
+  /** 节点最近一次上报是多少秒之前；`lanes`、`flows`、流量、`mapping_varies`、`diverted` 都是那一次报的。没报过、不在线是 `null`。 */
   reported_secs_ago?: number | null
   /** 节点实际在用的性能档位。不在线、版本太旧、还没报过是 `null`。 */
   performance?: PerformanceReport | null
@@ -1296,6 +1301,8 @@ export interface DirectSide {
   /** 这一端的 UDP 通不通；不知道是 `null`。 */
   udp: boolean | null
   mapping_varies: boolean | null
+  /** 0.2.2 起：这一端可能有梯子或 VPN 接管了流量；不知道、旧版本的节点是 `null`，比界面旧的 controller 不写。 */
+  diverted?: boolean | null
   candidates: number | null
 }
 

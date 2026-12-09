@@ -324,6 +324,9 @@ pub struct DirectSide {
     /// 这一端映射出来的端口是不是随对端变化；不知道是 `null`。
     #[serde(default)]
     pub mapping_varies: Option<bool>,
+    /// 这一端可能有梯子或 VPN 接管了流量；不知道、旧版本的节点不报是 `null`。
+    #[serde(default)]
+    pub diverted: Option<bool>,
     /// 尝试时手上有几个对端的候选地址。
     #[serde(default)]
     pub candidates: u32,

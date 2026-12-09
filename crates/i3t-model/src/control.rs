@@ -379,6 +379,10 @@ pub struct Report {
     /// 映射端口是否随对端变化。仅在查询过两个以上观测点后才可判定；若为 `true`，该主机所在网络通常无法打洞。
     #[serde(default)]
     pub mapping_varies: Option<bool>,
+    /// 可能有梯子或 VPN 接管了本节点的流量：默认路由在隧道类网卡上，或者公网上的观察点看到的本节点 IPv4 地址不止一个。
+    /// 还不知道、旧版本节点不报时是 `None`。
+    #[serde(default)]
+    pub diverted: Option<bool>,
     /// 本节点挂靠的 relay 和到它们的延迟。
     #[serde(default)]
     pub attached: Vec<Attachment>,

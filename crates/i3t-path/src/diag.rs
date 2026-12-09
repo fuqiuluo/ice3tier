@@ -467,6 +467,8 @@ pub struct DirectAttempt {
     pub udp: Option<bool>,
     /// 本节点 NAT 映射端口是否随对端地址变化（若为真通常无法完成 UDP 打洞）。
     pub mapping_varies: Option<bool>,
+    /// 可能有梯子或 VPN 接管了本节点的流量（见 [`Paths::diverted`](crate::Paths::diverted)）。
+    pub diverted: Option<bool>,
     /// 尝试时手上有几个对端的候选地址。
     pub candidates: usize,
 }

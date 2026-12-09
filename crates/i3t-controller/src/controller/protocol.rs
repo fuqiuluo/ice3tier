@@ -286,6 +286,7 @@ impl Inner {
             conn,
             network: node.network,
             mapping_varies: None,
+            diverted: None,
             flows: 0,
             tx_bytes: 0,
             rx_bytes: 0,
@@ -477,6 +478,7 @@ impl Inner {
         // 会一直和节点对不上，之后不带变化的上报还会把它显示成最新的。
         if let Some(live) = self.live.get_mut(&id) {
             live.mapping_varies = report.mapping_varies;
+            live.diverted = report.diverted;
             live.flows = report.flows;
             live.tx_bytes = report.tx_bytes;
             live.rx_bytes = report.rx_bytes;

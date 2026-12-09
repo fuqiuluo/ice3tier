@@ -407,6 +407,9 @@ pub struct Ui {
     pub relays_header: [&'static str; 7],
     pub nat: &'static str,
     pub mapping_varies: &'static str,
+    /// 可能有梯子或 VPN 接管了节点的流量时多写的一行：标签和内容。
+    pub diverted_label: &'static str,
+    pub diverted: &'static str,
     /// controller 判定节点无法使用 UDP 时的提示文案。
     pub no_udp: &'static str,
     pub reported: &'static str,

@@ -239,6 +239,30 @@ describe('逐项检查', () => {
     expect(value(list, 'nat')).toBe([d.value.udpBlocked({ name: 'b' }), d.value.symmetric({ name: 'b' })].join(' · '))
   })
 
+  it('可能有梯子或 VPN 接管了流量：NAT 与 UDP 要注意，先说它，建议在梯子里加直连规则', () => {
+    const side = {
+      node: 2,
+      ok: false,
+      already: false,
+      kind: null,
+      elapsed_ms: null,
+      failure: null,
+      udp: true,
+      mapping_varies: true,
+      diverted: true,
+      candidates: 1,
+    }
+    const test: TestView = { ...TEST, direct: { ...DIRECT, ok: false, kind: null, sides: [side] } }
+    const list = checks(input({ test }))
+    expect(status(list, 'nat')).toBe('warn')
+    expect(value(list, 'nat')).toBe([d.value.diverted({ name: 'b' }), d.value.symmetric({ name: 'b' })].join(' · '))
+    expect(list.find((item) => item.key === 'nat')?.advice).toBe(d.advice.diverted({ name: 'b' }))
+    // 没有测过直连时，看节点上报的。
+    const reported = checks(input({ test: undefined, b: { ...B, diverted: true } }))
+    expect(value(reported, 'nat')).toBe(d.value.diverted({ name: 'b' }))
+    expect(reportText(input({ test }), 1_794_000_100)).toContain(t.tests.diverted)
+  })
+
   it('丢包到 1% 注意，到 5% 异常；抖动到 10 ms 注意', () => {
     const test = (loss: number, jitter = 500): TestView => ({
       ...TEST,

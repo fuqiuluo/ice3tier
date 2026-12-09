@@ -102,6 +102,7 @@ impl Control {
                     failure: None,
                     udp: self.udp_state(now),
                     mapping_varies: self.mapping_varies,
+                    diverted: self.diverted,
                     candidates: peer.direct.candidate_count(),
                 };
                 let _waiting = attempt.reply.send(result);
@@ -127,6 +128,7 @@ impl Control {
             failure: Some(failure),
             udp: self.udp_state(Instant::now()),
             mapping_varies: self.mapping_varies,
+            diverted: self.diverted,
             candidates: peer.map_or(0, |peer| peer.direct.candidate_count()),
         }
     }
@@ -180,6 +182,7 @@ impl Control {
                 failure: None,
                 udp: None,
                 mapping_varies: self.mapping_varies,
+                diverted: self.diverted,
                 candidates: peer.direct.candidate_count(),
             };
             let result = DirectAttempt { udp: self.udp_state(now), ..result };

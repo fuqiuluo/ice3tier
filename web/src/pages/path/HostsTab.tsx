@@ -361,6 +361,11 @@ const groups = (): Group[] => [
         },
       },
       {
+        key: 'proxy',
+        label: h.proxy,
+        value: ({ detail, direct }) => ((direct?.diverted ?? detail?.diverted) === true ? warn(h.diverted) : null),
+      },
+      {
         key: 'udp',
         label: h.udp,
         value: ({ detail, direct }) => {

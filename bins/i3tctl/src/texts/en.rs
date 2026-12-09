@@ -351,6 +351,8 @@ const UI: Ui = Ui {
     relays_header: ["ID", "NAME", "STATE", "ONLINE-NODES", "ADDRESSES", "BANDWIDTH", "FORWARDED/S"],
     nat: "NAT",
     mapping_varies: "Port mapping varies by peer; no hole punching",
+    diverted_label: "Proxy/VPN",
+    diverted: "A proxy or VPN may have taken over this node's traffic, its own UDP included",
     no_udp: "No UDP: every relay it reaches is reached over TCP only",
     reported: "Reported",
 

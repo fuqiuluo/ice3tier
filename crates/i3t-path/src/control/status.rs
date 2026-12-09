@@ -79,6 +79,7 @@ impl Control {
             endpoints: self.endpoints.clone(),
             public_addresses: self.public_addresses.clone(),
             mapping_varies: self.mapping_varies,
+            diverted: self.diverted,
             attached,
             reports,
             backbone,

@@ -295,11 +295,17 @@ function nat({ a, b, test, nodes }: DiagnosisInput): Check {
     const side = test?.direct?.sides.find((candidate) => candidate.node === node.id)
     const udp = side?.udp ?? (node.no_udp === true ? false : node.online ? true : null)
     const varies = side?.mapping_varies ?? node.mapping_varies
+    const diverted = side?.diverted ?? node.diverted ?? null
     if (udp !== null || varies !== null) known = true
     const name = nameOf(nodes, node.id)
     if (udp === false) {
       problems.push(v.udpBlocked({ name }))
       advice ??= a_.udp({ name })
+    }
+    // 梯子、VPN 接管了流量时，映射"随对端变化"多半是它造成的：先说它，建议也先给它的。
+    if (diverted === true) {
+      problems.push(v.diverted({ name }))
+      advice ??= a_.diverted({ name })
     }
     if (varies === true) {
       problems.push(v.symmetric({ name }))

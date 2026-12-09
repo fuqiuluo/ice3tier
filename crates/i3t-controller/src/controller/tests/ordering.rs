@@ -880,6 +880,7 @@ fn reported_counters_and_routes_show_up_in_the_admin_views() {
     lab.settle(&mut [&mut a, &mut b]);
     let report = Report {
         mapping_varies: Some(true),
+        diverted: Some(true),
         flows: 3,
         tx_bytes: 1_000,
         rx_bytes: 2_000,
@@ -893,7 +894,10 @@ fn reported_counters_and_routes_show_up_in_the_admin_views() {
     lab.controller.handle(a.session, REMOTE, ToController::Report(Box::new(report))).unwrap();
 
     let detail = lab.controller.node(network.id, a.id).unwrap();
-    assert_eq!((detail.mapping_varies, detail.flows, detail.tx_bytes, detail.rx_bytes), (Some(true), 3, 1_000, 2_000));
+    assert_eq!(
+        (detail.mapping_varies, detail.diverted, detail.flows, detail.tx_bytes, detail.rx_bytes),
+        (Some(true), Some(true), 3, 1_000, 2_000)
+    );
     let table = lab.controller.routes(network.id, a.id).unwrap();
     assert!(table.online);
     assert_eq!(table.routes.iter().map(|route| (route.peer.id, route.route.clone())).collect::<Vec<_>>(), vec![(b.id, Route::None)]);

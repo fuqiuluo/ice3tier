@@ -502,6 +502,9 @@ pub fn node_detail(detail: &NodeDetail, names: &Names) {
     if detail.mapping_varies == Some(true) {
         fields.add(t.nat, t.mapping_varies.to_owned());
     }
+    if detail.diverted == Some(true) {
+        fields.add(t.diverted_label, t.diverted.to_owned());
+    }
     if node.no_udp {
         fields.add("UDP", t.no_udp.to_owned());
     }

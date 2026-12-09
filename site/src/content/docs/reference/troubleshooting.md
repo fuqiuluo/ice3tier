@@ -26,6 +26,22 @@ Linux 上日志在 journald 里（`journalctl -u i3t`），macOS 上是 `/var/lo
 
 它们之间没有直连的路，也没有两边都连得上的中继，见 [配置中继](../../deploy/relay/)。`sudo i3t status` 里有到每个节点的路由。
 
+## 开着梯子（Clash 等）的 TUN 模式，直连总是打不通
+
+梯子开 TUN 模式时会接管默认路由，节点自己的 UDP 也会进梯子，按梯子的规则走：去国外的被代理，那边看到的是代理服务器的地址，直连就很难打通。这时 `sudo i3t status` 里有一行"梯子/VPN"，WebUI 的节点详情和路径诊断里也有同样的提示。
+
+在梯子里给 `i3t` 程序加一条直连规则，放在别的规则前面。Mihomo（Clash Meta、Clash Verge Rev）这样写：
+
+```yaml
+rules:
+  - PROCESS-NAME,i3t.exe,DIRECT   # Windows
+  - PROCESS-NAME,i3t,DIRECT       # Linux、macOS
+```
+
+别的梯子写法不一样，找"按进程直连"或者"绕过"的设置。VPN 开全局模式时也一样，把 `i3t` 排除在外。
+
+Tailscale、EasyTier、WireGuard 和梯子的 TUN 这类虚拟网卡上的内网地址，节点不拿来当直连地址，免得节点之间的流量套进别的工具的隧道里；它们和 i3t 可以同时开着。
+
 ## 开着 firewalld，别的节点连不到这台机器
 
 ```sh

@@ -161,6 +161,12 @@ function InfoCard({ network, node, onEditIp }: TabProps & { onEditIp: () => void
           <Notice tone={hasRelay ? 'relay' : 'warn'}>{hasRelay ? d.mappingVaries : d.mappingVariesNoRelay}</Notice>
         </div>
       ) : null}
+      {/* 梯子、VPN 接管了流量时，"打不了洞"的原因多半在它：要用户在梯子里加一条规则，所以是告警。 */}
+      {node.diverted === true ? (
+        <div className="border-t px-5 py-4">
+          <Notice tone="warn">{d.diverted}</Notice>
+        </div>
+      ) : null}
     </BoxCard>
   )
 }

@@ -49,6 +49,7 @@ impl Controller {
             endpoints: record.endpoints,
             observed_endpoint: record.observed,
             mapping_varies: live.and_then(|live| live.mapping_varies),
+            diverted: live.and_then(|live| live.diverted),
             flows: live.map_or(0, |live| live.flows),
             tx_bytes: live.map_or(0, |live| live.tx_bytes),
             rx_bytes: live.map_or(0, |live| live.rx_bytes),

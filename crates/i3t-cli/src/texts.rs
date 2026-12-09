@@ -238,6 +238,9 @@ pub struct Ui {
     pub endpoints: &'static str,
     pub nat: &'static str,
     pub mapping_varies: &'static str,
+    /// 可能有梯子或 VPN 接管了流量时多写的一行：标签和内容。
+    pub diverted_label: &'static str,
+    pub diverted: &'static str,
     pub attached: &'static str,
     pub relay_counts: fn(u64, u64, &str, u64) -> String,
     pub update: &'static str,
@@ -537,6 +540,8 @@ static ZH: Texts = Texts {
         endpoints: "候选端点",
         nat: "NAT",
         mapping_varies: "端口映射随对端变化，无法 NAT 打洞",
+        diverted_label: "梯子/VPN",
+        diverted: "可能有梯子或 VPN 接管了流量，节点自己的 UDP 也会绕它走。开着梯子的 TUN 模式时，给 i3t 加一条直连规则",
         attached: "挂靠",
         relay_counts: |sessions, packets, bytes, dropped| format!("{sessions} 个会话，转发 {packets} 个包（{bytes}），丢弃 {dropped} 个"),
         update: "更新",
@@ -860,6 +865,8 @@ static EN: Texts = Texts {
         endpoints: "Endpoints",
         nat: "NAT",
         mapping_varies: "Port mapping varies by peer; no hole punching",
+        diverted_label: "Proxy/VPN",
+        diverted: "A proxy or VPN may have taken over the traffic, the node's own UDP included. With a proxy in TUN mode, add a DIRECT rule for i3t",
         attached: "Attached",
         relay_counts: |sessions, packets, bytes, dropped| {
             format!("sessions {sessions}, packets forwarded {packets} ({bytes}), dropped {dropped}")

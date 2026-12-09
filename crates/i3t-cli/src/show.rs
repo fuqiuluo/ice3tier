@@ -85,6 +85,9 @@ pub fn status(live: &LiveStatus) {
     if live.mapping_varies == Some(true) {
         fields.add(t.nat, t.mapping_varies.to_owned());
     }
+    if live.diverted == Some(true) {
+        fields.add(t.diverted_label, t.diverted.to_owned());
+    }
     let attached =
         live.attached.iter().map(|attachment| format!("{} {} ms", relay_name(&live.relays, attachment.relay), attachment.rtt_ms));
     fields.add(t.attached, lang.list(attached));

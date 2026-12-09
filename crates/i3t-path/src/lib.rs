@@ -157,6 +157,7 @@ pub(crate) struct Status {
     pub(crate) endpoints: Vec<SocketAddr>,
     pub(crate) public_addresses: Vec<SocketAddr>,
     pub(crate) mapping_varies: Option<bool>,
+    pub(crate) diverted: Option<bool>,
     pub(crate) attached: Vec<Attachment>,
     pub(crate) reports: Vec<PathReport>,
     pub(crate) backbone: Vec<BackboneRow>,

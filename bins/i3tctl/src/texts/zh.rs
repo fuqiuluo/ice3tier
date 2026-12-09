@@ -351,6 +351,8 @@ const UI: Ui = Ui {
     relays_header: ["编号", "名字", "状态", "在线的节点", "地址", "带宽上限", "转发/秒"],
     nat: "NAT",
     mapping_varies: "端口映射随对端变化，无法 NAT 打洞",
+    diverted_label: "梯子/VPN",
+    diverted: "可能有梯子或 VPN 接管了这个节点的流量，它自己的 UDP 也会绕它走",
     no_udp: "UDP 不可用：可达中继均仅经 TCP 连接",
     reported: "上报",
 

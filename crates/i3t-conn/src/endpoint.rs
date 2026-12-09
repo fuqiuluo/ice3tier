@@ -202,6 +202,12 @@ impl Endpoint {
         self.paths.mapping_varies()
     }
 
+    /// 可能有梯子或 VPN 接管了本节点的流量（见 [`Paths::diverted`](i3t_path::Paths::diverted)）。
+    #[must_use]
+    pub fn diverted(&self) -> Option<bool> {
+        self.paths.diverted()
+    }
+
     /// 本节点挂靠的 relay 和到它们的延迟，按延迟从低到高。上报给 controller 用。
     #[must_use]
     pub fn attached(&self) -> Vec<Attachment> {

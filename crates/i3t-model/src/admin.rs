@@ -731,6 +731,10 @@ pub struct NodeDetail {
     // 挂靠的 relay（`attached`）原来在这里，现在在 `Node` 里，JSON 里还是同一层的同一个字段。
     /// 映射端口是否随对端变化。为 `true` 时该主机所在网络通常无法打洞。节点离线或尚未探测时为 `null`。
     pub mapping_varies: Option<bool>,
+    /// 可能有梯子或 VPN 接管了这个节点的流量：默认路由在隧道类网卡上，或者各处看到的它的公网地址不一样。
+    /// 节点离线、旧版本、或者还不知道时为 `null`。
+    #[serde(default)]
+    pub diverted: Option<bool>,
     /// 下面三项是节点本次连接期间最近一次上报的值，不在线时是 0。
     pub flows: u32,
     pub tx_bytes: u64,
@@ -738,7 +742,7 @@ pub struct NodeDetail {
     /// 节点本次连接期间最近一次报的 ice3proxy（lane）的状况。不在线、旧版本、或者还没报过时是 `null`。
     #[serde(default)]
     pub lanes: Option<LaneReport>,
-    /// 上面这些上报的值（`lanes`、`flows`、流量、`mapping_varies`）是多少秒之前报的；这次连接上还没有上报过是 `null`。
+    /// 上面这些上报的值（`lanes`、`flows`、流量、`mapping_varies`、`diverted`）是多少秒之前报的；这次连接上还没有上报过是 `null`。
     #[serde(default)]
     pub reported_secs_ago: Option<u64>,
     /// 节点本次连接期间最近一次报的、它实际在用的性能档位。不在线、旧版本、或者还没报过时是 `null`。
@@ -2183,6 +2187,7 @@ mod tests {
             endpoints: Vec::new(),
             observed_endpoint: None,
             mapping_varies: None,
+            diverted: None,
             flows: 0,
             tx_bytes: 0,
             rx_bytes: 0,
