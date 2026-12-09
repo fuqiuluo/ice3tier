@@ -722,12 +722,12 @@ mod tests {
             prefix: 24,
         };
         let all = vec![
-            nic("eth0", LinkType::Linux(1), "192.168.1.5"),
-            nic("eth0", LinkType::Linux(1), "2001:db8:0:1::5"),
-            nic("ppp0", LinkType::Linux(512), "10.22.0.9"),
-            nic("et0", LinkType::Linux(65534), "10.144.144.1"),
-            nic("tailscale0", LinkType::Linux(65534), "fd7a:115c:a1e0::1"),
-            nic("tailscale0", LinkType::Linux(65534), "2001:db8:9::1"),
+            nic("eth0", LinkType::Linux { kind: 1, device: false }, "192.168.1.5"),
+            nic("eth0", LinkType::Linux { kind: 1, device: false }, "2001:db8:0:1::5"),
+            nic("ppp0", LinkType::Linux { kind: 512, device: false }, "10.22.0.9"),
+            nic("et0", LinkType::Linux { kind: 65534, device: false }, "10.144.144.1"),
+            nic("tailscale0", LinkType::Linux { kind: 65534, device: false }, "fd7a:115c:a1e0::1"),
+            nic("tailscale0", LinkType::Linux { kind: 65534, device: false }, "2001:db8:9::1"),
             nic("Mihomo", LinkType::Windows(53), "198.18.0.1"),
             nic("utun4", LinkType::Apple, "fdfe:dcba:9876::1"),
         ];

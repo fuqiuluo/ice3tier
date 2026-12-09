@@ -6,6 +6,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Linux 上 TUN 和 WireGuard 网卡的类型（`ARPHRD_NONE`）。PPPoE 拨号的 `ppp0` 是 `ARPHRD_PPP`（512），不算。
+/// 4G/5G 模块的 raw-IP 模式（`qmi_wwan`、MHI）也是这个类型，靠后面有没有一台设备分开（见 [`LinkType::Linux`]）。
 const ARPHRD_NONE: u32 = 65534;
 /// Windows 上 Wintun 网卡的类型（`IF_TYPE_PROP_VIRTUAL`）：Tailscale、WireGuard、梯子的 TUN 模式都用它。
 /// PPPoE 拨号是 23，Hyper-V、WSL 的虚拟网卡是 6，都不算。
@@ -58,8 +59,9 @@ impl InterfaceAddr {
 /// 系统给的网卡类型。各个系统的编号不通用，所以带着是哪个系统给的。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkType {
-    /// Linux：`/sys/class/net/<网卡>/type`，也就是内核的 `ARPHRD_*`。
-    Linux(u32),
+    /// Linux：`kind` 是 `/sys/class/net/<网卡>/type`，也就是内核的 `ARPHRD_*`；`device` 是网卡后面有没有一台设备
+    /// （`/sys/class/net/<网卡>/device`）。USB、PCIe 上的网卡（包括 4G/5G 模块）有，TUN、WireGuard 这类程序建的没有。
+    Linux { kind: u32, device: bool },
     /// Windows：网卡的 IANA ifType（`MIB_IF_ROW2::Type`）。
     Windows(u32),
     /// macOS、iOS：不看编号，按网卡的名字认。
@@ -81,7 +83,8 @@ pub enum LinkType {
 #[must_use]
 pub fn is_tunnel(name: &str, link: LinkType) -> bool {
     match link {
-        LinkType::Linux(kind) => kind == ARPHRD_NONE,
+        // 4G/5G 模块的 raw-IP 模式也是 ARPHRD_NONE，但它是真的上行：上面的运营商级 NAT 地址和 PPPoE 拨号的一样留着。
+        LinkType::Linux { kind, device } => kind == ARPHRD_NONE && !device,
         LinkType::Windows(kind) => kind == IF_TYPE_PROP_VIRTUAL,
         // macOS 上 TUN 类的网卡都叫 `utun<N>`：Tailscale、WireGuard、梯子、本节点自己的虚拟网卡都是。
         LinkType::Apple => name.starts_with("utun"),
@@ -164,10 +167,9 @@ fn base_name(name: &str) -> &str {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn link_type(name: &str, _index: Option<u32>) -> LinkType {
-    std::fs::read_to_string(format!("/sys/class/net/{name}/type"))
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .map_or(LinkType::Unknown, LinkType::Linux)
+    let dir = std::path::Path::new("/sys/class/net").join(name);
+    let kind = std::fs::read_to_string(dir.join("type")).ok().and_then(|text| text.trim().parse().ok());
+    kind.map_or(LinkType::Unknown, |kind| LinkType::Linux { kind, device: dir.join("device").exists() })
 }
 
 #[cfg(windows)]
@@ -306,6 +308,11 @@ mod tests {
         }
     }
 
+    /// Linux 上一块程序建的网卡（后面没有设备）。真的网卡后面有设备，但以太网、PPP 不看这个，测试里一样写。
+    const fn linux(kind: u32) -> LinkType {
+        LinkType::Linux { kind, device: false }
+    }
+
     fn nic(name: &str, link: LinkType, ip: &str) -> InterfaceAddr {
         InterfaceAddr { name: name.to_owned(), link, ip: ip.parse().unwrap(), index: Some(1), prefix: 24 }
     }
@@ -319,10 +326,12 @@ mod tests {
     #[test]
     fn tunnel_adapters_are_recognised_by_the_type_the_system_gives() {
         // Linux：TUN、WireGuard 是 ARPHRD_NONE；以太网 1，PPPoE 512。
-        assert!(is_tunnel("tailscale0", LinkType::Linux(65534)));
-        assert!(is_tunnel("wg0", LinkType::Linux(65534)));
-        assert!(!is_tunnel("eth0", LinkType::Linux(1)));
-        assert!(!is_tunnel("ppp0", LinkType::Linux(512)));
+        assert!(is_tunnel("tailscale0", linux(65534)));
+        assert!(is_tunnel("wg0", linux(65534)));
+        assert!(!is_tunnel("eth0", linux(1)));
+        assert!(!is_tunnel("ppp0", linux(512)));
+        // 4G/5G 模块的 raw-IP 模式：类型一样，但后面有一台 USB、PCIe 设备。
+        assert!(!is_tunnel("wwan0", LinkType::Linux { kind: 65534, device: true }));
         // Windows：Wintun 53；PPP 23，Hyper-V、WSL 的 vEthernet 6，无线 71。名字不算数。
         assert!(is_tunnel("Tailscale", LinkType::Windows(53)));
         assert!(is_tunnel("Mihomo", LinkType::Windows(53)));
@@ -359,13 +368,13 @@ mod tests {
 
         // Linux：EasyTier、WireGuard 的私有地址不要，WireGuard 上一个公网地址要；回环照旧不要。
         let linux = [
-            nic("lo", LinkType::Linux(772), "127.0.0.1"),
-            nic("eth0", LinkType::Linux(1), "10.0.0.5"),
-            nic("eth0", LinkType::Linux(1), "203.0.113.7"),
-            nic("et0", LinkType::Linux(65534), "10.144.144.1"),
-            nic("wg0", LinkType::Linux(65534), "10.8.0.2"),
-            nic("wg0", LinkType::Linux(65534), "198.51.100.9"),
-            nic("tailscale0", LinkType::Linux(65534), "100.64.1.2"),
+            nic("lo", linux(772), "127.0.0.1"),
+            nic("eth0", linux(1), "10.0.0.5"),
+            nic("eth0", linux(1), "203.0.113.7"),
+            nic("et0", linux(65534), "10.144.144.1"),
+            nic("wg0", linux(65534), "10.8.0.2"),
+            nic("wg0", linux(65534), "198.51.100.9"),
+            nic("tailscale0", linux(65534), "100.64.1.2"),
         ];
         assert_eq!(candidates(&linux), ips(&["10.0.0.5", "203.0.113.7", "198.51.100.9"]));
         assert_eq!(withheld(&linux), ips(&["10.144.144.1", "10.8.0.2", "100.64.1.2"]), "回环两边都不算");
@@ -376,15 +385,18 @@ mod tests {
     }
 
     #[test]
-    fn carrier_grade_nat_and_private_addresses_on_dial_up_stay_candidates() {
+    fn carrier_grade_nat_and_private_addresses_on_dial_up_and_mobile_modems_stay_candidates() {
         // PPPoE 拨号拿到的运营商级 NAT 地址、私有地址：Linux 的 ppp0、Windows 的 PPP、macOS 的 ppp0 都留着。
         let dial_up = [
-            nic("ppp0", LinkType::Linux(512), "100.65.3.4"),
-            nic("ppp1", LinkType::Linux(512), "10.22.0.9"),
+            nic("ppp0", linux(512), "100.65.3.4"),
+            nic("ppp1", linux(512), "10.22.0.9"),
             nic("宽带连接", LinkType::Windows(23), "100.66.7.8"),
             nic("ppp0", LinkType::Apple, "10.33.0.1"),
+            // 4G/5G 模块（raw-IP 模式的 qmi_wwan）拿到的运营商级 NAT 地址也一样。
+            nic("wwan0", LinkType::Linux { kind: 65534, device: true }, "100.67.8.9"),
         ];
-        assert_eq!(candidates(&dial_up), ips(&["100.65.3.4", "10.22.0.9", "100.66.7.8", "10.33.0.1"]));
+        assert_eq!(candidates(&dial_up), ips(&["100.65.3.4", "10.22.0.9", "100.66.7.8", "10.33.0.1", "100.67.8.9"]));
+        assert!(withheld(&dial_up).is_empty());
     }
 
     #[test]
