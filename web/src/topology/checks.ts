@@ -335,7 +335,10 @@ function nat({ a, b, test, nodes }: DiagnosisInput): Check {
   const advice = advices.sort((x, y) => x.rank - y.rank)[0]?.text ?? null
   const note = notes.length > 0 ? join(notes) : null
   if (problems.length > 0) return check('nat', 'warn', join(problems), { advice, note, section: 'hosts' })
-  return known ? check('nat', 'pass', v.natOk, { note, section: 'hosts' }) : check('nat', 'skip', d.note.notTested)
+  // UDP 和映射都不知道时说没测，但默认路由在梯子上的说明照样写。
+  return known
+    ? check('nat', 'pass', v.natOk, { note, section: 'hosts' })
+    : check('nat', 'skip', d.note.notTested, { note })
 }
 
 function hostChecks({ test, nodes }: DiagnosisInput): Check[] {

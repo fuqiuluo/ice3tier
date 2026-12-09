@@ -42,7 +42,7 @@ Other proxies write it differently; look for a per-process direct or bypass sett
 
 After adding the rule, close the existing connections in the proxy (or restart it) and run `sudo i3t restart`: connections already going through the proxy do not switch to direct by themselves. Within two or three minutes the line changes to "the default route is on a VPN-type adapter": packets still enter the proxy's adapter, but the proxy sends them out directly and every place sees the same address. That can be ignored.
 
-Nodes do not use the internal addresses on virtual adapters such as Tailscale, EasyTier, WireGuard or a proxy's TUN as direct addresses, so traffic between nodes does not end up inside another tool's tunnel. They can run alongside i3t.
+Nodes do not use the internal addresses on virtual adapters such as Tailscale, EasyTier, WireGuard or a proxy's TUN as direct addresses, so traffic between nodes does not end up inside another tool's tunnel. They can run alongside i3t. Two nodes that used to connect directly only through such a tool (for example both behind NATs that block hole punching) now need a relay; see [Set up a relay](../../deploy/relay/).
 
 ## With firewalld, other nodes cannot reach this machine
 

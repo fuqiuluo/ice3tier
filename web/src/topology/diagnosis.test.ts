@@ -361,6 +361,16 @@ describe('逐项检查', () => {
     expect(status(untested, 'nat')).toBe('warn')
     expect(nat(untested)?.note).toBe(d.note.defaultRoute({ name: 'a' }))
     expect(nat(untested)?.advice).toBe(d.advice.nat({ name: 'b' }))
+    // UDP 和映射都不知道（不在线、没有观察点）：说没测，但默认路由在梯子上的说明不丢。
+    const unknown = checks(
+      input({
+        test: undefined,
+        a: { ...A, online: false, mapping_varies: null },
+        b: { ...B, online: false, mapping_varies: null, diverted: 'default_route' },
+      }),
+    )
+    expect(status(unknown, 'nat')).toBe('skip')
+    expect(nat(unknown)?.note).toBe(d.note.defaultRoute({ name: 'b' }))
     // UDP 不通排在最前，哪怕它在 b。
     const blocked = checks(input({ test: undefined, a: { ...A, diverted: 'addresses' }, b: { ...B, no_udp: true } }))
     expect(nat(blocked)?.advice).toBe(d.advice.udp({ name: 'b' }))
