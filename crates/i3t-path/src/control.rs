@@ -343,6 +343,8 @@ pub(crate) struct Control {
     published_attachments: Vec<NodeId>,
     addr_query: AddrQuery,
     local_candidates: Vec<SocketAddr>,
+    /// 本机网卡上不给对端的地址（隧道类网卡上的非公网地址，[`i3t_underlay::port::LocalView::withheld`]）。
+    withheld: Vec<IpAddr>,
     local_refreshed: Option<Instant>,
     endpoints: Vec<SocketAddr>,
     /// 别人看到的本节点地址（见 [`crate::Paths::public_addresses`]），不管用不用直连。
@@ -449,6 +451,7 @@ impl Control {
             published_attachments: Vec::new(),
             addr_query: AddrQuery::new(addr_servers),
             local_candidates: Vec::new(),
+            withheld: Vec::new(),
             local_refreshed: None,
             endpoints: Vec::new(),
             public_addresses: Vec::new(),
@@ -737,10 +740,13 @@ impl Control {
         self.status_refreshed = None;
     }
 
-    /// 本节点自己的地址：网卡上的候选端点，端口绑在全零地址上时还有回环地址。relay 的地址里有它们的话不去试。
+    /// 本节点自己的地址：网卡上的候选端点，不给对端的那些网卡地址，端口绑在全零地址上时还有回环地址。relay 的地址里有
+    /// 它们的话不去试。别的 relay 报的网卡地址里也有隧道网卡上的，梯子的 TUN 在谁那里都是 `198.18.0.1`：不算上它们，
+    /// 就会去连本机。
     fn own_addresses(&self) -> Vec<SocketAddr> {
         let local = self.shared.port.local_addr();
         let mut own = self.local_candidates.clone();
+        own.extend(self.withheld.iter().map(|ip| SocketAddr::new(*ip, local.port())));
         own.push(local);
         if local.ip().is_unspecified() {
             own.extend([SocketAddr::from(([127, 0, 0, 1], local.port())), SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, local.port()))]);
@@ -780,12 +786,17 @@ impl Control {
             let view = self.shared.port.local_view();
             self.egress_on_tunnel = view.via_tunnel;
             let local = outside_overlay(view.candidates, &self.netmap);
-            if local != self.local_candidates {
+            let candidates_changed = local != self.local_candidates;
+            if candidates_changed {
                 // 本机接口地址变更通常意味着网络环境切换：网关可能变更，需重新申请端口映射。首次采集地址不视为变更。
                 if let (Some(mapper), true) = (&self.portmap, self.local_refreshed.is_some()) {
                     mapper.network_changed();
                 }
                 self.local_candidates = local;
+            }
+            // 本机的地址变了，relay 那边不去连的名单跟着换。比节点晚启动的 TUN 工具只多出不给对端的地址，候选不变。
+            if candidates_changed || view.withheld != self.withheld {
+                self.withheld = view.withheld;
                 let own = self.own_addresses();
                 for entry in self.relays.values_mut() {
                     entry.link.set_own(&own);
@@ -793,18 +804,19 @@ impl Control {
             }
             self.local_refreshed = Some(now);
         }
-        // 只有公网上的观察点才拿来判断"映射出来的端口是否随对端变化"。
-        let observed: Vec<SocketAddr> = self
+        // relay 和地址查询服务器看到的本节点地址。经别的工具的隧道连过去的，对方看到的是本机隧道网卡上的地址，不是外面看到的。
+        let seen = self
             .relays
             .values()
             .filter_map(|entry| entry.link.observed(now))
-            .chain(self.addr_query.observations(now).map(|observation| observation.observed))
-            .collect();
+            .chain(self.addr_query.observations(now).map(|observation| observation.observed));
+        let observed = from_outside(seen, &self.withheld, &self.netmap);
         self.mapping_varies = mapping_varies(&observed);
         self.diverted = diverted(self.egress_on_tunnel, &observed);
         let mapping = self.portmap.as_ref().map(PortMapper::mapped).unwrap_or_default();
-        let mapped = mapping.udp;
-        let mut public: Vec<SocketAddr> = observed.iter().chain(&mapping.udp).chain(&mapping.tcp).copied().collect();
+        let mapped = from_outside(mapping.udp, &self.withheld, &self.netmap);
+        let mapped_tcp = from_outside(mapping.tcp, &self.withheld, &self.netmap);
+        let mut public: Vec<SocketAddr> = observed.iter().chain(&mapped).chain(&mapped_tcp).copied().collect();
         public.sort_unstable();
         public.dedup();
         if public != self.public_addresses {
@@ -1154,8 +1166,19 @@ fn outside_overlay(candidates: Vec<SocketAddr>, netmap: &Netmap) -> Vec<SocketAd
     candidates.into_iter().filter(|addr| !netmap.network.is_overlay_address(addr.ip().to_canonical())).collect()
 }
 
-/// 判断 NAT 映射端口是否随对端地址变化（需至少两个观察点看到同一地址族的地址）。
+/// 外面看到的本节点地址里，确实是从外面看到的那些：IPv4 映射的写法换成 IPv4，去掉本机不给对端的地址（`withheld`：
+/// 经 Tailscale、EasyTier 这类工具的隧道连过去时，对方看到的是它们）和本网络地址段里的地址。不然它们会经候选端点
+/// 报给对端，也会让"映射随对端变化"误报。
+fn from_outside(seen: impl IntoIterator<Item = SocketAddr>, withheld: &[IpAddr], netmap: &Netmap) -> Vec<SocketAddr> {
+    seen.into_iter()
+        .map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port()))
+        .filter(|addr| !withheld.contains(&addr.ip()) && !netmap.network.is_overlay_address(addr.ip()))
+        .collect()
+}
+
+/// 判断 NAT 映射端口是否随对端地址变化（需至少两个观察点看到同一地址族的地址；IPv4 映射的写法按 IPv4 算）。
 fn mapping_varies(observed: &[SocketAddr]) -> Option<bool> {
+    let observed: Vec<SocketAddr> = observed.iter().map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port())).collect();
     let verdict = |family: fn(&SocketAddr) -> bool| {
         let mut seen = observed.iter().filter(|addr| family(addr));
         let first = seen.next()?;
@@ -1352,6 +1375,11 @@ mod tests {
     #[test]
     fn mapping_variation_needs_two_observers_of_the_same_family() {
         assert_eq!(mapping_varies(&[]), None);
+        assert_eq!(
+            mapping_varies(&[addr("203.0.113.7:4000"), addr("[::ffff:203.0.113.7]:4000")]),
+            Some(false),
+            "IPv4 映射的写法按 IPv4 算"
+        );
         assert_eq!(mapping_varies(&[addr("203.0.113.7:4000")]), None);
         assert_eq!(mapping_varies(&[addr("203.0.113.7:4000"), addr("[2001:db8::1]:4000")]), None, "两个地址族各一个，比不了");
         assert_eq!(mapping_varies(&[addr("203.0.113.7:4000"), addr("203.0.113.7:4000")]), Some(false));
@@ -1359,6 +1387,39 @@ mod tests {
         assert_eq!(mapping_varies(&[addr("203.0.113.7:4000"), addr("203.0.113.8:4000")]), Some(true));
         let v6 = [addr("[2001:db8::1]:4000"), addr("[2001:db8::1]:4000")];
         assert_eq!(mapping_varies(&v6), Some(false));
+    }
+
+    #[test]
+    fn addresses_seen_through_another_tools_tunnel_or_inside_the_network_are_not_from_outside() {
+        let netmap: Netmap = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "network": { "name": "test", "domain": "test.i3t", "cidr": "10.66.0.0/16" },
+            "me": { "id": 1, "name": "me", "virtual_ip": "10.66.0.1" }
+        }))
+        .unwrap();
+        // 本机 Tailscale 网卡上的地址：经它连上的 relay 看到的就是这个。
+        let withheld: Vec<IpAddr> = vec!["100.101.102.103".parse().unwrap(), "fd7a:115c:a1e0::1234".parse().unwrap()];
+        let seen = [
+            addr("203.0.113.7:4000"),
+            addr("100.101.102.103:20330"),
+            addr("[::ffff:100.101.102.103]:20330"),
+            addr("[fd7a:115c:a1e0::1234]:20330"),
+            addr("10.66.0.1:20330"),
+            addr("[::ffff:198.51.100.9]:31000"),
+        ];
+        assert_eq!(from_outside(seen, &withheld, &netmap), [addr("203.0.113.7:4000"), addr("198.51.100.9:31000")]);
+        // 一个 relay 经 Tailscale 连上、一个经公网连上：去掉前者之后，不再误报"映射随对端变化"。
+        let observed = from_outside([addr("203.0.113.7:4000"), addr("100.101.102.103:20330")], &withheld, &netmap);
+        assert_eq!(mapping_varies(&observed), None);
+    }
+
+    #[tokio::test]
+    async fn the_relays_are_not_dialled_on_this_nodes_own_tunnel_addresses() {
+        let mut harness = Harness::new(&[(2, &[])]);
+        // 别的 relay 报的网卡地址里有梯子 TUN 的 198.18.0.1，本机的梯子也是这个地址：不算上它，就会连到本机。
+        harness.control.withheld = vec!["198.18.0.1".parse().unwrap()];
+        let port = harness.me().port();
+        assert!(harness.control.own_addresses().contains(&SocketAddr::from(([198, 18, 0, 1], port))));
     }
 
     #[test]

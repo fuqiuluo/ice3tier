@@ -182,6 +182,9 @@ impl Throttle {
 pub struct LocalView {
     /// 候选地址。
     pub candidates: Vec<SocketAddr>,
+    /// 本机网卡上不当候选的地址（隧道类网卡上的非公网地址，见 [`withheld`](crate::ifaddr::withheld)）。端口绑在具体地址上时
+    /// 不看别的网卡，是空的。
+    pub withheld: Vec<IpAddr>,
     /// 发往公网的包是不是从隧道类网卡出去（梯子的 TUN 模式、VPN 的全局模式）。不知道时是 `None`。
     pub via_tunnel: Option<bool>,
 }
@@ -270,15 +273,17 @@ impl UdpPort {
     pub fn local_view(&self) -> LocalView {
         let ip = self.local.ip();
         if ip.is_loopback() {
-            return LocalView { candidates: vec![self.local], via_tunnel: None };
+            return LocalView { candidates: vec![self.local], withheld: Vec::new(), via_tunnel: None };
         }
         let interfaces = crate::ifaddr::listed();
         if !ip.is_unspecified() {
             let via_tunnel = crate::ifaddr::on_tunnel(ip, &interfaces).filter(|&on_tunnel| on_tunnel);
-            return LocalView { candidates: vec![self.local], via_tunnel };
+            return LocalView { candidates: vec![self.local], withheld: Vec::new(), via_tunnel };
         }
+        let reachable = |ip: &IpAddr| self.local.is_ipv6() || ip.is_ipv4();
         LocalView {
             candidates: self.candidates_among(&interfaces),
+            withheld: crate::ifaddr::withheld(&interfaces).into_iter().filter(reachable).collect(),
             via_tunnel: crate::ifaddr::default_route_on_tunnel(&interfaces, self.local.is_ipv6()),
         }
     }
@@ -578,7 +583,7 @@ mod tests {
         assert_eq!(port.local_candidates(), [port.local_addr()]);
         assert_ne!(port.local_addr().port(), 0);
         // 绑在回环上（测试里的节点）：不去看这台机器的默认路由，开着梯子的开发机上也一样。
-        assert_eq!(port.local_view(), LocalView { candidates: vec![port.local_addr()], via_tunnel: None });
+        assert_eq!(port.local_view(), LocalView { candidates: vec![port.local_addr()], withheld: Vec::new(), via_tunnel: None });
     }
 
     #[tokio::test]
@@ -587,6 +592,7 @@ mod tests {
         let view = port.local_view();
         assert!(view.candidates.iter().all(|candidate| candidate.port() == port.local_addr().port()));
         assert!(view.candidates.iter().all(|candidate| port.local_candidates().contains(candidate)), "{view:?}");
+        assert!(view.withheld.iter().all(|ip| !view.candidates.iter().any(|candidate| candidate.ip() == *ip)), "{view:?}");
     }
 
     #[tokio::test]

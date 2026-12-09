@@ -93,8 +93,23 @@ pub fn is_tunnel(name: &str, link: LinkType) -> bool {
 /// （[`is_internal`]）。同一块隧道类网卡上的公网地址留着：它不靠那个工具的网络也连得上。结果排好序、去掉了重复的。
 #[must_use]
 pub fn candidates(interfaces: &[InterfaceAddr]) -> Vec<IpAddr> {
-    let usable = |interface: &&InterfaceAddr| is_candidate(interface.ip) && !(interface.on_tunnel() && is_internal(interface.ip));
-    let mut addresses: Vec<IpAddr> = interfaces.iter().filter(usable).map(|interface| interface.ip).collect();
+    sorted(interfaces.iter().filter(|interface| is_candidate(interface.ip) && !kept_back(interface)).map(|interface| interface.ip))
+}
+
+/// 网卡上的地址里，[`candidates`] 因为在隧道类网卡上而去掉的那些。它们照样是本机的地址：别人看到本节点从这样的地址来，
+/// 说明是经那个工具的隧道连过去的，这个地址也不该再报给对端；relay 的地址里有它们时，连过去就是连本机。排好序、去掉了重复的。
+#[must_use]
+pub fn withheld(interfaces: &[InterfaceAddr]) -> Vec<IpAddr> {
+    sorted(interfaces.iter().filter(|interface| is_candidate(interface.ip) && kept_back(interface)).map(|interface| interface.ip))
+}
+
+/// 隧道类网卡上的非公网地址。
+fn kept_back(interface: &InterfaceAddr) -> bool {
+    interface.on_tunnel() && is_internal(interface.ip)
+}
+
+fn sorted(ips: impl Iterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut addresses: Vec<IpAddr> = ips.collect();
     addresses.sort_unstable();
     addresses.dedup();
     addresses
@@ -336,6 +351,11 @@ mod tests {
             nic("vEthernet (WSL)", LinkType::Windows(6), "172.20.0.1"),
         ];
         assert_eq!(candidates(&windows), ips(&["192.168.1.20", "240e:3b0:1::20", "172.20.0.1"]));
+        assert_eq!(
+            withheld(&windows),
+            ips(&["100.101.102.103", "fd7a:115c:a1e0::1234", "198.18.0.1", "fdfe:dcba:9876::1"]),
+            "去掉的那些另外记着：它们还是本机的地址"
+        );
 
         // Linux：EasyTier、WireGuard 的私有地址不要，WireGuard 上一个公网地址要；回环照旧不要。
         let linux = [
@@ -348,6 +368,7 @@ mod tests {
             nic("tailscale0", LinkType::Linux(65534), "100.64.1.2"),
         ];
         assert_eq!(candidates(&linux), ips(&["10.0.0.5", "203.0.113.7", "198.51.100.9"]));
+        assert_eq!(withheld(&linux), ips(&["10.144.144.1", "10.8.0.2", "100.64.1.2"]), "回环两边都不算");
 
         // macOS：utun 上的 Tailscale 地址不要。
         let mac = [nic("en0", LinkType::Apple, "192.168.1.30"), nic("utun5", LinkType::Apple, "100.70.0.1")];
