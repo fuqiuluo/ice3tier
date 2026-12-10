@@ -617,12 +617,18 @@ impl Inner {
         }
     }
 
-    /// 节点报的网卡地址变了。它是 relay 的话，它的地址跟着变，全网的节点都要知道。
+    /// 节点报的网卡地址变了。它是 relay 的话，它的地址跟着变，全网的节点都要知道。controller 看到的来源地址算不算它的
+    /// 候选端点也看网卡地址（[`candidate_endpoints`](crate::netmap::candidate_endpoints)）：变了的话，看得到它的节点要知道。
     fn local_addresses_reported(&mut self, node: &mut NodeRecord, local: Vec<IpAddr>) -> Result<(), Error> {
         let cidr = self.require_network(node.network)?.cidr;
         let before = node_addresses::relay_addresses(node, cidr);
+        let candidates_before = crate::netmap::candidate_endpoints(node);
         self.store.set_node_local_addresses(node.id, &local)?;
         node.local_addresses = Some(local);
+        if crate::netmap::candidate_endpoints(node) != candidates_before {
+            let holders = self.holders_of(node.id);
+            self.defer_report(node.network, holders);
+        }
         for warning in node_addresses::warnings(node, cidr) {
             tracing::warn!(node = %node.id, name = %node.name, ?warning, %cidr, "节点本地网卡地址落入网络虚拟地址段");
         }

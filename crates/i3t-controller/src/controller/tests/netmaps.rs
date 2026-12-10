@@ -35,6 +35,40 @@ fn the_default_network_is_fully_connected() {
 }
 
 #[test]
+fn the_source_address_is_no_candidate_when_it_is_on_the_nodes_interfaces_but_the_node_does_not_offer_it() {
+    // 节点经 Tailscale 这类工具连着 controller：controller 看到的来源地址（这里是 REMOTE）是节点隧道网卡上的地址，
+    // 节点自己不把它报成候选（#112）。
+    let mut lab = Lab::new();
+    let network = lab.network("home");
+    let mut a = lab.join(network.id, &[]);
+    let mut b = lab.join(network.id, &[]);
+    lab.settle(&mut [&mut a, &mut b]);
+    let observed = std::net::SocketAddr::new(REMOTE, 20330);
+    let id = a.id;
+    let seen = move |b: &super::super::testing::Member| b.netmap().peer(id).unwrap().endpoints.clone();
+    assert_eq!(seen(&b), [observed], "还什么都没报：照旧用来源地址");
+
+    let lan: std::net::SocketAddr = "192.168.1.5:20330".parse().unwrap();
+    let report = |endpoints: &[std::net::SocketAddr], local: &[std::net::IpAddr]| {
+        let report = Report { endpoints: endpoints.to_vec(), local_addresses: Some(local.into()), ..Report::default() };
+        ToController::Report(Box::new(report))
+    };
+    a.send(&lab.controller, report(&[lan], &[lan.ip()]));
+    lab.settle(&mut [&mut a, &mut b]);
+    assert_eq!(seen(&b), [lan, observed], "来源地址不在网卡上：中间隔着 NAT，是外面看到的地址");
+
+    // 隧道网卡晚一点起来：节点报的候选不变，只是网卡地址里多了来源地址。看得到它的节点照样要知道。
+    a.send(&lab.controller, report(&[lan], &[lan.ip(), REMOTE]));
+    lab.settle(&mut [&mut a, &mut b]);
+    assert_eq!(seen(&b), [lan], "来源地址在网卡上、节点却不报：是节点有意不给的");
+
+    // 节点自己报了它（隧道网卡上的公网地址，或者还不分隧道网卡的旧版本节点）：照旧。
+    a.send(&lab.controller, report(&[lan, observed], &[lan.ip(), REMOTE]));
+    lab.settle(&mut [&mut a, &mut b]);
+    assert_eq!(seen(&b), [lan, observed]);
+}
+
+#[test]
 fn a_one_way_rule_gives_inbound_to_one_side_and_outbound_to_the_other() {
     let mut lab = Lab::new();
     let network = lab.network("home");

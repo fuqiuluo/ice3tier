@@ -346,14 +346,28 @@ impl NetworkView {
 }
 
 /// 一个节点的候选端点：它自己上报的，加上 controller 看到的来源地址。去重，保持顺序。
+///
+/// 来源地址就在节点自己的网卡上、节点却没有把它报成候选时不加（[`kept_back`]）。
 pub(crate) fn candidate_endpoints(node: &NodeRecord) -> Vec<SocketAddr> {
+    let observed = node.observed.filter(|observed| !kept_back(node, observed.ip()));
     let mut endpoints: Vec<SocketAddr> = Vec::with_capacity(node.endpoints.len() + 1);
-    for endpoint in node.endpoints.iter().chain(&node.observed) {
+    for endpoint in node.endpoints.iter().chain(&observed) {
         if !endpoints.contains(endpoint) && endpoints.len() < MAX_ENDPOINTS {
             endpoints.push(*endpoint);
         }
     }
     endpoints
+}
+
+/// 节点有意不给对端的地址：在它报的网卡地址里，不在它报的候选端点里。别的组网工具（Tailscale、EasyTier）、梯子的
+/// 隧道网卡上的非公网地址是这样（#112）：节点经它们连 controller 时，controller 看到的来源地址就是它们，补进候选，
+/// 对端的直连就套进了那个工具的隧道。节点的端口绑在别的地址上时，网卡上其余的地址也是这样，端口在那里收不到。
+///
+/// 来源地址不在网卡上时，节点和 controller 之间隔着 NAT，它是外面看到的地址，照旧补进去。不报网卡地址的旧版本节点不管。
+fn kept_back(node: &NodeRecord, ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    let on_interface = node.local_addresses.as_ref().is_some_and(|local| local.iter().any(|own| own.to_canonical() == ip));
+    on_interface && !node.endpoints.iter().any(|endpoint| endpoint.ip().to_canonical() == ip)
 }
 
 #[cfg(test)]
