@@ -302,7 +302,7 @@ describe('逐项检查', () => {
     expect(nat(failing)?.advice).toBe(d.advice.diverted({ name: 'b' }))
   })
 
-  it('直连没有真的试完、或者是配置挡住的：默认路由在梯子上照样只是说明', () => {
+  it('直连没有真的试完、配置挡住了、或者没有对端的地址：默认路由在梯子上照样只是说明', () => {
     const reported = { b: { ...B, diverted: 'default_route' as const } }
     const directs: DirectResult[] = [
       // 测试还在进行、跳过了（只经中继）、没有上报：ok 都是 false，但没有试过。
@@ -334,11 +334,21 @@ describe('逐项检查', () => {
         problem: { code: 'dial_out_only', node: 1, message: '' },
         sides: [failedSide(2, 'default_route', { failure: 'dial_out_only' })],
       },
+      // 试完了，但 a 手上没有 b 的地址（b 还没上报）：只有 b 一端在打，没打通不是梯子的事。
+      {
+        ...DIRECT,
+        ok: false,
+        kind: null,
+        already: false,
+        problem: { code: 'no_candidates', node: 1, message: '' },
+        sides: [failedSide(1, 'no', { failure: 'no_candidates', candidates: 0 }), failedSide(2, 'default_route')],
+      },
     ]
     for (const result of directs) {
       const list = checks(input({ ...reported, test: { ...TEST, direct: result } }))
-      expect(status(list, 'nat'), result.state).toBe('pass')
-      expect(nat(list)?.note, result.state).toBe(d.note.defaultRoute({ name: 'b' }))
+      const label = `${result.state} ${result.problem?.code ?? ''}`
+      expect(status(list, 'nat'), label).toBe('pass')
+      expect(nat(list)?.note, label).toBe(d.note.defaultRoute({ name: 'b' }))
     }
   })
 

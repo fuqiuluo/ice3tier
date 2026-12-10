@@ -286,8 +286,11 @@ function transport({ path }: DiagnosisInput): Check {
   return check('transport', 'pass', v.udp, { section: 'path' })
 }
 
-/** 直连没成、但不是因为打不通的原因：配置挡住了（只主动连接、只经中继、访问规则不让连）。 */
-const CONFIGURED_OFF = new Set(['dial_out_only', 'relay_only', 'not_connected'])
+/**
+ * 直连没成、但洞根本没打起来的原因：配置挡住了（只主动连接、只经中继、访问规则不让连），或者有一端手上没有对端的
+ * 地址（对端还没上报，或者地址都不能给出来）。没有地址的那一端不发包，只有另一端在打，打不通不说明路上有问题。
+ */
+const NOT_PUNCHED = new Set(['dial_out_only', 'relay_only', 'not_connected', 'no_candidates'])
 
 /** "NAT 与 UDP"的建议先给哪一端的哪个问题：数小的先。确定的问题在前，只是默认路由在梯子、VPN 上的排最后。 */
 const ADVICE_RANK = { udp: 0, addresses: 1, symmetric: 2, defaultRoute: 3 } as const
@@ -297,10 +300,9 @@ function nat({ a, b, test, nodes }: DiagnosisInput): Check {
   const notes: string[] = []
   const advices: { rank: number; text: string }[] = []
   let known = false
-  // 直连确实试过、没有成，也不是配置挡住的。测试还在进行、跳过了、没有上报时都不算。
+  // 直连确实打过洞、没有成。测试还在进行、跳过了、没有上报，配置挡住了，有一端没有对端的地址时都不算。
   const direct = test?.direct
-  const directFailed =
-    direct?.state === 'done' && direct.ok === false && !CONFIGURED_OFF.has(direct.problem?.code ?? '')
+  const directFailed = direct?.state === 'done' && direct.ok === false && !NOT_PUNCHED.has(direct.problem?.code ?? '')
   for (const node of [a, b]) {
     if (node === undefined) continue
     const side = direct?.sides.find((candidate) => candidate.node === node.id)
