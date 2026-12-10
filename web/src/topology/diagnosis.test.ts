@@ -352,6 +352,23 @@ describe('逐项检查', () => {
     }
   })
 
+  it('汇总的原因是另一端的问题时，也看这一端：没有对端的地址时默认路由在梯子上照样只是说明', () => {
+    // a 手上没有 b 的地址；b 在对称型 NAT 后面，默认路由在梯子上。controller 汇总时先挑映射随对端变化。
+    const sides = [
+      failedSide(1, 'no', { failure: 'no_candidates', candidates: 0 }),
+      failedSide(2, 'default_route', { mapping_varies: true, failure: 'mapping_varies' }),
+    ]
+    const test: TestView = {
+      ...TEST,
+      direct: { ...DIRECT, ok: false, kind: null, problem: { code: 'mapping_varies', node: 2, message: '' }, sides },
+    }
+    const list = checks(input({ test }))
+    expect(status(list, 'nat')).toBe('warn')
+    expect(value(list, 'nat')).toBe(d.value.symmetric({ name: 'b' }))
+    expect(nat(list)?.note).toBe(d.note.defaultRoute({ name: 'b' }))
+    expect(nat(list)?.advice).toBe(d.advice.nat({ name: 'b' }))
+  })
+
   it('有别的问题时，默认路由在梯子上的说明不丢；建议先给更确定的问题，不管它在哪一端', () => {
     // a 只是默认路由在梯子上（已经加了直连规则），b 在对称型 NAT 后面。
     const sides = [side(1, 'default_route'), failedSide(2, 'no', { mapping_varies: true, failure: 'mapping_varies' })]
