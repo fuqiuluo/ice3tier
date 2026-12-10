@@ -183,10 +183,21 @@ pub struct LocalView {
     /// 候选地址。
     pub candidates: Vec<SocketAddr>,
     /// 本机网卡上不当候选的地址（隧道类网卡上的非公网地址，见 [`withheld`](crate::ifaddr::withheld)）。端口绑在具体地址上时
-    /// 不看别的网卡，是空的。
+    /// 也记着（宿主机可能把出去的包伪装成隧道网卡的地址），绑定的那个地址除外。绑在回环上（测试）时是空的。
     pub withheld: Vec<IpAddr>,
     /// 发往公网的包是不是从隧道类网卡出去（梯子的 TUN 模式、VPN 的全局模式）。不知道时是 `None`。
     pub via_tunnel: Option<bool>,
+}
+
+/// 端口绑在 `local` 上时本机不给对端的地址（[`LocalView::withheld`]）：[`withheld`](crate::ifaddr::withheld) 里端口收发得了
+/// 的那些。
+///
+/// 绑在具体地址上也一样记着：系统还是按目的地址挑网卡，宿主机把出去的包伪装（SNAT、MASQUERADE）成隧道网卡的地址时，
+/// relay 看到的就是那个地址；relay 的地址是它时，连过去也到不了那个 relay。绑定的地址本身除外：明确绑在隧道网卡上时，
+/// 它就是候选，外面看到它也是对的。
+fn withheld_for(local: SocketAddr, interfaces: &[crate::ifaddr::InterfaceAddr]) -> Vec<IpAddr> {
+    let bound = local.ip().to_canonical();
+    crate::ifaddr::withheld(interfaces).into_iter().filter(|ip| (local.is_ipv6() || ip.is_ipv4()) && *ip != bound).collect()
 }
 
 impl UdpPort {
@@ -276,14 +287,14 @@ impl UdpPort {
             return LocalView { candidates: vec![self.local], withheld: Vec::new(), via_tunnel: None };
         }
         let interfaces = crate::ifaddr::listed();
+        let withheld = withheld_for(self.local, &interfaces);
         if !ip.is_unspecified() {
             let via_tunnel = crate::ifaddr::on_tunnel(ip, &interfaces).filter(|&on_tunnel| on_tunnel);
-            return LocalView { candidates: vec![self.local], withheld: Vec::new(), via_tunnel };
+            return LocalView { candidates: vec![self.local], withheld, via_tunnel };
         }
-        let reachable = |ip: &IpAddr| self.local.is_ipv6() || ip.is_ipv4();
         LocalView {
             candidates: self.candidates_among(&interfaces),
-            withheld: crate::ifaddr::withheld(&interfaces).into_iter().filter(reachable).collect(),
+            withheld,
             via_tunnel: crate::ifaddr::default_route_on_tunnel(&interfaces, self.local.is_ipv6()),
         }
     }
@@ -584,6 +595,28 @@ mod tests {
         assert_ne!(port.local_addr().port(), 0);
         // 绑在回环上（测试里的节点）：不去看这台机器的默认路由，开着梯子的开发机上也一样。
         assert_eq!(port.local_view(), LocalView { candidates: vec![port.local_addr()], withheld: Vec::new(), via_tunnel: None });
+    }
+
+    #[test]
+    fn tunnel_addresses_are_withheld_whatever_address_the_port_is_bound_to() {
+        let nic = |name: &str, kind: u32, ip: &str| crate::ifaddr::InterfaceAddr {
+            name: name.to_owned(),
+            link: crate::ifaddr::LinkType::Linux { kind, device: false },
+            ip: ip.parse().unwrap(),
+            index: None,
+            prefix: 0,
+        };
+        let interfaces =
+            [nic("eth0", 1, "192.168.1.5"), nic("tailscale0", 65534, "100.64.1.2"), nic("tailscale0", 65534, "fd7a:115c:a1e0::1234")];
+        let ips = |list: &[&str]| list.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<IpAddr>>();
+        let withheld = |local: &str| withheld_for(local.parse().unwrap(), &interfaces);
+        assert_eq!(withheld("0.0.0.0:20330"), ips(&["100.64.1.2"]), "只收发 IPv4 的端口不管 IPv6 的");
+        assert_eq!(withheld("[::]:20330"), ips(&["100.64.1.2", "fd7a:115c:a1e0::1234"]));
+        // 绑在局域网地址上：宿主机把出去的包伪装成 Tailscale 的地址时，relay 看到的是它。
+        assert_eq!(withheld("192.168.1.5:20330"), ips(&["100.64.1.2"]));
+        // 明确绑在 Tailscale 的地址上：它就是候选。
+        assert!(withheld("100.64.1.2:20330").is_empty());
+        assert_eq!(withheld("[fd7a:115c:a1e0::1234]:20330"), ips(&["100.64.1.2"]));
     }
 
     #[tokio::test]
