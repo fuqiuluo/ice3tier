@@ -343,8 +343,8 @@ pub(crate) struct Control {
     published_attachments: Vec<NodeId>,
     addr_query: AddrQuery,
     local_candidates: Vec<SocketAddr>,
-    /// 本机网卡上不给对端的地址（隧道类网卡上的非公网地址，[`i3t_underlay::port::LocalView::withheld`]）。
-    withheld: Vec<IpAddr>,
+    /// 本机网卡上不给对端的地址，和刚从网卡上没了的那些（见 [`Withheld`]）。
+    withheld: Withheld,
     local_refreshed: Option<Instant>,
     endpoints: Vec<SocketAddr>,
     /// 别人看到的本节点地址（见 [`crate::Paths::public_addresses`]），不管用不用直连。
@@ -451,7 +451,7 @@ impl Control {
             published_attachments: Vec::new(),
             addr_query: AddrQuery::new(addr_servers),
             local_candidates: Vec::new(),
-            withheld: Vec::new(),
+            withheld: Withheld::default(),
             local_refreshed: None,
             endpoints: Vec::new(),
             public_addresses: Vec::new(),
@@ -746,7 +746,7 @@ impl Control {
     fn own_addresses(&self) -> Vec<SocketAddr> {
         let local = self.shared.port.local_addr();
         let mut own = self.local_candidates.clone();
-        own.extend(self.withheld.iter().map(|ip| SocketAddr::new(*ip, local.port())));
+        own.extend(self.withheld.current.iter().map(|ip| SocketAddr::new(*ip, local.port())));
         own.push(local);
         if local.ip().is_unspecified() {
             own.extend([SocketAddr::from(([127, 0, 0, 1], local.port())), SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, local.port()))]);
@@ -795,8 +795,8 @@ impl Control {
                 self.local_candidates = local;
             }
             // 本机的地址变了，relay 那边不去连的名单跟着换。比节点晚启动的 TUN 工具只多出不给对端的地址，候选不变。
-            if candidates_changed || view.withheld != self.withheld {
-                self.withheld = view.withheld;
+            let withheld_changed = self.withheld.update(view.withheld, now);
+            if candidates_changed || withheld_changed {
                 let own = self.own_addresses();
                 for entry in self.relays.values_mut() {
                     entry.link.set_own(&own);
@@ -810,13 +810,14 @@ impl Control {
             .values()
             .filter_map(|entry| entry.link.observed(now))
             .chain(self.addr_query.observations(now).map(|observation| observation.observed));
-        let observed = from_outside(seen, &self.withheld, &self.netmap);
+        let withheld = self.withheld.screened(now);
+        let observed = from_outside(seen, &withheld, &self.netmap);
         let loopback = self.shared.port.local_addr().ip().is_loopback();
         self.mapping_varies = mapping_varies(&public_observations(&observed, loopback));
         self.diverted = diverted(self.egress_on_tunnel, &observed);
         let mapping = self.portmap.as_ref().map(PortMapper::mapped).unwrap_or_default();
-        let mapped = from_outside(mapping.udp, &self.withheld, &self.netmap);
-        let mapped_tcp = from_outside(mapping.tcp, &self.withheld, &self.netmap);
+        let mapped = from_outside(mapping.udp, &withheld, &self.netmap);
+        let mapped_tcp = from_outside(mapping.tcp, &withheld, &self.netmap);
         let mut public: Vec<SocketAddr> = observed.iter().chain(&mapped).chain(&mapped_tcp).copied().collect();
         public.sort_unstable();
         public.dedup();
@@ -1161,6 +1162,47 @@ fn eager_direct_limit() -> usize {
     *LIMIT
 }
 
+/// 本机不给对端的地址：网卡上现在的（隧道类网卡上的非公网地址，[`i3t_underlay::port::LocalView::withheld`]），和刚从
+/// 网卡上没了的。
+///
+/// TUN 工具退出、网卡没了之后，relay 和地址查询服务器经它的隧道看到的本节点地址还会留一阵（[`withheld_linger`]）。
+/// 只看网卡上现在的，那个地址就会在下一次刷新网卡时回到候选端点里。
+#[derive(Debug, Default)]
+struct Withheld {
+    /// 网卡上现在的。relay 不去连的本机地址名单（[`Control::own_addresses`]）只用这些：没了的已经不是本机的地址。
+    current: Vec<IpAddr>,
+    /// 网卡上没了的，和发现没了的时刻。
+    gone: Vec<(IpAddr, Instant)>,
+}
+
+impl Withheld {
+    /// 换成网卡上现在的这些，返回和原来的比变没变。没了的记下时刻，又回来的不再算没了，没了够久的忘掉。
+    fn update(&mut self, current: Vec<IpAddr>, now: Instant) -> bool {
+        let linger = withheld_linger();
+        self.gone.retain(|(ip, at)| !current.contains(ip) && now.saturating_duration_since(*at) < linger);
+        for ip in self.current.iter().filter(|ip| !current.contains(ip)) {
+            self.gone.push((*ip, now));
+        }
+        let changed = current != self.current;
+        self.current = current;
+        changed
+    }
+
+    /// 外面看到的本节点地址里要去掉的：网卡上现在的，和没了还不够久的。
+    fn screened(&self, now: Instant) -> Vec<IpAddr> {
+        let linger = withheld_linger();
+        let gone = self.gone.iter().filter(|(_, at)| now.saturating_duration_since(*at) < linger).map(|(ip, _)| *ip);
+        self.current.iter().copied().chain(gone).collect()
+    }
+}
+
+/// 网卡上没了的、不给对端的地址还要拦多久：经它看到的本节点地址，在 relay（[`ESTIMATE_TTL`](crate::timing::ESTIMATE_TTL)）和
+/// 地址查询（[`OBSERVATION_TTL`](i3t_underlay::addr_query::OBSERVATION_TTL)）那里最多留这么久。网卡在发现没了之前就没了，
+/// 那时看到的地址过期得只会更早。
+fn withheld_linger() -> Duration {
+    crate::timing::ESTIMATE_TTL.max(i3t_underlay::addr_query::OBSERVATION_TTL)
+}
+
 /// 过滤掉覆盖网地址：本节点的虚拟 IP 绑定在虚拟网卡（`i3t-vnet`）上，仅在覆盖网内有效，
 /// 其他节点无法通过 underlay 访问，不应纳入候选端点。
 fn outside_overlay(candidates: Vec<SocketAddr>, netmap: &Netmap) -> Vec<SocketAddr> {
@@ -1442,9 +1484,51 @@ mod tests {
     async fn the_relays_are_not_dialled_on_this_nodes_own_tunnel_addresses() {
         let mut harness = Harness::new(&[(2, &[])]);
         // 别的 relay 报的网卡地址里有梯子 TUN 的 198.18.0.1，本机的梯子也是这个地址：不算上它，就会连到本机。
-        harness.control.withheld = vec!["198.18.0.1".parse().unwrap()];
+        harness.control.withheld.current = vec!["198.18.0.1".parse().unwrap()];
         let port = harness.me().port();
         assert!(harness.control.own_addresses().contains(&SocketAddr::from(([198, 18, 0, 1], port))));
+    }
+
+    #[test]
+    fn a_tunnel_address_that_left_the_interfaces_stays_out_until_what_was_seen_through_it_has_expired() {
+        let tailscale: IpAddr = "100.101.102.103".parse().unwrap();
+        let start = Instant::now();
+        let mut withheld = Withheld::default();
+        assert!(withheld.update(vec![tailscale], start));
+        assert!(!withheld.update(vec![tailscale], start + LOCAL_ADDRESS_REFRESH), "没变");
+        assert_eq!(withheld.screened(start), [tailscale]);
+
+        // Tailscale 退出了：网卡上没了，但 relay 和地址查询服务器经它的隧道看到的地址还留着。
+        let gone = start + Duration::from_secs(30);
+        assert!(withheld.update(Vec::new(), gone));
+        assert!(withheld.current.is_empty(), "已经不是本机的地址：relay 不去连的名单里不再有它");
+        let later = gone + withheld_linger() - Duration::from_millis(1);
+        assert!(!withheld.update(Vec::new(), later));
+        assert_eq!(withheld.screened(later), [tailscale], "经它看到的还没过期：照样从外面看到的地址里去掉");
+        let expired = gone + withheld_linger();
+        assert!(withheld.screened(expired).is_empty(), "经它看到的都过期了");
+        withheld.update(Vec::new(), expired);
+        assert!(withheld.gone.is_empty(), "忘掉");
+
+        // 没了又回来：照旧是网卡上的，不重复记。
+        withheld.update(vec![tailscale], gone);
+        withheld.update(Vec::new(), gone + LOCAL_ADDRESS_REFRESH);
+        withheld.update(vec![tailscale], gone + 2 * LOCAL_ADDRESS_REFRESH);
+        assert_eq!((withheld.screened(gone + 2 * LOCAL_ADDRESS_REFRESH), withheld.gone.len()), (vec![tailscale], 0));
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_that_went_away_leaves_the_relay_list_at_once_and_the_observations_later() {
+        let mut harness = Harness::new(&[(2, &[])]);
+        let tunnel: IpAddr = "198.18.0.1".parse().unwrap();
+        harness.control.withheld.current = vec![tunnel];
+        // 测试的端口绑在回环上，网卡上看不到不给对端的地址：就像梯子刚退出。
+        let now = Instant::now();
+        harness.control.local_refreshed = None;
+        harness.control.refresh_endpoints(now);
+        let port = harness.me().port();
+        assert!(!harness.control.own_addresses().contains(&SocketAddr::new(tunnel, port)));
+        assert_eq!(harness.control.withheld.screened(now), [tunnel]);
     }
 
     #[test]
