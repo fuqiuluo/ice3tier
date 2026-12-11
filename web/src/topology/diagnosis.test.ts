@@ -369,6 +369,31 @@ describe('逐项检查', () => {
     expect(nat(list)?.advice).toBe(d.advice.nat({ name: 'b' }))
   })
 
+  it('一端自己报的原因盖住了它手上没有对端的地址时，看它手上有几个：默认路由在梯子上照样只是说明', () => {
+    // a 在对称型 NAT 后面，手上也没有 b 的地址：a 报的是映射随对端变化，可它没有打洞。b 的默认路由在梯子上。
+    const sides = [
+      failedSide(1, 'no', { mapping_varies: true, failure: 'mapping_varies', candidates: 0 }),
+      failedSide(2, 'default_route'),
+    ]
+    const direct = {
+      ...DIRECT,
+      ok: false,
+      kind: null,
+      problem: { code: 'mapping_varies', node: 1, message: '' },
+      sides,
+    }
+    const list = checks(input({ test: { ...TEST, direct } }))
+    expect(status(list, 'nat')).toBe('warn')
+    expect(value(list, 'nat')).toBe(d.value.symmetric({ name: 'a' }))
+    expect(nat(list)?.note).toBe(d.note.defaultRoute({ name: 'b' }))
+    // 旧版本的节点不报手上有几个（`null`）：照旧按它报的原因算。
+    const old = sides.map((side) => ({ ...side, candidates: null }))
+    const reported = checks(input({ test: { ...TEST, direct: { ...direct, sides: old } } }))
+    expect(value(reported, 'nat')).toBe(
+      [d.value.symmetric({ name: 'a' }), d.value.defaultRoute({ name: 'b' })].join(' · '),
+    )
+  })
+
   it('有别的问题时，默认路由在梯子上的说明不丢；建议先给更确定的问题，不管它在哪一端', () => {
     // a 只是默认路由在梯子上（已经加了直连规则），b 在对称型 NAT 后面。
     const sides = [side(1, 'default_route'), failedSide(2, 'no', { mapping_varies: true, failure: 'mapping_varies' })]

@@ -1,4 +1,4 @@
-import { type HostReport, type NodeDetail, type PathLeg, type TestView } from '@/api/types'
+import { type DirectSide, type HostReport, type NodeDetail, type PathLeg, type TestView } from '@/api/types'
 import { t } from '@/i18n'
 import { formatBytes } from '@/lib/format'
 import { msText, permilleText, problemText, rateText } from '@/lib/tests'
@@ -293,6 +293,12 @@ function transport({ path }: DiagnosisInput): Check {
  */
 const NOT_PUNCHED = new Set(['dial_out_only', 'relay_only', 'not_connected', 'no_candidates'])
 
+/**
+ * 这一端没有打洞。节点自己挑原因时也先挑 UDP 不通、映射随对端变化，手上没有对端的地址会被盖住，所以还要看它手上有
+ * 几个对端的地址（旧版本不报时是 `null`）。
+ */
+const notPunched = (side: DirectSide) => NOT_PUNCHED.has(side.failure ?? '') || (!side.ok && side.candidates === 0)
+
 /** "NAT 与 UDP"的建议先给哪一端的哪个问题：数小的先。确定的问题在前，只是默认路由在梯子、VPN 上的排最后。 */
 const ADVICE_RANK = { udp: 0, addresses: 1, symmetric: 2, defaultRoute: 3 } as const
 
@@ -307,7 +313,7 @@ function nat({ a, b, test, nodes }: DiagnosisInput): Check {
     direct?.state === 'done' &&
     direct.ok === false &&
     !NOT_PUNCHED.has(direct.problem?.code ?? '') &&
-    !direct.sides.some((side) => NOT_PUNCHED.has(side.failure ?? ''))
+    !direct.sides.some(notPunched)
   for (const node of [a, b]) {
     if (node === undefined) continue
     const side = direct?.sides.find((candidate) => candidate.node === node.id)
