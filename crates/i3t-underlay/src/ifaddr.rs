@@ -101,9 +101,18 @@ pub fn candidates(interfaces: &[InterfaceAddr]) -> Vec<IpAddr> {
 
 /// 网卡上的地址里，[`candidates`] 因为在隧道类网卡上而去掉的那些。它们照样是本机的地址：别人看到本节点从这样的地址来，
 /// 说明是经那个工具的隧道连过去的，这个地址也不该再报给对端；relay 的地址里有它们时，连过去就是连本机。排好序、去掉了重复的。
+///
+/// 同一个地址也在别的网卡上、在那里是候选时不算：它报给了对端，对端看到本节点从它来、relay 看到它都是对的。两份名单
+/// 不会有同一个地址。
 #[must_use]
 pub fn withheld(interfaces: &[InterfaceAddr]) -> Vec<IpAddr> {
-    sorted(interfaces.iter().filter(|interface| is_candidate(interface.ip) && kept_back(interface)).map(|interface| interface.ip))
+    let candidate = |ip: IpAddr| interfaces.iter().any(|interface| interface.ip == ip && !kept_back(interface));
+    sorted(
+        interfaces
+            .iter()
+            .filter(|interface| is_candidate(interface.ip) && kept_back(interface) && !candidate(interface.ip))
+            .map(|interface| interface.ip),
+    )
 }
 
 /// 隧道类网卡上的非公网地址。
@@ -383,6 +392,14 @@ mod tests {
         // macOS：utun 上的 Tailscale 地址不要。
         let mac = [nic("en0", LinkType::Apple, "192.168.1.30"), nic("utun5", LinkType::Apple, "100.70.0.1")];
         assert_eq!(candidates(&mac), ips(&["192.168.1.30"]));
+    }
+
+    #[test]
+    fn an_address_on_a_physical_adapter_and_a_tunnel_at_once_is_a_candidate_and_not_withheld() {
+        // 同一个 10.10.10.8 既在 eth0 上，也在 wg0 上：它报给了对端，对端看到本节点从它来是对的。
+        let both = [nic("eth0", linux(1), "10.10.10.8"), nic("wg0", linux(65534), "10.10.10.8"), nic("wg0", linux(65534), "10.8.0.2")];
+        assert_eq!(candidates(&both), ips(&["10.10.10.8"]));
+        assert_eq!(withheld(&both), ips(&["10.8.0.2"]));
     }
 
     #[test]
