@@ -308,10 +308,12 @@ function nat({ a, b, test, nodes }: DiagnosisInput): Check {
   const advices: { rank: number; text: string }[] = []
   let known = false
   // 直连确实打过洞、没有成。测试还在进行、跳过了、没有上报，配置挡住了，有一端没有对端的地址时都不算。
+  // 两端都要报了：controller 收到发起的一端的结果就算这一项做完了，另一端没报时不知道它打没打。
   const direct = test?.direct
   const directFailed =
     direct?.state === 'done' &&
     direct.ok === false &&
+    direct.sides.length === 2 &&
     !NOT_PUNCHED.has(direct.problem?.code ?? '') &&
     !direct.sides.some(notPunched)
   for (const node of [a, b]) {

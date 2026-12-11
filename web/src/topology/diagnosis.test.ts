@@ -286,20 +286,22 @@ describe('逐项检查', () => {
     const reported = checks(input({ test: undefined, b: { ...B, diverted: 'default_route' } }))
     expect(status(reported, 'nat')).toBe('pass')
 
-    const failed: TestView = {
-      ...TEST,
-      direct: {
-        ...DIRECT,
-        ok: false,
-        kind: null,
-        problem: { code: 'timeout', node: 2, message: '' },
-        sides: [failedSide(2, 'default_route')],
-      },
+    const failedDirect = {
+      ...DIRECT,
+      ok: false,
+      kind: null,
+      problem: { code: 'timeout', node: 2, message: '' },
+      sides: [failedSide(1, 'no'), failedSide(2, 'default_route')],
     }
-    const failing = checks(input({ test: failed }))
+    const failing = checks(input({ test: { ...TEST, direct: failedDirect } }))
     expect(status(failing, 'nat')).toBe('warn')
     expect(value(failing, 'nat')).toBe(d.value.defaultRoute({ name: 'b' }))
     expect(nat(failing)?.advice).toBe(d.advice.diverted({ name: 'b' }))
+    // 只有发起的一端报了（另一端缺报，controller 照样算这一项做完了）：不知道另一端打没打，只是说明。
+    const oneSide = { ...failedDirect, sides: [failedSide(2, 'default_route')] }
+    const unanswered = checks(input({ test: { ...TEST, direct: oneSide } }))
+    expect(status(unanswered, 'nat')).toBe('pass')
+    expect(nat(unanswered)?.note).toBe(d.note.defaultRoute({ name: 'b' }))
   })
 
   it('直连没有真的试完、配置挡住了、或者没有对端的地址：默认路由在梯子上照样只是说明', () => {
