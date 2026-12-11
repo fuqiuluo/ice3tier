@@ -218,9 +218,10 @@ pub fn default_route_on_tunnel(interfaces: &[InterfaceAddr], ipv6: bool) -> Opti
     }
 }
 
-/// 本机地址 `source` 所在的网卡是不是隧道类的。`source` 不在列表里的网卡上时是 `None`。
+/// 本机地址 `source` 所在的网卡是不是隧道类的（IPv4 映射的 IPv6 地址按 IPv4 算）。`source` 不在列表里的网卡上时是 `None`。
 #[must_use]
 pub fn on_tunnel(source: IpAddr, interfaces: &[InterfaceAddr]) -> Option<bool> {
+    let source = source.to_canonical();
     interfaces.iter().find(|interface| interface.ip == source).map(InterfaceAddr::on_tunnel)
 }
 
@@ -413,6 +414,7 @@ mod tests {
     fn the_adapter_a_route_leaves_by_decides_whether_it_is_on_a_tunnel() {
         let interfaces = [nic("WLAN", LinkType::Windows(71), "192.168.1.20"), nic("Mihomo", LinkType::Windows(53), "198.18.0.1")];
         assert_eq!(on_tunnel("198.18.0.1".parse().unwrap(), &interfaces), Some(true));
+        assert_eq!(on_tunnel("::ffff:198.18.0.1".parse().unwrap(), &interfaces), Some(true), "IPv4 映射的写法按 IPv4 算");
         assert_eq!(on_tunnel("192.168.1.20".parse().unwrap(), &interfaces), Some(false));
         assert_eq!(on_tunnel("192.168.9.9".parse().unwrap(), &interfaces), None, "不在任何网卡上");
     }

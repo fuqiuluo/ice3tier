@@ -282,7 +282,8 @@ impl UdpPort {
     /// 就在隧道类网卡上时才知道（是）。绑在回环上（测试）不看。
     #[must_use]
     pub fn local_view(&self) -> LocalView {
-        let ip = self.local.ip();
+        // 绑在 IPv4 映射的 IPv6 地址上（`[::ffff:127.0.0.1]`）时按 IPv4 看。
+        let ip = self.local.ip().to_canonical();
         if ip.is_loopback() {
             return LocalView { candidates: vec![self.local], withheld: Vec::new(), via_tunnel: None };
         }
@@ -594,6 +595,13 @@ mod tests {
         assert_eq!(port.local_candidates(), [port.local_addr()]);
         assert_ne!(port.local_addr().port(), 0);
         // 绑在回环上（测试里的节点）：不去看这台机器的默认路由，开着梯子的开发机上也一样。
+        assert_eq!(port.local_view(), LocalView { candidates: vec![port.local_addr()], withheld: Vec::new(), via_tunnel: None });
+    }
+
+    #[tokio::test]
+    async fn a_port_bound_to_the_mapped_form_of_loopback_counts_as_loopback() {
+        // 有的系统不让 IPv6 的 socket 绑 IPv4 映射的地址。
+        let Ok(port) = UdpPort::bind("[::ffff:127.0.0.1]:0".parse().unwrap()) else { return };
         assert_eq!(port.local_view(), LocalView { candidates: vec![port.local_addr()], withheld: Vec::new(), via_tunnel: None });
     }
 
