@@ -5,7 +5,7 @@ use i3t_model::control::{Declared, Hello, PROTOCOL_REVISION, Report, ToControlle
 use i3t_model::netmap::{self, Attachment, Congestion, ExitRole, ForwardProtocol, LaneMode, ListenerProtocol, Reach, Verifier};
 
 use super::super::Controller;
-use super::super::testing::{CAN_DO_ALL, Lab, REMOTE, proxy};
+use super::super::testing::{CAN_DO_ALL, Lab, REMOTE, hello, proxy};
 use super::{add_rule, drop_default_rule, peer_ids, relations, rename};
 
 /// 启用 relay 的设置：只有带宽上限，地址由 controller 自己找出来。
@@ -32,6 +32,40 @@ fn the_default_network_is_fully_connected() {
     let seen = lab.netmap(nodes[1]).peer(nodes[0]).cloned().unwrap();
     assert_eq!((seen.key, seen.name, seen.virtual_ip), (first.key, first.name, first.virtual_ip));
     assert_eq!(seen.endpoints, vec![std::net::SocketAddr::new(REMOTE, 20330)], "来源 IP 加自报的端口是一个候选端点");
+}
+
+#[test]
+fn a_source_address_the_node_keeps_back_never_reaches_a_peer_when_the_node_says_so_on_hello() {
+    // 节点经 Tailscale 这类工具连 controller，来源地址（REMOTE）是它隧道网卡上的地址，节点报到时就带着网卡地址。第一次
+    // 上报之前、换了网卡之后重新连上来时算出来的 netmap 里，都不该有这个地址。
+    let mut lab = Lab::new();
+    let network = lab.network("home");
+    let mut b = lab.join(network.id, &[]);
+    lab.settle(&mut [&mut b]);
+    let tunnel = Hello { local_addresses: Some([REMOTE].into()), ..hello(Declared::default()) };
+    let mut a = lab.join_as(network.id, &tunnel);
+    lab.settle(&mut [&mut a, &mut b]);
+    let (id, observed) = (a.id, std::net::SocketAddr::new(REMOTE, 20330));
+    let offered = |b: &super::super::testing::Member, since: usize| {
+        b.snapshots[since..].iter().filter_map(|netmap| netmap.peer(id)).any(|peer| peer.endpoints.contains(&observed))
+    };
+    assert!(b.netmap().peer(id).is_some());
+    assert!(!offered(&b, 0), "第一次连上来：还没上报，报到时就知道了");
+
+    // 上报时隧道网卡还没起来，来源地址不在网卡上（中间隔着 NAT），照旧补进去。之后隧道网卡起来了，经它重新连上来。
+    let lan: std::net::SocketAddr = "192.168.1.5:20330".parse().unwrap();
+    let report = Report { endpoints: vec![lan], local_addresses: Some([lan.ip()].into()), ..Report::default() };
+    a.send(&lab.controller, ToController::Report(Box::new(report)));
+    lab.settle(&mut [&mut a, &mut b]);
+    assert_eq!(b.netmap().peer(id).unwrap().endpoints, [lan, observed]);
+    lab.controller.disconnect(a.session);
+    lab.settle(&mut [&mut b]);
+    let since = b.snapshots.len();
+    let tunnel = Hello { local_addresses: Some([lan.ip(), REMOTE].into()), ..hello(Declared::default()) };
+    let mut a = lab.connect_as(a.key, &tunnel).unwrap();
+    lab.settle(&mut [&mut a, &mut b]);
+    assert_eq!(b.netmap().peer(id).unwrap().endpoints, [lan]);
+    assert!(!offered(&b, since), "记着的网卡地址是旧的：报到时带着的新的算数");
 }
 
 #[test]

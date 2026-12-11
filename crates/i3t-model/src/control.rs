@@ -305,6 +305,11 @@ pub struct Hello {
     /// 节点接不接受吞吐测试（本机配置文件里的开关，默认接受）。只有节点协议至少是 [`TEST_REVISION`] 时才有意义。
     #[serde(default)]
     pub throughput_tests: bool,
+    /// 本机网卡上的地址，同 [`Report::local_addresses`]。报到时就带着：controller 看到的来源地址算不算节点的候选端点
+    /// 要看它（节点经别的工具的隧道连 controller 时，来源地址是它有意不给的），等到第一次上报，中间算出来的 netmap 里
+    /// 就有了它。注册时那一条连接和旧版本节点不报，解析为 `None`。
+    #[serde(default)]
+    pub local_addresses: Option<Box<[IpAddr]>>,
 }
 
 /// 节点能不能自己更新。不能的节点 controller 不会让它更新，界面上标出原因和手动更新的做法。
@@ -371,7 +376,8 @@ pub struct Report {
     /// 本节点当前的 UDP 候选端点：网卡地址、反射地址、端口映射。
     #[serde(default)]
     pub endpoints: Vec<SocketAddr>,
-    /// 本机网卡上的地址（回环和链路本地的除外），不管它们在不在网络的地址段里，最多 [`MAX_LOCAL_ADDRESSES`] 个。
+    /// 本机网卡上的地址（回环和链路本地的除外），不管它们在不在网络的地址段里，最多 [`MAX_LOCAL_ADDRESSES`] 个。超过时
+    /// 先留隧道类网卡上不当候选的那些：controller 靠它们认出节点有意不给的来源地址。
     /// `endpoints` 无法区分哪些来自本地网卡且排除了网络地址段内的地址，因此单独上报：controller 用作 relay 地址，
     /// 并在其落入网络地址段时发出提醒。旧版本节点不上报，解析为 `None`。使用切片而非 `Vec` 是为了减小消息枚举尺寸。
     #[serde(default)]

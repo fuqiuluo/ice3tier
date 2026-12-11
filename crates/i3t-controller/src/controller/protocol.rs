@@ -425,6 +425,10 @@ impl Inner {
             tracing::info!(node = %node.id, name = %node.name, "relay 地址已变更");
             whole_network = true;
         }
+        // 报到时带着的网卡地址：来源地址是不是节点有意不给的要看它（`candidate_endpoints`），不能等第一次上报。
+        if let Some(local) = &hello.local_addresses {
+            self.local_addresses_seen(node, local)?;
+        }
         Ok(if whole_network { Seeds::All } else { Seeds::Nodes(affected) })
     }
 
@@ -527,12 +531,8 @@ impl Inner {
         self.relay_tries_reported(&node, &report.relays, &relays)?;
         self.vnet_reported(&node, report.vnet.as_deref());
 
-        if let Some(local) = report.local_addresses {
-            let mut local = local.into_vec();
-            local.truncate(MAX_LOCAL_ADDRESSES);
-            if node.local_addresses.as_ref() != Some(&local) {
-                self.local_addresses_reported(&mut node, local)?;
-            }
+        if let Some(local) = &report.local_addresses {
+            self.local_addresses_seen(&mut node, local)?;
         }
 
         let mut endpoints: Vec<SocketAddr> = Vec::with_capacity(report.endpoints.len().min(MAX_ENDPOINTS));
@@ -615,6 +615,15 @@ impl Inner {
             let holders = self.holders_of(node.id);
             self.defer_report(node.network, holders);
         }
+    }
+
+    /// 节点报了网卡地址（报到或者上报时）：最多收 [`MAX_LOCAL_ADDRESSES`] 个，和记着的不一样时记下来。
+    fn local_addresses_seen(&mut self, node: &mut NodeRecord, local: &[IpAddr]) -> Result<(), Error> {
+        let local = &local[..local.len().min(MAX_LOCAL_ADDRESSES)];
+        if node.local_addresses.as_deref() == Some(local) {
+            return Ok(());
+        }
+        self.local_addresses_reported(node, local.to_vec())
     }
 
     /// 节点报的网卡地址变了。它是 relay 的话，它的地址跟着变，全网的节点都要知道。controller 看到的来源地址算不算它的

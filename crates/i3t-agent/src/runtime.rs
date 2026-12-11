@@ -182,17 +182,15 @@ impl Runtime {
             .chain(listeners.iter().map(|listener| listener.traffic.bytes_down))
             .chain(forwards.iter().map(|forward| forward.traffic.bytes_down))
             .sum::<u64>();
-        // 本机网卡上的地址，不管在不在网络的地址段里（controller 拿它找 relay 的地址、提醒地址段重叠）。
-        // 虚拟网卡上放的是本节点自己的虚拟 IP，不算这台机器所在的网络。
-        let own = self.netmap.borrow().me.virtual_ip;
-        let local_addresses = i3t_underlay::ifaddr::local_addresses()
-            .into_iter()
-            .filter(|ip| ip.to_canonical() != std::net::IpAddr::V4(own))
-            .take(MAX_LOCAL_ADDRESSES)
-            .collect();
+        // 本机网卡上的地址，不管在不在网络的地址段里（controller 拿它找 relay 的地址、提醒地址段重叠，认出节点有意不给的
+        // 来源地址）。虚拟网卡上放的是本节点自己的虚拟 IP，不算这台机器所在的网络。
+        let own = std::net::IpAddr::V4(self.netmap.borrow().me.virtual_ip);
+        let interfaces: Vec<_> =
+            i3t_underlay::ifaddr::interface_addresses().into_iter().filter(|interface| interface.ip.to_canonical() != own).collect();
+        let local_addresses = i3t_underlay::ifaddr::reported(&interfaces, MAX_LOCAL_ADDRESSES);
         Report {
             endpoints: self.endpoint.endpoints(),
-            local_addresses: Some(local_addresses),
+            local_addresses: Some(local_addresses.into()),
             mapping_varies: self.endpoint.mapping_varies(),
             diverted: self.endpoint.diverted(),
             attached: self.endpoint.attached(),

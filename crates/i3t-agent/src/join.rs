@@ -69,6 +69,8 @@ pub fn hello(config: &Config, program: &Program) -> Hello {
         protocol: PROTOCOL_REVISION,
         self_update: Some(program.self_update()),
         throughput_tests: config.tests.throughput,
+        // 连上之后每次报到时才填（见 `control`）：注册时那一条连接用不着。
+        local_addresses: None,
     }
 }
 

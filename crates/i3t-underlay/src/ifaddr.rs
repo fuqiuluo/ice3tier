@@ -16,15 +16,17 @@ const IF_TYPE_PROP_VIRTUAL: u32 = 53;
 const PUBLIC_V4: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
 const PUBLIC_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
 
-/// 本机网卡上能用的地址，包括隧道类网卡（[`is_tunnel`]）上的。去掉了回环地址和链路本地地址：前者无法从其他主机访问，
-/// 后者需指定接口索引才有效。当直连的候选端点用的是 [`candidate_addresses`]。
+/// 报给 controller 的本机地址：`interfaces` 上能用的地址，包括隧道类网卡（[`is_tunnel`]）上的，最多 `limit` 个。去掉了回环
+/// 地址和链路本地地址：前者无法从其他主机访问，后者需指定接口索引才有效。当直连的候选端点用的是 [`candidate_addresses`]。
 ///
-/// 无法获取网络接口列表时记录警告并返回空列表，节点可继续运行，仅缺少局域网候选地址。
+/// 超过 `limit` 个时先留 [`withheld`] 的：节点经别的工具的隧道连 controller 时，controller 看到的来源地址是它们，要靠这份
+/// 名单才认得出那是节点有意不给的。排好序、去掉了重复的。
 #[must_use]
-pub fn local_addresses() -> Vec<IpAddr> {
-    let mut addresses: Vec<IpAddr> = listed().iter().map(|interface| interface.ip).filter(|&ip| is_candidate(ip)).collect();
+pub fn reported(interfaces: &[InterfaceAddr], limit: usize) -> Vec<IpAddr> {
+    let held = withheld(interfaces);
+    let rest = sorted(interfaces.iter().map(|interface| interface.ip).filter(|&ip| is_candidate(ip) && !held.contains(&ip)));
+    let mut addresses: Vec<IpAddr> = held.into_iter().chain(rest).take(limit).collect();
     addresses.sort_unstable();
-    addresses.dedup();
     addresses
 }
 
@@ -395,6 +397,21 @@ mod tests {
     }
 
     #[test]
+    fn the_addresses_kept_back_are_the_last_to_be_cut_from_the_report() {
+        // 一台开着很多 Docker 网桥的机器，另有 Tailscale：Tailscale 的地址排在后面（`fd7a:…` 在 IPv6 里也靠后）。
+        let mut interfaces: Vec<InterfaceAddr> =
+            (1..=40).map(|n| nic(&format!("br-{n}"), linux(1), &format!("172.{}.0.1", 15 + n))).collect();
+        interfaces.push(nic("tailscale0", linux(65534), "100.101.102.103"));
+        interfaces.push(nic("tailscale0", linux(65534), "fd7a:115c:a1e0::1234"));
+        let kept = reported(&interfaces, 32);
+        assert_eq!(kept.len(), 32);
+        assert!(kept.contains(&"100.101.102.103".parse().unwrap()) && kept.contains(&"fd7a:115c:a1e0::1234".parse().unwrap()));
+        assert!(kept.is_sorted());
+        // 没超过时就是全部。
+        assert_eq!(reported(&interfaces[38..], 32), ips(&["172.54.0.1", "172.55.0.1", "100.101.102.103", "fd7a:115c:a1e0::1234"]));
+    }
+
+    #[test]
     fn an_address_on_a_physical_adapter_and_a_tunnel_at_once_is_a_candidate_and_not_withheld() {
         // 同一个 10.10.10.8 既在 eth0 上，也在 wg0 上：它报给了对端，对端看到本节点从它来是对的。
         let both = [nic("eth0", linux(1), "10.10.10.8"), nic("wg0", linux(65534), "10.10.10.8"), nic("wg0", linux(65534), "10.8.0.2")];
@@ -438,7 +455,7 @@ mod tests {
 
     #[test]
     fn listing_never_contains_unusable_addresses() {
-        let local = local_addresses();
+        let local = reported(&interface_addresses(), usize::MAX);
         assert!(local.iter().all(|ip| is_candidate(*ip)));
         assert!(candidate_addresses().iter().all(|ip| local.contains(ip)), "候选是网卡地址里的一部分");
     }

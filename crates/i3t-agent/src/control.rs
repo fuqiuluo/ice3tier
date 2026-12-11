@@ -432,11 +432,14 @@ impl Worker {
     async fn session(&mut self, was_online: &mut bool) -> anyhow::Result<Ended> {
         let stream = self.connect().await?;
         let (reader, mut writer) = tokio::io::split(stream);
-        let hello = self.setup.hello.borrow_and_update().clone();
+        // 报到时带上本机网卡上的地址（和马上要报的那份一样）：controller 拿它认出节点有意不给的来源地址，不能等上报。
+        let first = (self.setup.report)();
+        let mut hello = self.setup.hello.borrow_and_update().clone();
+        hello.local_addresses.clone_from(&first.local_addresses);
         write_message(&mut writer, &ToController::Hello(hello)).await?;
         let mut session = Session::default();
         // 报到之后马上上报一次：完整的路由表，和更新的状态。controller 等这一次到了才会给节点下发更新指令。
-        self.report(&mut writer, &mut session).await?;
+        self.send_report(&mut writer, &mut session, first).await?;
 
         // 读一帧不能被打断（长度和内容分两次读），所以交给单独的任务，这里只从队列里取完整的消息。
         let mut inbound = spawn_reader(reader);
@@ -525,7 +528,10 @@ impl Worker {
 
     /// 上报一次。这条连接上的第一次带完整的路由表，之后只带变化的条目。
     async fn report<W: AsyncWrite + Unpin>(&self, writer: &mut W, session: &mut Session) -> anyhow::Result<()> {
-        let mut report = (self.setup.report)();
+        self.send_report(writer, session, (self.setup.report)()).await
+    }
+
+    async fn send_report<W: AsyncWrite + Unpin>(&self, writer: &mut W, session: &mut Session, mut report: Report) -> anyhow::Result<()> {
         report.routes_full = !session.reported;
         (report.routes, report.route_kinds) = session.routes_to_report(report.routes, report.route_kinds);
         session.reported = true;
@@ -873,7 +879,7 @@ mod tests {
             key: Arc::new(NodeKey::generate().unwrap()),
             initial: Arc::new(netmap(1)),
             hello: hello_rx,
-            report: Box::new(|| Report { flows: 3, ..Report::default() }),
+            report: Box::new(|| Report { flows: 3, local_addresses: Some(["192.168.1.5".parse().unwrap()].into()), ..Report::default() }),
             route: Box::new(|peer| RouteAnswer { peer, route: None, rtt_ms: None, since: None, detail: None, connection_rtt_ms: None }),
             backbone: Box::new(Vec::new),
             report_now: Arc::new(Notify::new()),
@@ -994,10 +1000,12 @@ mod tests {
         let (_dir, state) = temp_state();
         let (_link, _hello) = link(&controller, state);
         let (mut stream, _) = controller.accept().await;
-        assert!(matches!(expect::<ToController>(&mut stream).await, ToController::Hello(_)));
+        let ToController::Hello(hello) = expect(&mut stream).await else { panic!("第一条应该是报到") };
         // 不等 controller 说话：报到之后的下一条就是上报。controller 要靠它才知道节点的更新状态。
         let ToController::Report(first) = expect(&mut stream).await else { panic!("报到之后应该马上上报") };
         assert_eq!((first.flows, first.routes_full), (3, true));
+        assert!(hello.local_addresses.is_some(), "报到时就带着网卡地址");
+        assert_eq!(hello.local_addresses, first.local_addresses, "和马上报的那份一样");
         let later = expect_report(&mut stream).await;
         assert!(!later.routes_full, "之后的定时上报只带变化的路由");
     }
