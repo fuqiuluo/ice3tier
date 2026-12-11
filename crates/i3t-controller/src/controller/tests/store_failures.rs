@@ -98,6 +98,30 @@ fn a_withdrawn_relay_whose_new_address_cannot_be_saved_is_not_left_half_done() {
 }
 
 #[test]
+fn a_withdrawn_relay_whose_addresses_or_candidates_cannot_be_saved_is_not_left_half_done() {
+    // 报到时带着的网卡地址和候选端点，和撤回的声明、来源地址一起写：哪一样写不进去，别的也都不留下。
+    let lan: SocketAddr = "192.168.1.5:20330".parse().unwrap();
+    let back = Hello { local_addresses: Some([lan.ip()].into()), endpoints: Some([lan].into()), ..hello(Declared::default()) };
+    for column in ["local_addresses", "endpoints"] {
+        let mut lab = Lab::new();
+        let (network, relay, mut client) = relay_gone_offline(&mut lab);
+
+        block(&lab, column);
+        assert!(lab.connect_as(relay.key, &back).is_err(), "{column}");
+        assert!(lab.controller.node(network, relay.id).unwrap().node.relay.is_some(), "{column}：relay 关了，却没人告诉用着它的节点");
+        let stored = lab.controller.lock().store.node(relay.id).unwrap().unwrap();
+        assert_eq!((stored.local_addresses, stored.endpoints), (None, Vec::new()), "{column}：另一样也没有先记下");
+
+        unblock(&lab, column);
+        lab.connect_as(relay.key, &back).unwrap();
+        lab.settle(&mut [&mut client]);
+        assert!(client.netmap().relays.is_empty(), "{column}");
+        let stored = lab.controller.lock().store.node(relay.id).unwrap().unwrap();
+        assert_eq!((stored.local_addresses, stored.endpoints), (Some(vec![lan.ip()]), vec![lan]), "{column}");
+    }
+}
+
+#[test]
 fn a_node_whose_last_seen_time_cannot_be_recorded_still_comes_online() {
     let mut lab = Lab::new();
     let (_, relay, mut client) = relay_gone_offline(&mut lab);

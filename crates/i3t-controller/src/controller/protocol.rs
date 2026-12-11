@@ -391,9 +391,21 @@ impl Inner {
         let declared_changed = *node != before;
         node.observed = self.observed_endpoint(remote, hello.port);
         let observed_changed = node.observed != before.observed;
+        // 报到时带着的网卡地址和候选端点：来源地址是不是节点有意不给的要拿这两份比（`candidate_endpoints`），不能等第一次
+        // 上报。记着的候选是上一次连接时报的，不换掉的话，旧版本报过的隧道网卡上的地址会一直发到那时候。
+        if let Some(local) = &hello.local_addresses {
+            node.local_addresses = Some(local[..local.len().min(MAX_LOCAL_ADDRESSES)].to_vec());
+        }
+        if let Some(endpoints) =
+            hello.endpoints.as_deref().map(usable_endpoints).filter(|endpoints| !same_endpoints(&node.endpoints, endpoints))
+        {
+            node.endpoints = endpoints;
+        }
+        let local_changed = node.local_addresses != before.local_addresses;
+        let endpoints_changed = node.endpoints != before.endpoints;
         // 在同一事务内原子写入：若只写入部分变更即返回（例如能力已关闭但未返回待重算节点集合），
-        // 将导致无人触发重算。当没有任何变更时（大多数重连场景）无需开启事务。
-        if declared_changed || observed_changed {
+        // 将导致无人触发重算。当没有任何变更时（大多数重连场景）无需开启事务。要重算谁都等提交之后再安排。
+        if declared_changed || observed_changed || local_changed || endpoints_changed {
             self.store.atomically(|store| {
                 for (action, what) in &withdrawn {
                     let detail = format!("节点 {} 撤回了声明，{what}已关闭", node.name);
@@ -405,6 +417,12 @@ impl Inner {
                 }
                 if observed_changed {
                     store.set_node_observed(node.id, node.observed)?;
+                }
+                if local_changed {
+                    store.set_node_local_addresses(node.id, node.local_addresses.as_deref().unwrap_or_default())?;
+                }
+                if endpoints_changed {
+                    store.set_node_endpoints(node.id, &node.endpoints)?;
                 }
                 Ok::<_, Error>(())
             })?;
@@ -420,19 +438,18 @@ impl Inner {
             let holders = self.holders_of(node.id);
             self.defer(node.network, holders, self.timing.report_coalesce);
         }
-        // relay 的地址写在全网每个节点的 netmap 里：声明的或者 controller 看到的地址变了，大家都要知道。
+        // 报到时带着的候选换掉了记着的，或者网卡地址变了、来源地址补不补跟着变：看得到它的节点要知道。
+        if (local_changed || endpoints_changed) && crate::netmap::candidate_endpoints(node) != crate::netmap::candidate_endpoints(&before) {
+            let holders = self.holders_of(node.id);
+            self.defer_report(node.network, holders);
+        }
+        if local_changed {
+            warn_of_range_overlap(node, cidr);
+        }
+        // relay 的地址写在全网每个节点的 netmap 里：声明的、controller 看到的或者网卡上的地址变了，大家都要知道。
         if node.relay.is_some() && node_addresses::relay_addresses(node, cidr) != addresses_before {
             tracing::info!(node = %node.id, name = %node.name, "relay 地址已变更");
             whole_network = true;
-        }
-        // 报到时带着的网卡地址和候选端点：来源地址是不是节点有意不给的要拿这两份比（`candidate_endpoints`），不能等第一次
-        // 上报。记着的候选是上一次连接时报的，不换掉的话，旧版本报过的隧道网卡上的地址会一直发到那时候。先记网卡地址，
-        // 和上报时一样：没报过网卡地址的节点，relay 的地址是拿候选端点凑的，要在候选换掉之前比出它变没变。
-        if let Some(local) = &hello.local_addresses {
-            self.local_addresses_seen(node, local)?;
-        }
-        if let Some(endpoints) = &hello.endpoints {
-            self.endpoints_on_hello(node, endpoints)?;
         }
         Ok(if whole_network { Seeds::All } else { Seeds::Nodes(affected) })
     }
@@ -616,21 +633,8 @@ impl Inner {
         }
     }
 
-    /// 节点报到时带着的候选端点：和记着的不是同一组时换掉，看得到它的节点要知道。挂靠不动，那要等上报。
-    fn endpoints_on_hello(&mut self, node: &mut NodeRecord, reported: &[SocketAddr]) -> Result<(), Error> {
-        let endpoints = usable_endpoints(reported);
-        if same_endpoints(&node.endpoints, &endpoints) {
-            return Ok(());
-        }
-        tracing::debug!(node = %node.id, endpoints = endpoints.len(), "节点报到时带着的端点和记着的不一样");
-        self.store.set_node_endpoints(node.id, &endpoints)?;
-        node.endpoints = endpoints;
-        let holders = self.holders_of(node.id);
-        self.defer_report(node.network, holders);
-        Ok(())
-    }
-
-    /// 节点报了网卡地址（注册、报到或者上报时）：最多收 [`MAX_LOCAL_ADDRESSES`] 个，和记着的不一样时记下来。
+    /// 节点上报了网卡地址：最多收 [`MAX_LOCAL_ADDRESSES`] 个，和记着的不一样时记下来。注册、报到时带着的在
+    /// [`apply_hello`](Self::apply_hello) 里和自我介绍的其余部分一起记。
     fn local_addresses_seen(&mut self, node: &mut NodeRecord, local: &[IpAddr]) -> Result<(), Error> {
         let local = &local[..local.len().min(MAX_LOCAL_ADDRESSES)];
         if node.local_addresses.as_deref() == Some(local) {
@@ -651,9 +655,7 @@ impl Inner {
             let holders = self.holders_of(node.id);
             self.defer_report(node.network, holders);
         }
-        for warning in node_addresses::warnings(node, cidr) {
-            tracing::warn!(node = %node.id, name = %node.name, ?warning, %cidr, "节点本地网卡地址落入网络虚拟地址段");
-        }
+        warn_of_range_overlap(node, cidr);
         if node.relay.is_some() && node_addresses::relay_addresses(node, cidr) != before {
             tracing::info!(node = %node.id, name = %node.name, "relay 本地网卡地址已变更");
             let everyone: Vec<NodeId> = self.store.nodes(node.network)?.into_iter().map(|record| record.id).collect();
@@ -683,6 +685,13 @@ impl Inner {
 /// 节点自报的文本只留开头一段，免得一个乱报的节点往数据库里塞大段内容。
 pub(super) fn clip(text: &str) -> String {
     text.chars().filter(|ch| !ch.is_control()).take(MAX_HELLO_TEXT).collect()
+}
+
+/// 节点刚报的网卡地址里有落在网络地址段里的：记一条日志。
+fn warn_of_range_overlap(node: &NodeRecord, cidr: ipnet::Ipv4Net) {
+    for warning in node_addresses::warnings(node, cidr) {
+        tracing::warn!(node = %node.id, name = %node.name, ?warning, %cidr, "节点本地网卡地址落入网络虚拟地址段");
+    }
 }
 
 /// 节点报的候选端点里收下的：去掉重复的，按报的顺序最多 [`MAX_ENDPOINTS`] 个。
