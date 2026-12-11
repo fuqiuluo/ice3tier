@@ -785,6 +785,8 @@ impl Control {
         if self.local_refreshed.is_none_or(|at| now.saturating_duration_since(at) >= LOCAL_ADDRESS_REFRESH) {
             let view = self.shared.port.local_view();
             self.egress_on_tunnel = view.via_tunnel;
+            // 本机的地址变了，relay 那边不去连的名单跟着换。比节点晚启动的 TUN 工具只多出不给对端的地址，候选不变。
+            let withheld_changed = self.withheld.update(view.withheld, &view.candidates, now);
             let local = outside_overlay(view.candidates, &self.netmap);
             let candidates_changed = local != self.local_candidates;
             if candidates_changed {
@@ -794,8 +796,6 @@ impl Control {
                 }
                 self.local_candidates = local;
             }
-            // 本机的地址变了，relay 那边不去连的名单跟着换。比节点晚启动的 TUN 工具只多出不给对端的地址，候选不变。
-            let withheld_changed = self.withheld.update(view.withheld, now);
             if candidates_changed || withheld_changed {
                 let own = self.own_addresses();
                 for entry in self.relays.values_mut() {
@@ -1167,6 +1167,9 @@ fn eager_direct_limit() -> usize {
 ///
 /// TUN 工具退出、网卡没了之后，relay 和地址查询服务器经它的隧道看到的本节点地址还会留一阵（[`withheld_linger`]）。
 /// 只看网卡上现在的，那个地址就会在下一次刷新网卡时回到候选端点里。
+///
+/// 从名单里出去的地址不都是没了的：物理网卡也拿到了同一个地址时，它成了候选，报给了对端。这样的不拦，哪怕它前一刻
+/// 还在名单里、或者正因为隧道网卡没了而拦着：对端看到本节点从它来是对的。
 #[derive(Debug, Default)]
 struct Withheld {
     /// 网卡上现在的。relay 不去连的本机地址名单（[`Control::own_addresses`]）只用这些：没了的已经不是本机的地址。
@@ -1176,11 +1179,13 @@ struct Withheld {
 }
 
 impl Withheld {
-    /// 换成网卡上现在的这些，返回和原来的比变没变。没了的记下时刻，又回来的不再算没了，没了够久的忘掉。
-    fn update(&mut self, current: Vec<IpAddr>, now: Instant) -> bool {
+    /// 换成网卡上现在的这些，返回和原来的比变没变。没了的记下时刻，又回来的不再算没了，没了够久的忘掉。`candidates` 是
+    /// 同一次读网卡得到的候选地址：在它里面的不算没了。
+    fn update(&mut self, current: Vec<IpAddr>, candidates: &[SocketAddr], now: Instant) -> bool {
         let linger = withheld_linger();
-        self.gone.retain(|(ip, at)| !current.contains(ip) && now.saturating_duration_since(*at) < linger);
-        for ip in self.current.iter().filter(|ip| !current.contains(ip)) {
+        let left = |ip: &IpAddr| !current.contains(ip) && !candidates.iter().any(|candidate| candidate.ip().to_canonical() == *ip);
+        self.gone.retain(|(ip, at)| left(ip) && now.saturating_duration_since(*at) < linger);
+        for ip in self.current.iter().filter(|ip| left(ip)) {
             self.gone.push((*ip, now));
         }
         let changed = current != self.current;
@@ -1496,28 +1501,79 @@ mod tests {
         let tailscale: IpAddr = "100.101.102.103".parse().unwrap();
         let start = Instant::now();
         let mut withheld = Withheld::default();
-        assert!(withheld.update(vec![tailscale], start));
-        assert!(!withheld.update(vec![tailscale], start + LOCAL_ADDRESS_REFRESH), "没变");
+        assert!(withheld.update(vec![tailscale], &[], start));
+        assert!(!withheld.update(vec![tailscale], &[], start + LOCAL_ADDRESS_REFRESH), "没变");
         assert!(withheld.holds(tailscale, start));
         assert!(withheld.holds("::ffff:100.101.102.103".parse().unwrap(), start), "IPv4 映射的写法按 IPv4 算");
 
         // Tailscale 退出了：网卡上没了，但 relay 和地址查询服务器经它的隧道看到的地址还留着。
         let gone = start + Duration::from_secs(30);
-        assert!(withheld.update(Vec::new(), gone));
+        assert!(withheld.update(Vec::new(), &[], gone));
         assert!(withheld.current.is_empty(), "已经不是本机的地址：relay 不去连的名单里不再有它");
         let later = gone + withheld_linger() - Duration::from_millis(1);
-        assert!(!withheld.update(Vec::new(), later));
+        assert!(!withheld.update(Vec::new(), &[], later));
         assert!(withheld.holds(tailscale, later), "经它看到的还没过期：照样从外面看到的地址里去掉");
         let expired = gone + withheld_linger();
         assert!(!withheld.holds(tailscale, expired), "经它看到的都过期了");
-        withheld.update(Vec::new(), expired);
+        withheld.update(Vec::new(), &[], expired);
         assert!(withheld.gone.is_empty(), "忘掉");
 
         // 没了又回来：照旧是网卡上的，不重复记。
-        withheld.update(vec![tailscale], gone);
-        withheld.update(Vec::new(), gone + LOCAL_ADDRESS_REFRESH);
-        withheld.update(vec![tailscale], gone + 2 * LOCAL_ADDRESS_REFRESH);
+        withheld.update(vec![tailscale], &[], gone);
+        withheld.update(Vec::new(), &[], gone + LOCAL_ADDRESS_REFRESH);
+        withheld.update(vec![tailscale], &[], gone + 2 * LOCAL_ADDRESS_REFRESH);
         assert_eq!((withheld.holds(tailscale, gone + 2 * LOCAL_ADDRESS_REFRESH), withheld.gone.len()), (true, 0));
+    }
+
+    #[test]
+    fn a_tunnel_address_that_became_a_candidate_is_not_kept_out_as_one_that_left() {
+        // 10.8.0.2 先只在 wg0 上，后来物理网卡也拿到了它：它成了候选（`ifaddr::withheld` 不再列它），不是"网卡上没了"。
+        let shared: IpAddr = "10.8.0.2".parse().unwrap();
+        let candidate = [addr("10.8.0.2:20330")];
+        let start = Instant::now();
+        let mut withheld = Withheld::default();
+        withheld.update(vec![shared], &[], start);
+        let both = start + LOCAL_ADDRESS_REFRESH;
+        assert!(withheld.update(Vec::new(), &candidate, both), "relay 不去连的名单变了");
+        assert!(!withheld.holds(shared, both), "对端看到本节点从它来是对的");
+        assert!(withheld.gone.is_empty());
+
+        // 隧道网卡先没了（照旧拦一阵），拦着的时候物理网卡拿到了同一个地址：马上放出来。
+        let mut withheld = Withheld::default();
+        withheld.update(vec![shared], &[], start);
+        withheld.update(Vec::new(), &[], both);
+        assert!(withheld.holds(shared, both));
+        let reused = both + LOCAL_ADDRESS_REFRESH;
+        withheld.update(Vec::new(), &candidate, reused);
+        assert!(!withheld.holds(shared, reused));
+        // 写成 IPv4 映射的候选也认得。
+        let mut withheld = Withheld::default();
+        withheld.update(vec![shared], &[], start);
+        withheld.update(Vec::new(), &[addr("[::ffff:10.8.0.2]:20330")], both);
+        assert!(!withheld.holds(shared, both));
+    }
+
+    #[tokio::test]
+    async fn a_pong_is_accepted_once_the_tunnel_address_it_saw_is_also_on_a_physical_adapter() {
+        let a = Socket::new().await;
+        let mut harness = Harness::new(&[(2, &[a.addr()])]);
+        let now = Instant::now();
+        let shared: IpAddr = "10.8.0.2".parse().unwrap();
+        let seen = SocketAddr::new(shared, harness.me().port());
+        harness.control.withheld.update(vec![shared], &[], now);
+        harness.control.local_candidates.clear();
+        harness.control.on_ping(a.addr(), &harness.ping(2, [1; 8]), now);
+        let (_, reverse) = a.drain().await;
+        let pong = harness.pong(2, reverse[0].nonce, seen);
+        harness.control.on_pong(a.addr(), &pong, now);
+        assert_eq!(harness.control.peers[&node(2)].direct.active(), None, "只在隧道网卡上：探测是经隧道过去的");
+
+        // 物理网卡也拿到了这个地址，下一次读网卡时它成了候选。
+        let later = now + LOCAL_ADDRESS_REFRESH;
+        harness.control.withheld.update(Vec::new(), &[seen], later);
+        harness.control.local_candidates = vec![seen];
+        harness.control.on_pong(a.addr(), &pong, later);
+        assert!(harness.control.peers[&node(2)].direct.active().is_some(), "不用再等拦着的那一阵过去");
     }
 
     #[tokio::test]
