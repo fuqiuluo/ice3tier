@@ -108,6 +108,12 @@ impl Control {
             tracing::debug!(%from, src = %pong.src, "PONG 签名校验失败，已丢弃");
             return;
         }
+        // 对端看到的本节点地址在别的工具的隧道网卡上：探测是经它的隧道过去的。对端是旧版本、还报着它隧道网卡上的地址时
+        // 会这样；本节点还不知道自己的公网地址时，下面的比对拦不住它。
+        if self.withheld.holds(pong.observed.ip(), now) {
+            tracing::debug!(%from, src = %pong.src, observed = %pong.observed, "对端看到的本节点地址在隧道类网卡上，已忽略该 PONG");
+            return;
+        }
         let local_network = peer.direct.is_local_network(from);
         if !observed_is_mine(pong.observed, local_network, &self.local_candidates, &self.endpoints) {
             tracing::debug!(%from, src = %pong.src, observed = %pong.observed, "对端上报的观测地址不属于本节点，可能存在中间转发，已忽略该 PONG");
