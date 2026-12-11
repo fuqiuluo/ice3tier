@@ -36,21 +36,27 @@ fn the_default_network_is_fully_connected() {
 
 #[test]
 fn a_source_address_the_node_keeps_back_never_reaches_a_peer_when_the_node_says_so_on_hello() {
-    // 节点经 Tailscale 这类工具连 controller，来源地址（REMOTE）是它隧道网卡上的地址，节点报到时就带着网卡地址。第一次
-    // 上报之前、换了网卡之后重新连上来时算出来的 netmap 里，都不该有这个地址。
+    // 节点经 Tailscale 这类工具连 controller，来源地址（REMOTE）是它隧道网卡上的地址。`i3t join` 注册时那一条连接就带着
+    // 网卡地址，节点跑起来之后每次报到带着网卡地址和候选端点。注册之后、第一次上报之前、换了网卡之后重新连上来时算出来的
+    // netmap 里，都不该有这个地址。
     let mut lab = Lab::new();
     let network = lab.network("home");
     let mut b = lab.join(network.id, &[]);
     lab.settle(&mut [&mut b]);
-    let tunnel = Hello { local_addresses: Some([REMOTE].into()), ..hello(Declared::default()) };
-    let mut a = lab.join_as(network.id, &tunnel);
+    let enrolling = Hello { local_addresses: Some([REMOTE].into()), ..hello(Declared::default()) };
+    let mut a = lab.join_as(network.id, &enrolling);
     lab.settle(&mut [&mut a, &mut b]);
     let (id, observed) = (a.id, std::net::SocketAddr::new(REMOTE, 20330));
     let offered = |b: &super::super::testing::Member, since: usize| {
         b.snapshots[since..].iter().filter_map(|netmap| netmap.peer(id)).any(|peer| peer.endpoints.contains(&observed))
     };
     assert!(b.netmap().peer(id).is_some());
-    assert!(!offered(&b, 0), "第一次连上来：还没上报，报到时就知道了");
+    assert!(!offered(&b, 0), "注册时那一条连接：controller 从这时起就知道来源地址在节点的网卡上");
+    lab.controller.disconnect(a.session);
+    let running = Hello { endpoints: Some([].into()), ..enrolling };
+    let mut a = lab.connect_as(a.key, &running).unwrap();
+    lab.settle(&mut [&mut a, &mut b]);
+    assert!(!offered(&b, 0), "跑起来之后第一次报到：还没上报");
 
     // 上报时隧道网卡还没起来，来源地址不在网卡上（中间隔着 NAT），照旧补进去。之后隧道网卡起来了，经它重新连上来。
     let lan: std::net::SocketAddr = "192.168.1.5:20330".parse().unwrap();
@@ -61,11 +67,48 @@ fn a_source_address_the_node_keeps_back_never_reaches_a_peer_when_the_node_says_
     lab.controller.disconnect(a.session);
     lab.settle(&mut [&mut b]);
     let since = b.snapshots.len();
-    let tunnel = Hello { local_addresses: Some([lan.ip(), REMOTE].into()), ..hello(Declared::default()) };
+    let tunnel = Hello { local_addresses: Some([lan.ip(), REMOTE].into()), endpoints: Some([lan].into()), ..hello(Declared::default()) };
     let mut a = lab.connect_as(a.key, &tunnel).unwrap();
     lab.settle(&mut [&mut a, &mut b]);
     assert_eq!(b.netmap().peer(id).unwrap().endpoints, [lan]);
     assert!(!offered(&b, since), "记着的网卡地址是旧的：报到时带着的新的算数");
+}
+
+#[test]
+fn candidates_an_older_version_reported_do_not_outlive_the_hello_of_a_version_that_keeps_them_back() {
+    // 不分隧道网卡的旧版本把 Tailscale 网卡上的地址（REMOTE）报成了候选，controller 记着。升级之后节点经 Tailscale 重新
+    // 连上来，报到时带着现在的候选和网卡地址：从这时起对端就不该再拿到那个地址，不管是记着的候选里的，还是来源地址。
+    let mut lab = Lab::new();
+    let network = lab.network("home");
+    let mut a = lab.join(network.id, &[]);
+    let mut b = lab.join(network.id, &[]);
+    lab.settle(&mut [&mut a, &mut b]);
+    let id = a.id;
+    let tunnel = std::net::SocketAddr::new(REMOTE, 20330);
+    let lan: std::net::SocketAddr = "192.168.1.5:20330".parse().unwrap();
+    let seen = move |b: &super::super::testing::Member| b.netmap().peer(id).unwrap().endpoints.clone();
+    a.send(&lab.controller, ToController::Report(Box::new(Report { endpoints: vec![lan, tunnel], ..Report::default() })));
+    lab.settle(&mut [&mut a, &mut b]);
+    assert_eq!(seen(&b), [lan, tunnel]);
+    lab.controller.disconnect(a.session);
+    lab.settle(&mut [&mut b]);
+
+    let since = b.snapshots.len();
+    let upgraded = Hello {
+        local_addresses: Some([lan.ip(), REMOTE].into()),
+        endpoints: Some([lan].into()),
+        ..super::super::testing::modern_hello("0.2.2")
+    };
+    let mut a = lab.connect_as(a.key, &upgraded).unwrap();
+    lab.settle(&mut [&mut a, &mut b]);
+    assert_eq!(seen(&b), [lan], "还没上报：报到时带着的候选已经换掉了记着的");
+    let offered = b.snapshots[since..].iter().filter_map(|netmap| netmap.peer(id)).any(|peer| peer.endpoints.contains(&tunnel));
+    assert!(!offered, "重新连上来之后发出去的 netmap 里都没有");
+
+    // 不带候选的自我介绍（连着的时候改了配置再发的）不动记着的。
+    a.send(&lab.controller, ToController::Hello(super::super::testing::modern_hello("0.2.2")));
+    lab.settle(&mut [&mut a, &mut b]);
+    assert_eq!(seen(&b), [lan]);
 }
 
 #[test]

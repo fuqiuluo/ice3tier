@@ -432,10 +432,12 @@ impl Worker {
     async fn session(&mut self, was_online: &mut bool) -> anyhow::Result<Ended> {
         let stream = self.connect().await?;
         let (reader, mut writer) = tokio::io::split(stream);
-        // 报到时带上本机网卡上的地址（和马上要报的那份一样）：controller 拿它认出节点有意不给的来源地址，不能等上报。
+        // 报到时带上本机网卡上的地址和候选端点（和马上要报的那份一样）：controller 拿这两份认出节点有意不给的来源地址，
+        // 把上一次连接时记下的候选换掉，都不能等上报。
         let first = (self.setup.report)();
         let mut hello = self.setup.hello.borrow_and_update().clone();
         hello.local_addresses.clone_from(&first.local_addresses);
+        hello.endpoints = Some(first.endpoints.as_slice().into());
         write_message(&mut writer, &ToController::Hello(hello)).await?;
         let mut session = Session::default();
         // 报到之后马上上报一次：完整的路由表，和更新的状态。controller 等这一次到了才会给节点下发更新指令。
@@ -879,7 +881,12 @@ mod tests {
             key: Arc::new(NodeKey::generate().unwrap()),
             initial: Arc::new(netmap(1)),
             hello: hello_rx,
-            report: Box::new(|| Report { flows: 3, local_addresses: Some(["192.168.1.5".parse().unwrap()].into()), ..Report::default() }),
+            report: Box::new(|| Report {
+                flows: 3,
+                endpoints: vec!["192.168.1.5:20330".parse().unwrap()],
+                local_addresses: Some(["192.168.1.5".parse().unwrap()].into()),
+                ..Report::default()
+            }),
             route: Box::new(|peer| RouteAnswer { peer, route: None, rtt_ms: None, since: None, detail: None, connection_rtt_ms: None }),
             backbone: Box::new(Vec::new),
             report_now: Arc::new(Notify::new()),
@@ -1006,6 +1013,8 @@ mod tests {
         assert_eq!((first.flows, first.routes_full), (3, true));
         assert!(hello.local_addresses.is_some(), "报到时就带着网卡地址");
         assert_eq!(hello.local_addresses, first.local_addresses, "和马上报的那份一样");
+        assert_eq!(hello.endpoints.as_deref(), Some(first.endpoints.as_slice()), "候选端点也是：controller 记着的是上一次连接时的");
+        assert!(!first.endpoints.is_empty());
         let later = expect_report(&mut stream).await;
         assert!(!later.routes_full, "之后的定时上报只带变化的路由");
     }

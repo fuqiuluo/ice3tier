@@ -366,6 +366,16 @@ impl Store {
         Ok(())
     }
 
+    /// 只换掉节点的候选端点：节点报到时带着的（上报时和挂靠一起记，见 [`set_node_report`](Self::set_node_report)）。
+    ///
+    /// # Errors
+    ///
+    /// 写数据库失败。
+    pub fn set_node_endpoints(&self, id: NodeId, endpoints: &[SocketAddr]) -> Result<(), StoreError> {
+        self.execute("UPDATE nodes SET endpoints = $2 WHERE id = $1", &[&SqlNode(id), &Json(endpoints)])?;
+        Ok(())
+    }
+
     /// 记下节点试各个 relay 的结果。
     ///
     /// # Errors
@@ -569,6 +579,11 @@ mod tests {
 
         store.set_node_update_failure(id, None).unwrap();
         assert_eq!(store.node(id).unwrap().unwrap().update_failure, None);
+
+        let moved: Vec<SocketAddr> = vec!["192.168.7.9:20330".parse().unwrap()];
+        store.set_node_endpoints(id, &moved).unwrap();
+        let stored = store.node(id).unwrap().unwrap();
+        assert_eq!((stored.endpoints, stored.attached.len()), (moved, 1), "只换端点，挂靠不动");
     }
 
     #[test]

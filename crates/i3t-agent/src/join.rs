@@ -1,7 +1,7 @@
 //! 加入网络：`i3t join` 做的事。
 
 use i3t_model::Netmap;
-use i3t_model::control::{EnrollToken, Hello, PROTOCOL_REVISION};
+use i3t_model::control::{EnrollToken, Hello, MAX_LOCAL_ADDRESSES, PROTOCOL_REVISION};
 
 use crate::config::{Capability, Config};
 use crate::control;
@@ -48,7 +48,11 @@ pub async fn join(state: &StateDir, token: &str, options: JoinOptions, program: 
     config.declare.relay |= options.can_relay;
 
     let controller = ControllerInfo { address: token.controller.clone(), key: token.key };
-    let netmap = control::enroll(&controller, &key, &token.secret, hello(&config, program)).await?;
+    // 注册时就带上本机网卡上的地址：controller 从这一条连接起就把看到的来源地址当作候选端点发给别的节点。节点经别的工具的
+    // 隧道连过去时，那是它有意不给的地址，controller 要靠这份名单才认得出来，等不到节点跑起来之后的报到。
+    let local_addresses = i3t_underlay::ifaddr::reported(&i3t_underlay::ifaddr::interface_addresses(), MAX_LOCAL_ADDRESSES);
+    let hello = Hello { local_addresses: Some(local_addresses.into()), ..hello(&config, program) };
+    let netmap = control::enroll(&controller, &key, &token.secret, hello).await?;
     for (capability, _) in declared.into_iter().filter(|&(_, on)| on) {
         Config::set_declared(&config_path, capability, true)?;
     }
@@ -69,8 +73,9 @@ pub fn hello(config: &Config, program: &Program) -> Hello {
         protocol: PROTOCOL_REVISION,
         self_update: Some(program.self_update()),
         throughput_tests: config.tests.throughput,
-        // 连上之后每次报到时才填（见 `control`）：注册时那一条连接用不着。
+        // 网卡地址在注册（[`join`]）和每次报到时现读现填，候选端点在每次报到时填（见 `control`）。
         local_addresses: None,
+        endpoints: None,
     }
 }
 
@@ -119,6 +124,8 @@ mod tests {
         assert_eq!(secret, "s3cret");
         assert!(hello.declared.exit && !hello.declared.relay);
         assert_eq!(hello.port, 20330);
+        assert!(hello.local_addresses.is_some(), "注册时那一条连接就带着网卡地址：controller 从这时起就把来源地址发给别的节点");
+        assert_eq!(hello.endpoints, None, "还没跑起来，没有候选端点可报");
         assert_eq!((hello.version.as_str(), hello.protocol, hello.self_update), ("0.4.2", PROTOCOL_REVISION, Some(SelfUpdate::ABLE)));
         assert_eq!(state.controller().unwrap(), Some(expected_controller));
         assert_eq!(state.netmap().unwrap().unwrap().version, 1);

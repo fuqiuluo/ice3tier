@@ -425,9 +425,14 @@ impl Inner {
             tracing::info!(node = %node.id, name = %node.name, "relay 地址已变更");
             whole_network = true;
         }
-        // 报到时带着的网卡地址：来源地址是不是节点有意不给的要看它（`candidate_endpoints`），不能等第一次上报。
+        // 报到时带着的网卡地址和候选端点：来源地址是不是节点有意不给的要拿这两份比（`candidate_endpoints`），不能等第一次
+        // 上报。记着的候选是上一次连接时报的，不换掉的话，旧版本报过的隧道网卡上的地址会一直发到那时候。先记网卡地址，
+        // 和上报时一样：没报过网卡地址的节点，relay 的地址是拿候选端点凑的，要在候选换掉之前比出它变没变。
         if let Some(local) = &hello.local_addresses {
             self.local_addresses_seen(node, local)?;
+        }
+        if let Some(endpoints) = &hello.endpoints {
+            self.endpoints_on_hello(node, endpoints)?;
         }
         Ok(if whole_network { Seeds::All } else { Seeds::Nodes(affected) })
     }
@@ -535,13 +540,7 @@ impl Inner {
             self.local_addresses_seen(&mut node, local)?;
         }
 
-        let mut endpoints: Vec<SocketAddr> = Vec::with_capacity(report.endpoints.len().min(MAX_ENDPOINTS));
-        for endpoint in report.endpoints {
-            if endpoints.len() < MAX_ENDPOINTS && !endpoints.contains(&endpoint) {
-                endpoints.push(endpoint);
-            }
-        }
-
+        let endpoints = usable_endpoints(&report.endpoints);
         if same_endpoints(&node.endpoints, &endpoints) && !attachments_differ(&node.attached, &attached) {
             return Ok(());
         }
@@ -617,7 +616,21 @@ impl Inner {
         }
     }
 
-    /// 节点报了网卡地址（报到或者上报时）：最多收 [`MAX_LOCAL_ADDRESSES`] 个，和记着的不一样时记下来。
+    /// 节点报到时带着的候选端点：和记着的不是同一组时换掉，看得到它的节点要知道。挂靠不动，那要等上报。
+    fn endpoints_on_hello(&mut self, node: &mut NodeRecord, reported: &[SocketAddr]) -> Result<(), Error> {
+        let endpoints = usable_endpoints(reported);
+        if same_endpoints(&node.endpoints, &endpoints) {
+            return Ok(());
+        }
+        tracing::debug!(node = %node.id, endpoints = endpoints.len(), "节点报到时带着的端点和记着的不一样");
+        self.store.set_node_endpoints(node.id, &endpoints)?;
+        node.endpoints = endpoints;
+        let holders = self.holders_of(node.id);
+        self.defer_report(node.network, holders);
+        Ok(())
+    }
+
+    /// 节点报了网卡地址（注册、报到或者上报时）：最多收 [`MAX_LOCAL_ADDRESSES`] 个，和记着的不一样时记下来。
     fn local_addresses_seen(&mut self, node: &mut NodeRecord, local: &[IpAddr]) -> Result<(), Error> {
         let local = &local[..local.len().min(MAX_LOCAL_ADDRESSES)];
         if node.local_addresses.as_deref() == Some(local) {
@@ -670,6 +683,17 @@ impl Inner {
 /// 节点自报的文本只留开头一段，免得一个乱报的节点往数据库里塞大段内容。
 pub(super) fn clip(text: &str) -> String {
     text.chars().filter(|ch| !ch.is_control()).take(MAX_HELLO_TEXT).collect()
+}
+
+/// 节点报的候选端点里收下的：去掉重复的，按报的顺序最多 [`MAX_ENDPOINTS`] 个。
+fn usable_endpoints(reported: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut endpoints: Vec<SocketAddr> = Vec::with_capacity(reported.len().min(MAX_ENDPOINTS));
+    for endpoint in reported {
+        if endpoints.len() < MAX_ENDPOINTS && !endpoints.contains(endpoint) {
+            endpoints.push(*endpoint);
+        }
+    }
+    endpoints
 }
 
 /// 两组端点是不是同一组，不管顺序。

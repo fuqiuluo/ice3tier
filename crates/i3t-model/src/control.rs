@@ -305,11 +305,17 @@ pub struct Hello {
     /// 节点接不接受吞吐测试（本机配置文件里的开关，默认接受）。只有节点协议至少是 [`TEST_REVISION`] 时才有意义。
     #[serde(default)]
     pub throughput_tests: bool,
-    /// 本机网卡上的地址，同 [`Report::local_addresses`]。报到时就带着：controller 看到的来源地址算不算节点的候选端点
-    /// 要看它（节点经别的工具的隧道连 controller 时，来源地址是它有意不给的），等到第一次上报，中间算出来的 netmap 里
-    /// 就有了它。注册时那一条连接和旧版本节点不报，解析为 `None`。
+    /// 本机网卡上的地址，同 [`Report::local_addresses`]。注册、报到时就带着：controller 看到的来源地址算不算节点的候选
+    /// 端点要看它（节点经别的工具的隧道连 controller 时，来源地址是它有意不给的），等到第一次上报，中间算出来的 netmap 里
+    /// 就有了它。连着的时候再发的自我介绍（配置改了）和旧版本节点不报，解析为 `None`：记着的不动。
     #[serde(default)]
     pub local_addresses: Option<Box<[IpAddr]>>,
+    /// 节点现在的候选端点，同 [`Report::endpoints`]。报到时和 `local_addresses` 一起带着：来源地址是不是节点有意不给的，
+    /// 要拿同一时刻的这两份来比。controller 记着的候选是上一次连接时报的（不分隧道网卡的旧版本会把隧道网卡上的地址报成
+    /// 候选），等第一次上报才换掉的话，中间算出来的 netmap 里还是它们。注册时那一条连接（节点还没跑起来，没有候选）、
+    /// 连着的时候再发的自我介绍和旧版本节点不报，解析为 `None`：记着的不动。
+    #[serde(default)]
+    pub endpoints: Option<Box<[SocketAddr]>>,
 }
 
 /// 节点能不能自己更新。不能的节点 controller 不会让它更新，界面上标出原因和手动更新的做法。
