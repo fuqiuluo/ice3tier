@@ -9,6 +9,9 @@
 //! - 已安装（或因重叠、网卡异常而未安装）期间每 [`RECHECK`] 重新检查一次地址段与本机网络是否重叠：新增地址（如 DHCP 变更或
 //!   VPN 连接）发生重叠时立即清理虚拟网卡；重叠解除后重新初始化。单次检查失败时保持现状不变。
 //! - 停止时执行完整清理。进程被强制终止时，非持久化的网卡及其地址和路由会随进程释放；残留防火墙规则将在下次启动时被识别并替换或清理。
+//! - 网卡一建好就在路径层登记它的网段（`Endpoint::claim_vnet`）：这个网段里的地址从此不当直连地址，发往它们的包会进
+//!   这块网卡。登记交给引擎拿着，引擎停了就撤销，所以装上、拆掉、重装、网卡自己坏了，都不需要另外通知路径层。
+//!   没装的时候没有登记：网段里的地址是普通地址，可能正是对端在同一个局域网里的真实地址。
 //!
 //! 系统命令是阻塞的，放在阻塞线程里执行：低占用档位的运行时只有一个工作线程，不能让它等。
 
@@ -25,7 +28,7 @@ use i3t_model::control::{Firewall, NameService, RuleState, VnetCause, VnetReport
 use i3t_model::netmap::ForwardProtocol;
 use i3t_vnet::device::{DeviceError, DeviceSpec, Platform, Tun};
 use i3t_vnet::engine::{Counters, Engine, Stopped};
-use i3t_vnet::machine::{Machine, Program, Shell, missing_privilege};
+use i3t_vnet::machine::{Shell, missing_privilege};
 use i3t_vnet::names::Names;
 use i3t_vnet::plan::Plan;
 use i3t_vnet::{legacy, overlap, setup};
@@ -272,13 +275,15 @@ async fn supervise(parts: Parts, status: watch::Sender<Status>, mut stop: onesho
                     }
                 }
                 ended = engine_done => {
+                    // 结果已经取走：任务的句柄不能再等第二次（会 panic），所以不管是哪种结果都先清掉。
+                    // 任务结束时网卡已经释放，它在路径层的登记也撤销了。
+                    engine = None;
                     let detail = match ended {
                         Ok(Stopped::Device(error)) => error.to_string(),
                         Ok(Stopped::Closed) => break false,
                         Err(error) => error.to_string(),
                     };
                     tracing::warn!(%detail, "虚拟网卡运行异常，将先清理资源，再尝试重新初始化");
-                    engine = None;
                     if let Some(session) = session.take() {
                         session.close(None).await;
                     }
@@ -358,11 +363,15 @@ impl Session {
         let shape = parts.shape(netmap);
         let spec =
             DeviceSpec::new(platform, own, cidr, std::env::current_exe().ok().as_deref()).with_mtu(shape.mtu).with_offload(shape.offload);
-        let mtu = spec.mtu;
+        let (mtu, route) = (spec.mtu, spec.route());
         let tun = tokio::task::spawn_blocking(move || Tun::create(&spec))
             .await
             .map_err(|error| VnetCause::DeviceFailed { detail: error.to_string() })?
             .map_err(device_cause)?;
+        // 网卡的网段路由从这一刻起就在了。马上登记：路径层不再把这个网段里的地址当直连地址，已经在用的撤掉。
+        // 登记和网卡放在一起，最后都交给引擎；这个函数中途被取消时两个一起丢弃。它不是防环的手段（那是引擎的规则），
+        // 所以不用等路径层处理完，和下面装规则、开名字服务的先后也无关。
+        let claim = parts.endpoint.claim_vnet(route, own);
         let device_name = tun.name().to_owned();
         tracing::info!(device = device_name, offload = %tun.offload(), "虚拟网卡建好了");
         let plan = Plan { device: device_name.clone(), own, cidr };
@@ -383,7 +392,7 @@ impl Session {
             Firewall::default()
         };
         let (names, responder) = start_names(parts, own, &device_name, &netmap.network.domain).await;
-        let engine = Engine::new(Arc::new(tun), Arc::clone(&parts.endpoint), parts.netmap.clone(), Arc::clone(&parts.counters));
+        let engine = Engine::new(Arc::new(tun), claim, Arc::clone(&parts.endpoint), parts.netmap.clone(), Arc::clone(&parts.counters));
         let engine = tokio::spawn(engine.run());
         let status = Status { state: VnetState::Installed { device: device_name.clone(), mtu, names }, firewall };
         let session = Self { device_name, plan, domain: netmap.network.domain.clone(), firewall: parts.firewall, status, names: responder };
@@ -400,21 +409,28 @@ impl Session {
         }
     }
 
-    /// 清理虚拟网卡：停止数据转发（`engine`，已停止时为 `None`）与 DNS 服务，撤销解析器配置与防火墙规则，并释放网卡（连同其地址和路由）。
+    /// 清理虚拟网卡：停止数据转发（`engine`，已停止时为 `None`）与 DNS 服务，释放网卡（连同其地址、路由和它在路径层的登记），
+    /// 拆防火墙规则。先后有讲究：
+    ///
+    /// 1. 等搬包的任务真的停下来，网卡才算释放。在这之前防伪造规则不能拆：虚拟 IP 还在，局域网里的主机可以冒充覆盖网里的来源。
+    /// 2. 网卡一释放就拆规则，中间不放别的命令：规则里按网段丢包的那一条（Linux）这时拦的是真实网络里的主机。
+    ///    拆网卡常常正是因为这个网段和刚接入的局域网重叠，本机马上要和它们通信。
+    /// 3. DNS 服务的 socket 关了，才撤销它在"程序自己的监听"里的登记。
+    ///
+    /// 系统解析器里这块网卡的配置不在这里撤：网卡一释放，systemd-resolved 就忘掉它上面的设置
+    /// （`tests/platform/resolved` 关掉虚拟网卡的那一步看着这一点）。以前这里先调一次 `resolvectl revert`，只为状态整洁，
+    /// 命令慢的时候后面的规则就跟着拆得晚。
     async fn close(self, engine: Option<JoinHandle<Stopped>>) {
-        if let Some(engine) = &engine {
-            engine.abort();
-        }
         if let Some(names) = &self.names {
             names.task.abort();
         }
-        let (platform, device) = (Platform::CURRENT, self.device_name.clone());
-        if platform == Platform::Linux {
-            let device = device.clone();
-            // 网卡释放后 systemd-resolved 会自动清除其配置；提前撤销仅用于保持状态整洁，失败可忽略。
-            let _reverted = blocking(move |shell| shell.run(Program::Resolvectl, &["revert".to_owned(), device], None)).await;
+        if let Some(engine) = engine {
+            engine.abort();
+            // 任务是被取消的，它的结果只会是"已取消"。它停了，手里的网卡和登记才丢掉。
+            let _stopped = engine.await;
         }
         if self.firewall {
+            let (platform, device) = (Platform::CURRENT, self.device_name.clone());
             match blocking(move |shell| setup::remove_firewall(shell, platform, &device)).await {
                 Ok(()) => {}
                 Err(error) => tracing::warn!(%error, "虚拟网卡防火墙规则未完全清理，将在下次启动时继续清理"),
@@ -424,10 +440,6 @@ impl Session {
         if let Some(NameResponder { task, _claim }) = self.names {
             // 任务是被取消的，它的结果只会是"已取消"。
             let _ = task.await;
-        }
-        // 等搬包的任务真的停下来：网卡在它手里，它停了网卡才丢掉。
-        if let Some(engine) = engine {
-            let _stopped = engine.await;
         }
         tracing::info!(device = self.device_name, "虚拟网卡已清理");
     }

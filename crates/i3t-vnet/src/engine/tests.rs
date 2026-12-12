@@ -208,7 +208,9 @@ fn world_on(map: Netmap, connected: &[u32], dial_delay: Duration, underlay: Opti
     });
     let (netmap, netmap_rx) = watch::channel(Arc::new(map));
     let counters = Arc::new(Counters::default());
-    let engine = tokio::spawn(Engine::new(Arc::clone(&device), Arc::new(net.clone()), netmap_rx, Arc::clone(&counters)).run());
+    let engine = tokio::spawn(
+        Engine::new(Arc::clone(&device), VnetClaim::detached(), Arc::new(net.clone()), netmap_rx, Arc::clone(&counters)).run(),
+    );
     World { app, kernel, wire, peers, net, device, netmap, counters, engine }
 }
 

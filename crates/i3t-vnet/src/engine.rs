@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use i3t_conn::VnetClaim;
 use i3t_conn::contract::{Datagram, DatagramSendError, OpenError, PacketSender, Packets};
 use i3t_model::Netmap;
 use i3t_model::control::VnetDrops;
@@ -257,6 +258,8 @@ impl Index {
 /// 虚拟网卡数据包转发引擎。构造后调用 [`run`](Self::run) 启动。
 pub struct Engine<D, P> {
     device: Arc<D>,
+    /// 这块网卡在路径层的登记。排在网卡后面：没有运行过就丢弃时，网卡先释放，登记后撤销。
+    claim: VnetClaim,
     packets: Arc<P>,
     netmap: watch::Receiver<Arc<Netmap>>,
     counters: Arc<Counters>,
@@ -274,13 +277,17 @@ pub enum Stopped {
 }
 
 impl<D: Device, P: Packets> Engine<D, P> {
+    /// `claim` 是这块网卡在路径层的登记（`Endpoint::claim_vnet`）：引擎拿着它，停下来、连同网卡一起被丢弃时登记撤销。
+    /// 路径层凭登记知道哪个网段里的地址不能当直连地址，所以它是必填的；不连着路径层的引擎给 [`VnetClaim::detached`]。
     #[must_use]
-    pub fn new(device: Arc<D>, packets: Arc<P>, netmap: watch::Receiver<Arc<Netmap>>, counters: Arc<Counters>) -> Self {
-        Self { device, packets, netmap, counters }
+    pub fn new(device: Arc<D>, claim: VnetClaim, packets: Arc<P>, netmap: watch::Receiver<Arc<Netmap>>, counters: Arc<Counters>) -> Self {
+        Self { device, claim, packets, netmap, counters }
     }
 
     /// 并发运行出站与入站转发循环，直至虚拟网卡读取失败或连接层关闭。丢弃该 future 即可停止。
     pub async fn run(self) -> Stopped {
+        // 先声明、后丢弃：这个任务结束或者被取消时，两个方向手里的网卡先释放，登记后撤销。
+        let _claim = self.claim;
         let replies = Arc::new(Mutex::new(Replies::default()));
         let underlay_port = self.packets.underlay_port();
         let mut outbound = Outbound {
