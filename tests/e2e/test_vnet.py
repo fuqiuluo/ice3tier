@@ -23,6 +23,10 @@
   开关关着时 `nft list ruleset` 和 `iptables-save` 装之前、装着、拆之后都一样，冒充的包照样进来（防火墙由这台机器自己管）。
 - privilege：没有 CAP_NET_ADMIN、没有 /dev/net/tun：不装，状态说为什么，代理照常。
 - overlap：本机在一个和地址段重叠的网络里：不装，说出和谁重叠，那个网络照常。appears：装着的时候才重叠：拆掉；重叠没了再装上。
+  overlap_lan：两个节点在同一个和地址段重叠的局域网里：都不装，照样靠局域网信标找到对方，经局域网里的地址直连。
+  renumbered：装着网卡、经局域网直连的两个节点，局域网换成了一个和地址段重叠的网段：拆掉网卡，经新的地址直连；
+  地址段不重叠了再装上，那个地址不再当直连地址。
+- own_port：节点自己的 UDP 端口的包不进覆盖网：从虚拟网卡上读到的、源是这个端口的不发，对端经覆盖网发往这个端口的不收。
 - leftover：kill -9 之后网卡没了、规则留着；再启动换掉而不是多一份；节点没运行时 `i3t set network off` 拆掉；关着启动什么都不装。
 - restart：经虚拟网卡的 TCP 会话开着时重启节点程序，会话不断。
 - forward：监听在本节点虚拟 IP 上的端口转发（目标是本节点的回环服务、目标是另一个节点）经网卡可达；经流照旧可达。
@@ -638,6 +642,170 @@ def overlap(lab: Lab, work: Path, t: Checks) -> None:
         print(tail(a.read_log(), 30))
 
 
+def overlap_lan(lab: Lab, work: Path, t: Checks) -> None:
+    """a 和 b 在同一个和地址段重叠的局域网里（10.66.200.0/24），互相不知道地址，没有 relay 也没有 controller：两边都不装虚拟网卡，
+    落在地址段里的就是局域网里的地址，靠局域网信标找到对方、经它直连（#117）。a 另有一块不重叠的网卡，像装了 Docker 的机器：
+    有了它，a 的本机地址里就不只有地址段里的那一个，对端在 PONG 里报的"看到的本机地址"要真的对得上才算。"""
+    web = lab.host("web")
+    start_whoami(web)
+    nat = lab.nat("nat-x", NatKind.SYMMETRIC, network="10.66.200.0/24")
+    a = Node(nat.host("a"), work, 1)
+    b = Node(nat.host("b"), work, 2, declare=("exit",))
+    private_link(lab, a.host, "side", "192.168.77.0/24")
+    a.start_static(a.netmap(peers=[b.as_peer(endpoints=False, exit=True)], proxies=[a.proxy_to(b)]))
+    b.start_static(b.netmap(peers=[a.as_peer(endpoints=False)], me={"exit": {}}))
+    t.check("两边的局域网都和地址段重叠：都不装", vnet_ready(a) == "failed" and vnet_ready(b) == "failed", tail(a.read_log()))
+    expected = f"网络的地址段和本机的 {a.host.ip}/24 dev up0 重叠"
+    status = wait_status(a, expected)
+    t.check("i3t status 说出和谁重叠", expected in status, status[-500:])
+
+    # 唯一的路是局域网里的直连：经 b 出得去，就是两边互相找到了。
+    seen = eventually_value(lambda: a.curl(f"http://{web.ip}/", via=b, timeout=6).stdout, lambda out: out == nat.ip, timeout=40)
+    t.check("a 经 b 出去，目标看到的是 NAT 的公网地址", seen == nat.ip, f"{seen!r}\n{tail(a.read_log(), 10)}")
+    lan_direct = f"直连 {b.host.ip}:20330"
+    t.check("a 到 b 走的是局域网里的直连地址（在地址段里）", current_route(a, b) == lan_direct, f"现在是 {current_route(a, b)}")
+    t.check("a 的日志里记着是从信标里看到 b 的", "在局域网里看到了对端" in a.read_log())
+    big = a.curl(f"http://{web.ip}/bytes/5000000", via=b, extra=("-o", "/dev/null", "-w", "%{size_download}"))
+    t.check("这条直连上下载 5MB", big.stdout == "5000000", f"下载了 {big.stdout!r} {big.stderr.strip()}")
+    if t.failures:
+        print(tail(a.read_log(), 30), tail(b.read_log(), 30), sep="\n  ---\n")
+
+
+def renumbered(lab: Lab, work: Path, t: Checks) -> None:
+    """a 和 b 装着虚拟网卡、经局域网直连；局域网换成了一个和地址段重叠的网段（路由器换了网段，两台机器重新拿了地址）：
+    两边拆掉网卡，经新的局域网地址直连。网卡一没，它在路径层的登记就撤了，地址段里的地址是局域网里的普通地址；
+    防冒充的规则紧跟着拆，不再丢它们的包。拆的时候不调用 `resolvectl revert`：网卡没了 systemd-resolved 自己清，
+    这一步夹在中间只会让规则拆得晚。之后 a 这一头换回不重叠的地址、网卡装回来：地址段又归网卡，到 b 的那个地址当场不再是直连地址。"""
+    web = lab.host("web")
+    start_whoami(web)
+    nat = lab.nat("nat-x", NatKind.SYMMETRIC)
+    a = Node(nat.host("a"), work, 1)
+    b = Node(nat.host("b"), work, 2, declare=("exit",))
+    # 节点先在 PATH 里找程序。每个节点一个假的 resolvectl：什么子命令都当场成功，每次被调用记一行，
+    # 被叫去 revert 时另外留一个记号。各记各的。
+    calls: dict[str, Path] = {}
+    reverted: dict[str, Path] = {}
+    for node in (a, b):
+        tools = work / f"tools-{node.name}"
+        tools.mkdir()
+        calls[node.name] = work / f"resolvectl-calls-{node.name}"
+        reverted[node.name] = work / f"resolvectl-reverted-{node.name}"
+        fake = tools / "resolvectl"
+        fake.write_text(f"""#!/bin/sh
+echo "$*" >> {calls[node.name]}
+if [ "$1" = revert ]; then
+    touch {reverted[node.name]}
+fi
+exit 0
+""")
+        fake.chmod(0o755)
+        node.env["PATH"] = f"{tools}:{os.environ['PATH']}"
+    url = f"http://{web.ip}/"
+
+    def out_through_b(timeout: float = 40) -> str:
+        return eventually_value(lambda: a.curl(url, via=b, timeout=6).stdout, lambda out: out == nat.ip, timeout=timeout)
+
+    def device(node: Node) -> bool:
+        return " i3t0:" in node.host.run("ip", "-o", "link", "show").stdout
+
+    def guarded(node: Node) -> bool:
+        return "table ip i3t0" in node.host.run("nft", "list", "ruleset").stdout
+
+    a.start_static(a.netmap(peers=[b.as_peer(endpoints=False, exit=True)], proxies=[a.proxy_to(b)]))
+    b.start_static(b.netmap(peers=[a.as_peer(endpoints=False)], me={"exit": {}}))
+    if not installed(t, a, b):
+        return
+    t.check("局域网不重叠时：a 经 b 出去", out_through_b() == nat.ip, tail(a.read_log(), 10))
+    t.check("走的是局域网里的直连地址", current_route(a, b) == f"直连 {b.host.ip}:20330", f"现在是 {current_route(a, b)}")
+    for node in (a, b):
+        # 不然后面"没有调用 revert"什么都说明不了。
+        seen = calls[node.name].read_text() if calls[node.name].exists() else ""
+        t.check(f"{node.name} 装的时候配解析器用的是这个假的 resolvectl", f"dns i3t0 {node.virtual_ip}" in seen, seen)
+
+    # 路由器的内网换成 10.66.200.0/24，两台机器换了地址。
+    old = {node.name: node.host.ip for node in (a, b)}
+    nat.run("ip", "addr", "add", "10.66.200.1/24", "dev", "lan0")
+    for node, address in ((a, "10.66.200.10"), (b, "10.66.200.11")):
+        node.host.run("ip", "addr", "flush", "dev", "up0")
+        node.host.run("ip", "addr", "add", f"{address}/24", "dev", "up0")
+        node.host.run("ip", "route", "add", "default", "via", "10.66.200.1")
+        node.host.ip = address
+    started = time.monotonic()
+    wait_until(lambda: not device(a) and not device(b), timeout=20, what="两边拆掉虚拟网卡")
+    t.check("局域网和地址段重叠了：几秒之内拆掉", time.monotonic() - started < 10)
+    # 防冒充的规则丢掉从真实网卡来、来源在地址段里的包：现在局域网里的机器正是这样的来源。网卡释放之后紧接着拆。
+    for node in (a, b):
+        wait_until(lambda node=node: not guarded(node), timeout=10, what=f"{node.name} 拆掉防冒充的规则")
+        t.check(f"{node.name} 防冒充的规则拆了", not guarded(node))
+    seen = out_through_b()
+    t.check("a 又经 b 出去了", seen == nat.ip, f"{seen!r}\n{tail(a.read_log(), 20)}")
+    lan_direct = f"直连 {b.host.ip}:20330"
+    t.check("走的是新的局域网地址（在地址段里）", current_route(a, b) == lan_direct, f"现在是 {current_route(a, b)}")
+    # 日志里的这一句是拆的最后一步：它出来了，拆的时候要调用的都调用过了。
+    for node in (a, b):
+        wait_until(lambda node=node: "虚拟网卡已清理" in node.read_log(), timeout=10, what=f"{node.name} 拆完虚拟网卡")
+        seen = calls[node.name].read_text()
+        t.check(f"{node.name} 拆的时候没有去撤销解析器配置", not reverted[node.name].exists(), seen)
+
+    # a 这一头换回原来的地址：不重叠了，网卡装回来，地址段又归它。到 b 的那个地址（还在地址段里）当场不再是直连地址，
+    # 而不是等保活的探测超时。b 还在那个重叠的网段里，没有网卡，也到不了 a 了：这里只看 a 自己。
+    a.host.run("ip", "addr", "flush", "dev", "up0")
+    a.host.run("ip", "addr", "add", f"{old[a.name]}/24", "dev", "up0")
+    a.host.run("ip", "route", "add", "default", "via", str(nat.lan.network_address + 1))
+    a.host.ip = old[a.name]
+    started = time.monotonic()
+    wait_until(lambda: device(a), timeout=20, what="a 再装上虚拟网卡")
+    wait_until(lambda: current_route(a, b) != lan_direct, timeout=5, what="a 撤掉到 b 的直连")
+    t.check("网卡装回来：地址段里的那个地址不再是直连地址", current_route(a, b) != lan_direct, f"现在是 {current_route(a, b)}")
+    t.check("从装上网卡算起，一两秒之内就撤了", time.monotonic() - started < 8, f"{time.monotonic() - started:.1f} 秒")
+    t.check("a 的日志说是因为地址在虚拟网卡的网段里", "在本节点虚拟网卡的网段里" in a.read_log(), tail(a.read_log(), 20))
+    if t.failures:
+        print(tail(a.read_log(), 30), tail(b.read_log(), 30), sep="\n  ---\n")
+
+
+# 发一个 UDP 包，源端口由参数定（那个端口被别的程序绑着也行：用原始套接字自己写 UDP 头，校验和留空）。参数：目的地址、源端口、目的端口。
+RAW_UDP = r"""
+import socket, struct, sys
+target, sport, dport = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+payload = b"not a path probe"
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_UDP)
+s.sendto(struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload, (target, 0))
+"""
+
+
+def own_port(lab: Lab, work: Path, t: Checks) -> None:
+    """节点自己的 UDP 端口（20330）的包不进覆盖网。节点的端口绑在全部地址上，它发往地址段里的包会被内核送进自己的虚拟网卡，
+    源是虚拟 IP 和这个端口：照常转发的话，路径层的探测就经覆盖网绕到了对端，成了一条"直连"。所以两头各有一条规则。"""
+    a, b = pair(lab, work)
+    start_udp_echo(b.host, 5353)
+    start_pair(a, b)
+    if not installed(t, a, b):
+        return
+    wait_until(lambda: received(ping(a, b.virtual_ip, count=1)) == 1, timeout=15, what="a ping 通 b")
+    before = (vnet_dropped(a, "not_allowed"), vnet_dropped(b, "not_allowed"))
+
+    # 出站：a 的虚拟网卡上读到一个源端口是节点端口的 UDP 包（像被路由进来的探测）。a 不发。
+    for _ in range(3):
+        a.host.run(sys.executable, "-c", RAW_UDP, b.virtual_ip, "20330", "20330")
+    wait_until(lambda: vnet_dropped(a, "not_allowed") >= before[0] + 3, timeout=10, what="a 数到被挡下的包")
+    t.check("源是节点端口的 UDP：a 没有发进覆盖网", vnet_dropped(a, "not_allowed") == before[0] + 3, str(vnet_dropped(a, "not_allowed")))
+    t.check("b 什么都没收到", vnet_dropped(b, "not_allowed") == before[1], str(vnet_dropped(b, "not_allowed")))
+
+    # 入站：别的源端口、发往 b 的节点端口的 UDP（像一个还没有上面那条规则的旧版本对端转发过来的探测）。a 照常发，b 不收。
+    for _ in range(3):
+        a.host.run(sys.executable, "-c", RAW_UDP, b.virtual_ip, "20331", "20330")
+    wait_until(lambda: vnet_dropped(b, "not_allowed") >= before[1] + 3, timeout=10, what="b 数到被挡下的包")
+    t.check("发往节点端口的 UDP：b 没有交给内核", vnet_dropped(b, "not_allowed") == before[1] + 3, str(vnet_dropped(b, "not_allowed")))
+    t.check("a 没有多挡", vnet_dropped(a, "not_allowed") == before[0] + 3, str(vnet_dropped(a, "not_allowed")))
+
+    # 别的照常：别的端口的 UDP，和两个节点之间本来的直连。
+    echoed = udp_dial(a.host, b.virtual_ip, 5353, b"hello")
+    t.check("别的端口的 UDP 照常来回", bytes.fromhex(echoed.get("data", "")) == a.virtual_ip.encode() + b"|hello", str(echoed))
+    t.check("两个节点之间还是原来的直连", current_route(a, b) == f"直连 {b.host.ip}:20330", f"现在是 {current_route(a, b)}")
+    if t.failures:
+        print(tail(a.read_log(), 30), tail(b.read_log(), 30), sep="\n  ---\n")
+
+
 def appears(lab: Lab, work: Path, t: Checks) -> None:
     """装着的时候，另一块网卡上多了一个地址段里的地址（DHCP 换了地址、VPN 连上）：当场拆掉；地址去掉之后再装上。"""
     a, b = pair(lab, work)
@@ -650,13 +818,18 @@ def appears(lab: Lab, work: Path, t: Checks) -> None:
     def device() -> bool:
         return " i3t0:" in a.host.run("ip", "-o", "link", "show").stdout
 
+    def guarded() -> bool:
+        return "table ip i3t0" in a.host.run("nft", "list", "ruleset").stdout
+
     a.host.run("ip", "addr", "add", "10.66.200.1/24", "dev", "p-lan")
     lan.run("ip", "addr", "add", "10.66.200.2/24", "dev", "up0")
     started = time.monotonic()
     wait_until(lambda: not device(), timeout=20, what="a 拆掉虚拟网卡")
     t.check("多了一个地址段里的地址：几秒之内拆掉", time.monotonic() - started < 10)
     t.check("日志说出为什么拆", "重叠，立即停用并清理虚拟网卡" in a.read_log(), tail(a.read_log()))
-    t.check("规则也拆了", "table ip i3t0" not in a.host.run("nft", "list", "ruleset").stdout)
+    # 节点先释放网卡，再拆规则：网卡刚没的那一刻表可能还在，等它没。
+    wait_until(lambda: not guarded(), timeout=10, what="a 拆掉防冒充的规则")
+    t.check("规则也拆了", not guarded())
     real = a.host.run("curl", "-sS", "--max-time", "10", "http://10.66.200.2:8080/", check=False)
     t.check("那个网络照常通", real.stdout == "10.66.200.1", f"{real.stdout!r} {real.stderr.strip()}")
 
@@ -1266,7 +1439,8 @@ def legacy(lab: Lab, work: Path, t: Checks) -> None:
 
 SCENARIOS = {
     "basics": basics, "rules": rules, "relay": relay, "tcp_relay": tcp_relay, "tcp_relay_flood": tcp_relay_flood, "nat": nat, "bundling": bundling, "firewall": firewall, "privilege": privilege,
-    "overlap": overlap, "appears": appears, "leftover": leftover, "restart": restart, "mtu": mtu, "forward": forward,
+    "overlap": overlap, "overlap_lan": overlap_lan, "renumbered": renumbered, "appears": appears, "own_port": own_port,
+    "leftover": leftover, "restart": restart, "mtu": mtu, "forward": forward,
     "offload": offload,
     "lan": lan, "lan_iptables": lan_iptables, "lan_old_nft": lan_old_nft, "accept_rule": accept_rule, "legacy_raw": legacy_raw,
     "hostile": hostile, "managed": managed, "legacy": legacy,
