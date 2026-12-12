@@ -351,9 +351,6 @@ const UI: Ui = Ui {
     relays_header: ["编号", "名字", "状态", "在线的节点", "地址", "带宽上限", "转发/秒"],
     nat: "NAT",
     mapping_varies: "端口映射随对端变化，无法 NAT 打洞",
-    diverted_label: "梯子/VPN",
-    diverted_addresses: "各处看到的这个节点的公网地址不一样：可能有梯子或 VPN 把它的一部分 UDP 带出去了（多线出口、刚重新拨号也会这样）",
-    diverted_default_route: "默认路由在 VPN 类的网卡上（梯子的 TUN 模式或者 VPN 的全局模式）；给 i3t 加了直连规则的话可以不管",
     no_udp: "UDP 不可用：可达中继均仅经 TCP 连接",
     reported: "上报",
 

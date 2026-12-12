@@ -305,17 +305,6 @@ pub struct Hello {
     /// 节点接不接受吞吐测试（本机配置文件里的开关，默认接受）。只有节点协议至少是 [`TEST_REVISION`] 时才有意义。
     #[serde(default)]
     pub throughput_tests: bool,
-    /// 本机网卡上的地址，同 [`Report::local_addresses`]。注册、报到时就带着：controller 看到的来源地址算不算节点的候选
-    /// 端点要看它（节点经别的工具的隧道连 controller 时，来源地址是它有意不给的），等到第一次上报，中间算出来的 netmap 里
-    /// 就有了它。连着的时候再发的自我介绍（配置改了）和旧版本节点不报，解析为 `None`：记着的不动。
-    #[serde(default)]
-    pub local_addresses: Option<Box<[IpAddr]>>,
-    /// 节点现在的候选端点，同 [`Report::endpoints`]。报到时和 `local_addresses` 一起带着：来源地址是不是节点有意不给的，
-    /// 要拿同一时刻的这两份来比。controller 记着的候选是上一次连接时报的（不分隧道网卡的旧版本会把隧道网卡上的地址报成
-    /// 候选），等第一次上报才换掉的话，中间算出来的 netmap 里还是它们。注册时那一条连接（节点还没跑起来，没有候选）、
-    /// 连着的时候再发的自我介绍和旧版本节点不报，解析为 `None`：记着的不动。
-    #[serde(default)]
-    pub endpoints: Option<Box<[SocketAddr]>>,
 }
 
 /// 节点能不能自己更新。不能的节点 controller 不会让它更新，界面上标出原因和手动更新的做法。
@@ -382,8 +371,7 @@ pub struct Report {
     /// 本节点当前的 UDP 候选端点：网卡地址、反射地址、端口映射。
     #[serde(default)]
     pub endpoints: Vec<SocketAddr>,
-    /// 本机网卡上的地址（回环和链路本地的除外），不管它们在不在网络的地址段里，最多 [`MAX_LOCAL_ADDRESSES`] 个。超过时
-    /// 先留隧道类网卡上不当候选的那些：controller 靠它们认出节点有意不给的来源地址。
+    /// 本机网卡上的地址（回环和链路本地的除外），不管它们在不在网络的地址段里，最多 [`MAX_LOCAL_ADDRESSES`] 个。
     /// `endpoints` 无法区分哪些来自本地网卡且排除了网络地址段内的地址，因此单独上报：controller 用作 relay 地址，
     /// 并在其落入网络地址段时发出提醒。旧版本节点不上报，解析为 `None`。使用切片而非 `Vec` 是为了减小消息枚举尺寸。
     #[serde(default)]
@@ -391,9 +379,6 @@ pub struct Report {
     /// 映射端口是否随对端变化。仅在查询过两个以上观测点后才可判定；若为 `true`，该主机所在网络通常无法打洞。
     #[serde(default)]
     pub mapping_varies: Option<bool>,
-    /// 有没有梯子或 VPN 接管本节点流量的迹象。还不知道、旧版本节点不报时是 `None`。
-    #[serde(default)]
-    pub diverted: Option<Diverted>,
     /// 本节点挂靠的 relay 和到它们的延迟。
     #[serde(default)]
     pub attached: Vec<Attachment>,
@@ -465,23 +450,6 @@ pub struct Report {
     /// 上一次上报之后的换路，最多 [`MAX_REPORTED_SWITCHES`] 条，早的在前。报过就不再报。旧版本的节点不报。
     #[serde(default)]
     pub switches: Vec<RouteSwitch>,
-}
-
-/// 有没有梯子或 VPN 接管节点流量的迹象，从弱到强。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Diverted {
-    /// 没有发现。
-    No,
-    /// 发往公网的包从隧道类网卡出去（梯子的 TUN 模式、VPN 的全局模式），各处看到的本节点公网地址没有不一样。
-    /// 节点自己的 UDP 也进了那个工具；在梯子里给 i3t 加了直连规则之后照样是这样，所以只是说明，不是问题。
-    DefaultRoute,
-    /// 公网上的观察点看到的本节点 IPv4 地址不止一个：多半是梯子或者 VPN 把一部分流量带出去了。运营商的地址池、
-    /// 多线出口、刚重新拨号（观察的有效期两分钟）也会这样，所以只说"可能"。
-    Addresses,
-    /// 比这个版本新的节点报的、这里还不认识的。
-    #[serde(other)]
-    Unknown,
 }
 
 /// [`Report::peer_use`] 最多报几个对端。
@@ -1328,16 +1296,6 @@ pub enum Signal {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_signs_of_a_proxy_or_vpn_are_written_in_snake_case_and_unknown_ones_are_kept_apart() {
-        let written = serde_json::to_string(&[Diverted::No, Diverted::DefaultRoute, Diverted::Addresses]).unwrap();
-        assert_eq!(written, r#"["no","default_route","addresses"]"#);
-        let newer: Diverted = serde_json::from_str(r#""something_new""#).unwrap();
-        assert_eq!(newer, Diverted::Unknown, "比这个版本新的节点报的");
-        let old: Report = serde_json::from_str("{}").unwrap();
-        assert_eq!(old.diverted, None, "旧版本的节点不报");
-    }
 
     #[test]
     fn enroll_token_round_trips_and_hides_its_secret() {

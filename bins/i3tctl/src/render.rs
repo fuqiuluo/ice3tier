@@ -15,8 +15,7 @@ use i3t_model::admin::{
 };
 use i3t_model::control::exit_test::ExitTestCause;
 use i3t_model::control::{
-    DirectKind, DirectStatus, Diverted, LaneCounts, LaneReport, LegTransport, PathSegment, PeerLanes, PerformanceReport, Route, VnetReport,
-    VnetState,
+    DirectKind, DirectStatus, LaneCounts, LaneReport, LegTransport, PathSegment, PeerLanes, PerformanceReport, Route, VnetReport, VnetState,
 };
 use i3t_model::netmap::{IpFamily, ListenerProtocol, Profile};
 use i3t_model::update::UpdateTiming;
@@ -502,11 +501,6 @@ pub fn node_detail(detail: &NodeDetail, names: &Names) {
     fields.add(t.attached, lang.list(attached));
     if detail.mapping_varies == Some(true) {
         fields.add(t.nat, t.mapping_varies.to_owned());
-    }
-    match detail.diverted {
-        Some(Diverted::Addresses) => fields.add(t.diverted_label, t.diverted_addresses.to_owned()),
-        Some(Diverted::DefaultRoute) => fields.add(t.diverted_label, t.diverted_default_route.to_owned()),
-        Some(Diverted::No | Diverted::Unknown) | None => {}
     }
     if node.no_udp {
         fields.add("UDP", t.no_udp.to_owned());

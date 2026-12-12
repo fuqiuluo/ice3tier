@@ -116,7 +116,6 @@ fn direct_side(attempt: Option<&DirectAttempt>) -> DirectSide {
         failure: attempt.failure.map(failure_code),
         udp: attempt.udp,
         mapping_varies: attempt.mapping_varies,
-        diverted: attempt.diverted,
         candidates: u32::try_from(attempt.candidates).unwrap_or(u32::MAX),
     }
 }
@@ -434,7 +433,6 @@ mod tests {
             failure: Some(DirectFailure::UdpUnavailable),
             udp: Some(false),
             mapping_varies: None,
-            diverted: None,
             candidates: 2,
         };
         let side = direct_side(Some(&attempt));

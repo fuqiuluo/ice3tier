@@ -89,7 +89,6 @@ pub(crate) fn live_status(runtime: &Runtime) -> LiveStatus {
         flows: *runtime.flows.borrow(),
         endpoints: runtime.endpoint.endpoints(),
         mapping_varies: runtime.endpoint.mapping_varies(),
-        diverted: runtime.endpoint.diverted(),
         attached,
         routes,
         relays,

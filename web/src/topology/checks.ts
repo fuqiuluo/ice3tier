@@ -1,4 +1,4 @@
-import { type DirectSide, type HostReport, type NodeDetail, type PathLeg, type TestView } from '@/api/types'
+import { type HostReport, type NodeDetail, type PathLeg, type TestView } from '@/api/types'
 import { t } from '@/i18n'
 import { formatBytes } from '@/lib/format'
 import { msText, permilleText, problemText, rateText } from '@/lib/tests'
@@ -286,74 +286,28 @@ function transport({ path }: DiagnosisInput): Check {
   return check('transport', 'pass', v.udp, { section: 'path' })
 }
 
-/**
- * 直连没成、但洞根本没打起来的原因：配置挡住了（只主动连接、只经中继、访问规则不让连），或者有一端手上没有对端的
- * 地址（对端还没上报，或者地址都不能给出来）。没有地址的那一端不发包，只有另一端在打，打不通不说明路上有问题。
- * 两端的原因都要看：汇总的原因（`problem`）先挑 UDP 不通、映射随对端变化这类，会把另一端的这些原因盖住。
- */
-const NOT_PUNCHED = new Set(['dial_out_only', 'relay_only', 'not_connected', 'no_candidates'])
-
-/**
- * 这一端没有打洞。节点自己挑原因时也先挑 UDP 不通、映射随对端变化，手上没有对端的地址会被盖住，所以还要看它手上有
- * 几个对端的地址（旧版本不报时是 `null`）。
- */
-const notPunched = (side: DirectSide) => NOT_PUNCHED.has(side.failure ?? '') || (!side.ok && side.candidates === 0)
-
-/** "NAT 与 UDP"的建议先给哪一端的哪个问题：数小的先。确定的问题在前，只是默认路由在梯子、VPN 上的排最后。 */
-const ADVICE_RANK = { udp: 0, addresses: 1, symmetric: 2, defaultRoute: 3 } as const
-
 function nat({ a, b, test, nodes }: DiagnosisInput): Check {
   const problems: string[] = []
-  const notes: string[] = []
-  const advices: { rank: number; text: string }[] = []
+  let advice: string | null = null
   let known = false
-  // 直连确实打过洞、没有成。测试还在进行、跳过了、没有上报，配置挡住了，有一端没有对端的地址时都不算。
-  // 两端都要报了：controller 收到发起的一端的结果就算这一项做完了，另一端没报时不知道它打没打。
-  const direct = test?.direct
-  const directFailed =
-    direct?.state === 'done' &&
-    direct.ok === false &&
-    direct.sides.length === 2 &&
-    !NOT_PUNCHED.has(direct.problem?.code ?? '') &&
-    !direct.sides.some(notPunched)
   for (const node of [a, b]) {
     if (node === undefined) continue
-    const side = direct?.sides.find((candidate) => candidate.node === node.id)
+    const side = test?.direct?.sides.find((candidate) => candidate.node === node.id)
     const udp = side?.udp ?? (node.no_udp === true ? false : node.online ? true : null)
     const varies = side?.mapping_varies ?? node.mapping_varies
-    const diverted = side?.diverted ?? node.diverted ?? null
     if (udp !== null || varies !== null) known = true
     const name = nameOf(nodes, node.id)
     if (udp === false) {
       problems.push(v.udpBlocked({ name }))
-      advices.push({ rank: ADVICE_RANK.udp, text: a_.udp({ name }) })
-    }
-    // 有流量可能经梯子、VPN 出去时，映射"随对端变化"多半是它造成的：先说它。
-    if (diverted === 'addresses') {
-      problems.push(v.diverted({ name }))
-      advices.push({ rank: ADVICE_RANK.addresses, text: a_.diverted({ name }) })
-    } else if (diverted === 'default_route') {
-      // 只是默认路由在梯子、VPN 上：给 i3t 加了直连规则之后也这样，单凭它说明不了有问题。直连没打通时才算可能的原因。
-      if (directFailed) {
-        problems.push(v.defaultRoute({ name }))
-        advices.push({ rank: ADVICE_RANK.defaultRoute, text: a_.diverted({ name }) })
-      } else {
-        notes.push(d.note.defaultRoute({ name }))
-      }
+      advice ??= a_.udp({ name })
     }
     if (varies === true) {
       problems.push(v.symmetric({ name }))
-      advices.push({ rank: ADVICE_RANK.symmetric, text: a_.nat({ name }) })
+      advice ??= a_.nat({ name })
     }
   }
-  // 排序是稳定的：同一种问题两端都有时，先给 a 的。
-  const advice = advices.sort((x, y) => x.rank - y.rank)[0]?.text ?? null
-  const note = notes.length > 0 ? join(notes) : null
-  if (problems.length > 0) return check('nat', 'warn', join(problems), { advice, note, section: 'hosts' })
-  // UDP 和映射都不知道时说没测，但默认路由在梯子上的说明照样写。
-  return known
-    ? check('nat', 'pass', v.natOk, { note, section: 'hosts' })
-    : check('nat', 'skip', d.note.notTested, { note })
+  if (problems.length > 0) return check('nat', 'warn', join(problems), { advice, section: 'hosts' })
+  return known ? check('nat', 'pass', v.natOk, { section: 'hosts' }) : check('nat', 'skip', d.note.notTested)
 }
 
 function hostChecks({ test, nodes }: DiagnosisInput): Check[] {

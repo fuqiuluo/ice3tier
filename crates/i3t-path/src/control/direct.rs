@@ -49,12 +49,6 @@ impl Control {
         if ping.dst != me || !self.allow_direct {
             return;
         }
-        // 来源落在本网络的地址段里：对端在经虚拟网卡探测本节点的虚拟 IP（版本不一致、实现有错）。不回 PONG，
-        // 回了它就会验证通过，在它那一侧建起一条套在本网络自己里面的直连；也不花验签的额度。
-        if self.netmap.network.is_overlay_address(from.ip().to_canonical()) {
-            tracing::trace!(%from, src = %ping.src, "PING 来自本网络的地址段，已丢弃");
-            return;
-        }
         let Some(peer) = self.peers.get_mut(&ping.src) else {
             tracing::trace!(%from, src = %ping.src, "收到来源节点不在 netmap 中的 PING，已丢弃");
             return;
@@ -106,12 +100,6 @@ impl Control {
         let message = probe::Pong::signed_message(pong.src, pong.dst, &pong.nonce, pong.observed);
         if i3t_crypto::verify(&peer.key, probe::Pong::PURPOSE, &message, &Signature::from_bytes(pong.signature)).is_err() {
             tracing::debug!(%from, src = %pong.src, "PONG 签名校验失败，已丢弃");
-            return;
-        }
-        // 对端看到的本节点地址在别的工具的隧道网卡上：探测是经它的隧道过去的。对端是旧版本、还报着它隧道网卡上的地址时
-        // 会这样；本节点还不知道自己的公网地址时，下面的比对拦不住它。
-        if self.withheld.holds(pong.observed.ip(), now) {
-            tracing::debug!(%from, src = %pong.src, observed = %pong.observed, "对端看到的本节点地址在隧道类网卡上，已忽略该 PONG");
             return;
         }
         let local_network = peer.direct.is_local_network(from);

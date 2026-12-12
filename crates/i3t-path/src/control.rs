@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use i3t_crypto::NodeKey;
 use i3t_model::Netmap;
-use i3t_model::control::{Diverted, RouteCause, RouteHint, Signal};
+use i3t_model::control::{RouteCause, RouteHint, Signal};
 use i3t_model::netmap::{Attachment, Reach, RoutingMode};
 use i3t_proto::backbone::RelayState;
 use i3t_proto::datagram::{MAX_RELAY_HOPS, RelayPath};
@@ -343,17 +343,11 @@ pub(crate) struct Control {
     published_attachments: Vec<NodeId>,
     addr_query: AddrQuery,
     local_candidates: Vec<SocketAddr>,
-    /// 本机网卡上不给对端的地址，和刚从网卡上没了的那些（见 [`Withheld`]）。
-    withheld: Withheld,
     local_refreshed: Option<Instant>,
     endpoints: Vec<SocketAddr>,
     /// 别人看到的本节点地址（见 [`crate::Paths::public_addresses`]），不管用不用直连。
     public_addresses: Vec<SocketAddr>,
     mapping_varies: Option<bool>,
-    /// 本节点发往公网的包是不是从隧道类网卡出去（[`i3t_underlay::port::LocalView::via_tunnel`]），和网卡地址一起刷新。
-    egress_on_tunnel: Option<bool>,
-    /// 有没有梯子或 VPN 接管本节点流量的迹象（见 [`diverted`]）。
-    diverted: Option<Diverted>,
     /// 陌生地址来的 PING 全体的验签额度。
     verify_budget: Budget,
     /// 各个 relay 的矩阵行的验签额度和转发的节奏。只有 netmap 里的 relay 在这里。
@@ -451,13 +445,10 @@ impl Control {
             published_attachments: Vec::new(),
             addr_query: AddrQuery::new(addr_servers),
             local_candidates: Vec::new(),
-            withheld: Withheld::default(),
             local_refreshed: None,
             endpoints: Vec::new(),
             public_addresses: Vec::new(),
             mapping_varies: None,
-            egress_on_tunnel: None,
-            diverted: None,
             verify_budget: Budget::new(STRANGER_VERIFIES_PER_SEC, STRANGER_VERIFIES_PER_SEC, now),
             row_gates: HashMap::new(),
             next_conn: 1,
@@ -693,7 +684,6 @@ impl Control {
             peer.endpoints.clone_from(&info.endpoints);
             peer.is_relay = netmap.relay(info.id).is_some();
             peer.dial_out_only = info.dial_out_only;
-            peer.direct.set_overlay(netmap.network.cidr);
             let new_addresses = peer.direct.set_reported(&info.endpoints, now);
             // 小网络里不等流量就试直连：新的对端、对端有了新的地址、刚变得可以这样试时，在一小段时间里错开开始。
             peer.eager_from = match (eager.contains(&info.id), peer.eager_from) {
@@ -740,13 +730,10 @@ impl Control {
         self.status_refreshed = None;
     }
 
-    /// 本节点自己的地址：网卡上的候选端点，不给对端的那些网卡地址，端口绑在全零地址上时还有回环地址。relay 的地址里有
-    /// 它们的话不去试。别的 relay 报的网卡地址里也有隧道网卡上的，梯子的 TUN 在谁那里都是 `198.18.0.1`：不算上它们，
-    /// 就会去连本机。
+    /// 本节点自己的地址：网卡上的候选端点，端口绑在全零地址上时还有回环地址。relay 的地址里有它们的话不去试。
     fn own_addresses(&self) -> Vec<SocketAddr> {
         let local = self.shared.port.local_addr();
         let mut own = self.local_candidates.clone();
-        own.extend(self.withheld.current.iter().map(|ip| SocketAddr::new(*ip, local.port())));
         own.push(local);
         if local.ip().is_unspecified() {
             own.extend([SocketAddr::from(([127, 0, 0, 1], local.port())), SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, local.port()))]);
@@ -783,20 +770,13 @@ impl Control {
     /// 本节点的候选端点：网卡地址，relay 和地址查询服务器看到的地址，路由器上映射出来的地址。
     fn refresh_endpoints(&mut self, now: Instant) {
         if self.local_refreshed.is_none_or(|at| now.saturating_duration_since(at) >= LOCAL_ADDRESS_REFRESH) {
-            let view = self.shared.port.local_view();
-            self.egress_on_tunnel = view.via_tunnel;
-            // 本机的地址变了，relay 那边不去连的名单跟着换。比节点晚启动的 TUN 工具只多出不给对端的地址，候选不变。
-            let withheld_changed = self.withheld.update(view.withheld, &view.candidates, now);
-            let local = outside_overlay(view.candidates, &self.netmap);
-            let candidates_changed = local != self.local_candidates;
-            if candidates_changed {
+            let local = outside_overlay(self.shared.port.local_candidates(), &self.netmap);
+            if local != self.local_candidates {
                 // 本机接口地址变更通常意味着网络环境切换：网关可能变更，需重新申请端口映射。首次采集地址不视为变更。
                 if let (Some(mapper), true) = (&self.portmap, self.local_refreshed.is_some()) {
                     mapper.network_changed();
                 }
                 self.local_candidates = local;
-            }
-            if candidates_changed || withheld_changed {
                 let own = self.own_addresses();
                 for entry in self.relays.values_mut() {
                     entry.link.set_own(&own);
@@ -804,21 +784,17 @@ impl Control {
             }
             self.local_refreshed = Some(now);
         }
-        // relay 和地址查询服务器看到的本节点地址。经别的工具的隧道连过去的，对方看到的是本机隧道网卡上的地址，不是外面看到的。
-        let seen = self
+        // 只有公网上的观察点才拿来判断"映射出来的端口是否随对端变化"。
+        let observed: Vec<SocketAddr> = self
             .relays
             .values()
             .filter_map(|entry| entry.link.observed(now))
-            .chain(self.addr_query.observations(now).map(|observation| observation.observed));
-        let withheld = |ip| self.withheld.holds(ip, now);
-        let observed = from_outside(seen, withheld, &self.netmap);
-        let loopback = self.shared.port.local_addr().ip().is_loopback();
-        self.mapping_varies = mapping_varies(&public_observations(&observed, loopback));
-        self.diverted = diverted(self.egress_on_tunnel, &observed);
+            .chain(self.addr_query.observations(now).map(|observation| observation.observed))
+            .collect();
+        self.mapping_varies = mapping_varies(&observed);
         let mapping = self.portmap.as_ref().map(PortMapper::mapped).unwrap_or_default();
-        let mapped = from_outside(mapping.udp, withheld, &self.netmap);
-        let mapped_tcp = from_outside(mapping.tcp, withheld, &self.netmap);
-        let mut public: Vec<SocketAddr> = observed.iter().chain(&mapped).chain(&mapped_tcp).copied().collect();
+        let mapped = mapping.udp;
+        let mut public: Vec<SocketAddr> = observed.iter().chain(&mapping.udp).chain(&mapping.tcp).copied().collect();
         public.sort_unstable();
         public.dedup();
         if public != self.public_addresses {
@@ -1162,80 +1138,14 @@ fn eager_direct_limit() -> usize {
     *LIMIT
 }
 
-/// 本机不给对端的地址：网卡上现在的（隧道类网卡上的非公网地址，[`i3t_underlay::port::LocalView::withheld`]），和刚从
-/// 网卡上没了的。
-///
-/// TUN 工具退出、网卡没了之后，relay 和地址查询服务器经它的隧道看到的本节点地址还会留一阵（[`withheld_linger`]）。
-/// 只看网卡上现在的，那个地址就会在下一次刷新网卡时回到候选端点里。
-///
-/// 从名单里出去的地址不都是没了的：物理网卡也拿到了同一个地址时，它成了候选，报给了对端。这样的不拦，哪怕它前一刻
-/// 还在名单里、或者正因为隧道网卡没了而拦着：对端看到本节点从它来是对的。
-#[derive(Debug, Default)]
-struct Withheld {
-    /// 网卡上现在的。relay 不去连的本机地址名单（[`Control::own_addresses`]）只用这些：没了的已经不是本机的地址。
-    current: Vec<IpAddr>,
-    /// 网卡上没了的，和发现没了的时刻。
-    gone: Vec<(IpAddr, Instant)>,
-}
-
-impl Withheld {
-    /// 换成网卡上现在的这些，返回和原来的比变没变。没了的记下时刻，又回来的不再算没了，没了够久的忘掉。`candidates` 是
-    /// 同一次读网卡得到的候选地址：在它里面的不算没了。
-    fn update(&mut self, current: Vec<IpAddr>, candidates: &[SocketAddr], now: Instant) -> bool {
-        let linger = withheld_linger();
-        let left = |ip: &IpAddr| !current.contains(ip) && !candidates.iter().any(|candidate| candidate.ip().to_canonical() == *ip);
-        self.gone.retain(|(ip, at)| left(ip) && now.saturating_duration_since(*at) < linger);
-        for ip in self.current.iter().filter(|ip| left(ip)) {
-            self.gone.push((*ip, now));
-        }
-        let changed = current != self.current;
-        self.current = current;
-        changed
-    }
-
-    /// 外面看到的本节点地址是 `ip` 时要不要去掉：它在网卡上，或者没了还不够久。对端回答直连探测时看到的本节点地址是它，
-    /// 探测就是经那个工具的隧道过去的（[`on_pong`](Control::on_pong)）。
-    fn holds(&self, ip: IpAddr, now: Instant) -> bool {
-        let ip = ip.to_canonical();
-        let linger = withheld_linger();
-        self.current.contains(&ip) || self.gone.iter().any(|(gone, at)| *gone == ip && now.saturating_duration_since(*at) < linger)
-    }
-}
-
-/// 网卡上没了的、不给对端的地址还要拦多久：经它看到的本节点地址，在 relay（[`ESTIMATE_TTL`](crate::timing::ESTIMATE_TTL)）和
-/// 地址查询（[`OBSERVATION_TTL`](i3t_underlay::addr_query::OBSERVATION_TTL)）那里最多留这么久。网卡在发现没了之前就没了，
-/// 那时看到的地址过期得只会更早。
-fn withheld_linger() -> Duration {
-    crate::timing::ESTIMATE_TTL.max(i3t_underlay::addr_query::OBSERVATION_TTL)
-}
-
 /// 过滤掉覆盖网地址：本节点的虚拟 IP 绑定在虚拟网卡（`i3t-vnet`）上，仅在覆盖网内有效，
 /// 其他节点无法通过 underlay 访问，不应纳入候选端点。
 fn outside_overlay(candidates: Vec<SocketAddr>, netmap: &Netmap) -> Vec<SocketAddr> {
     candidates.into_iter().filter(|addr| !netmap.network.is_overlay_address(addr.ip().to_canonical())).collect()
 }
 
-/// 外面看到的本节点地址里，确实是从外面看到的那些：IPv4 映射的写法换成 IPv4，去掉本机不给对端的地址（`withheld`：
-/// 经 Tailscale、EasyTier 这类工具的隧道连过去时，对方看到的是它们）和本网络地址段里的地址。不然它们会经候选端点
-/// 报给对端，也会让"映射随对端变化"误报。
-fn from_outside(seen: impl IntoIterator<Item = SocketAddr>, withheld: impl Fn(IpAddr) -> bool, netmap: &Netmap) -> Vec<SocketAddr> {
-    seen.into_iter()
-        .map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port()))
-        .filter(|addr| !withheld(addr.ip()) && !netmap.network.is_overlay_address(addr.ip()))
-        .collect()
-}
-
-/// 拿来判断映射随不随对端变化的观察：公网上的观察点看到的。局域网里的 relay 看到的是本机的私有地址，运营商网络里面的
-/// 看到的是运营商级 NAT 的地址，和公网上看到的比，像是"随对端变化"，其实各自在 NAT 的里面和外面。报错的观察点给的
-/// 不是单播地址，也不算。端口绑在回环上时（测试里几个节点在同一台机器上），回环地址算。
-fn public_observations(observed: &[SocketAddr], loopback: bool) -> Vec<SocketAddr> {
-    let outside = |ip: IpAddr| (loopback && ip.is_loopback()) || (ifaddr::is_candidate(ip) && !ifaddr::is_internal(ip));
-    observed.iter().copied().filter(|addr| outside(addr.ip().to_canonical())).collect()
-}
-
-/// 判断 NAT 映射端口是否随对端地址变化（需至少两个观察点看到同一地址族的地址；IPv4 映射的写法按 IPv4 算）。
+/// 判断 NAT 映射端口是否随对端地址变化（需至少两个观察点看到同一地址族的地址）。
 fn mapping_varies(observed: &[SocketAddr]) -> Option<bool> {
-    let observed: Vec<SocketAddr> = observed.iter().map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port())).collect();
     let verdict = |family: fn(&SocketAddr) -> bool| {
         let mut seen = observed.iter().filter(|addr| family(addr));
         let first = seen.next()?;
@@ -1245,33 +1155,6 @@ fn mapping_varies(observed: &[SocketAddr]) -> Option<bool> {
     };
     // IPv4 上才有地址转换的问题，先看它；没有 IPv4 的观察时再看 IPv6（有的网络也给 IPv6 做转换）。
     verdict(SocketAddr::is_ipv4).or_else(|| verdict(SocketAddr::is_ipv6))
-}
-
-/// 有没有梯子或 VPN 接管本节点流量的迹象。
-///
-/// - 公网上的观察点看到的本节点 IPv4 地址不止一个：[`Diverted::Addresses`]。梯子按规则分流时，走代理的那些观察点看到
-///   的是代理服务器的地址，直连的看到的是本机的公网地址；这时端口映射也"随对端变化"，但原因是梯子，不是 NAT。
-///   运营商的地址池、多线出口、刚重新拨号也会这样，所以给人看的都说"可能"。
-/// - 不然，发往公网的包从隧道类网卡出去（`egress_on_tunnel`）：[`Diverted::DefaultRoute`]。在梯子里给 i3t 加了直连规则
-///   之后，包照样先进梯子的网卡，所以单凭这一条说明不了有问题。
-/// - 两样都不知道时是 `None`。
-///
-/// 只比 IPv4：一台机器常有几个 IPv6 地址，系统按目的地址挑，观察点看到的不一样说明不了什么。私有地址之类的观察
-/// （局域网里的 relay 看到的），以及不是单播地址的（报错的观察点）不算。
-fn diverted(egress_on_tunnel: Option<bool>, observed: &[SocketAddr]) -> Option<Diverted> {
-    let usable = |ip: &IpAddr| ip.is_ipv4() && ifaddr::is_candidate(*ip) && !ifaddr::is_internal(*ip);
-    let mut public = observed.iter().map(|addr| addr.ip().to_canonical()).filter(usable);
-    let address_varies = public.next().and_then(|first| {
-        let mut rest = public.peekable();
-        rest.peek()?;
-        Some(rest.any(|ip| ip != first))
-    });
-    match (egress_on_tunnel, address_varies) {
-        (_, Some(true)) => Some(Diverted::Addresses),
-        (Some(true), _) => Some(Diverted::DefaultRoute),
-        (None, None) => None,
-        _ => Some(Diverted::No),
-    }
 }
 
 /// 对端上报的端点里有没有和本节点相同的公网地址（端口不算）。有的话两个节点在同一个 NAT 后面。
@@ -1380,13 +1263,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_peer_endpoint_inside_the_network_range_is_not_a_candidate() {
-        // 对端报来本网段（10.66.0.0/16）里的地址：探测它的包会进本节点自己的虚拟网卡，不当候选。
-        let harness = Harness::new(&[(2, &[addr("10.66.0.2:20330"), addr("203.0.113.2:20330")])]);
-        assert_eq!(harness.control.peers[&node(2)].direct.candidate_count(), 1);
-    }
-
-    #[tokio::test]
     async fn a_punch_signal_keeps_the_direct_attempt_going_but_is_not_traffic() {
         let mut harness = Harness::new(&[(2, &[addr("203.0.113.2:20330")])]);
         let now = Instant::now();
@@ -1433,11 +1309,6 @@ mod tests {
     #[test]
     fn mapping_variation_needs_two_observers_of_the_same_family() {
         assert_eq!(mapping_varies(&[]), None);
-        assert_eq!(
-            mapping_varies(&[addr("203.0.113.7:4000"), addr("[::ffff:203.0.113.7]:4000")]),
-            Some(false),
-            "IPv4 映射的写法按 IPv4 算"
-        );
         assert_eq!(mapping_varies(&[addr("203.0.113.7:4000")]), None);
         assert_eq!(mapping_varies(&[addr("203.0.113.7:4000"), addr("[2001:db8::1]:4000")]), None, "两个地址族各一个，比不了");
         assert_eq!(mapping_varies(&[addr("203.0.113.7:4000"), addr("203.0.113.7:4000")]), Some(false));
@@ -1445,172 +1316,6 @@ mod tests {
         assert_eq!(mapping_varies(&[addr("203.0.113.7:4000"), addr("203.0.113.8:4000")]), Some(true));
         let v6 = [addr("[2001:db8::1]:4000"), addr("[2001:db8::1]:4000")];
         assert_eq!(mapping_varies(&v6), Some(false));
-    }
-
-    #[test]
-    fn addresses_seen_through_another_tools_tunnel_or_inside_the_network_are_not_from_outside() {
-        let netmap: Netmap = serde_json::from_value(serde_json::json!({
-            "version": 1,
-            "network": { "name": "test", "domain": "test.i3t", "cidr": "10.66.0.0/16" },
-            "me": { "id": 1, "name": "me", "virtual_ip": "10.66.0.1" }
-        }))
-        .unwrap();
-        // 本机 Tailscale 网卡上的地址：经它连上的 relay 看到的就是这个。
-        let withheld: Vec<IpAddr> = vec!["100.101.102.103".parse().unwrap(), "fd7a:115c:a1e0::1234".parse().unwrap()];
-        let seen = [
-            addr("203.0.113.7:4000"),
-            addr("100.101.102.103:20330"),
-            addr("[::ffff:100.101.102.103]:20330"),
-            addr("[fd7a:115c:a1e0::1234]:20330"),
-            addr("10.66.0.1:20330"),
-            addr("[::ffff:198.51.100.9]:31000"),
-        ];
-        let withheld = |ip| withheld.contains(&ip);
-        assert_eq!(from_outside(seen, withheld, &netmap), [addr("203.0.113.7:4000"), addr("198.51.100.9:31000")]);
-        // 一个 relay 经 Tailscale 连上、一个经公网连上：去掉前者之后，不再误报"映射随对端变化"。
-        let observed = from_outside([addr("203.0.113.7:4000"), addr("100.101.102.103:20330")], withheld, &netmap);
-        assert_eq!(mapping_varies(&observed), None);
-    }
-
-    #[test]
-    fn only_observers_out_on_the_internet_decide_whether_the_mapping_varies() {
-        // 局域网里的 relay 看到的是本机的私有地址，运营商网络里面的看到的是运营商级 NAT 的地址：和公网上看到的比，
-        // 不是"映射随对端变化"。
-        let seen = [addr("192.168.1.5:20330"), addr("100.64.3.4:4000"), addr("203.0.113.7:4000"), addr("0.0.0.0:4000")];
-        assert_eq!(public_observations(&seen, false), [addr("203.0.113.7:4000")]);
-        assert_eq!(mapping_varies(&public_observations(&seen, false)), None, "只剩一个，比不了");
-        let two = [addr("192.168.1.5:20330"), addr("203.0.113.7:4000"), addr("[::ffff:203.0.113.7]:4000")];
-        assert_eq!(mapping_varies(&public_observations(&two, false)), Some(false));
-        // 测试里几个节点都绑在回环上：回环地址算。
-        let local = [addr("127.0.0.1:4000"), addr("127.0.0.1:4000")];
-        assert_eq!(public_observations(&local, true), local);
-        assert!(public_observations(&local, false).is_empty());
-    }
-
-    #[tokio::test]
-    async fn the_relays_are_not_dialled_on_this_nodes_own_tunnel_addresses() {
-        let mut harness = Harness::new(&[(2, &[])]);
-        // 别的 relay 报的网卡地址里有梯子 TUN 的 198.18.0.1，本机的梯子也是这个地址：不算上它，就会连到本机。
-        harness.control.withheld.current = vec!["198.18.0.1".parse().unwrap()];
-        let port = harness.me().port();
-        assert!(harness.control.own_addresses().contains(&SocketAddr::from(([198, 18, 0, 1], port))));
-    }
-
-    #[test]
-    fn a_tunnel_address_that_left_the_interfaces_stays_out_until_what_was_seen_through_it_has_expired() {
-        let tailscale: IpAddr = "100.101.102.103".parse().unwrap();
-        let start = Instant::now();
-        let mut withheld = Withheld::default();
-        assert!(withheld.update(vec![tailscale], &[], start));
-        assert!(!withheld.update(vec![tailscale], &[], start + LOCAL_ADDRESS_REFRESH), "没变");
-        assert!(withheld.holds(tailscale, start));
-        assert!(withheld.holds("::ffff:100.101.102.103".parse().unwrap(), start), "IPv4 映射的写法按 IPv4 算");
-
-        // Tailscale 退出了：网卡上没了，但 relay 和地址查询服务器经它的隧道看到的地址还留着。
-        let gone = start + Duration::from_secs(30);
-        assert!(withheld.update(Vec::new(), &[], gone));
-        assert!(withheld.current.is_empty(), "已经不是本机的地址：relay 不去连的名单里不再有它");
-        let later = gone + withheld_linger() - Duration::from_millis(1);
-        assert!(!withheld.update(Vec::new(), &[], later));
-        assert!(withheld.holds(tailscale, later), "经它看到的还没过期：照样从外面看到的地址里去掉");
-        let expired = gone + withheld_linger();
-        assert!(!withheld.holds(tailscale, expired), "经它看到的都过期了");
-        withheld.update(Vec::new(), &[], expired);
-        assert!(withheld.gone.is_empty(), "忘掉");
-
-        // 没了又回来：照旧是网卡上的，不重复记。
-        withheld.update(vec![tailscale], &[], gone);
-        withheld.update(Vec::new(), &[], gone + LOCAL_ADDRESS_REFRESH);
-        withheld.update(vec![tailscale], &[], gone + 2 * LOCAL_ADDRESS_REFRESH);
-        assert_eq!((withheld.holds(tailscale, gone + 2 * LOCAL_ADDRESS_REFRESH), withheld.gone.len()), (true, 0));
-    }
-
-    #[test]
-    fn a_tunnel_address_that_became_a_candidate_is_not_kept_out_as_one_that_left() {
-        // 10.8.0.2 先只在 wg0 上，后来物理网卡也拿到了它：它成了候选（`ifaddr::withheld` 不再列它），不是"网卡上没了"。
-        let shared: IpAddr = "10.8.0.2".parse().unwrap();
-        let candidate = [addr("10.8.0.2:20330")];
-        let start = Instant::now();
-        let mut withheld = Withheld::default();
-        withheld.update(vec![shared], &[], start);
-        let both = start + LOCAL_ADDRESS_REFRESH;
-        assert!(withheld.update(Vec::new(), &candidate, both), "relay 不去连的名单变了");
-        assert!(!withheld.holds(shared, both), "对端看到本节点从它来是对的");
-        assert!(withheld.gone.is_empty());
-
-        // 隧道网卡先没了（照旧拦一阵），拦着的时候物理网卡拿到了同一个地址：马上放出来。
-        let mut withheld = Withheld::default();
-        withheld.update(vec![shared], &[], start);
-        withheld.update(Vec::new(), &[], both);
-        assert!(withheld.holds(shared, both));
-        let reused = both + LOCAL_ADDRESS_REFRESH;
-        withheld.update(Vec::new(), &candidate, reused);
-        assert!(!withheld.holds(shared, reused));
-        // 写成 IPv4 映射的候选也认得。
-        let mut withheld = Withheld::default();
-        withheld.update(vec![shared], &[], start);
-        withheld.update(Vec::new(), &[addr("[::ffff:10.8.0.2]:20330")], both);
-        assert!(!withheld.holds(shared, both));
-    }
-
-    #[tokio::test]
-    async fn a_pong_is_accepted_once_the_tunnel_address_it_saw_is_also_on_a_physical_adapter() {
-        let a = Socket::new().await;
-        let mut harness = Harness::new(&[(2, &[a.addr()])]);
-        let now = Instant::now();
-        let shared: IpAddr = "10.8.0.2".parse().unwrap();
-        let seen = SocketAddr::new(shared, harness.me().port());
-        harness.control.withheld.update(vec![shared], &[], now);
-        harness.control.local_candidates.clear();
-        harness.control.on_ping(a.addr(), &harness.ping(2, [1; 8]), now);
-        let (_, reverse) = a.drain().await;
-        let pong = harness.pong(2, reverse[0].nonce, seen);
-        harness.control.on_pong(a.addr(), &pong, now);
-        assert_eq!(harness.control.peers[&node(2)].direct.active(), None, "只在隧道网卡上：探测是经隧道过去的");
-
-        // 物理网卡也拿到了这个地址，下一次读网卡时它成了候选。
-        let later = now + LOCAL_ADDRESS_REFRESH;
-        harness.control.withheld.update(Vec::new(), &[seen], later);
-        harness.control.local_candidates = vec![seen];
-        harness.control.on_pong(a.addr(), &pong, later);
-        assert!(harness.control.peers[&node(2)].direct.active().is_some(), "不用再等拦着的那一阵过去");
-    }
-
-    #[tokio::test]
-    async fn a_tunnel_that_went_away_leaves_the_relay_list_at_once_and_the_observations_later() {
-        let mut harness = Harness::new(&[(2, &[])]);
-        let tunnel: IpAddr = "198.18.0.1".parse().unwrap();
-        harness.control.withheld.current = vec![tunnel];
-        // 测试的端口绑在回环上，网卡上看不到不给对端的地址：就像梯子刚退出。
-        let now = Instant::now();
-        harness.control.local_refreshed = None;
-        harness.control.refresh_endpoints(now);
-        let port = harness.me().port();
-        assert!(!harness.control.own_addresses().contains(&SocketAddr::new(tunnel, port)));
-        assert!(harness.control.withheld.holds(tunnel, now));
-    }
-
-    #[test]
-    fn a_proxy_or_vpn_is_suspected_when_observers_disagree_on_the_address_or_traffic_leaves_through_a_tunnel() {
-        let home = addr("203.0.113.7:4000");
-        assert_eq!(diverted(None, &[]), None, "什么都不知道");
-        assert_eq!(diverted(Some(false), &[]), Some(Diverted::No));
-        assert_eq!(diverted(Some(true), &[]), Some(Diverted::DefaultRoute), "默认路由在梯子、VPN 的网卡上");
-        assert_eq!(diverted(None, &[home]), None, "一个观察点比不了");
-        assert_eq!(diverted(None, &[home, addr("203.0.113.7:4001")]), Some(Diverted::No), "只有端口不同：是 NAT，不是梯子");
-        // 梯子按规则分流：去国内的直连，看到家里的公网地址；去海外的走代理，看到的是代理服务器的地址。
-        let proxied = addr("198.51.100.9:31000");
-        assert_eq!(diverted(Some(false), &[home, proxied]), Some(Diverted::Addresses));
-        assert_eq!(diverted(Some(true), &[home, proxied]), Some(Diverted::Addresses), "两样都有时说强的那个");
-        assert_eq!(diverted(None, &[home, addr("[::ffff:198.51.100.9]:31000")]), Some(Diverted::Addresses), "IPv4 映射的写法一样");
-        // 在梯子里给 i3t 加了直连规则：包照样从梯子的网卡出去，但各处看到的都是家里的地址。
-        assert_eq!(diverted(Some(true), &[home, addr("203.0.113.7:4001")]), Some(Diverted::DefaultRoute));
-        // 局域网里的 relay 看到的是本机的私有地址，报错的观察点给的不是单播地址：都不算另一个公网地址。
-        let odd = [home, addr("192.168.1.5:4000"), addr("100.64.3.4:4000"), addr("0.0.0.0:4000"), addr("255.255.255.255:4000")];
-        assert_eq!(diverted(Some(false), &odd), Some(Diverted::No));
-        assert_eq!(diverted(Some(false), &[home, addr("224.0.0.1:4000")]), Some(Diverted::No));
-        // 一台机器有好几个 IPv6 地址，按目的地址挑：IPv6 的地址不同不算。
-        assert_eq!(diverted(Some(false), &[addr("[2001:db8::1]:4000"), addr("[2001:db8::2]:4000")]), Some(Diverted::No));
     }
 
     /// 一个只有控制任务、没有收包路径的节点：测试直接调用它处理帧的方法，看它发出了什么、表里记了什么。
@@ -1775,22 +1480,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_ping_from_inside_the_network_range_gets_no_pong_and_uses_no_budget() {
-        let c_new = Socket::new().await;
-        let mut harness = Harness::new(&[(2, &[])]);
-        let now = Instant::now();
-        // 签名真实的 PING，来源是本网段（10.66.0.0/16）里的地址：经两边的虚拟网卡来的。回了 PONG，对端就会验证通过。
-        // 这样的来源不是候选地址，要回答就得花陌生地址的额度（每个对端一阵最多 10 个）：这里发的比那多。
-        for index in 0..30u8 {
-            harness.control.on_ping(SocketAddr::from(([10, 66, 0, 2], 20330 + u16::from(index))), &harness.ping(2, [index; 8]), now);
-        }
-        assert_eq!(harness.control.peers[&node(2)].direct.candidate_count(), 0);
-        // 一个额度都没有花掉：2 从一个真的新地址发来的 PING 照样有回答。
-        harness.control.on_ping(c_new.addr(), &harness.ping(2, [0xee; 8]), now);
-        assert_eq!(c_new.drain().await.0.len(), 1);
-    }
-
-    #[tokio::test]
     async fn a_forged_path_probe_costs_its_peer_the_answering_slot_before_the_signature_is_checked() {
         let mut harness = Harness::new(&[(2, &[])]);
         let now = Instant::now();
@@ -1810,26 +1499,6 @@ mod tests {
         let relayed = harness.pong(2, reverse[0].nonce, addr("198.51.100.77:4000"));
         harness.control.on_pong(a.addr(), &relayed, now);
         assert_eq!(harness.control.peers[&node(2)].direct.active(), None);
-        let genuine = harness.pong(2, reverse[0].nonce, harness.me());
-        harness.control.on_pong(a.addr(), &genuine, now);
-        assert!(harness.control.peers[&node(2)].direct.active().is_some());
-    }
-
-    #[tokio::test]
-    async fn a_pong_that_saw_this_node_at_its_own_tunnel_address_does_not_validate_the_candidate() {
-        let a = Socket::new().await;
-        let mut harness = Harness::new(&[(2, &[a.addr()])]);
-        let now = Instant::now();
-        // 旧版本的对端报了它 Tailscale 网卡上的地址，探测经本机的 Tailscale 过去：对端看到的是本机 Tailscale 网卡上的地址。
-        // 本节点读不到能当候选的网卡地址（还不知道自己的公网地址时也一样）：单凭"像不像本节点的地址"拦不住。
-        let tailscale: IpAddr = "100.101.102.103".parse().unwrap();
-        harness.control.withheld.current = vec![tailscale];
-        harness.control.local_candidates.clear();
-        harness.control.on_ping(a.addr(), &harness.ping(2, [1; 8]), now);
-        let (_, reverse) = a.drain().await;
-        let nested = harness.pong(2, reverse[0].nonce, SocketAddr::new(tailscale, harness.me().port()));
-        harness.control.on_pong(a.addr(), &nested, now);
-        assert_eq!(harness.control.peers[&node(2)].direct.active(), None, "套在别的工具的隧道里");
         let genuine = harness.pong(2, reverse[0].nonce, harness.me());
         harness.control.on_pong(a.addr(), &genuine, now);
         assert!(harness.control.peers[&node(2)].direct.active().is_some());

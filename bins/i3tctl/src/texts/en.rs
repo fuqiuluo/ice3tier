@@ -351,9 +351,6 @@ const UI: Ui = Ui {
     relays_header: ["ID", "NAME", "STATE", "ONLINE-NODES", "ADDRESSES", "BANDWIDTH", "FORWARDED/S"],
     nat: "NAT",
     mapping_varies: "Port mapping varies by peer; no hole punching",
-    diverted_label: "Proxy/VPN",
-    diverted_addresses: "Its public address looks different from different places: a proxy or VPN may be carrying part of its UDP (multiple uplinks or a fresh redial can do this too)",
-    diverted_default_route: "The default route is on a VPN-type adapter (a proxy in TUN mode or a full-tunnel VPN); fine if i3t has a DIRECT rule",
     no_udp: "No UDP: every relay it reaches is reached over TCP only",
     reported: "Reported",
 

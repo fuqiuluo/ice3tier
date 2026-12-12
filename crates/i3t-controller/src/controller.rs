@@ -236,7 +236,6 @@ pub(crate) struct Live {
     pub(crate) conn: u64,
     pub(crate) network: NetworkId,
     pub(crate) mapping_varies: Option<bool>,
-    pub(crate) diverted: Option<i3t_model::control::Diverted>,
     pub(crate) flows: u32,
     pub(crate) tx_bytes: u64,
     pub(crate) rx_bytes: u64,

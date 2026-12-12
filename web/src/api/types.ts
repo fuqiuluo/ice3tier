@@ -388,20 +388,10 @@ export interface RelayEnabled extends Node {
   reachability: Reachability[]
 }
 
-/**
- * 有没有梯子或 VPN 接管节点流量的迹象，从强到弱：`addresses` 各处看到的它的公网地址不一样，可能有流量经代理出去了
- * （多线出口、刚重新拨号也会这样）；
- * `default_route` 只是默认路由在 VPN 类的网卡上（梯子的 TUN 模式、VPN 的全局模式），给 i3t 加了直连规则之后也是这样；
- * `no` 没有发现；`unknown` 是比界面新的节点报的。
- */
-export type Diverted = 'no' | 'default_route' | 'addresses' | 'unknown'
-
 export interface NodeDetail extends Node {
   endpoints: string[]
   observed_endpoint: string | null
   mapping_varies: boolean | null
-  /** 0.2.2 起：有没有梯子或 VPN 接管这个节点流量的迹象。不在线、版本太旧、还不知道是 `null`；比界面旧的 controller 不写。 */
-  diverted?: Diverted | null
   flows: number
   tx_bytes: number
   rx_bytes: number
@@ -409,7 +399,7 @@ export interface NodeDetail extends Node {
   lanes?: LaneReport | null
   /** 0.1.11 起，这个节点是中继时：各个节点连它连得上没有、用的什么。不是中继时是 `null`。 */
   reached_by?: ReachEntry[] | null
-  /** 节点最近一次上报是多少秒之前；`lanes`、`flows`、流量、`mapping_varies`、`diverted` 都是那一次报的。没报过、不在线是 `null`。 */
+  /** 节点最近一次上报是多少秒之前；`lanes`、`flows`、流量、`mapping_varies` 都是那一次报的。没报过、不在线是 `null`。 */
   reported_secs_ago?: number | null
   /** 节点实际在用的性能档位。不在线、版本太旧、还没报过是 `null`。 */
   performance?: PerformanceReport | null
@@ -1306,8 +1296,6 @@ export interface DirectSide {
   /** 这一端的 UDP 通不通；不知道是 `null`。 */
   udp: boolean | null
   mapping_varies: boolean | null
-  /** 0.2.2 起：这一端有没有梯子或 VPN 接管流量的迹象；不知道、旧版本的节点是 `null`，比界面旧的 controller 不写。 */
-  diverted?: Diverted | null
   candidates: number | null
 }
 

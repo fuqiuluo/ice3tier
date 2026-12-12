@@ -217,11 +217,6 @@ export function reportText(input: DiagnosisInput, at: number): string {
         const facts = [
           side.udp === true ? t.tests.udpOk : side.udp === false ? t.tests.udpBlocked : t.tests.udpUnknown,
           side.mapping_varies === true ? t.tests.natVaries : null,
-          side.diverted === 'addresses'
-            ? t.tests.divertedAddresses
-            : side.diverted === 'default_route'
-              ? t.tests.divertedDefaultRoute
-              : null,
           side.candidates === null ? null : t.tests.candidates({ n: side.candidates }),
         ].filter((part): part is string => part !== null)
         lines.push(`  ${r.line({ label: nameOf(nodes, side.node), value: facts.join(' · ') })}`)

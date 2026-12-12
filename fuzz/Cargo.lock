@@ -726,7 +726,6 @@ dependencies = [
  "i3t-model",
  "i3t-proto",
  "i3t-underlay",
- "ipnet",
  "serde",
  "thiserror",
  "tokio",
@@ -776,7 +775,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
