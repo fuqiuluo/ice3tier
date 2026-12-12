@@ -441,6 +441,15 @@ pub trait Packets: Send + Sync + 'static {
     /// 首字节标着网络包的数据报（`i3t_proto::flow::Channel::Packet`）排在这里，内容这一层不看。队列有上限，
     /// 没有人来取、或者取得太慢时新到的被丢掉，和路由器的队列满了一样。只应该有一个人在等。
     fn recv_packets(&self, into: &mut Vec<Datagram>, limit: usize) -> impl Future<Output = usize> + Send;
+
+    /// 节点自己的 UDP 端口号。从虚拟网卡上看，underlay 的包就是从这个端口发出、发往这个端口的 UDP，
+    /// 网络包的引擎凭它把这些包挡在覆盖网外面。
+    ///
+    /// 只有端口绑在未指定地址上时才有：绑在具体地址上的端口发出的包源地址不是虚拟 IP，也收不到发往虚拟 IP 的包。
+    /// 默认没有。
+    fn underlay_port(&self) -> Option<u16> {
+        None
+    }
 }
 
 /// 往对端发网络包。

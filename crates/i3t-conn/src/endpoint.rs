@@ -445,6 +445,11 @@ impl Packets for Endpoint {
             _ = closed.wait_for(|closed| *closed) => 0,
         }
     }
+
+    fn underlay_port(&self) -> Option<u16> {
+        let local = self.port.local_addr();
+        local.ip().is_unspecified().then_some(local.port())
+    }
 }
 
 /// 对端发来、上层还没有取走的数据报，两侧各一个队列，网络包一个。
