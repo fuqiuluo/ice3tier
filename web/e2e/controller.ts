@@ -20,9 +20,8 @@ import { kitDir } from './release'
 /**
  * 测试用的 controller 和节点：真的程序，真的管理 API，不是模拟。
  *
- * 程序从 `I3T_BIN_DIR` 找；没设时依次试 `pnpm e2e:kit` 编出来的那一组（`web/.e2e/release-kit/old`，认测试用的发布钥匙，
- * 节点更新的测试要它），仓库里的 `target/agent-web/release`、`target/release` 和 `target/lead/release`，
- * 用第一个两样程序都在的目录。
+ * 用 `pnpm e2e:kit` 编出来的程序，或从 `I3T_BIN_DIR` 指定的目录取。测试在一台机器上跑多个节点，
+ * 普通构建只允许一个。更新测试还要求程序认测试用的发布钥匙。
  * 界面用的是 `pnpm build` 的产物，由 controller 自己从 `--static-dir` 提供，和正式部署时一样。
  *
  * controller 的数据存在 PostgreSQL 里：每个 controller 在测试用的服务器上用一个新的空库。服务器在哪里由环境变量
@@ -34,18 +33,10 @@ const webRoot = resolve(here, '..')
 const repoRoot = resolve(webRoot, '..')
 
 function binDir(): string {
-  const candidates = [
-    process.env.I3T_BIN_DIR,
-    join(kitDir(), 'old'),
-    join(repoRoot, 'target/agent-web/release'),
-    join(repoRoot, 'target/release'),
-    join(repoRoot, 'target/lead/release'),
-  ].filter((dir): dir is string => dir !== undefined && dir !== '')
-  for (const dir of candidates) {
-    if (['i3t-controller', 'i3t'].every((name) => existsSync(join(dir, name)))) return dir
-  }
+  const dir = process.env.I3T_BIN_DIR || join(kitDir(), 'old')
+  if (['i3t-controller', 'i3t'].every((name) => existsSync(join(dir, name)))) return dir
   throw new Error(
-    `找不到 i3t-controller 和 i3t。先构建：在 web/ 里执行 pnpm e2e:kit，或者 cargo build --release -p i3t-controller-bin -p i3t，或者用 I3T_BIN_DIR 指出它们在哪。试过的目录：${candidates.join('、')}`,
+    `${dir} 里找不到 i3t-controller 和 i3t。请在 web/ 里执行 pnpm e2e:kit，或用 I3T_BIN_DIR 指定编译时设置了 I3T_TEST_MULTI_NODE=1 的测试构建。`,
   )
 }
 

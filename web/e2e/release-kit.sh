@@ -44,14 +44,15 @@ if [ ! -s "$kit/release.key" ] || [ ! -s "$kit/release.pub" ]; then
 fi
 public=$(cat "$kit/release.pub")
 
-I3T_RELEASE_EXTRA_KEY="$public" build -p i3t -p i3t-controller-bin -p i3tctl
+# Playwright 在同一台机器上模拟多个节点，更新前后的测试程序都要支持。
+I3T_TEST_MULTI_NODE=1 I3T_RELEASE_EXTRA_KEY="$public" build -p i3t -p i3t-controller-bin -p i3tctl
 for name in i3t i3t-controller i3tctl; do
 	cp "$release/$name" "$kit/old/$name"
 done
 
 old=$("$kit/old/i3t" --version | awk '{ print $NF }')
 new=$(echo "$old" | awk -F. '{ printf "%s.%s.%d", $1, $2, $3 + 1 }')
-I3T_RELEASE_EXTRA_KEY="$public" I3T_TEST_VERSION="$new" build -p i3t
+I3T_TEST_MULTI_NODE=1 I3T_RELEASE_EXTRA_KEY="$public" I3T_TEST_VERSION="$new" build -p i3t
 cp "$release/i3t" "$kit/new/i3t"
 
 got=$("$kit/new/i3t" --version | awk '{ print $NF }')

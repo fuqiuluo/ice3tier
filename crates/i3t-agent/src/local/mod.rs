@@ -38,6 +38,8 @@ use tokio::task::JoinHandle;
 use unix as platform;
 #[cfg(windows)]
 use windows as platform;
+#[cfg(windows)]
+pub use windows::try_lock_core;
 
 use self::server::Server;
 use crate::http::{self, Request, Response};

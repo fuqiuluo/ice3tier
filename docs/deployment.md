@@ -158,6 +158,8 @@ Other cases:
 
 - **Linux without systemd.** The script installs `/usr/local/bin/i3t` only and does not join: keep `sudo i3t run` running with your init system. With `--token`, the script leaves the token in `/var/lib/i3t/join-token` and the command to keep running is `sudo i3t run --join-token-file /var/lib/i3t/join-token`. Without one, join once it runs: `echo <enrollment-token> | sudo i3t join`.
 
+Only one `i3t` node process can run on a machine. This applies to both services and terminal sessions, even with different state directories or ports. To switch nodes, stop the service or exit the original `i3t run` first. The `i3t down` command keeps the process running so it can respond to `i3t up`. On Linux, each network namespace can run its own node.
+
 ## Step 4. Set up a relay
 
 Two nodes connect directly when they can: on the same LAN, through an open port, or by hole punching. When they cannot, they talk through a relay. **Without a relay, such a pair has no connection.** The server that runs the controller is usually the right place for one.

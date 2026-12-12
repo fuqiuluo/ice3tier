@@ -2,6 +2,7 @@
 //!
 //! 终端上的文字跟着系统的语言（见 `i3t_lang`），日志不翻译。
 
+mod instance;
 #[cfg(any(windows, test))]
 mod log_file;
 mod network;
@@ -359,17 +360,26 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Network { command: NetworkCommand::Cleanup } => unreachable!("Cleanup 已在前面处理"),
         Command::Service { .. } => unreachable!("Service 已在前面处理"),
-        #[cfg(windows)]
-        Command::Run { r#static, join_token_file, service: true } => {
-            run_as_service(StateDir::open(dir)?, version, Start { r#static, join_token_file })
-        }
-        Command::Run { r#static, join_token_file, .. } => {
+        Command::Run {
+            r#static,
+            join_token_file,
+            #[cfg(windows)]
+            service,
+        } => {
+            #[cfg(not(windows))]
+            let service = false;
             // 先查再打开状态目录：root 在终端里运行时，不该在服务账户的目录里留下 root 的文件。
-            if belongs_to_service(&dir) {
+            if !service && belongs_to_service(&dir) {
                 bail!((texts().service.run_is_service)(i3t_cli::START_SERVICE));
             }
+            // 打开目录会建目录、改权限。先取得锁，直到 Core 退出才释放，进程内重启也一直持有。
+            let _instance = instance::acquire()?;
             let state = StateDir::open(dir)?;
             let start = Start { r#static, join_token_file };
+            #[cfg(windows)]
+            if service {
+                return run_as_service(state, version, start);
+            }
             Ok(match run_core(&state, &version, start, &LogTo::Stderr, local::detect_supervisor(), shutdown_signal())? {
                 Outcome::Stopped => ExitCode::SUCCESS,
                 // 程序文件换过了：请看护程序（systemd 之类）把进程重新拉起来。

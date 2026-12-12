@@ -31,7 +31,9 @@ use i3t_local::Endpoint;
 use i3t_local::windows::{ADMINISTRATORS, Local, SYSTEM, token_information, wide};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::task::JoinSet;
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NONE_MAPPED, HANDLE};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_NONE_MAPPED, GetLastError, HANDLE,
+};
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
     IsTokenRestricted, LookupAccountNameW, PSID, RevertToSelf, SID_AND_ATTRIBUTES, SID_NAME_USE, SidTypeAlias, SidTypeGroup, SidTypeUser,
@@ -39,7 +41,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY};
-use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+use windows_sys::Win32::System::Threading::{CreateMutexExW, GetCurrentThread, OpenThreadToken, SYNCHRONIZATION_SYNCHRONIZE};
 
 use super::access::{Account, Identity};
 use super::server::{self, Backend, Server};
@@ -48,6 +50,27 @@ use crate::state::windows::{Account as Me, Descriptor, security_attributes, sid_
 /// Authenticated Users 对系统服务的管道的权限：读（`FILE_GENERIC_READ`），写数据和属性，但没有
 /// `FILE_APPEND_DATA`（对管道来说就是 `FILE_CREATE_PIPE_INSTANCE`）。
 const READ_WRITE: u32 = 0x0012_019B;
+
+/// 终端和系统服务共用的全局互斥体。首个进程持有句柄，已存在时返回 `None`。
+///
+/// # Errors
+///
+/// 名字不合法、访问控制设置失败，或系统无法创建或打开互斥体。
+pub fn try_lock_core(name: &str) -> io::Result<Option<OwnedHandle>> {
+    let name = wide(OsStr::new(&format!("Global\\{name}")))?;
+    // 已有的互斥体不能以零权限打开。默认访问列表又跟着创建者，普通用户可能打不开服务创建的对象。
+    // 所有账户只需 SYNCHRONIZE（0x00100000），不用修改互斥体或取得线程所有权。
+    let descriptor = Descriptor::from_sddl("D:P(A;;0x00100000;;;WD)")?;
+    let attributes = security_attributes(&descriptor);
+    // SAFETY: 名字以零结尾，描述符在调用期间有效。紧接着读本次调用的错误码。
+    let (handle, error) = unsafe { (CreateMutexExW(&raw const attributes, name.as_ptr(), 0, SYNCHRONIZATION_SYNCHRONIZE), GetLastError()) };
+    if handle.is_null() {
+        return Err(io::Error::from_raw_os_error(error.cast_signed()));
+    }
+    // SAFETY: 创建或打开成功返回一个需要关闭的新句柄，只在这里接管一次。
+    let lock = unsafe { OwnedHandle::from_raw_handle(handle) };
+    Ok((error != ERROR_ALREADY_EXISTS).then_some(lock))
+}
 
 /// 运行这个进程的账户，查一次。
 fn me() -> io::Result<&'static Me> {

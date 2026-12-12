@@ -189,6 +189,11 @@ points_at_service i3t run
 points_at_service i3t --state-dir /var/lib/i3t/ run
 points_at_service env I3T_STATE_DIR="$work/elsewhere" i3t --state-dir /var/lib/i3t run
 
+step "the service also excludes a second node run by another account"
+# Pass a file so a missing lock would fail on the state directory instead of hanging the test.
+if i3t --state-dir "$work/service.out" run >"$work/second.out" 2>&1; then fail "a second node started"; fi
+grep -q 'already running' "$work/second.out" || fail "expected a node conflict: $(cat "$work/second.out")"
+
 step "the account that installed joins through the running service, without sudo"
 code=0
 i3t status >"$work/local.out" 2>&1 || code=$?
