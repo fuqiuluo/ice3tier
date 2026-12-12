@@ -47,8 +47,7 @@ pub use machine::{Capability, CommandError, Machine, Program};
 pub use plan::Plan;
 pub use survey::Survey;
 
-/// 创建虚拟网卡时传入内核的名称模板。`%d` 由内核替换为首个未占用的编号：通常为 `i3t0`，同一主机运行多个节点
-/// （加入不同网络）时依次为 `i3t1` 等。
+/// 创建虚拟网卡时传入内核的名称模板。`%d` 由内核替换为首个未占用的编号，通常为 `i3t0`。
 pub const DEVICE_PATTERN: &str = "i3t%d";
 
 /// 虚拟网卡名称前缀。仅名称为该前缀加数字编号的网卡与 nftables 表，以及注释为 [`COMMENT`] 的规则归属本程序管理。

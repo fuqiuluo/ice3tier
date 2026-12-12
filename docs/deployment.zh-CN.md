@@ -158,6 +158,8 @@ sudo i3t status
 
 - **没有 systemd 的 Linux。** 脚本只装 `/usr/local/bin/i3t`，不替你加入：用你的 init 系统让 `sudo i3t run` 一直运行。带了 `--token` 时脚本把令牌留在 `/var/lib/i3t/join-token`，要一直运行的命令是 `sudo i3t run --join-token-file /var/lib/i3t/join-token`；没带的话，等它运行起来再加入：`echo <注册令牌> | sudo i3t join`。
 
+一台机器只能运行一个 `i3t` 节点进程。系统服务和终端共用这个限制，更换状态目录或端口也一样。要换节点，先停止服务或退出原来的 `i3t run`。`i3t down` 会保留进程，以便之后执行 `i3t up`。Linux 上每个独立的网络命名空间可以各运行一个节点。
+
 ## 第 4 步：配置中继
 
 两个节点能直连就直连：在同一个局域网里、有开放的端口，或者打洞成功。连不通时经中继转发。**没有中继的话，这样的一对节点之间就是不通的。** 中继通常就放在跑 controller 的那台服务器上。

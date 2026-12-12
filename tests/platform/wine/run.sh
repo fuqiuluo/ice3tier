@@ -4,8 +4,9 @@
 #   tests/platform/wine/run.sh wine   <有 i3t.exe 等的目录> <结果目录>
 #   tests/platform/wine/run.sh native <有 i3t 等的目录>     <结果目录>
 #
-# Windows 版这样编（controller 要带上 WebUI 的话先在 web/ 里构建）：
-#   cargo zigbuild --profile dist --locked --target x86_64-pc-windows-gnu -p i3t -p i3t-controller-bin -p i3tctl
+# 两个节点共用一个容器，Windows 和 Linux 对照组都用允许多节点的测试构建（先在 web/ 构建 WebUI）：
+#   I3T_TEST_MULTI_NODE=1 cargo zigbuild --profile dist --locked --target x86_64-pc-windows-gnu -p i3t -p i3t-controller-bin -p i3tctl
+#   I3T_TEST_MULTI_NODE=1 cargo build --release --locked -p i3t -p i3t-controller-bin -p i3tctl
 # 容器接在一个 --internal 的 Docker 网络上：有一块真的网卡（eth0），但是不通外面，controller 启动时查不到发布源，
 # 别的流量也出不去。I3T_WINE_NET=none 时不给网卡（--network none），smoke.sh 自己建一块 dummy 网卡当局域网。
 set -euo pipefail

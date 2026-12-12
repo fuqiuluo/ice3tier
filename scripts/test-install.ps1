@@ -189,6 +189,13 @@ try {
     if ($run.Code -eq 0) { Fail 'i3t run started a node' }
     if ($run.Text -notmatch 'i3t service start') { Fail "i3t run: unexpected answer: $($run.Text)" }
 
+    Step 'the service also excludes a second node from the interactive session'
+    # Pass a file so a missing lock would fail on the state directory instead of hanging the test.
+    $other = Join-Path $work 'second-node.txt'
+    New-Item -ItemType File -Path $other | Out-Null
+    $run = Invoke-I3t "--state-dir `"$other`" run"
+    if ($run.Code -eq 0 -or $run.Text -notmatch 'already running') { Fail "expected a node conflict: $($run.Text)" }
+
     Step 'a standard user is refused until listed; as operator it reaches the node and may join, without elevation'
     $shared = Join-Path $env:SystemDrive ('i3t-shared-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $shared | Out-Null

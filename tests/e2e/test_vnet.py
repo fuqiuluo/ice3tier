@@ -678,6 +678,20 @@ def leftover(lab: Lab, work: Path, t: Checks) -> None:
     a.start_static(netmap)
     installed(t, a)
 
+    # b 在自己的网络命名空间里照常运行。a 这边即使换了目录、端口、关掉网卡也只能起一个 Core。
+    other = work / "second-core"
+    other.mkdir()
+    other.chmod(0o755)
+    (other / "config.toml").write_text("port = 20341\n[network]\nenabled = false\n")
+    second = a.host.run(binary("i3t"), "--state-dir", str(other), "run", check=False, timeout=5)
+    t.check("第二个 Core 在生成密钥前退出", second.returncode != 0 and "已经有一个 i3t 节点" in second.stderr
+            and not (other / "node.key").exists(), second.stderr)
+    t.check("被拒绝的启动不更改状态目录权限", other.stat().st_mode & 0o777 == 0o755)
+    missing = work / "missing-state"
+    second = a.host.run(binary("i3t"), "--state-dir", str(missing), "run", check=False, timeout=5)
+    t.check("被拒绝的启动不创建状态目录", second.returncode != 0 and not missing.exists(), second.stderr)
+    t.check("原节点仍能响应命令", i3t(a, "key").stdout.strip() == a.key)
+
     a.host.stop(a.proc, signal.SIGKILL)
     a.proc = None
     left = system_snapshot(a.host)

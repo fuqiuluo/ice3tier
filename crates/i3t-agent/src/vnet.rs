@@ -132,7 +132,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce(&mut Shell) -> T + Send +
     tokio::task::spawn_blocking(move || work(&mut Shell)).await.expect("执行系统命令的任务不会被取消，panic 了就让它传上来")
 }
 
-/// 这台机器上现在有的网卡的名字：有节点程序在用的虚拟网卡（同一台机器上可以跑几个节点程序）的规则不归别人拆。
+/// 这台机器上现在有的网卡的名字。清理残留规则时保留仍有对应网卡的规则，兼顾旧版本留下的设备。
 #[must_use]
 pub fn present_devices() -> Vec<String> {
     if_addrs::get_if_addrs().map(|interfaces| interfaces.into_iter().map(|interface| interface.name).collect()).unwrap_or_default()
