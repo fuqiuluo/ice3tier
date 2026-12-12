@@ -42,6 +42,7 @@ pub mod pieces;
 pub mod plan;
 pub mod setup;
 pub mod survey;
+pub mod underlay;
 
 pub use machine::{Capability, CommandError, Machine, Program};
 pub use plan::Plan;

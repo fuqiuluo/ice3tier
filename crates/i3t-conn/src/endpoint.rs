@@ -1,7 +1,7 @@
 //! 一个节点的数据面：把 UDP 端口、路径层、relay 角色和 QUIC 装在一起。
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
 use i3t_crypto::NodeKey;
@@ -10,12 +10,13 @@ use i3t_model::control::{RouteEntry, Signal};
 use i3t_model::netmap::{Attachment, Congestion};
 use i3t_path::{
     BackboneRow, DirectAttempt, HopReport, PathConfig, PathReport, Paths, RouteChange, RouteDecision, RoutePin, Side, TestGuard, TestPath,
-    TestSpec, TrainError, TrainReport, TrainSpec,
+    TestSpec, TrainError, TrainReport, TrainSpec, VnetClaim,
 };
 use i3t_proto::NodeId;
 use i3t_proto::flow::Recipient;
 use i3t_relay::{Relay, RelayCounters};
 use i3t_underlay::{PacketFilter, UdpPort};
+use ipnet::Ipv4Net;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -174,6 +175,15 @@ impl Endpoint {
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.port.local_addr()
+    }
+
+    /// 登记一块刚建好的虚拟网卡：`network` 是它接管的网段，`address` 是它上面的本节点虚拟 IP，都按建网卡时用的参数给。
+    ///
+    /// 从现在起这个网段里的地址不当直连地址（不收、不探测、不应答，已经在用的马上撤掉），`address` 不算本机的
+    /// underlay 地址。返回的凭据丢弃时撤销：把它交给读写这块网卡的引擎，引擎停了、网卡释放了，登记也就没了。
+    /// 不等待，也没有确认（见 [`i3t_path::Paths::claim_vnet`]）。
+    pub fn claim_vnet(&self, network: Ipv4Net, address: Ipv4Addr) -> VnetClaim {
+        self.paths.claim_vnet(network, address)
     }
 
     /// 到每个对端现在走哪条路，延迟多少。
@@ -444,6 +454,11 @@ impl Packets for Endpoint {
             taken = inbox.recv_many(into, limit) => taken,
             _ = closed.wait_for(|closed| *closed) => 0,
         }
+    }
+
+    fn underlay_port(&self) -> Option<u16> {
+        let local = self.port.local_addr();
+        local.ip().is_unspecified().then_some(local.port())
     }
 }
 

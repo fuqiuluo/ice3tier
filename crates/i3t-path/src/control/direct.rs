@@ -10,6 +10,7 @@ use i3t_underlay::lan::Sighting;
 
 use super::{Control, PATH_PING_MIN_GAP, direct_policy, observed_is_mine};
 use crate::direct::{Action, Change};
+use crate::vnet::is_claimed;
 
 impl Control {
     /// 把要认的对端和"发不发信标"告诉局域网发现。
@@ -47,6 +48,11 @@ impl Control {
     pub(super) fn on_ping(&mut self, from: SocketAddr, ping: &probe::Ping, now: Instant) {
         let me = self.shared.me;
         if ping.dst != me || !self.allow_direct {
+            return;
+        }
+        // 来源在本节点虚拟网卡的网段里：它是经覆盖网来的，回答也只会进自己的网卡。不验签、不回、不反向探测。
+        if self.guard.covers(from.ip()) {
+            tracing::trace!(%from, src = %ping.src, "PING 的来源在本节点虚拟网卡的网段里，已丢弃");
             return;
         }
         let Some(peer) = self.peers.get_mut(&ping.src) else {
@@ -93,6 +99,10 @@ impl Control {
             self.on_path_pong(pong.src, pong, now);
             return;
         }
+        // 来源在本节点虚拟网卡的网段里：发往它的探测在网卡装上时已经作废，这是迟到的回答。
+        if self.guard.covers(from.ip()) {
+            return;
+        }
         // 先看它是不是在回答本端发过的 PING，是才值得验签名。
         if !peer.direct.expects_pong(from, &pong.nonce) {
             return;
@@ -102,8 +112,14 @@ impl Control {
             tracing::debug!(%from, src = %pong.src, "PONG 签名校验失败，已丢弃");
             return;
         }
+        // 对端看到的是本节点的虚拟 IP：这个探测是经覆盖网绕过去的。单独拒绝，不交给下面的校验：
+        // 那里在读不到本机地址、或者还不知道自己的公网地址时默认接受。
+        if is_claimed(&self.vnet_addresses, pong.observed.ip()) {
+            tracing::debug!(%from, src = %pong.src, observed = %pong.observed, "对端看到的是本节点的虚拟 IP，探测经过了覆盖网，已忽略该 PONG");
+            return;
+        }
         let local_network = peer.direct.is_local_network(from);
-        if !observed_is_mine(pong.observed, local_network, &self.local_candidates, &self.endpoints) {
+        if !observed_is_mine(pong.observed, local_network, &self.local_checked, &self.endpoints) {
             tracing::debug!(%from, src = %pong.src, observed = %pong.observed, "对端上报的观测地址不属于本节点，可能存在中间转发，已忽略该 PONG");
             return;
         }

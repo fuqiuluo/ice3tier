@@ -432,6 +432,7 @@ mod tests {
     /// Windows 和 macOS 上是 CI 里以管理员、root 跑的那一步，Windows 上程序旁边要有 `wintun.dll`）。
     ///
     /// 只用三个平台都有的办法看：网卡上有这个地址；往地址段里另一个地址"连"一个 UDP 套接字，系统挑的源地址就是它（路由经它）；
+    /// 节点的端口往地址段里发的包从网卡上读出来是什么样（[`the_nodes_port_sends_whole_packets_into_the_device_or_nothing`]）；
     /// 丢掉之后地址没了。
     #[tokio::test]
     async fn a_real_device_gets_its_address_and_route_and_goes_away_when_dropped() {
@@ -456,10 +457,47 @@ mod tests {
         let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         probe.connect("10.66.0.9:9").unwrap();
         assert_eq!(probe.local_addr().unwrap().ip(), std::net::IpAddr::V4(own), "地址段经这块网卡走");
+        the_nodes_port_sends_whole_packets_into_the_device_or_nothing(&tun, own, spec.mtu).await;
         let name = tun.name().to_owned();
         drop(tun);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(!has_address(&name), "丢掉就没了");
+    }
+
+    /// 节点的端口（绑在未指定地址上的 [`i3t_underlay::UdpPort`]）发往地址段里的包被路由进这块网卡时是什么样。
+    ///
+    /// 引擎凭这个样子把 underlay 的包挡在覆盖网外面（[`crate::engine`]）：不超过 MTU 的是一个整包，源是虚拟 IP 和节点的
+    /// 端口；超过 MTU 的发不出去，网卡上读不到它的任何分片（分片的后续片上没有端口）。后一条靠端口禁止了 IP 分片，每个
+    /// 系统的做法不同（`i3t-underlay` 的 `port/df`），macOS 上的还没有文档，所以要在真网卡上看。
+    async fn the_nodes_port_sends_whole_packets_into_the_device_or_nothing(tun: &Tun, own: Ipv4Addr, mtu: u16) {
+        use crate::ipv4::{Conversation, Ipv4, UDP};
+
+        let target = Ipv4Addr::new(10, 66, 0, 9);
+        let port = i3t_underlay::UdpPort::bind("0.0.0.0:0".parse().unwrap()).unwrap();
+        assert!(!port.may_fragment(), "端口禁止了 IP 分片");
+        let source = port.local_addr().port();
+        let mtu = usize::from(mtu);
+        // 三个数据报：正好一个 MTU，多一个字节，两个多 MTU。IP 头 20 字节，UDP 头 8 字节。
+        for packet in [mtu, mtu + 1, 3000] {
+            port.send_datagram(&vec![0x5a; packet - 28], std::net::SocketAddr::from((target, 20330)));
+        }
+        // 读到网卡上一秒钟没有新的包为止。系统自己也往新网卡上发东西（组播、名字查询），只看发往 `target` 的 UDP。
+        let mut seen = Vec::new();
+        let mut buf = vec![0u8; usize::from(u16::MAX)];
+        while let Ok(read) = tokio::time::timeout(std::time::Duration::from_secs(1), tun.recv(&mut buf)).await {
+            let len = read.expect("读网卡");
+            let Ok(ip) = Ipv4::parse(&buf[..len]) else { continue };
+            if ip.protocol() != UDP || ip.destination() != target {
+                continue;
+            }
+            let ports = match ip.conversation() {
+                Conversation::Udp { source, destination } => Some((source, destination)),
+                _ => None,
+            };
+            println!("节点端口的包：{} 字节，分片 {}，端口 {ports:?}", len, ip.is_fragment());
+            seen.push((ip.source(), len, ip.is_fragment(), ports));
+        }
+        assert_eq!(seen, [(own, mtu, false, Some((source, 20330)))], "只有不超过 MTU 的那一个进了网卡，是整包，源是虚拟 IP 和节点的端口");
     }
 
     #[test]

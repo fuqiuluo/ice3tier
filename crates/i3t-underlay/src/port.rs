@@ -18,6 +18,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
+mod df;
+
 /// 一次接收最多填多少个缓冲区。
 pub const BATCH_SIZE: usize = quinn_udp::BATCH_SIZE;
 
@@ -124,6 +126,8 @@ pub struct UdpPort {
     io: UdpSocket,
     state: UdpSocketState,
     local: SocketAddr,
+    /// 发出去的数据报会不会被 IP 层分片（[`may_fragment`](Self::may_fragment)）。
+    may_fragment: bool,
     /// 没装过滤器时收发路径上只多读一个原子变量。
     filtered: AtomicBool,
     filter: RwLock<Option<PacketFilter>>,
@@ -215,6 +219,16 @@ impl UdpPort {
         socket.bind(&addr.into())?;
         let socket = std::net::UdpSocket::from(socket);
         let state = UdpSocketState::new((&socket).into())?;
+        // `quinn-udp` 建状态时顺带禁止了分片。这件事虚拟网卡的引擎也依赖，所以这里按本系统的做法自己再设一遍并读回，
+        // 不随那个库的版本变。设不上不算绑定失败：只是这个端口的数据报可能被分片。
+        let families = df::Families { v4: !addr.is_ipv6() || !socket2::SockRef::from(&socket).only_v6()?, v6: addr.is_ipv6() };
+        let may_fragment = match df::forbid(&socket, families) {
+            Ok(()) => state.may_fragment(),
+            Err(error) => {
+                tracing::warn!(%error, %addr, "无法禁止 UDP 端口的 IP 分片：超过出口 MTU 的数据报会被内核分片，连接层不再探测路径 MTU");
+                true
+            }
+        };
         for (what, result) in [
             ("接收", state.set_recv_buffer_size((&socket).into(), SOCKET_BUFFER_BYTES)),
             ("发送", state.set_send_buffer_size((&socket).into(), SOCKET_BUFFER_BYTES)),
@@ -228,6 +242,7 @@ impl UdpPort {
             io: UdpSocket::from_std(socket)?,
             state,
             local,
+            may_fragment,
             filtered: AtomicBool::new(false),
             filter: RwLock::new(None),
             unreachable_logged: Throttle::default(),
@@ -388,10 +403,10 @@ impl UdpPort {
         self.state.gro_segments()
     }
 
-    /// 发出去的数据报在路上会不会被 IP 层分片。
+    /// 发出去的数据报会不会被 IP 层分片。绑定时已经按本系统的做法禁止了分片并读回确认（`port/df.rs`），通常是不会。
     #[must_use]
     pub fn may_fragment(&self) -> bool {
-        self.state.may_fragment()
+        self.may_fragment
     }
 
     /// 装上或者卸掉故障注入用的过滤器。只给测试用：产品代码里没有任何地方调用它。

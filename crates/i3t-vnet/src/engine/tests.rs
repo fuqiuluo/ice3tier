@@ -14,6 +14,8 @@ const ME: [u8; 4] = [10, 66, 0, 1];
 const B: [u8; 4] = [10, 66, 0, 2];
 const C: [u8; 4] = [10, 66, 0, 3];
 const SOON: Duration = Duration::from_secs(5);
+/// 节点自己的 UDP 端口。
+const NODE_PORT: u16 = 20330;
 
 fn node(raw: u32) -> NodeId {
     NodeId::new(raw).unwrap()
@@ -85,6 +87,8 @@ struct NetState {
     /// 对端认识合在一起的帧时，一帧最长多少；0 是不认识（不能合）。
     bundle: AtomicUsize,
     inbox: AsyncMutex<mpsc::UnboundedReceiver<Datagram>>,
+    /// 节点自己的 UDP 端口；绑在具体地址上的节点没有。
+    underlay: Option<u16>,
 }
 
 impl Packets for FakeNet {
@@ -96,6 +100,10 @@ impl Packets for FakeNet {
 
     async fn recv_packets(&self, into: &mut Vec<Datagram>, limit: usize) -> usize {
         self.0.inbox.lock().await.recv_many(into, limit).await
+    }
+
+    fn underlay_port(&self) -> Option<u16> {
+        self.0.underlay
     }
 }
 
@@ -168,6 +176,11 @@ fn peer(raw: u32, inbound: bool, outbound: bool) -> serde_json::Value {
 }
 
 fn world(map: Netmap, connected: &[u32], dial_delay: Duration) -> World {
+    world_on(map, connected, dial_delay, Some(NODE_PORT))
+}
+
+/// `underlay` 是节点自己的 UDP 端口（[`Packets::underlay_port`]）。
+fn world_on(map: Netmap, connected: &[u32], dial_delay: Duration, underlay: Option<u16>) -> World {
     let (app, from_kernel) = mpsc::unbounded_channel();
     let (to_kernel, kernel) = mpsc::unbounded_channel();
     let (sent, wire) = mpsc::unbounded_channel();
@@ -182,6 +195,7 @@ fn world(map: Netmap, connected: &[u32], dial_delay: Duration) -> World {
         queued: AtomicUsize::new(0),
         bundle: AtomicUsize::new(0),
         inbox: AsyncMutex::new(inbox),
+        underlay,
     }));
     let device = Arc::new(FakeDevice {
         from_kernel: AsyncMutex::new(from_kernel),
@@ -194,7 +208,9 @@ fn world(map: Netmap, connected: &[u32], dial_delay: Duration) -> World {
     });
     let (netmap, netmap_rx) = watch::channel(Arc::new(map));
     let counters = Arc::new(Counters::default());
-    let engine = tokio::spawn(Engine::new(Arc::clone(&device), Arc::new(net.clone()), netmap_rx, Arc::clone(&counters)).run());
+    let engine = tokio::spawn(
+        Engine::new(Arc::clone(&device), VnetClaim::detached(), Arc::new(net.clone()), netmap_rx, Arc::clone(&counters)).run(),
+    );
     World { app, kernel, wire, peers, net, device, netmap, counters, engine }
 }
 
@@ -826,4 +842,113 @@ async fn an_icmp_error_must_be_about_a_packet_we_sent_to_that_peer() {
             assert_eq!(world.snapshot().dropped.not_allowed, 2, "它不能访问本节点：UDP 要是本节点发起的会话");
         }
     }
+}
+
+#[tokio::test]
+async fn udp_from_the_nodes_own_port_never_enters_the_overlay() {
+    let mut world = world(netmap(&serde_json::json!([peer(2, true, true)]), &[]), &[2], Duration::ZERO);
+    // 路径层的探测被内核路由进了虚拟网卡：源是虚拟 IP 和节点的端口。发往对端的虚拟 IP、发往地址段里没有节点的地址都一样。
+    world.app_sends(udp(ME, B, (NODE_PORT, NODE_PORT), b"PING"));
+    world.app_sends(udp(ME, [10, 66, 7, 7], (NODE_PORT, 41000), b"PING"));
+    world.nothing_on_wire().await;
+    world.nothing_to_kernel().await;
+    assert_eq!(world.snapshot().dropped, VnetDrops { not_allowed: 2, ..VnetDrops::default() }, "不发，也不回 ICMP");
+
+    // 别的端口的 UDP、同一个端口号的 TCP 照常。
+    for packet in [udp(ME, B, (NODE_PORT + 1, NODE_PORT), b"app"), tcp(ME, B, (NODE_PORT, 22), 0x02)] {
+        world.app_sends(packet.clone());
+        assert_eq!(&world.on_wire().await.1[..], &whole(&packet)[..]);
+    }
+    assert_eq!(world.snapshot().dropped.not_allowed, 2);
+}
+
+#[tokio::test]
+async fn ip_fragments_of_udp_from_the_nodes_own_port_are_dropped_in_any_order() {
+    let mut world = world(netmap(&serde_json::json!([peer(2, true, true)]), &[]), &[2], Duration::ZERO);
+    let pieces = split(&udp(ME, B, (NODE_PORT, NODE_PORT), &[0x5a; 3000]), 7, 1232);
+    assert_eq!(pieces.len(), 3);
+    for piece in &pieces {
+        world.app_sends(piece.clone());
+    }
+    world.nothing_on_wire().await;
+    assert_eq!(world.snapshot().dropped.not_allowed, 3, "首片当场丢，后面两片没有端口，照首片的办");
+
+    // 后面的片先到：等首片，首片到了一起丢。
+    let pieces = split(&udp(ME, B, (NODE_PORT, NODE_PORT), &[0xa5; 3000]), 8, 1232);
+    world.app_sends(pieces[2].clone());
+    world.app_sends(pieces[1].clone());
+    world.nothing_on_wire().await;
+    assert_eq!(world.snapshot().dropped.not_allowed, 3, "还在等首片，没有算丢");
+    world.app_sends(pieces[0].clone());
+    world.nothing_on_wire().await;
+    world.nothing_to_kernel().await;
+    assert_eq!(world.snapshot().dropped.not_allowed, 6);
+    assert_eq!(world.snapshot().sent_packets, 0);
+}
+
+#[tokio::test]
+async fn ip_fragments_of_other_udp_go_out_and_later_ones_wait_for_the_first() {
+    let mut world = world(netmap(&serde_json::json!([peer(2, true, true)]), &[]), &[2], Duration::ZERO);
+    let pieces = split(&udp(ME, B, (5000, NODE_PORT), &[0x5a; 3000]), 7, 1232);
+    for piece in &pieces {
+        world.app_sends(piece.clone());
+        assert_eq!(&world.on_wire().await.1[..], &whole(piece)[..], "首片先到：每一片到了就走");
+    }
+
+    let pieces = split(&udp(ME, B, (5000, 7), &[0xa5; 3000]), 8, 1232);
+    world.app_sends(pieces[2].clone());
+    world.app_sends(pieces[1].clone());
+    world.nothing_on_wire().await;
+    world.app_sends(pieces[0].clone());
+    for piece in [&pieces[0], &pieces[2], &pieces[1]] {
+        assert_eq!(&world.on_wire().await.1[..], &whole(piece)[..], "首片到了：它先走，等着它的按到达的先后跟上");
+    }
+    assert_eq!((world.snapshot().sent_packets, world.snapshot().dropped), (6, VnetDrops::default()));
+
+    // 首片发不出去（地址段里没有这个节点）：等着它的也不发，只有首片得到一个"不可达"。
+    let pieces = split(&udp(ME, [10, 66, 7, 7], (5000, 7), &[1; 3000]), 9, 1232);
+    world.app_sends(pieces[1].clone());
+    world.app_sends(pieces[0].clone());
+    assert_eq!(icmp_answer(&world.kernel_gets().await).1, 1);
+    world.nothing_on_wire().await;
+    world.nothing_to_kernel().await;
+    assert_eq!(world.snapshot().dropped.unreachable, 2);
+}
+
+#[tokio::test]
+async fn udp_to_the_nodes_own_port_is_not_let_in_from_the_overlay() {
+    let mut world = world(netmap(&serde_json::json!([peer(2, true, true)]), &[]), &[2], Duration::ZERO);
+    // 旧版本的对端把它的探测封进了覆盖网。
+    world.peer_sends(2, whole(&udp(B, ME, (NODE_PORT, NODE_PORT), b"PING")));
+    world.nothing_to_kernel().await;
+    assert_eq!(world.snapshot().dropped, VnetDrops { not_allowed: 1, ..VnetDrops::default() });
+    // 分片的：收齐之后看首片，整个丢掉。
+    for piece in split(&udp(B, ME, (41000, NODE_PORT), &[0x5a; 3000]), 9, 1232) {
+        world.peer_sends(2, whole(&piece));
+    }
+    world.nothing_to_kernel().await;
+    assert_eq!(world.snapshot().dropped.not_allowed, 2);
+
+    // 别的端口的 UDP、同一个端口号的 TCP 照常。
+    for packet in [udp(B, ME, (NODE_PORT, NODE_PORT + 1), b"app"), tcp(B, ME, (40000, NODE_PORT), 0x02)] {
+        world.peer_sends(2, whole(&packet));
+        assert_eq!(world.kernel_gets().await, packet);
+    }
+}
+
+#[tokio::test]
+async fn a_node_whose_port_is_bound_to_one_address_has_no_underlay_rules() {
+    let mut world = world_on(netmap(&serde_json::json!([peer(2, true, true)]), &[]), &[2], Duration::ZERO, None);
+    let out = udp(ME, B, (NODE_PORT, NODE_PORT), b"app");
+    world.app_sends(out.clone());
+    assert_eq!(&world.on_wire().await.1[..], &whole(&out)[..]);
+    // 没有规则，也就不用认分片：后面的片不等首片。
+    let later = split(&udp(ME, B, (NODE_PORT, NODE_PORT), &[0x5a; 3000]), 7, 1232).remove(1);
+    world.app_sends(later.clone());
+    assert_eq!(&world.on_wire().await.1[..], &whole(&later)[..]);
+
+    let incoming = udp(B, ME, (NODE_PORT, NODE_PORT), b"app");
+    world.peer_sends(2, whole(&incoming));
+    assert_eq!(world.kernel_gets().await, incoming);
+    assert_eq!(world.snapshot().dropped, VnetDrops::default());
 }

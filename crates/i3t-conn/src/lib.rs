@@ -49,7 +49,7 @@ pub use i3t_path::diag::{self, MAX_PIN, MAX_TEST_PROBES, MAX_TEST_WINDOW};
 pub use i3t_path::{
     BackboneLink, BackboneRow, CandidateReport, ChoiceReason, DirectAttempt, DirectFailure, DirectFailureCause, DirectKind, DirectState,
     DirectStatus, HopReport, HopSource, LatencySummary, LegReport, ModeChoice, PathReport, RelayLeg, RouteChange, RouteDecision, RoutePin,
-    Side, TestGuard, TestPath, TestSpec, TrainError, TrainReport, TrainSpec,
+    Side, TestGuard, TestPath, TestSpec, TrainError, TrainReport, TrainSpec, VnetClaim,
 };
 pub use i3t_relay::{DropReason, RelayCounters, TcpHandoff};
 pub use i3t_underlay::{Direction, PacketFilter};

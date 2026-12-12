@@ -47,6 +47,7 @@ mod routing;
 mod table;
 mod tcp;
 mod timing;
+mod vnet;
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -71,6 +72,7 @@ pub use report::{
 };
 pub use table::Packets;
 pub use tcp::connect_first;
+pub use vnet::VnetClaim;
 
 /// 本节点的 relay 角色，路径层要它做的几件事。实现在 `i3t-relay`。
 ///

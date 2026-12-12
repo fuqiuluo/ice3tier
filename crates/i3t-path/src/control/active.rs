@@ -237,6 +237,11 @@ impl Control {
             tracing::debug!(test = ping.test, peer = %ping.src, relayed, "忽略该测试探测：实际到达路径与声明路径不一致，或本节点未启用直连");
             return;
         }
+        // 直连的测试探测来自本节点虚拟网卡的网段：它是经覆盖网来的，照着来源回答只会进自己的网卡。
+        if path == TestPath::Direct && self.guard.covers(from.ip()) {
+            tracing::debug!(test = ping.test, peer = %ping.src, %from, "忽略该测试探测：来源在本节点虚拟网卡的网段里");
+            return;
+        }
         let Some(peer) = self.peers.get(&ping.src) else { return };
         if i3t_crypto::verify(&peer.key, TestPing::PURPOSE, &ping.signed_message(), &Signature::from_bytes(ping.signature)).is_err() {
             tracing::debug!(test = ping.test, peer = %ping.src, "测试探测签名校验失败，已丢弃");
