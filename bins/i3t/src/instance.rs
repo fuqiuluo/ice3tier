@@ -1,9 +1,12 @@
 //! 同一台机器只运行一个 Core。锁名与用户、状态目录、监听端口和程序版本无关。
 //! 由系统原子地取得，进程退出时随句柄释放。状态目录上的 RPC 锁仍用于保护各自的端点。
 
+#[cfg(unix)]
 use std::io;
 
 use anyhow::Context;
+#[cfg(windows)]
+use i3t_agent::local::try_lock_core as try_acquire;
 use i3t_cli::texts::texts;
 
 #[cfg(target_os = "linux")]
@@ -65,24 +68,6 @@ fn try_acquire(name: &str) -> io::Result<Option<Lock>> {
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(error),
     }
-}
-
-// Global 让系统服务和各个登录会话使用同一个名字。只看是否首个创建，不等待或取得线程所有权。
-#[cfg(windows)]
-fn try_acquire(name: &str) -> io::Result<Option<Lock>> {
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-    use windows_sys::Win32::System::Threading::CreateMutexExW;
-
-    let name: Vec<u16> = format!("Global\\{name}\0").encode_utf16().collect();
-    // SAFETY: 名字以零结尾且在调用期间有效。默认安全属性，句柄不可继承。紧接着读取本次调用的错误码。
-    let (handle, error) = unsafe { (CreateMutexExW(std::ptr::null(), name.as_ptr(), 0, 0), GetLastError()) };
-    if handle.is_null() {
-        return Err(io::Error::from_raw_os_error(error.cast_signed()));
-    }
-    // SAFETY: 创建或打开成功返回一个需要关闭的新句柄，只在这里接管一次。
-    let lock = unsafe { Lock::from_raw_handle(handle) };
-    Ok((error != ERROR_ALREADY_EXISTS).then_some(lock))
 }
 
 #[cfg(test)]

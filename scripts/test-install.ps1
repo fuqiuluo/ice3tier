@@ -206,6 +206,11 @@ try {
     if ($LASTEXITCODE -ne 0) { Fail "net user $standardUser /add failed" }
     $credential = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\$standardUser", (ConvertTo-SecureString $plain -AsPlainText -Force))
     $program = "`"$(Join-Path $installed 'i3t.exe')`""
+    # The global mutex must also be visible to a non-admin who cannot access the service's state.
+    $other = Join-Path $shared 'second-node.txt'
+    New-Item -ItemType File -Path $other | Out-Null
+    $duplicate = Invoke-As $credential "$program --state-dir `"$other`" run"
+    if ($duplicate.Code -ne 1 -or $duplicate.Text -notmatch 'already running') { Fail "expected a node conflict for a standard user: $($duplicate.Text)" }
     $refused = Invoke-As $credential "$program status"
     if (($refused.Code -ne 1) -or ($refused.Text -notmatch 'local allow')) { Fail "an unlisted standard user was not refused: $($refused.Text)" }
     & i3t local allow $standardUser --operator
