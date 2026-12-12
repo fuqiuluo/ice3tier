@@ -22,6 +22,7 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use crate::backbone::Gates;
 use crate::control::{Ctrl, Inbound};
 use crate::timing::{PEER_ACTIVE, SILENCE, STASH_MAX_AGE, UNANSWERED_WINDOW};
+use crate::vnet::Vnets;
 use crate::{LocalRelay, RouteChange, Status};
 
 /// 路可疑或者没有路的时候，留着最后几个包，路恢复时立刻补发。
@@ -469,6 +470,8 @@ pub(crate) struct Shared {
     pub(crate) lan: Mutex<Option<LanDiscovery>>,
     /// 打开着的主动测试和它们的对端。收包路径凭它把不属于任何测试的测试探测当场丢掉，不进控制任务的队列。
     pub(crate) open_tests: RwLock<HashSet<(TestId, NodeId)>>,
+    /// 本节点的虚拟网卡在这里的登记（见 [`crate::vnet`]）。
+    pub(crate) vnets: Vnets,
 }
 
 impl Shared {
@@ -528,6 +531,7 @@ impl Shared {
             status: Mutex::new(Status::default()),
             lan: Mutex::new(None),
             open_tests: RwLock::default(),
+            vnets: Vnets::default(),
         });
         (shared, [ctrl_rx, from_relays_rx, from_peers_rx])
     }

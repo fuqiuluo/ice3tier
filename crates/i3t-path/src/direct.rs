@@ -14,6 +14,8 @@
 //! - 对端候选地址由其自身上报或通过信令携带，可能包含任意地址。无法发送或不合法的地址将被过滤忽略
 //!   （回环、组播、广播、链路本地；本节点绑定回环的测试场景除外）；信令触发的探测最高每 [`PUNCH_ATTEMPT`] 执行一轮，
 //!   重试退避按常规推进，防止对端驱使本节点持续向任意地址发送探测。
+//! - 本节点的虚拟网卡接管着的网段里的地址同样不当候选（`can_probe`）：发往它们的包会进自己的网卡。
+//!   范围变了，里面已有的候选、在等回答的探测和在用的地址当场作废（[`DirectPath::set_guard`]）。
 //! - 每个候选地址独立维护 PING 验签配额，伪造探测无法消耗其他地址的配额。
 //! - 任何知晓对端公钥的节点都可伪造局域网信标，因此信标提供的地址仅作为线索（[`DirectPath::on_lan_sighting`]）：
 //!   其占用独立的有限名额（[`MAX_SIGHTED`]），不会挤占其他来源学到的候选；单条信标最多触发一次受配额限制的探测；
@@ -32,6 +34,7 @@ use crate::budget::Budget;
 use crate::estimate::{Estimate, Quality, Train};
 use crate::report::{DirectFailureCause, DirectKind, DirectState, DirectStatus};
 use crate::timing::{MAX_TIMEOUTS, PROBE_INTERVAL, PUNCH_ATTEMPT, PUNCH_BACKOFF, PUNCH_IDLE_RETRY, PUNCH_VOLLEYS, Rtt, SILENCE};
+use crate::vnet::Guard;
 
 /// 一个对端最多记多少个候选地址。对端上报的、信令里带来的、探测里看到的都算。
 const MAX_CANDIDATES: usize = 16;
@@ -288,6 +291,8 @@ pub(crate) struct DirectPath {
     /// 最近一次尝试开始的时刻，和最近一次失败的原因：只记下来给界面看（[`DirectPath::status`]），不影响什么时候去试。
     attempted: Option<Instant>,
     failure: Option<DirectFailureCause>,
+    /// 本节点的虚拟网卡接管着的网段：里面的地址不当候选（[`can_probe`](Self::can_probe)）。
+    guard: Guard,
 }
 
 impl DirectPath {
@@ -306,12 +311,39 @@ impl DirectPath {
             loopback: false,
             attempted: None,
             failure: None,
+            guard: Guard::none(),
         }
     }
 
     /// 本节点的端口绑在 `local` 上时用的。绑在回环上时，对端的回环地址也可以当候选；否则那是本节点自己的回环，不该往那里发。
-    pub(crate) fn for_port(local: SocketAddr) -> Self {
-        Self { loopback: local.ip().is_loopback(), ..Self::new() }
+    /// `guard` 是此刻的保护范围：新建的对端、换了密钥重建的对端从一开始就带着它。
+    pub(crate) fn for_port(local: SocketAddr, guard: Guard) -> Self {
+        Self { loopback: local.ip().is_loopback(), guard, ..Self::new() }
+    }
+
+    /// 保护范围变了（本节点的虚拟网卡装上、拆掉、换了网段）。新范围里的地址全部作废：候选、在等回答的探测、因为丢包
+    /// 搁着的地址，和在用的地址。返回在用的地址是不是被撤掉了；撤掉之后下一次推进就从头尝试别的候选。
+    ///
+    /// 范围缩小时这里什么都学不回来：之前被拒的地址要靠调用方再报一次（[`set_reported`](Self::set_reported)），
+    /// 或者等对端的下一个信标、探测。
+    pub(crate) fn set_guard(&mut self, guard: Guard) -> bool {
+        if guard == self.guard {
+            return false;
+        }
+        self.guard = guard;
+        let guard = &self.guard;
+        self.candidates.retain(|candidate| !guard.covers(candidate.addr.ip()));
+        // 发往这些地址的探测不再等回答：迟到的 PONG 认不上，恢复不了被撤掉的地址。
+        self.pending.retain(|pending| !guard.covers(pending.addr.ip()));
+        if matches!(self.punch, Punch::Shunned { addr, .. } if guard.covers(addr.ip())) {
+            self.punch = Punch::Idle;
+        }
+        let withdrawn = self.active.as_ref().is_some_and(|active| guard.covers(active.addr.ip()));
+        if withdrawn {
+            self.active = None;
+            self.punch = Punch::Idle;
+        }
+        withdrawn
     }
 
     /// 在用的地址上测到的延迟、抖动和丢包。没有在用的地址，或者估计过期了，是 `None`。
@@ -733,13 +765,17 @@ impl DirectPath {
     /// 判断是否允许向 `addr` 发送探测。对端上报的端点与信令可能包含任意地址，不可发送或不合法的地址将被过滤。
     ///
     /// 私有地址仍予接纳：两节点可能处于同一局域网，或通过站点间隧道以私有地址互通，此处无法区分。
+    /// 本节点的虚拟网卡接管着的网段里的地址不接纳：发往它们的包会进自己的网卡（见 [`crate::vnet`]）。
+    ///
+    /// 候选只从 [`learn`](Self::learn) 和 [`learn_sighted`](Self::learn_sighted) 进来，两个都先过这里，所以对端上报的、
+    /// 信令里的、信标来源、探测来源、PONG 之后重新记下的地址都受它管。
     fn can_probe(&self, addr: SocketAddr) -> bool {
         let ip = addr.ip().to_canonical();
         let unusable = match ip {
             IpAddr::V4(ip) => ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || ip.is_link_local(),
             IpAddr::V6(ip) => ip.is_unspecified() || ip.is_multicast() || ip.is_unicast_link_local(),
         };
-        addr.port() != 0 && !unusable && (self.loopback || !ip.is_loopback())
+        addr.port() != 0 && !unusable && (self.loopback || !ip.is_loopback()) && !self.guard.covers(ip)
     }
 
     /// 记下一个候选地址。返回它是不是新的：原来没有，或者原来只在信标里见过。
@@ -1393,7 +1429,7 @@ mod tests {
         path.set_reported(&[addr("192.168.1.5:20330"), addr("[fd00::5]:20330")], start);
         assert_eq!(path.candidates.len(), 2);
         // 本节点自己绑在回环上（测试）时，对端的回环地址就是它真的地址。
-        let mut on_loopback = DirectPath::for_port(addr("127.0.0.1:4000"));
+        let mut on_loopback = DirectPath::for_port(addr("127.0.0.1:4000"), Guard::none());
         on_loopback.set_reported(&[addr("127.0.0.1:20330")], start);
         assert_eq!(on_loopback.candidates.len(), 1);
     }
@@ -1893,5 +1929,82 @@ mod tests {
         path.poll(later, &Policy { wanted: false, ..policy(&[]) });
         assert!(path.candidates.is_empty());
         assert!(!path.learn(addr("0.0.0.0:5"), later) && !path.learn(addr("203.0.113.7:0"), later), "没法发的地址不记");
+    }
+
+    fn guard(network: &str) -> Guard {
+        Guard::of(vec![network.parse().unwrap()])
+    }
+
+    #[test]
+    fn addresses_inside_the_range_this_nodes_adapter_took_over_never_become_candidates() {
+        let now = Instant::now();
+        let local = [addr("192.0.2.1:20330")];
+        let policy = policy(&local);
+        let mut path = DirectPath::for_port(addr("0.0.0.0:20330"), guard("10.66.0.0/16"));
+        let inside = [addr("10.66.0.2:20330"), addr("[::ffff:10.66.0.2]:20330"), addr("10.66.200.9:4000")];
+        // 对端上报的、信令里的、信标来源、探测来源，哪条路来的都不记。
+        assert!(!path.set_reported(&inside, now));
+        let answer = path.on_signal(&Signal::PunchRequest { endpoints: inside.to_vec() }, now, &policy);
+        assert!(pings(&answer).is_empty(), "信令照常回答，但不向这些地址发探测");
+        assert_eq!(path.on_lan_sighting(inside[0], now, &policy), None);
+        assert_eq!(path.on_ping(inside[2], now), None, "不反过来验证");
+        assert_eq!(path.candidate_count(), 0);
+        assert!(path.sources(now).next().is_none(), "也不认它发来的连接包");
+        assert!(pings(&path.poll(now, &policy).actions).is_empty());
+
+        // 范围外的照常，哪怕就差一位。
+        assert!(path.set_reported(&[addr("10.67.0.2:20330"), inside[0]], now));
+        assert_eq!(path.candidate_count(), 1);
+    }
+
+    #[test]
+    fn taking_over_a_range_withdraws_every_address_inside_it() {
+        let (peer, other) = (addr("10.66.0.2:20330"), addr("203.0.113.9:20330"));
+        let (mut path, up) = established(peer);
+        path.set_reported(&[peer, other], up);
+        // 保活的探测发出去了，还在等回答。
+        let later = up + PROBE_INTERVAL;
+        let (to, nonce) = pings(&path.poll(later, &policy(&[])).actions)[0];
+        assert_eq!(to, peer);
+        assert!(path.expects_pong(peer, &nonce));
+
+        assert!(path.set_guard(guard("10.66.0.0/16")), "在用的地址被撤掉了");
+        assert_eq!(path.active(), None);
+        assert_eq!(path.candidate_count(), 1, "范围外的候选留着");
+        assert!(path.sources(later).next().is_none(), "不再认它发来的连接包");
+        assert!(!path.expects_pong(peer, &nonce), "在等的回答作废");
+        assert_eq!(path.on_pong(peer, &nonce, later + MS), None, "迟到的 PONG 恢复不了它");
+        assert_eq!(path.active(), None);
+        assert!(!path.set_guard(guard("10.66.0.0/16")), "范围没变就什么都不做");
+
+        // 下一次推进从头尝试，只向范围外的候选发。
+        let targets: Vec<SocketAddr> = pings(&path.poll(later + MS, &policy(&[])).actions).iter().map(|(to, _)| *to).collect();
+        assert_eq!(targets, [other]);
+    }
+
+    #[test]
+    fn an_address_put_aside_for_loss_is_forgotten_when_the_range_takes_it_over() {
+        let peer = addr("10.66.0.2:20330");
+        let (mut path, down, _) = taken_down_for_loss(peer);
+        assert!(path.is_shunned(peer, down));
+        assert!(!path.set_guard(guard("10.66.0.0/16")), "没有在用的地址");
+        assert_eq!(path.punch, Punch::Idle);
+        assert_eq!(path.candidate_count(), 0);
+    }
+
+    #[test]
+    fn giving_the_range_back_lets_addresses_in_again_once_they_are_told_again() {
+        let now = Instant::now();
+        let (reported, seen) = (addr("192.168.1.6:20330"), addr("192.168.1.7:20330"));
+        let mut path = DirectPath::for_port(addr("0.0.0.0:20330"), guard("192.168.0.0/16"));
+        assert!(!path.set_reported(&[reported], now));
+
+        assert!(!path.set_guard(Guard::none()));
+        assert_eq!(path.candidate_count(), 0, "放开范围本身不带回任何地址");
+        assert!(path.set_reported(&[reported], now), "对端上报的：再报一次就回来了");
+        // 信标来源、探测来源从此可学。
+        let _probe = path.on_lan_sighting(seen, now, &policy(&[]));
+        assert_eq!(path.candidate_count(), 2);
+        assert!(path.is_local_network(seen));
     }
 }

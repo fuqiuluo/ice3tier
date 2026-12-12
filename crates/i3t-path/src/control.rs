@@ -23,9 +23,11 @@
 //! - 对端回答直连探测时报的"看到的本节点地址"必须像是本节点的（[`observed_is_mine`]），
 //!   不然可能是有人在中间来回转发，把自己插进了"直连"里。
 //! - 主动测试的探测只在测试打开着的时候、只对测试指定的对端回答，个数有上限，签名在这些检查之后才验（[`crate::diag`]）。
+//! - 本节点的虚拟网卡接管着的网段里的地址不当直连地址（[`crate::vnet`]）：从那里来的探测不验签、不回答，
+//!   对端说看到的是本节点的虚拟 IP 的回答不认。网卡的登记变了，每批开头就按新的范围办（`Control::sync_vnet`）。
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -59,6 +61,7 @@ use crate::routing::{Candidate, PathId, Selector};
 use crate::table::{self, Hop, PeerSlot, RelaySlot, Shared, Table};
 use crate::tcp::{self, TcpEvent, TcpLegHandle};
 use crate::timing::{EVAL_WINDOW, MAX_TIMEOUTS, PEER_ACTIVE, PROBE_INTERVAL, TICK};
+use crate::vnet::{Guard, is_claimed};
 
 mod active;
 mod backbone;
@@ -342,8 +345,19 @@ pub(crate) struct Control {
     /// 最近一次公布的状态里挂靠着的 relay（[`Control::attachment_ids`]）。变了就不等刷新的间隔马上公布。
     published_attachments: Vec<NodeId>,
     addr_query: AddrQuery,
+    /// 本机网卡上可以公布给对端的地址：采样到的候选地址里去掉 netmap 网段内的。
     local_candidates: Vec<SocketAddr>,
+    /// 本机网卡上的地址里，对端可能看到本节点是从它发包的那些：采样到的候选地址里只去掉登记着的虚拟 IP，
+    /// netmap 网段内的真实地址留着（虚拟网卡没装时，同一个局域网里的对端看到的就是它）。只用来校验 PONG。
+    local_checked: Vec<SocketAddr>,
     local_refreshed: Option<Instant>,
+    /// 不等 [`LOCAL_ADDRESS_REFRESH`]，下一次就重新采本机地址。和 `local_refreshed` 分开：后者是 `None` 表示"还没有采过"，
+    /// 头一次采到地址不算网络变了。
+    local_dirty: bool,
+    /// 本节点的虚拟网卡接管着的网段、它上面的虚拟 IP，和它们是按哪个版本的登记算的（见 [`crate::vnet`]）。
+    guard: Guard,
+    vnet_addresses: Vec<Ipv4Addr>,
+    vnet_seen: u64,
     endpoints: Vec<SocketAddr>,
     /// 别人看到的本节点地址（见 [`crate::Paths::public_addresses`]），不管用不用直连。
     public_addresses: Vec<SocketAddr>,
@@ -445,7 +459,12 @@ impl Control {
             published_attachments: Vec::new(),
             addr_query: AddrQuery::new(addr_servers),
             local_candidates: Vec::new(),
+            local_checked: Vec::new(),
             local_refreshed: None,
+            local_dirty: false,
+            guard: Guard::none(),
+            vnet_addresses: Vec::new(),
+            vnet_seen: 0,
             endpoints: Vec::new(),
             public_addresses: Vec::new(),
             mapping_varies: None,
@@ -506,6 +525,8 @@ impl Control {
             };
             // 攒着的一起处理完再重新选路，免得每一帧都把所有对端过一遍。每个队列每轮最多拿 [`BATCH`] 条。
             let now = Instant::now();
+            // 这一批里的探测和回答按此刻的保护范围处理，不管这一轮是被什么叫醒的。
+            self.sync_vnet(now);
             let batch = first
                 .into_iter()
                 .chain(std::iter::from_fn(|| ctrl.try_recv().ok()).take(BATCH))
@@ -634,6 +655,7 @@ impl Control {
         }
         let mut table = self.shared.table_mut();
         let local = self.shared.port.local_addr();
+        let guard = self.guard.clone();
         let eager = eager_direct(&netmap, eager_direct_limit());
         for info in &netmap.peers {
             if info.id == me {
@@ -649,7 +671,7 @@ impl Control {
                     endpoints: Vec::new(),
                     is_relay: false,
                     dial_out_only: false,
-                    direct: DirectPath::for_port(local),
+                    direct: DirectPath::for_port(local, guard.clone()),
                     slot,
                     route: RouteKey::None,
                     doubt: true,
@@ -678,7 +700,7 @@ impl Control {
                 // 换了密钥就是另一个身份：以前验证过的地址全部作废。
                 tracing::info!(peer = %info.id, "对端公钥已变更，重新验证其直连地址");
                 peer.key = info.key;
-                peer.direct = DirectPath::for_port(local);
+                peer.direct = DirectPath::for_port(local, guard.clone());
             }
             peer.attached.clone_from(&info.attached);
             peer.endpoints.clone_from(&info.endpoints);
@@ -741,8 +763,38 @@ impl Control {
         own
     }
 
+    /// 本节点的虚拟网卡的登记变了的话，按新的保护范围办（见 [`crate::vnet`]）。每批开头和每次推进都调用，没变时只比一个数。
+    ///
+    /// 新范围里的候选、在等回答的探测、在用的直连在这里撤掉；收包表、下一跳和对外的状态由同一轮的
+    /// [`update_routes`](Self::update_routes) 跟着改。范围缩小时，对端上报过、之前被拒的地址当场学回来，不等下一份 netmap。
+    fn sync_vnet(&mut self, now: Instant) {
+        let version = self.shared.vnets.version();
+        if version == self.vnet_seen {
+            return;
+        }
+        self.vnet_seen = version;
+        let (guard, addresses) = self.shared.vnets.snapshot();
+        self.vnet_addresses = addresses;
+        // 网卡装上、拆掉时本机的地址也跟着变了。拆掉常常是因为网段和刚接入的局域网重叠：那个局域网里的地址要马上
+        // 能用来校验 PONG，不等下一次例行采样。
+        self.local_dirty = true;
+        if guard == self.guard {
+            return;
+        }
+        tracing::info!(networks = ?guard.networks(), "本节点虚拟网卡接管的网段变了：其中的地址不作为直连地址");
+        self.guard = guard;
+        for (&id, peer) in &mut self.peers {
+            if peer.direct.set_guard(self.guard.clone()) {
+                tracing::info!(peer = %id, "到对端的直连地址在本节点虚拟网卡的网段里，发往它的包会进自己的网卡：已撤销");
+                peer.hint = Some(RouteHint::DirectUnavailable);
+            }
+            let _appeared = peer.direct.set_reported(&peer.endpoints, now);
+        }
+    }
+
     /// 把所有的定时器推进一步，然后重新选路。
     fn poll(&mut self, now: Instant) {
+        self.sync_vnet(now);
         self.refresh_endpoints(now);
         if self.allow_direct {
             self.addr_query.poll(&self.shared.port, now);
@@ -769,8 +821,11 @@ impl Control {
 
     /// 本节点的候选端点：网卡地址，relay 和地址查询服务器看到的地址，路由器上映射出来的地址。
     fn refresh_endpoints(&mut self, now: Instant) {
-        if self.local_refreshed.is_none_or(|at| now.saturating_duration_since(at) >= LOCAL_ADDRESS_REFRESH) {
-            let local = outside_overlay(self.shared.port.local_candidates(), &self.netmap);
+        if self.local_dirty || self.local_refreshed.is_none_or(|at| now.saturating_duration_since(at) >= LOCAL_ADDRESS_REFRESH) {
+            self.local_dirty = false;
+            let sampled = self.shared.port.local_candidates();
+            self.local_checked = off_vnet(&sampled, &self.vnet_addresses);
+            let local = outside_overlay(sampled, &self.netmap);
             if local != self.local_candidates {
                 // 本机接口地址变更通常意味着网络环境切换：网关可能变更，需重新申请端口映射。首次采集地址不视为变更。
                 if let (Some(mapper), true) = (&self.portmap, self.local_refreshed.is_some()) {
@@ -1138,8 +1193,16 @@ fn eager_direct_limit() -> usize {
     *LIMIT
 }
 
+/// 本机地址里去掉登记着的虚拟 IP（[`crate::vnet`]）：对端不可能在 underlay 上看到本节点是从它发包的。
+/// netmap 网段内别的地址留着：虚拟网卡没装时，它们是本机在真实网络里的地址。
+fn off_vnet(candidates: &[SocketAddr], vnet_addresses: &[Ipv4Addr]) -> Vec<SocketAddr> {
+    candidates.iter().copied().filter(|addr| !is_claimed(vnet_addresses, addr.ip())).collect()
+}
+
 /// 过滤掉覆盖网地址：本节点的虚拟 IP 绑定在虚拟网卡（`i3t-vnet`）上，仅在覆盖网内有效，
 /// 其他节点无法通过 underlay 访问，不应纳入候选端点。
+///
+/// 按 netmap 的网段过滤，不看虚拟网卡装没装：公布给对端的地址集合不随网卡的状态变。校验 PONG 用的是另一份（[`off_vnet`]）。
 fn outside_overlay(candidates: Vec<SocketAddr>, netmap: &Netmap) -> Vec<SocketAddr> {
     candidates.into_iter().filter(|addr| !netmap.network.is_overlay_address(addr.ip().to_canonical())).collect()
 }
@@ -1898,5 +1961,110 @@ mod tests {
         let peer = &harness.control.peers[&node(2)];
         assert_eq!(peer.probe.pending, None, "等着的那个探测有了回答");
         assert_eq!(peer.hint, None, "路径又送得到了，下一次换路不再算在探测没有回音上");
+    }
+
+    fn claim(harness: &Harness, network: &str, address: &str) -> crate::VnetClaim {
+        crate::VnetClaim::new(&harness.control.shared, network.parse().unwrap(), address.parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_adapter_taking_over_the_range_of_a_direct_address_brings_it_down_in_that_round_and_gives_it_back_when_released() {
+        let a = Socket::new().await;
+        let mut harness = Harness::new(&[(2, &[a.addr()])]);
+        let start = Instant::now();
+        validate(&mut harness, 2, &a, start).await;
+        harness.control.poll(start);
+        assert_eq!(harness.direct_owner(a.addr()), Some(node(2)));
+        assert_eq!(harness.control.peers[&node(2)].route, RouteKey::Direct(a.addr()));
+        a.drain().await;
+
+        // 虚拟网卡建好了，它的网段盖住了这个地址。
+        let claimed = claim(&harness, "127.0.0.0/8", "127.9.9.9");
+        let installed = start + Duration::from_millis(1);
+        harness.control.poll(installed);
+        let peer = &harness.control.peers[&node(2)];
+        assert_eq!((peer.direct.active(), peer.direct.candidate_count()), (None, 0), "在用的地址和候选都撤了");
+        assert_eq!(peer.route, RouteKey::None, "同一轮里改了下一跳：没有 relay，就是没有路");
+        assert_eq!(harness.direct_owner(a.addr()), None, "收包表里也没有它了");
+
+        // 从这个网段里来的探测是经覆盖网来的：不回 PONG，不反过来探测。直连的测试探测也不回。
+        harness.control.on_ping(a.addr(), &harness.ping(2, [7; 8]), installed);
+        harness.control.open_test(&window(2, 7, 3), installed);
+        harness.control.on_test_ping(a.addr(), &test_ping(&harness, 2, 7, 0, None), installed, false, installed);
+        let mut frames = Vec::new();
+        while let Some(frame) = a.probe().await {
+            frames.push(frame);
+        }
+        assert!(frames.is_empty(), "{frames:?}");
+        assert_eq!(harness.control.peers[&node(2)].direct.candidate_count(), 0);
+
+        // 网卡拆了：对端上报过的地址当场学回来，不等下一份 netmap，之后照常验证。
+        drop(claimed);
+        let removed = installed + Duration::from_millis(1);
+        harness.control.poll(removed);
+        assert_eq!(harness.control.peers[&node(2)].direct.candidate_count(), 1);
+        validate(&mut harness, 2, &a, removed).await;
+        harness.control.poll(removed);
+        assert_eq!(harness.control.peers[&node(2)].route, RouteKey::Direct(a.addr()));
+    }
+
+    #[tokio::test]
+    async fn a_peer_added_while_the_adapter_is_installed_starts_out_with_the_range() {
+        let a = Socket::new().await;
+        let mut harness = Harness::new(&[]);
+        let _claimed = claim(&harness, "127.0.0.0/8", "127.9.9.9");
+        let now = Instant::now();
+        harness.control.poll(now);
+        let mut netmap = (*harness.control.netmap).clone();
+        netmap.peers = netmap_with(1, &serde_json::json!({}), |_, peer| peer["endpoints"] = serde_json::json!([a.addr()])).peers;
+        harness.control.apply_netmap(Arc::new(netmap), now);
+        assert_eq!(harness.control.peers[&node(2)].direct.candidate_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_pong_that_saw_this_nodes_virtual_ip_is_refused_even_when_nothing_else_can_be_checked() {
+        let a = Socket::new().await;
+        let mut harness = Harness::new(&[(2, &[])]);
+        let now = Instant::now();
+        // 网卡的网段不含对端的地址，探测照常收发；本节点的虚拟 IP 是 10.66.0.1。
+        let _claimed = claim(&harness, "10.66.0.0/16", "10.66.0.1");
+        harness.control.poll(now);
+        // 读不到本机地址时，对端看到的别的地址只能默认接受。
+        harness.control.local_checked.clear();
+        harness.control.on_ping(a.addr(), &harness.ping(2, [1; 8]), now);
+        let (_, reverse) = a.drain().await;
+        for observed in ["10.66.0.1:20330", "[::ffff:10.66.0.1]:20330"] {
+            let through_overlay = harness.pong(2, reverse[0].nonce, addr(observed));
+            harness.control.on_pong(a.addr(), &through_overlay, now);
+            assert_eq!(harness.control.peers[&node(2)].direct.active(), None, "{observed}");
+        }
+        let anything_else = harness.pong(2, reverse[0].nonce, addr("198.51.100.77:4000"));
+        harness.control.on_pong(a.addr(), &anything_else, now);
+        assert!(harness.control.peers[&node(2)].direct.active().is_some());
+    }
+
+    #[test]
+    fn real_addresses_inside_the_network_range_stay_unpublished_but_count_when_a_pong_is_checked() {
+        // 网络的地址段和本机所在的局域网重叠，虚拟网卡因此没有装：192.168.1.6 是本机在局域网里的真实地址。
+        let netmap: Netmap = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "network": { "name": "test", "domain": "test.i3t", "cidr": "192.168.0.0/16" },
+            "me": { "id": 1, "name": "me", "virtual_ip": "192.168.7.7" }
+        }))
+        .unwrap();
+        let (lan, docker, v6) = (addr("192.168.1.6:20330"), addr("172.17.0.1:20330"), addr("[2001:db8::5]:20330"));
+        let sampled = vec![lan, docker, v6];
+        let published = outside_overlay(sampled.clone(), &netmap);
+        assert_eq!(published, [docker, v6], "公布给对端的不变：网段内的地址不公布");
+        let checked = off_vnet(&sampled, &[]);
+        assert_eq!(checked, sampled);
+        assert!(observed_is_mine(lan, true, &checked, &published), "同一个局域网里的对端看到的就是这个地址");
+        assert!(!observed_is_mine(lan, true, &published, &published), "拿公布的那一份去校验就会拒绝它");
+
+        // 网卡装着的机器上，虚拟 IP 也在采样里：不算本机的 underlay 地址。
+        let vip = addr("192.168.7.7:20330");
+        let with_adapter = vec![docker, vip, v6];
+        assert_eq!(off_vnet(&with_adapter, &["192.168.7.7".parse().unwrap()]), [docker, v6]);
+        assert_eq!(off_vnet(&[addr("[::ffff:192.168.7.7]:20330")], &["192.168.7.7".parse().unwrap()]), []);
     }
 }

@@ -1,7 +1,7 @@
 //! 路径层对外的入口：连接层通过它收发包，装配的一方通过它查状态、接信令。
 
 use std::io::{self, IoSliceMut};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -20,6 +20,7 @@ use i3t_proto::{Datagram, NodeId, PublicKey, probe};
 use i3t_underlay::lan::{LanConfig, LanDiscovery};
 use i3t_underlay::portmap::PortMapConfig;
 use i3t_underlay::{BATCH_SIZE, Ecn, RecvMeta, UdpPort};
+use ipnet::Ipv4Net;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -29,6 +30,7 @@ use crate::diag::{
 };
 use crate::report::{BackboneRow, PathReport};
 use crate::table::{Clock, Packets, PeerSlot, Shared, Table};
+use crate::vnet::{VnetClaim, Vnets};
 use crate::{LocalRelay, RouteChange, Status};
 
 /// 交给控制任务的内部事件队列上限。
@@ -108,6 +110,7 @@ impl Paths {
             status: Mutex::new(Status::default()),
             lan: Mutex::new(None),
             open_tests: RwLock::default(),
+            vnets: Vnets::default(),
         });
         let public = key.public();
         let control = Control::new(Arc::clone(&shared), key, current, addr_servers);
@@ -205,6 +208,17 @@ impl Paths {
         }
         // 满了说明控制任务本来就有事要做，做完会重新选路。
         let _queued = self.shared.ctrl.try_send(Ctrl::Wake);
+    }
+
+    /// 登记一块刚建好的虚拟网卡：`network` 是它接管的网段，`address` 是它上面的本节点虚拟 IP，两个都按建网卡时用的
+    /// 参数给，不是 netmap 里此刻的值。
+    ///
+    /// 从现在起路径层不收、不探测、不应答 `network` 里的地址，里面已经在用的直连马上撤掉；`address` 不算本机的
+    /// underlay 地址。返回的凭据丢弃时撤销，要交给读写这块网卡的引擎拿着（见 [`crate::vnet`]）。
+    ///
+    /// 不等待，也没有确认：包不进覆盖网由虚拟网卡的引擎保证，这里只管尽快撤掉注定不通的直连。
+    pub fn claim_vnet(&self, network: Ipv4Net, address: Ipv4Addr) -> VnetClaim {
+        VnetClaim::new(&self.shared, network, address)
     }
 
     /// 到 `peer` 现在有没有路。
