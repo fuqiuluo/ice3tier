@@ -4,12 +4,13 @@
 //!
 //! 1. 忽略非 IPv4 数据包（虚拟网卡未配置 IPv6 地址）；丢弃源 IP 非本节点虚拟 IP 的数据包（例如经本机转发的其他主机流量，
 //!    对端同样会丢弃，无需发送）。
-//! 2. 忽略组播与广播数据包；对不在网络网段内、目标无对应节点或对端未启用虚拟网卡的包，直接回复 ICMP“主机不可达”，
+//! 2. 丢弃本节点 underlay 端口发出的 UDP 包，不回 ICMP（见下面"underlay 的包不进覆盖网"）。
+//! 3. 忽略组播与广播数据包；对不在网络网段内、目标无对应节点或对端未启用虚拟网卡的包，直接回复 ICMP“主机不可达”，
 //!    使本机应用立即感知失败而无需等待超时。
-//! 3. 若访问规则禁止本节点访问目标节点，则对新会话起始包（TCP SYN、ICMP Echo 请求）回复“被管理员禁止”以快速失败；
+//! 4. 若访问规则禁止本节点访问目标节点，则对新会话起始包（TCP SYN、ICMP Echo 请求）回复“被管理员禁止”以快速失败；
 //!    其余包仍正常发出并由对端按规则过滤（若允许对端访问本节点，出站包可能是回包）。若禁止对端访问本节点，则记录发往该对端的 UDP 会话，
 //!    以便放行其回包（[`crate::filter`]）。
-//! 4. 每个 IP 数据包作为不可靠数据报通过节点间现有连接发送；超出单报上限时拆分为两片传输（[`crate::pieces`]）。
+//! 5. 每个 IP 数据包作为不可靠数据报通过节点间现有连接发送；超出单报上限时拆分为两片传输（[`crate::pieces`]）。
 //!    尚未建立连接时自动发起建连：建连期间发往该对端的数据包暂存于小队列中（每个对端最多 [`MAX_WAITING`] 个），连上后按序发出，
 //!    避免首个 ping 丢包或首个 TCP SYN 等待重传；建连失败时向队列中的包回复“主机不可达”，并在随后 [`REFUSE_FOR`] 期间内
 //!    对发往该对端的包直接返回“主机不可达”，冷却期结束后再重新尝试。
@@ -24,6 +25,16 @@
 //!   针对本节点发往它的包回复差错报文。若不校验，恶意对端可能伪造差错报文篡改本机路由缓存中的路径 MTU，或向无关 UDP 套接字注入错误。
 //!   分片的 ICMP 差错报文直接丢弃。
 //! - 丢弃所有 ICMP 重定向报文：覆盖网络中不存在中间路由器，不应接受路由重定向。
+//! - 丢弃发往本节点 underlay 端口的 UDP 包（见下）。
+//!
+//! **underlay 的包不进覆盖网。** 节点的 UDP 端口绑在未指定地址上，虚拟网卡装着时，它发往网段内地址的包会被内核路由进
+//! 虚拟网卡，源地址是虚拟 IP。照常转发的话，路径层的探测会经覆盖网到达对端、被当成一条直连，之后发给这个对端的每个包
+//! 都先进自己的网卡、封装、再进网卡。所以两个方向各有一条不看访问规则的规则，端口号来自
+//! [`Packets::underlay_port`]（没有时两条都不生效）：
+//!
+//! - 出站：源端口是 underlay 端口的 UDP 丢弃。被内核分片的，首片当场丢弃，后续分片没有端口，按首片的结论处理
+//!   （[`crate::underlay`]）；别的端口发出的分片照常转发。不回 ICMP：差错报文会送到节点自己的套接字上。
+//! - 入站：目的端口是 underlay 端口的 UDP 丢弃。发它的是还没有上一条规则的旧版本对端。
 //!
 //! 丢包日志按原因限流：每种丢包原因首次触发时记录一次，此后每分钟最多记录一次并附带统计计数。
 
@@ -48,8 +59,9 @@ use tokio::sync::{mpsc, watch};
 use crate::device::Device;
 use crate::filter::{Replies, Verdict};
 use crate::fragments::{Fragments, Gathered};
-use crate::ipv4::{Conversation, Ipv4, Malformed, TCP, Unreachable, unreachable};
+use crate::ipv4::{Conversation, Ipv4, Malformed, TCP, UDP, Unreachable, unreachable};
 use crate::pieces::{Assembled, Reassembly};
+use crate::underlay::{Fragmented, Key, Later};
 
 /// 连接建立期间，发往单个对端的数据包最大等待队列长度。足以容纳若干 ping、一次 TCP 握手及 DNS 往返；超出部分丢弃，
 /// 由上层协议自行重传。
@@ -111,7 +123,9 @@ impl Loss {
             Self::BadDestination => {
                 "目的地址异常：对端发来的数据包目的 IP 不是本节点虚拟 IP，或其 ICMP 差错报文引用的源地址不是本节点虚拟 IP"
             }
-            Self::NotAllowed => "访问规则拒绝：对端发起的新会话或本节点无权访问的目标会话，以及对端发来的 ICMP 重定向报文",
+            Self::NotAllowed => {
+                "不放行：对端发起的新会话或本节点无权访问的目标会话，对端发来的 ICMP 重定向报文，以及本节点 underlay 端口的 UDP 包（它们不进覆盖网）"
+            }
             Self::Unreachable => "目标不可达：网段中无此节点、对端未启用虚拟网卡、无法建立连接，或建连等待队列已满",
             Self::Malformed => "报文格式异常：非完整 IPv4 数据包、分片重组失败，或禁止分片的报文（TCP、ICMP 差错报文）",
         }
@@ -268,6 +282,7 @@ impl<D: Device, P: Packets> Engine<D, P> {
     /// 并发运行出站与入站转发循环，直至虚拟网卡读取失败或连接层关闭。丢弃该 future 即可停止。
     pub async fn run(self) -> Stopped {
         let replies = Arc::new(Mutex::new(Replies::default()));
+        let underlay_port = self.packets.underlay_port();
         let mut outbound = Outbound {
             device: Arc::clone(&self.device),
             sender: self.packets.packet_sender(),
@@ -282,6 +297,9 @@ impl<D: Device, P: Packets> Engine<D, P> {
             log: DropLog::default(),
             bundles: Bundler::default(),
             answers: Vec::new(),
+            underlay_port,
+            own_fragments: Fragmented::default(),
+            released: Vec::new(),
         };
         let mut inbound = Inbound {
             device: self.device,
@@ -293,6 +311,7 @@ impl<D: Device, P: Packets> Engine<D, P> {
             reassembly: Reassembly::default(),
             fragments: Fragments::default(),
             log: DropLog::default(),
+            underlay_port,
         };
         tokio::select! {
             stopped = outbound.run() => stopped,
@@ -349,6 +368,12 @@ struct Outbound<D, S> {
     bundles: Bundler,
     /// 本轮待写回虚拟网卡的 ICMP 不可达报文：待本轮所有出站包提交发送后再异步写入网卡，避免阻塞出站路径。
     answers: Vec<Vec<u8>>,
+    /// 节点自己的 UDP 端口（[`Packets::underlay_port`]）：它发出的包不进覆盖网。
+    underlay_port: Option<u16>,
+    /// 被内核分片的出站 UDP 数据报：首片是不是 underlay 端口发的，以及等着首片的后续分片。
+    own_fragments: Fragmented,
+    /// 刚放行的首片带出来的、先于它到达的后续分片：跟在这个首片后面发（[`route`](Self::route) 填，读包的循环取走）。
+    released: Vec<Bytes>,
 }
 
 /// 出站事件循环单轮触发的事件类型。
@@ -391,8 +416,21 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
                         match result {
                             Ok(len) => {
                                 let frame = Bytes::copy_from_slice(&buf[..=len]);
-                                if let Some(peer) = self.route(&frame) {
-                                    self.offer(peer, frame, &dialed_tx);
+                                let peer = self.route(&frame);
+                                // 等着这个首片的后续分片跟在它后面走。首片没走成的话，它们也不走。
+                                let released = std::mem::take(&mut self.released);
+                                match peer {
+                                    Some(peer) => {
+                                        self.offer(peer, frame, &dialed_tx);
+                                        for held in released {
+                                            self.offer(peer, held, &dialed_tx);
+                                        }
+                                    }
+                                    None => {
+                                        for _ in released {
+                                            self.log.note(&self.counters, Loss::Unreachable, &"首片没有发出去，等着它的 IP 分片一并丢弃");
+                                        }
+                                    }
                                 }
                             }
                             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -487,6 +525,9 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
             self.log.note(&self.counters, Loss::BadSource, &ip.source());
             return None;
         }
+        if !self.screen(&ip, frame) {
+            return None;
+        }
         let destination = ip.destination();
         if destination.is_multicast() || destination.is_broadcast() || destination == self.index.cidr.broadcast() {
             return None;
@@ -507,6 +548,41 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
             }
         }
         None
+    }
+
+    /// 把本节点 underlay 端口发出的 UDP 挡在覆盖网外面（见模块说明）。返回这个包还要不要往下走：`false` 是丢弃了，
+    /// 或者是一个还没等到首片的后续分片，留在 [`Fragmented`] 里了。
+    fn screen(&mut self, ip: &Ipv4<'_>, frame: &Bytes) -> bool {
+        let Some(port) = self.underlay_port else { return true };
+        if ip.protocol() != UDP {
+            return true;
+        }
+        let ours = |ip: &Ipv4<'_>| matches!(ip.conversation(), Conversation::Udp { source, .. } if source == port);
+        let (pass, dropped) = if !ip.is_fragment() {
+            // 绝大多数的包走这里：不查表，也不看钟。
+            let ours = ours(ip);
+            (!ours, usize::from(ours))
+        } else {
+            let now = Instant::now();
+            let key = Key { destination: ip.destination(), id: ip.identification() };
+            let (pass, this) = if ip.is_later_fragment() {
+                match self.own_fragments.later(key, frame, now) {
+                    Later::Pass => (true, false),
+                    Later::Drop => (false, true),
+                    Later::Held => (false, false),
+                }
+            } else {
+                let ours = ours(ip);
+                self.own_fragments.first(key, ours, now, &mut self.released);
+                (!ours, ours)
+            };
+            (pass, usize::from(this) + self.own_fragments.take_dropped())
+        };
+        for _ in 0..dropped {
+            let detail = format!("本节点 underlay 端口 {port} 发往 {} 的 UDP 包被路由进了虚拟网卡", ip.destination());
+            self.log.note(&self.counters, Loss::NotAllowed, &detail);
+        }
+        pass
     }
 
     /// 丢弃本机发出的不可送达数据包，并按限流预算生成 ICMP 不可达报文回复本机应用。
@@ -613,6 +689,8 @@ struct Inbound<D, P> {
     reassembly: Reassembly,
     fragments: Fragments,
     log: DropLog,
+    /// 节点自己的 UDP 端口（[`Packets::underlay_port`]）：对端经覆盖网发往它的包不收。
+    underlay_port: Option<u16>,
 }
 
 impl<D: Device, P: Packets> Inbound<D, P> {
@@ -730,6 +808,12 @@ impl<D: Device, P: Packets> Inbound<D, P> {
         }
         if ip.is_icmp_redirect() {
             self.log.note(&self.counters, Loss::NotAllowed, &format!("节点 {peer} 发来 ICMP 重定向报文"));
+            return false;
+        }
+        if let (Some(port), Conversation::Udp { destination, .. }) = (self.underlay_port, ip.conversation())
+            && destination == port
+        {
+            self.log.note(&self.counters, Loss::NotAllowed, &format!("节点 {peer} 经覆盖网发往本节点 underlay 端口 {port} 的 UDP 包"));
             return false;
         }
         if !sender.inbound && self.replies.lock().expect("replies mutex poisoned").admit(ip, Instant::now()) == Verdict::NewConversation {
