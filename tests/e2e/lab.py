@@ -227,12 +227,14 @@ class Lab:
         self.hosts[name] = host
         return host
 
-    def nat(self, name: str, kind: NatKind = NatKind.CONE) -> Nat:
-        """一个 NAT 路由器，后面是一个局域网。"""
+    def nat(self, name: str, kind: NatKind = NatKind.CONE, network: str | None = None) -> Nat:
+        """一个 NAT 路由器，后面是一个局域网。`network` 是局域网的网段；不给时按顺序取 192.168.N.0/24。"""
         self._add_namespace(name)
         public_ip = self._attach_public(name)
-        lan = ipaddress.IPv4Network(f"192.168.{self._next_lan}.0/24")
-        self._next_lan += 1
+        if network is None:
+            network = f"192.168.{self._next_lan}.0/24"
+            self._next_lan += 1
+        lan = ipaddress.IPv4Network(network)
         sh("ip", "-n", name, "link", "add", "lan0", "type", "bridge")
         sh("ip", "-n", name, "addr", "add", f"{lan.network_address + 1}/{lan.prefixlen}", "dev", "lan0")
         sh("ip", "-n", name, "link", "set", "lan0", "up")
