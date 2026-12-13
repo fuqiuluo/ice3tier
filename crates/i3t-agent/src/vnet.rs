@@ -9,6 +9,9 @@
 //! - 已安装（或因重叠、网卡异常而未安装）期间每 [`RECHECK`] 重新检查一次地址段与本机网络是否重叠：新增地址（如 DHCP 变更或
 //!   VPN 连接）发生重叠时立即清理虚拟网卡；重叠解除后重新初始化。单次检查失败时保持现状不变。
 //! - 停止时执行完整清理。进程被强制终止时，非持久化的网卡及其地址和路由会随进程释放；残留防火墙规则将在下次启动时被识别并替换或清理。
+//! - 网卡一建好就告诉路径层它装着（`Endpoint::set_vnet_installed`，`Installed`）：netmap 网段里的地址从此不当直连地址，
+//!   发往它们的包会进这块网卡。网卡一释放就告诉它没装了：网段里的地址又是普通地址，可能正是对端在同一个局域网里的
+//!   真实地址。网段和虚拟 IP 路径层自己从 netmap 里读，这里只说装没装。
 //!
 //! 系统命令是阻塞的，放在阻塞线程里执行：低占用档位的运行时只有一个工作线程，不能让它等。
 
@@ -25,7 +28,7 @@ use i3t_model::control::{Firewall, NameService, RuleState, VnetCause, VnetReport
 use i3t_model::netmap::ForwardProtocol;
 use i3t_vnet::device::{DeviceError, DeviceSpec, Platform, Tun};
 use i3t_vnet::engine::{Counters, Engine, Stopped};
-use i3t_vnet::machine::{Machine, Program, Shell, missing_privilege};
+use i3t_vnet::machine::{Shell, missing_privilege};
 use i3t_vnet::names::Names;
 use i3t_vnet::plan::Plan;
 use i3t_vnet::{legacy, overlap, setup};
@@ -272,13 +275,15 @@ async fn supervise(parts: Parts, status: watch::Sender<Status>, mut stop: onesho
                     }
                 }
                 ended = engine_done => {
+                    // 结果已经取走：任务的句柄不能再等第二次（会 panic），所以不管是哪种结果都先清掉。
+                    // 任务结束时网卡已经释放，路径层那边的开关也跟着关了。
+                    engine = None;
                     let detail = match ended {
                         Ok(Stopped::Device(error)) => error.to_string(),
                         Ok(Stopped::Closed) => break false,
                         Err(error) => error.to_string(),
                     };
                     tracing::warn!(%detail, "虚拟网卡运行异常，将先清理资源，再尝试重新初始化");
-                    engine = None;
                     if let Some(session) = session.take() {
                         session.close(None).await;
                     }
@@ -332,6 +337,28 @@ struct Session {
     names: Option<NameResponder>,
 }
 
+/// 路径层那边"虚拟网卡装着"的开关（`Endpoint::set_vnet_installed`）：创建时打开，丢弃时关上。
+///
+/// 网卡建成功之后创建，和网卡走同一条路：[`Session::open`] 中途被取消时一起丢弃，装好之后交给搬包的任务，和网卡
+/// 一起在它手里。任务停了（被取消、网卡坏了、panic 了都一样）网卡就释放了，开关跟着关上，不需要谁另外来关。
+/// 监督任务自己出了事而搬包的任务还在跑时，网卡还在，开关也还开着。
+///
+/// 是一个开关，不是计数：监督循环里旧的网卡一定先等搬包的任务停下才建新的（[`Session::close`]），同一时刻最多有一个。
+struct Installed(Arc<Endpoint>);
+
+impl Installed {
+    fn mark(endpoint: &Arc<Endpoint>) -> Self {
+        endpoint.set_vnet_installed(true);
+        Self(Arc::clone(endpoint))
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        self.0.set_vnet_installed(false);
+    }
+}
+
 /// 开着的名字服务：回答查询的任务（socket 在它手里），和它在"程序自己的监听"里的登记。
 struct NameResponder {
     task: JoinHandle<()>,
@@ -363,6 +390,10 @@ impl Session {
             .await
             .map_err(|error| VnetCause::DeviceFailed { detail: error.to_string() })?
             .map_err(device_cause)?;
+        // 网卡的网段路由从这一刻起就在了。马上告诉路径层：它不再把这个网段里的地址当直连地址，已经在用的撤掉。
+        // 这不是防环的手段（那是引擎的规则），所以不用等路径层处理完，和下面装规则、开名字服务的先后也无关。
+        // 这个函数中途被取消时，它和网卡一起丢弃。
+        let installed = Installed::mark(&parts.endpoint);
         let device_name = tun.name().to_owned();
         tracing::info!(device = device_name, offload = %tun.offload(), "虚拟网卡建好了");
         let plan = Plan { device: device_name.clone(), own, cidr };
@@ -384,7 +415,11 @@ impl Session {
         };
         let (names, responder) = start_names(parts, own, &device_name, &netmap.network.domain).await;
         let engine = Engine::new(Arc::new(tun), Arc::clone(&parts.endpoint), parts.netmap.clone(), Arc::clone(&parts.counters));
-        let engine = tokio::spawn(engine.run());
+        // 开关交给搬包的任务：网卡在它手里，它停了开关才关。两样东西先后丢弃，谁先谁后无所谓（只差在同一次丢弃里）。
+        let engine = tokio::spawn(async move {
+            let _installed = installed;
+            engine.run().await
+        });
         let status = Status { state: VnetState::Installed { device: device_name.clone(), mtu, names }, firewall };
         let session = Self { device_name, plan, domain: netmap.network.domain.clone(), firewall: parts.firewall, status, names: responder };
         Ok((session, engine))
@@ -400,21 +435,30 @@ impl Session {
         }
     }
 
-    /// 清理虚拟网卡：停止数据转发（`engine`，已停止时为 `None`）与 DNS 服务，撤销解析器配置与防火墙规则，并释放网卡（连同其地址和路由）。
+    /// 清理虚拟网卡：停止数据转发（`engine`，已停止时为 `None`）与 DNS 服务，释放网卡（连同其地址、路由和路径层那边
+    /// "装着"的开关），拆防火墙规则。先后有讲究：
+    ///
+    /// 1. 等搬包的任务真的停下来，网卡才算释放，路径层也在这一刻知道它没装了。在这之前防伪造规则不能拆：虚拟 IP 还在，
+    ///    局域网里的主机可以冒充覆盖网里的来源。
+    /// 2. 网卡一释放就拆规则，中间不放别的命令：这个网段里的地址从这一刻起是真实网络里的主机，而规则里按网段丢包的
+    ///    那一条（Linux）还拦着它们。拆网卡常常正是因为这个网段和刚接入的局域网重叠，本机马上要和它们通信。
+    /// 3. DNS 服务的 socket 关了，才撤销它在"程序自己的监听"里的登记。
+    ///
+    /// 系统解析器里这块网卡的配置不在这里撤：网卡一释放，systemd-resolved 就忘掉它上面的设置
+    /// （`tests/platform/resolved` 关掉虚拟网卡的那一步看着这一点）。以前这里先调一次 `resolvectl revert`，只为状态整洁，
+    /// 命令慢的时候后面的规则就跟着拆得晚。
     async fn close(self, engine: Option<JoinHandle<Stopped>>) {
-        if let Some(engine) = &engine {
-            engine.abort();
-        }
         if let Some(names) = &self.names {
             names.task.abort();
         }
-        let (platform, device) = (Platform::CURRENT, self.device_name.clone());
-        if platform == Platform::Linux {
-            let device = device.clone();
-            // 网卡释放后 systemd-resolved 会自动清除其配置；提前撤销仅用于保持状态整洁，失败可忽略。
-            let _reverted = blocking(move |shell| shell.run(Program::Resolvectl, &["revert".to_owned(), device], None)).await;
+        if let Some(engine) = engine {
+            engine.abort();
+            // 任务是被取消的，它的结果只会是"已取消"。它停了，手里的网卡和路径层那边的开关才丢掉。
+            let _stopped = engine.await;
         }
+        // 网卡已经释放，路径层也知道了（`engine` 是 `None` 时，任务自己停下来的那一刻就是）。
         if self.firewall {
+            let (platform, device) = (Platform::CURRENT, self.device_name.clone());
             match blocking(move |shell| setup::remove_firewall(shell, platform, &device)).await {
                 Ok(()) => {}
                 Err(error) => tracing::warn!(%error, "虚拟网卡防火墙规则未完全清理，将在下次启动时继续清理"),
@@ -424,10 +468,6 @@ impl Session {
         if let Some(NameResponder { task, _claim }) = self.names {
             // 任务是被取消的，它的结果只会是"已取消"。
             let _ = task.await;
-        }
-        // 等搬包的任务真的停下来：网卡在它手里，它停了网卡才丢掉。
-        if let Some(engine) = engine {
-            let _stopped = engine.await;
         }
         tracing::info!(device = self.device_name, "虚拟网卡已清理");
     }
@@ -631,5 +671,50 @@ mod tests {
         assert_eq!(vnet.report().state, VnetState::Off);
         assert_eq!(vnet.report().firewall, Firewall::default());
         vnet.stop().await;
+    }
+
+    #[tokio::test]
+    async fn the_path_layer_takes_the_adapter_as_installed_for_exactly_as_long_as_the_marker_lives() {
+        use i3t_proto::{NodeId, probe};
+
+        // 网络的地址段盖住了回环：对端的地址（测试里都在回环上）在虚拟网卡的网段里。
+        let peer_key = i3t_crypto::NodeKey::generate().unwrap();
+        let mut map = netmap(1);
+        map.network.cidr = "127.0.0.0/8".parse().unwrap();
+        map.me.virtual_ip = "127.9.9.9".parse().unwrap();
+        map.peers = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 2, "key": peer_key.public().to_string(), "name": "n2", "virtual_ip": "127.9.9.2", "inbound": true, "outbound": true
+            }))
+            .unwrap(),
+        ];
+        let (_tx, rx) = watch::channel(Arc::new(map));
+        let key = Arc::new(i3t_crypto::NodeKey::generate().unwrap());
+        let config = i3t_conn::EndpointConfig { key, bind: "127.0.0.1:0".parse().unwrap(), netmap: rx, addr_servers: Vec::new() };
+        let endpoint = Arc::new(Endpoint::bind(config).unwrap());
+        let node = endpoint.local_addr();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (me, other) = (NodeId::new(1).unwrap(), NodeId::new(2).unwrap());
+
+        // 对端从网段里的地址发一个直连探测，看节点回不回答。
+        let answered = async |nonce: u8| {
+            let nonce = [nonce; 8];
+            let signature = *peer_key.sign(probe::Ping::PURPOSE, &probe::Ping::signed_message(other, me, &nonce)).as_bytes();
+            peer.send_to(&probe::Ping { src: other, dst: me, nonce, signature }.to_bytes(), node).await.unwrap();
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok(Ok((len, _))) = tokio::time::timeout(Duration::from_millis(300), peer.recv_from(&mut buf)).await else {
+                    return false;
+                };
+                if matches!(probe::Frame::parse(&buf[..len]), Some(probe::Frame::Pong(pong)) if pong.nonce == nonce) {
+                    return true;
+                }
+            }
+        };
+        assert!(answered(1).await, "网卡没装：网段里的地址是普通地址");
+        let installed = Installed::mark(&endpoint);
+        assert!(!answered(2).await, "网卡装着：从它的网段里来的探测不回答");
+        drop(installed);
+        assert!(answered(3).await, "网卡释放了：又是普通地址");
     }
 }
