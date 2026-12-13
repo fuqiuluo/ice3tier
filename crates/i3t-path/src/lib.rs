@@ -47,6 +47,7 @@ mod routing;
 mod table;
 mod tcp;
 mod timing;
+mod vnet;
 
 use std::net::SocketAddr;
 use std::time::Duration;

@@ -469,6 +469,9 @@ pub(crate) struct Shared {
     pub(crate) lan: Mutex<Option<LanDiscovery>>,
     /// 打开着的主动测试和它们的对端。收包路径凭它把不属于任何测试的测试探测当场丢掉，不进控制任务的队列。
     pub(crate) open_tests: RwLock<HashSet<(TestId, NodeId)>>,
+    /// 本节点的虚拟网卡现在装没装着（[`crate::Paths::set_vnet_installed`]）。控制任务每批开头读它，和 netmap 的网段
+    /// 一起算出保护范围（见 [`crate::vnet`]）。
+    pub(crate) vnet_installed: AtomicBool,
 }
 
 impl Shared {
@@ -528,6 +531,7 @@ impl Shared {
             status: Mutex::new(Status::default()),
             lan: Mutex::new(None),
             open_tests: RwLock::default(),
+            vnet_installed: AtomicBool::new(false),
         });
         (shared, [ctrl_rx, from_relays_rx, from_peers_rx])
     }

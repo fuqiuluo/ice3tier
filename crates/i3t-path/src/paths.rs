@@ -3,7 +3,7 @@
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -108,6 +108,7 @@ impl Paths {
             status: Mutex::new(Status::default()),
             lan: Mutex::new(None),
             open_tests: RwLock::default(),
+            vnet_installed: AtomicBool::new(false),
         });
         let public = key.public();
         let control = Control::new(Arc::clone(&shared), key, current, addr_servers);
@@ -205,6 +206,20 @@ impl Paths {
         }
         // 满了说明控制任务本来就有事要做，做完会重新选路。
         let _queued = self.shared.ctrl.try_send(Ctrl::Wake);
+    }
+
+    /// 本节点的虚拟网卡现在装没装着。建网卡的一方在网卡建成功时说 `true`，网卡释放时说 `false`。
+    ///
+    /// 装着的时候，路径层不收、不探测、不应答 netmap 网段里的地址，里面已经在用的直连马上撤掉；netmap 里本节点的
+    /// 虚拟 IP 不算本机的 underlay 地址。没装的时候，那个网段里的地址是普通地址（`vnet` 模块的说明里有来龙去脉）。
+    ///
+    /// 不等待，也没有确认：包不进覆盖网由虚拟网卡的引擎保证，这里只管尽快撤掉注定不通的直连。
+    /// 是一个开关，不是计数：同一时刻只有一块网卡，旧的释放了才建新的。
+    pub fn set_vnet_installed(&self, installed: bool) {
+        if self.shared.vnet_installed.swap(installed, Ordering::AcqRel) != installed {
+            // 让控制任务现在就来看。队列满了也没关系：它每批开头都读这个开关，最慢的一批是定时器的那一拍。
+            let _queued = self.shared.ctrl.try_send(Ctrl::Wake);
+        }
     }
 
     /// 到 `peer` 现在有没有路。
@@ -1055,5 +1070,46 @@ mod tests {
         assert!(!paths.wait_for_route(node(2), Duration::from_millis(100)).await);
         assert_eq!(paths.routes().len(), 2);
         drop(netmap);
+    }
+
+    #[tokio::test]
+    async fn the_adapter_being_installed_reaches_the_running_control_task_before_the_next_frame() {
+        // 网络的地址段盖住了回环：对端的地址（测试里都在回环上）在虚拟网卡的网段里。
+        let peer_key = NodeKey::generate().unwrap();
+        let netmap = serde_json::json!({
+            "version": 1,
+            "network": { "name": "test", "domain": "test.i3t", "cidr": "127.0.0.0/8" },
+            "me": { "id": ME, "name": "me", "virtual_ip": "127.9.9.9" },
+            "peers": [{ "id": 2, "key": peer_key.public(), "name": "n2", "virtual_ip": "127.9.9.2", "inbound": true, "outbound": true }],
+        });
+        let (_sender, netmap) = watch::channel(Arc::new(serde_json::from_value(netmap).unwrap()));
+        let port = Arc::new(UdpPort::bind(addr("127.0.0.1:0")).unwrap());
+        let paths = Paths::new(PathConfig { key: Arc::new(NodeKey::generate().unwrap()), port, netmap, addr_servers: Vec::new() });
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let from = peer.local_addr().unwrap().to_string();
+
+        // 对端从它的地址发一个 PING（当作刚从端口上收到的交给 `demux`），看控制任务回不回 PONG。
+        let answered = async |nonce: u8| {
+            let nonce = [nonce; 8];
+            let message = probe::Ping::signed_message(node(2), node(ME), &nonce);
+            let signature = *peer_key.sign(probe::Ping::PURPOSE, &message).as_bytes();
+            let ping = probe::Ping { src: node(2), dst: node(ME), nonce, signature };
+            assert!(demux(&paths, &from, &[ping.to_bytes().to_vec()]).is_none());
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok(Ok((len, _))) = tokio::time::timeout(Duration::from_millis(300), peer.recv_from(&mut buf)).await else {
+                    return false;
+                };
+                if matches!(probe::Frame::parse(&buf[..len]), Some(probe::Frame::Pong(pong)) if pong.nonce == nonce) {
+                    return true;
+                }
+            }
+        };
+        assert!(answered(1).await, "网卡没装：网段里的地址是普通地址");
+        paths.set_vnet_installed(true);
+        paths.set_vnet_installed(true);
+        assert!(!answered(2).await, "网卡装着：从它的网段里来的探测不回答");
+        paths.set_vnet_installed(false);
+        assert!(answered(3).await, "网卡拆了：又是普通地址");
     }
 }

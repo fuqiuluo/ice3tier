@@ -176,6 +176,14 @@ impl Endpoint {
         self.port.local_addr()
     }
 
+    /// 本节点的虚拟网卡现在装没装着。建网卡的一方在网卡建成功时说 `true`，网卡释放时说 `false`。
+    ///
+    /// 装着的时候，netmap 网段里的地址不当直连地址（不收、不探测、不应答，已经在用的马上撤掉），netmap 里本节点的
+    /// 虚拟 IP 不算本机的 underlay 地址。不等待，也没有确认（见 [`i3t_path::Paths::set_vnet_installed`]）。
+    pub fn set_vnet_installed(&self, installed: bool) {
+        self.paths.set_vnet_installed(installed);
+    }
+
     /// 到每个对端现在走哪条路，延迟多少。
     #[must_use]
     pub fn routes(&self) -> Vec<RouteEntry> {
