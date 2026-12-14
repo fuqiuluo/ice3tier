@@ -237,12 +237,12 @@ impl Inner {
             for other in others {
                 self.reconcile_direction(access, seed, other, now, &mut batch);
                 self.reconcile_direction(access, other, seed, now, &mut batch);
-                // 分组变动和撤权必须同步给另一端，即使两边没有普通访问规则。
-                if !batch.contains(&other) {
-                    let before = self.sync.get(&seed).and_then(|s| s.relations.get(&other));
-                    if self.internet_relation(view, access, seed, other) != before.map(|r| (r.gateway, r.client)).unwrap_or_default() {
-                        batch.insert(other);
-                    }
+                // 透明上网的授权、网关上下线（只影响显示）也要同步给另一端，即使两边没有普通访问规则。两个方向各看一次：
+                // 网关上线时变的是客户端那一侧的"离线"。
+                if !batch.contains(&other)
+                    && (self.internet_changed(view, access, seed, other) || self.internet_changed(view, access, other, seed))
+                {
+                    batch.insert(other);
                 }
             }
         }
@@ -290,13 +290,22 @@ impl Inner {
         }
     }
 
-    fn internet_relation(&self, view: &NetworkView, access: &AccessMap<'_>, id: NodeId, peer: NodeId) -> (bool, bool) {
-        let supported = |id| self.live.get(&id).is_some_and(|live| live.protocol >= i3t_model::control::INTERNET_REVISION);
-        if !supported(id) || !supported(peer) {
-            return (false, false);
-        }
-        let permits = |from, via| self.live.get(&via).is_some_and(|live| live.internet_gateway) && view.allows_internet(access, from, via);
-        (permits(id, peer), permits(peer, id))
+    /// `id` 的 netmap 里它和 `peer` 之间的透明上网关系：`(gateway, gateway_offline, client)`。
+    ///
+    /// 授权只看配置和数据库里的声明（[`NetworkView::allows_internet`]），不看 `peer` 在不在线：controller 重启、网关和
+    /// controller 之间断开时，客户端和网关之间的数据面照常工作，不能因为谁先重连上来就把对方从 netmap 里拿掉。
+    /// 唯一看连接的是 `id` 自己说不说得懂透明上网的帧：netmap 只在它在线时下发，这一项不受别的节点影响。
+    /// `gateway_offline` 只用于显示。
+    fn internet_relation(&self, view: &NetworkView, access: &AccessMap<'_>, id: NodeId, peer: NodeId) -> (bool, bool, bool) {
+        let speaks = self.live.get(&id).is_some_and(|live| live.protocol >= i3t_model::control::INTERNET_REVISION);
+        let gateway = speaks && view.allows_internet(access, id, peer);
+        (gateway, gateway && !self.live.contains_key(&peer), view.allows_internet(access, peer, id))
+    }
+
+    /// `id` 的 netmap 里写着的和 `peer` 的透明上网关系跟现在该写的不一样。
+    fn internet_changed(&self, view: &NetworkView, access: &AccessMap<'_>, id: NodeId, peer: NodeId) -> bool {
+        let written = self.sync.get(&id).and_then(|sync| sync.relations.get(&peer)).copied().unwrap_or_default();
+        self.internet_relation(view, access, id, peer) != (written.gateway, written.gateway_offline, written.client)
     }
 
     /// `id` 的 netmap 里现在该写的访问关系：规则算出来的，减去还在等对端确认的。
@@ -305,9 +314,10 @@ impl Inner {
         others
             .filter_map(|peer| {
                 let theirs = self.sync.get(&peer)?;
-                let (gateway, client) = self.internet_relation(view, access, id, peer);
+                let (gateway, gateway_offline, client) = self.internet_relation(view, access, id, peer);
                 let relation = Relation {
                     gateway,
+                    gateway_offline,
                     client,
                     inbound: access.allows(peer, id) || theirs.may_still_dial(id),
                     outbound: access.allows(id, peer) && theirs.has_confirmed_accepting(id),
@@ -429,6 +439,13 @@ impl Inner {
         }
         self.stop_waiting_for(live.network, node);
         self.tests_node_gone(node, now);
+        // 经它上网的客户端要看到它离线了。只改显示：它们照常把流量发给它，授权不变。
+        let clients: Vec<NodeId> = self
+            .sync
+            .get(&node)
+            .map(|sync| sync.relations.iter().filter(|(_, r)| r.client).map(|(id, _)| *id).collect())
+            .unwrap_or_default();
+        self.defer(live.network, clients, self.timing.report_coalesce);
     }
 
     /// 不再等 `node` 确认：等它确认才能继续的对端现在就可以继续。

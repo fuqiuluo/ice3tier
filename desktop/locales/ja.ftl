@@ -124,6 +124,7 @@ exit-title = 会社の出口
 exit-local = ローカル接続
 exit-locked = 直接接続を遮断中
 exit-choose = 出口を選択
+exit-offline = オフライン
 exit-hint = 選択するとノードが再起動します。回線や出口に障害が発生しても自動で直接接続には戻りません。
 exit-routed = 会社の出口に接続中。障害時は直接接続を遮断します。
 exit-waiting = 会社の出口を待っています。直接接続は遮断中です。

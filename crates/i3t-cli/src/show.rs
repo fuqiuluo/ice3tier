@@ -32,11 +32,15 @@ pub fn local(state_dir: &Path, identity: &Identity, settings: Option<&Settings>)
         if let Some(guard) = settings.exit_guard {
             fields.add("exit-guard", if guard { "on" } else { "unknown" }.to_owned());
         }
+        if settings.exit_node.is_some() {
+            fields.add("exit-route", if settings.exit_routed { "on" } else { "pending" }.to_owned());
+        }
         if let Some(ip) = settings.exit_dns {
             fields.add("exit-dns", ip.to_string());
         }
         if !settings.exit_candidates.is_empty() {
-            fields.add("exit-nodes", settings.exit_candidates.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
+            let listed = |id: &u32| if settings.exit_offline.contains(id) { format!("{id} (offline)") } else { id.to_string() };
+            fields.add("exit-nodes", settings.exit_candidates.iter().map(listed).collect::<Vec<_>>().join(", "));
         }
         if let Some(name) = &settings.gateway_interface {
             fields.add("gateway", name.clone());

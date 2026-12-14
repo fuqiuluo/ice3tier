@@ -51,6 +51,10 @@ pub struct Internet {
     /// 哪些节点可以经本节点上网。
     #[serde(default)]
     pub clients: Vec<NodeId>,
+    /// `gateways` 里此刻没有连着 controller 的网关。只用于显示和选择时的提示：已经选中的网关照常使用，
+    /// 它和 controller 断开不代表数据面断开。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline: Vec<NodeId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,9 +75,15 @@ impl Netmap {
         self.internet.dns.iter().find(|entry| entry.gateway == gateway).map(|entry| entry.address).or(fallback)
     }
 
-    /// 已授权、有对端信息且没有报告关闭虚拟网卡的候选出口。
+    /// 已授权、有对端信息且没有报告关闭虚拟网卡的候选出口。包括此刻离线的（[`Self::exit_offline`]）。
     pub fn exit_candidates(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.internet.gateways.iter().copied().filter(|id| !self.no_vnet.contains(id) && self.peer(*id).is_some())
+    }
+
+    /// controller 此刻看不到这个网关在线。只用于显示和选择前的提示。
+    #[must_use]
+    pub fn exit_offline(&self, gateway: NodeId) -> bool {
+        self.internet.offline.contains(&gateway)
     }
 
     #[must_use]

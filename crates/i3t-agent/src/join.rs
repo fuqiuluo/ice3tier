@@ -1,7 +1,7 @@
 //! 加入网络：`i3t join` 做的事。
 
 use i3t_model::Netmap;
-use i3t_model::control::{EnrollToken, Hello, PROTOCOL_REVISION};
+use i3t_model::control::{Declared, EnrollToken, Hello, PROTOCOL_REVISION};
 
 use crate::config::{Capability, Change, Config};
 use crate::control;
@@ -52,8 +52,9 @@ pub async fn join(state: &StateDir, token: &str, options: JoinOptions, program: 
     for (capability, _) in declared.into_iter().filter(|&(_, on)| on) {
         Config::set_declared(&config_path, capability, true)?;
     }
-    // 节点编号只在原 controller 中有意义。重新注册不能把上个网络的出口和解析器带过去。
-    if config.network.exit_node.is_some() && state.path().join("internet.active").try_exists()? {
+    // 节点编号只在原 controller 中有意义。重新注册不能把上个网络的出口和解析器带过去。阻断开着时 Core 不会走到这里，
+    // 剩下的是手工改过配置文件的情况。
+    if config.network.exit_node.is_some() {
         Config::apply(&config_path, &[Change::ExitNode(None), Change::ExitDns(None)])?;
     }
     state.save_controller(&controller)?;
@@ -67,11 +68,10 @@ pub fn hello(config: &Config, program: &Program) -> Hello {
     Hello {
         version: program.version.to_string(),
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-        declared: config.declare.into(),
+        declared: Declared { internet_gateway: config.gateway.is_some(), ..config.declare.into() },
         port: config.port,
         hostname: hostname(),
         protocol: PROTOCOL_REVISION,
-        internet_gateway: config.gateway.is_some(),
         self_update: Some(program.self_update()),
         throughput_tests: config.tests.throughput,
     }

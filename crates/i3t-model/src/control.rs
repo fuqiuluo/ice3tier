@@ -302,9 +302,6 @@ pub struct Hello {
     /// 节点说的节点协议是第几版，见 [`PROTOCOL_REVISION`]。最初那一版的节点不报，读成 0。
     #[serde(default)]
     pub protocol: u32,
-    /// 本机配置了透明上网的出口接口。旧的代理出口默认不承担 IP 转发。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub internet_gateway: bool,
     /// 节点能不能自己更新。不懂更新的旧版本节点不报，读成 `None`。
     #[serde(default)]
     pub self_update: Option<SelfUpdate>,
@@ -353,6 +350,10 @@ pub struct Declared {
     /// 节点启用为 relay 时，它排在 controller 找出来的地址前面。旧版本的节点不报。
     #[serde(default)]
     pub relay_address: Option<SocketAddr>,
+    /// 本机配置了公司出口的转发接口（`[gateway] interface`），可以承担透明上网。和别的声明一样存进数据库：
+    /// 节点离线时授权关系不变，客户端不会因为网关和 controller 断开而丢掉它。旧版本的节点不报。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internet_gateway: bool,
 }
 
 impl Declared {

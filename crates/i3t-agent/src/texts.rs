@@ -84,6 +84,8 @@ pub(crate) struct Rpc {
     /// 这个方法（第一个参数）在 Core 现在的阶段（第二个参数）用不了。
     pub(crate) wrong_state: fn(&str, &str) -> String,
     pub(crate) already_joined: &'static str,
+    /// 公司模式的直出阻断还开着：连不上新的 controller，也不该为了加入网络而放开。
+    pub(crate) exit_locked: &'static str,
     /// 静态模式（`i3t run --static`）下没有 controller。
     pub(crate) fixed_netmap: &'static str,
     pub(crate) no_changes: &'static str,
@@ -198,6 +200,7 @@ static ZH: Texts = Texts {
             method => format!("节点现在处于 {state} 阶段，用不了 {method}"),
         },
         already_joined: "这个节点已经加入了网络。要换一个网络，先执行 i3t leave",
+        exit_locked: "公司模式的直出阻断还开着，连不上 controller。先执行 i3t set exit-node off 恢复本地直连，再加入网络",
         fixed_netmap: "这个节点用的是文件里的 netmap（i3t run --static），没有 controller，谈不上加入和离开",
         no_changes: "没有要改的设置",
         listed_role: "[local] 里只能列出 reader 和 operator",
@@ -318,6 +321,7 @@ static EN: Texts = Texts {
             method => format!("The node is {state}: {method} can't be used now"),
         },
         already_joined: "This node has joined a network already. To join another one, run i3t leave first",
+        exit_locked: "Company mode still blocks direct traffic, so the controller cannot be reached. Run i3t set exit-node off first, then join",
         fixed_netmap: "This node takes its netmap from a file (i3t run --static): there is no controller to join or leave",
         no_changes: "No setting to change",
         listed_role: "Only reader and operator can be listed in [local]",

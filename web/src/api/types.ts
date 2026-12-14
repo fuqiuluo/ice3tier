@@ -255,6 +255,8 @@ export interface Overview {
 export interface Declared {
   exit: boolean
   relay: boolean
+  /** 配了公司出口的转发接口，可以承担透明上网。旧版本的节点和 controller 没有这个字段。 */
+  internet_gateway?: boolean
   /** 0.1.11 起没有了：端口转发的目标改由管理员在界面上打开（`Node.forward_target`），不用节点声明。 */
   forward?: boolean
 }

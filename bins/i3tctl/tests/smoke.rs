@@ -207,7 +207,7 @@ async fn the_command_line_drives_a_running_controller() {
     fixture.ok(&["token", "delete", &tokens[0]["id"].to_string()]).await;
 
     let _plain = fixture.join(1, Declared::default()).await;
-    let _capable = fixture.join(2, Declared { exit: true, relay: true, relay_address: None }).await;
+    let _capable = fixture.join(2, Declared { exit: true, relay: true, ..Declared::default() }).await;
     let nodes = fixture.ok(&["node", "list"]).await;
     assert!(nodes.contains("10.66.0.1") && nodes.contains("10.66.0.2") && nodes.contains("在线"), "{nodes}");
     // 节点可以用编号、虚拟 IP 或名字指代。

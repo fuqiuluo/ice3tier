@@ -41,7 +41,7 @@
 
 mod internet;
 use internet::Internet;
-pub use internet::InternetMode;
+pub use internet::{InternetMode, Readiness};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::Ipv4Addr;

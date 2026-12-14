@@ -174,8 +174,6 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     for section in config.retired() {
         tracing::info!(section, "配置文件中的该节已废弃（透明访问已由虚拟网卡取代，见 [network]），将忽略该配置，可安全删除");
     }
-    let protected = config.network.exit_node.is_some() || crate::vnet::is_client(state.path());
-    i3t_underlay::set_gateway_bypass(protected);
     let (key, initial) = match &source {
         Source::Controller => {
             let key = state.key()?.ok_or(StopError::NotJoined)?;
@@ -191,12 +189,15 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     let root = state.path().to_owned();
     let network = config.network;
     let serving = config.gateway.is_some();
-    tokio::task::spawn_blocking(move || crate::vnet::prepare_internet(&root, network, serving)).await??;
-    #[cfg(any(target_os = "macos", windows))]
-    if protected {
-        let port = config.port;
-        tokio::task::spawn_blocking(move || i3t_vnet::desktop::start_node(port)).await??;
-    }
+    // 公司模式的阻断开着时，底层 socket 由阻断那一边安排绕开（见 `crate::vnet::ClientLock`），这里只按它的状态办。
+    // 它的锁可能正被巡检拿着等一个慢的系统命令，所以在阻塞线程里问。
+    let port = config.port;
+    let protected = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        crate::vnet::prepare_internet(&root, network, serving)?;
+        crate::vnet::node_started(port)?;
+        Ok(crate::vnet::client_locked())
+    })
+    .await??;
 
     // 更新启动检查必须在连接 controller 和绑定端口之前执行：若上次替换的新版本未获确认，将在此回退并请求重启。
     let updater = controller.is_some().then(|| updater_for(&state, &program));
@@ -316,7 +317,7 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         let quota = Arc::clone(&exit);
         let budget = Arc::clone(&exit);
         InternetMode::Gateway {
-            local: Arc::default(),
+            ready: i3t_vnet::engine::Readiness::default(),
             charge: Arc::new(move |len| quota.admit_ip_packet(len)),
             connect: Arc::new(move |peer, addr| budget.admit_ip_connect(peer, addr)),
         }

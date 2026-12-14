@@ -1629,6 +1629,16 @@ def internet(lab: Lab, work: Path, t: Checks) -> None:
     wait_until(lambda: "i3t_internet" in b.host.run("nft", "list", "tables").stdout, timeout=15, what="网关重新安装转发规则")
     recovered = eventually_value(lambda: seen(web.ip, timeout=1), lambda value: value == b.host.ip, timeout=20)
     t.check("恢复网关规则后仍只经指定出口上网", recovered == b.host.ip and not seen(b.host.ip, 8080, 1))
+    # 网关出口网卡的默认路由消失超过一个巡检周期：暂停转发，虚拟网卡不拆；路由回来以后自己恢复，不用重启节点。
+    default = b.host.run("ip", "-4", "route", "show", "default").stdout.split()
+    via = default[default.index("via") + 1]
+    b.host.run("ip", "route", "del", "default")
+    time.sleep(7)  # 过了一次 5 秒的巡检
+    t.check("网关上游断开后不转发，虚拟网卡还在", not seen(web.ip, timeout=1) and
+            b.host.run("ip", "link", "show", "i3t0", check=False).returncode == 0)
+    b.host.run("ip", "route", "replace", "default", "via", via, "dev", "up0")
+    back = eventually_value(lambda: seen(web.ip, timeout=1), lambda value: value == b.host.ip, timeout=20)
+    t.check("网关上游恢复后自动接着转发", back == b.host.ip, back + tail(b.read_log(), 8))
     echo = udp_dial(a.host, web.ip, 5353, b"hello")
     t.check("UDP 从同一公司出口出去", bytes.fromhex(echo.get("data", "")).startswith(b.host.ip.encode()), str(echo))
     t.check("ICMP Echo 经网关往返", received(ping(a, web.ip, count=2)) == 2)

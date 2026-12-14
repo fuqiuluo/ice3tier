@@ -241,7 +241,6 @@ pub(crate) struct Live {
     pub(crate) rx_bytes: u64,
     /// 节点说的节点协议是第几版。后来加的消息只发给够新的节点。
     pub(crate) protocol: u32,
-    pub(crate) internet_gateway: bool,
     /// 节点这次连接上最近一次报的更新进度；还没有上报过（或者它不懂更新）时是 `None`。
     pub(crate) update: Option<UpdateStatus>,
     /// 这次连接上发给它的更新指令。

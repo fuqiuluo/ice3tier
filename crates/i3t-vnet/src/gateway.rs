@@ -245,14 +245,6 @@ pub fn maintain(machine: &mut impl Machine, plan: Option<&Plan>, mark: u32, dns:
     lock(machine, mark, plan, dns, false)
 }
 
-/// 网关启用时的内核状态。使用 nft 自己的规范输出比较，不能只检查表名。
-#[derive(Clone)]
-pub struct Server {
-    pub local: Arc<BTreeSet<Ipv4Addr>>,
-    rules: String,
-    interface: String,
-}
-
 fn addresses() -> Result<BTreeSet<Ipv4Addr>, CommandError> {
     let interfaces = if_addrs::get_if_addrs().map_err(|e| error(e.to_string()))?;
     Ok(interfaces
@@ -262,15 +254,6 @@ fn addresses() -> Result<BTreeSet<Ipv4Addr>, CommandError> {
             std::net::IpAddr::V6(_) => None,
         })
         .collect())
-}
-
-impl Server {
-    pub fn check(&self, machine: &mut impl Machine) -> Result<(), CommandError> {
-        if current(machine)?.as_ref() != Some(&self.rules) || addresses()? != *self.local {
-            return Err(error("gateway firewall or local addresses changed"));
-        }
-        check_interface(machine, &self.interface)
-    }
 }
 
 fn check_interface(machine: &mut impl Machine, interface: &str) -> Result<(), CommandError> {
@@ -285,25 +268,33 @@ fn check_interface(machine: &mut impl Machine, interface: &str) -> Result<(), Co
     Ok(())
 }
 
-pub fn server(machine: &mut impl Machine, plan: &Plan, interface: &str) -> Result<Server, CommandError> {
-    let device = &plan.device;
-    if !valid_interface(interface) || !crate::is_device_name(device) {
-        return Err(error("invalid gateway interface"));
+/// 网关的转发：本程序的 nft 规则、出口网卡的上游、本机地址。
+///
+/// 不跟着虚拟网卡一起装、一起拆：网卡装着时每次巡检对一次账（[`Self::reconcile`]），结果交给引擎决定转不转发。
+/// 上游断了（拔线、DHCP 续租失败、PPPoE 重拨时网卡整个消失）、开机时还没拿到默认路由、本机多了一个地址，
+/// 都只是暂时不转发，网关自己的组网照常，上游回来后下一次巡检就恢复。
+pub struct Forwarding {
+    plan: Plan,
+    interface: String,
+    /// 上次装好之后从 nft 读回来的规范写法。读到的和它不一样（被别的工具删了、改了）就重装。
+    rules: Option<String>,
+}
+
+impl Forwarding {
+    /// # Errors
+    ///
+    /// 出口网卡或虚拟网卡的名字不合法。
+    pub fn new(plan: &Plan, interface: &str) -> Result<Self, CommandError> {
+        if !valid_interface(interface) || !crate::is_device_name(&plan.device) {
+            return Err(error("invalid gateway interface"));
+        }
+        Ok(Self { plan: plan.clone(), interface: interface.to_owned(), rules: None })
     }
-    if current(machine)?.is_some_and(|table| table.contains("chain protect {")) {
-        return Err(error("client protection still active"));
-    }
-    check_interface(machine, interface)?;
-    let local = Arc::new(addresses()?);
-    if !local.contains(&plan.own) {
-        return Err(error("missing gateway address"));
-    }
-    // 不在 FORWARD 链放宽其它管理工具的拒绝策略。只允许指定出接口，禁止宿主机 DNAT 改写目标。
-    let own = plan.own;
-    let cidr = plan.cidr;
-    replace(
-        machine,
-        &format!(
+
+    fn script(&self) -> String {
+        let (device, interface, own, cidr) = (&self.plan.device, &self.interface, self.plan.own, self.plan.cidr);
+        // 不在 FORWARD 链放宽其它管理工具的拒绝策略。只允许指定出接口，禁止宿主机 DNAT 改写目标。
+        format!(
             r#"chain input {{
  type filter hook input priority filter; policy accept;
  iifname "{device}" ip daddr != {own} drop
@@ -320,10 +311,32 @@ chain translate {{
  type nat hook postrouting priority 100; policy accept;
  iifname "{device}" oifname "{interface}" ip saddr {cidr} masquerade
 }}"#
-        ),
-    )?;
-    let rules = current(machine)?.ok_or_else(|| error("gateway rules missing"))?;
-    Ok(Server { local, rules, interface: interface.to_owned() })
+        )
+    }
+
+    /// 让规则是本程序装的那一份，再看上游和本机地址。能转发时返回网关此刻的本机 IPv4 地址（引擎拒绝发往它们的请求），
+    /// 不能时返回原因。上游不通时规则照样留着：它们只放行这块网卡和指定的出口之间的转发，留着没有坏处，上游一回来就能用。
+    ///
+    /// # Errors
+    ///
+    /// 客户端的阻断还在、规则装不上、出口网卡不在或没有默认路由、没开转发、虚拟 IP 不在本机。
+    pub fn reconcile(&mut self, machine: &mut impl Machine) -> Result<Arc<BTreeSet<Ipv4Addr>>, CommandError> {
+        let table = current(machine)?;
+        if table.as_ref().is_some_and(|table| table.contains("chain protect {")) {
+            return Err(error("client protection still active"));
+        }
+        if table.is_none() || table != self.rules {
+            self.rules = None;
+            replace(machine, &self.script())?;
+            self.rules = Some(current(machine)?.ok_or_else(|| error("gateway rules missing"))?);
+        }
+        check_interface(machine, &self.interface)?;
+        let local = addresses()?;
+        if !local.contains(&self.plan.own) {
+            return Err(error("missing gateway address"));
+        }
+        Ok(Arc::new(local))
+    }
 }
 
 /// TUN 的默认路由随网卡一起释放。卸载时先去掉策略规则，最后解开直出限制。
@@ -390,6 +403,51 @@ mod tests {
         format!(
             "table inet {TABLE} {{\n comment \"{OWNER}\"\n chain protect {{\n type filter hook output priority filter; policy drop;\n }}\n}}"
         )
+    }
+
+    /// 网关这边的 nft：记下装了几次，表的内容就是装进去的那一份。`ip` 命令什么都答空，也就是出口网卡没有默认路由。
+    #[derive(Default)]
+    struct Kernel {
+        table: Option<String>,
+        installs: usize,
+    }
+
+    impl Machine for Kernel {
+        fn run(&mut self, program: Program, args: &[String], input: Option<&str>) -> Result<String, CommandError> {
+            match (program, args.join(" ").as_str(), input) {
+                (Program::Nft, "list table inet i3t_internet", _) => self.table.clone().ok_or_else(|| CommandError::Failed {
+                    program,
+                    status: Some(1),
+                    detail: "Error: No such file or directory".to_owned(),
+                }),
+                (Program::Nft, "-f -", Some(script)) => {
+                    self.installs += 1;
+                    self.table = Some(script.lines().filter(|line| !line.starts_with("delete table")).collect::<Vec<_>>().join("\n"));
+                    Ok(String::new())
+                }
+                _ => Ok(String::new()),
+            }
+        }
+    }
+
+    /// 上游不通时规则照样装好、留着，只是不转发；规则被别的工具删了、改了，下一次对账就装回去，没变就不碰。
+    #[test]
+    fn forwarding_rules_are_repaired_whether_or_not_the_uplink_is_up() {
+        let plan = Plan { device: "i3t0".to_owned(), own: Ipv4Addr::new(10, 66, 0, 1), cidr: "10.66.0.0/16".parse().unwrap() };
+        assert!(Forwarding::new(&plan, "eth0; flush ruleset").is_err());
+        let mut forwarding = Forwarding::new(&plan, "eth0").unwrap();
+        let mut kernel = Kernel::default();
+        assert!(forwarding.reconcile(&mut kernel).is_err(), "出口网卡没有默认路由，不能转发");
+        assert!(kernel.table.as_deref().is_some_and(|table| table.contains("masquerade")));
+        assert!(forwarding.reconcile(&mut kernel).is_err());
+        assert_eq!(kernel.installs, 1, "规则没变，不重装");
+        kernel.table = None;
+        assert!(forwarding.reconcile(&mut kernel).is_err());
+        assert_eq!(kernel.installs, 2, "被删了就装回去");
+        kernel.table = Some(our_table());
+        let refused = forwarding.reconcile(&mut kernel).unwrap_err();
+        assert!(refused.to_string().contains("client protection"), "{refused}");
+        assert_eq!(kernel.installs, 2, "不替换客户端的阻断");
     }
 
     #[test]

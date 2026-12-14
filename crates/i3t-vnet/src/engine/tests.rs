@@ -291,16 +291,36 @@ async fn internet_only_accepts_replies_for_the_selected_gateway_and_live_flow() 
     w.nothing_to_kernel().await;
 }
 
+/// 网关暂时报告没装虚拟网卡（例如它在重装网卡）不算撤权：这段时间收发不了，恢复之后原来的连接接着用，
+/// 不用等本机再发一个包把流重新记上。
+#[tokio::test]
+async fn a_gateway_briefly_without_its_adapter_keeps_the_flows() {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false)]), &[]);
+    map.internet.gateways = vec![node(2)];
+    let mut w = world_internet(map.clone(), &[2], Duration::ZERO, Some(NODE_PORT), InternetMode::Client(node(2)));
+    let remote = [11, 22, 33, 44];
+    let out = tcp(ME, remote, (43000, 443), 0x02);
+    let reply = tcp(remote, ME, (443, 43000), 0x12);
+    w.app_sends(out.clone());
+    assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&out))));
+    map.no_vnet = vec![node(2)];
+    w.netmap.send_replace(Arc::new(map.clone()));
+    w.peer_sends(2, internet_frame(&reply));
+    w.nothing_to_kernel().await;
+    map.no_vnet.clear();
+    w.netmap.send_replace(Arc::new(map));
+    w.peer_sends(2, internet_frame(&reply));
+    assert_eq!(w.kernel_gets().await, reply);
+}
+
 #[tokio::test]
 async fn gateway_rejects_spoofed_sources_lan_and_ungranted_or_revoked_peers() {
     let mut map = netmap(&serde_json::json!([peer(2, false, false), peer(3, true, true)]), &[]);
     map.me.exit = Some(i3t_model::netmap::ExitRole { ports: Some(vec![443]), ..Default::default() });
     map.internet.clients = vec![node(2)];
-    let mode = InternetMode::Gateway {
-        local: Arc::new([Ipv4Addr::new(11, 0, 0, 10)].into()),
-        charge: Arc::new(|_| true),
-        connect: Arc::new(|_, _| true),
-    };
+    let ready = super::Readiness::default();
+    ready.set(Some(Arc::new([Ipv4Addr::new(11, 0, 0, 10)].into())));
+    let mode = InternetMode::Gateway { ready: ready.clone(), charge: Arc::new(|_| true), connect: Arc::new(|_, _| true) };
     let mut w = world_internet(map.clone(), &[2, 3], Duration::ZERO, Some(NODE_PORT), mode);
     let remote = [11, 22, 33, 44];
     let query = udp(B, remote, (43000, 443), b"hello");
@@ -315,6 +335,16 @@ async fn gateway_rejects_spoofed_sources_lan_and_ungranted_or_revoked_peers() {
     w.peer_sends(2, internet_frame(&query));
     assert_eq!(w.kernel_gets().await, query);
     w.nothing_to_kernel().await;
+    // 对账说暂时不能转发（上游断了）：一个也不转。恢复后接着转；本机地址换了马上按新的拒绝，不用重装网卡。
+    ready.set(None);
+    w.peer_sends(2, internet_frame(&query));
+    w.nothing_to_kernel().await;
+    ready.set(Some(Arc::new([Ipv4Addr::new(11, 0, 0, 10), Ipv4Addr::from(remote)].into())));
+    w.peer_sends(2, internet_frame(&query));
+    w.nothing_to_kernel().await;
+    ready.set(Some(Arc::new([Ipv4Addr::new(11, 0, 0, 10)].into())));
+    w.peer_sends(2, internet_frame(&query));
+    assert_eq!(w.kernel_gets().await, query);
     map.internet.clients.clear();
     w.netmap.send_replace(Arc::new(map));
     w.peer_sends(2, internet_frame(&query));
