@@ -124,6 +124,8 @@ enum DualStack {
 /// 绑定好的 UDP 端口。
 pub struct UdpPort {
     io: UdpSocket,
+    #[cfg(any(target_os = "macos", windows))]
+    uplink: std::sync::atomic::AtomicU32,
     state: UdpSocketState,
     local: SocketAddr,
     /// 发出去的数据报会不会被 IP 层分片（[`may_fragment`](Self::may_fragment)）。
@@ -194,6 +196,11 @@ impl UdpPort {
     ///
     /// 端口被占用、地址不属于本机等，原样返回操作系统的错误。
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
+        // 桌面全局模式使用单栈 IPv4 UDP，避免 v4-mapped 双栈套接字忽略物理接口绑定。
+        #[cfg(any(target_os = "macos", windows))]
+        if crate::desktop::active() && addr.is_ipv4() {
+            return Self::bind_socket(addr, DualStack::Preferred);
+        }
         if addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
             let dual = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), addr.port());
             match Self::bind_socket(dual, DualStack::Required) {
@@ -215,6 +222,8 @@ impl UdpPort {
                 (Err(error), DualStack::Preferred) => tracing::debug!(%error, "当前系统不支持通过 IPv6 socket 同时收发 IPv4"),
             }
         }
+        #[cfg(target_os = "linux")]
+        crate::mark_underlay(&socket)?;
         socket.set_nonblocking(true)?;
         socket.bind(&addr.into())?;
         let socket = std::net::UdpSocket::from(socket);
@@ -240,6 +249,8 @@ impl UdpPort {
         let local = socket.local_addr()?;
         Ok(Self {
             io: UdpSocket::from_std(socket)?,
+            #[cfg(any(target_os = "macos", windows))]
+            uplink: std::sync::atomic::AtomicU32::new(0),
             state,
             local,
             may_fragment,
@@ -294,6 +305,10 @@ impl UdpPort {
     /// 不使用底层库自带的错误处理：其会将所有错误（包括目标地址不可达）记为警告，
     /// 导致无 IPv6 的主机在存在公布 IPv6 地址的对端时每分钟产生一条警告日志。
     fn hand_to_kernel(&self, transmit: &quinn_udp::Transmit<'_>) -> io::Result<()> {
+        #[cfg(any(target_os = "macos", windows))]
+        if crate::desktop::active() && transmit.destination.is_ipv4() && crate::desktop::follow(&self.io, &self.uplink).is_err() {
+            return Ok(());
+        }
         let Err(error) = self.state.try_send((&self.io).into(), transmit) else { return Ok(()) };
         let destination = SocketAddr::new(transmit.destination.ip().to_canonical(), transmit.destination.port());
         match SendFailure::of(&error) {

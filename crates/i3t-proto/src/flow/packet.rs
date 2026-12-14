@@ -10,6 +10,9 @@ const FLAG_PACKET: u8 = 0b0000_0100;
 /// 网络包帧首字节的该位表示帧内合并了多个数据包（[`PacketHeader::Bundle`]）。不支持该特性的节点会将其视为保留位，
 /// 这样的帧一律丢掉，所以只发给握手时说过自己认识的对端。
 const FLAG_BUNDLE: u8 = 0b0000_1000;
+/// 首版每个出口只有一条透明上网线路，编号 1。旧节点遇到 bit 4 会直接丢弃。
+const FLAG_LINE: u8 = 0x10;
+const INTERNET_LINE: [u8; 4] = 1u32.to_be_bytes();
 /// 网络包帧的首字节里必须是 0 的位：bit 0（数据报上下文才分接受方和发起方）和 bit 4～7。
 const PACKET_RESERVED: u8 = 0b1111_0000 | FLAG_TO_INITIATOR;
 
@@ -39,7 +42,7 @@ impl Channel {
         if flags & FLAG_PACKET == 0 {
             return Recipient::peek(frame).map(Self::Context);
         }
-        (flags & PACKET_RESERVED == 0).then_some(Self::Packet)
+        (flags & PACKET_RESERVED == 0 || PacketHeader::is_internet(frame)).then_some(Self::Packet)
     }
 }
 
@@ -55,6 +58,29 @@ pub enum PacketHeader {
 }
 
 impl PacketHeader {
+    /// 比普通网络包多出的线路编号字节数。
+    pub const LINE_LEN: usize = INTERNET_LINE.len();
+
+    #[must_use]
+    pub fn is_internet(frame: &[u8]) -> bool {
+        matches!(frame, [flags, rest @ ..] if flags & !FLAG_FRAGMENT == FLAG_PACKET | FLAG_LINE && rest.starts_with(&INTERNET_LINE))
+    }
+
+    /// 给本地编码的整包或分片加线路编号。出口包不与组网包聚合。
+    pub fn on_internet(frame: &mut Vec<u8>) {
+        debug_assert_eq!(frame[0] & !FLAG_FRAGMENT, FLAG_PACKET);
+        frame[0] |= FLAG_LINE;
+        frame.splice(1..1, INTERNET_LINE);
+    }
+
+    /// 解出口帧。普通 decode 仍只接受组网帧，两个通道的分片要独立重组。
+    pub fn decode_internet(frame: &[u8]) -> Result<(Self, &[u8]), FrameError> {
+        if !Self::is_internet(frame) {
+            return Err(FrameError::ReservedFlags(frame.first().copied().unwrap_or_default()));
+        }
+        Self::decode_body(frame[0] & !FLAG_LINE, &frame[1 + Self::LINE_LEN..], FrameError::Truncated { len: frame.len() })
+    }
+
     /// 不分片时头占多少字节。
     pub const WHOLE_LEN: usize = 1;
     /// 分片时头占多少字节。
@@ -87,6 +113,10 @@ impl PacketHeader {
     pub fn decode(frame: &[u8]) -> Result<(Self, &[u8]), FrameError> {
         let truncated = FrameError::Truncated { len: frame.len() };
         let (&flags, rest) = frame.split_first().ok_or(truncated)?;
+        Self::decode_body(flags, rest, truncated)
+    }
+
+    fn decode_body(flags: u8, rest: &[u8], truncated: FrameError) -> Result<(Self, &[u8]), FrameError> {
         if flags & FLAG_PACKET == 0 || flags & PACKET_RESERVED != 0 {
             return Err(FrameError::ReservedFlags(flags));
         }
@@ -227,6 +257,24 @@ const _: () = assert!(MAX_PACKET_PIECES >= 2);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn internet_frames_need_the_known_line_and_never_decode_as_mesh_packets() {
+        for header in [PacketHeader::Whole, PacketHeader::Piece(Fragment { message: 7, index: 0, count: 2 })] {
+            let mut frame = Vec::new();
+            header.encode(&mut frame);
+            frame.extend_from_slice(b"payload");
+            PacketHeader::on_internet(&mut frame);
+            assert_eq!(Channel::peek(&frame), Some(Channel::Packet));
+            assert!(PacketHeader::decode(&frame).is_err());
+            assert_eq!(PacketHeader::decode_internet(&frame), Ok((header, &b"payload"[..])));
+            for id in [0, 2] {
+                frame[4] = id;
+                assert_eq!(Channel::peek(&frame), None);
+                assert!(PacketHeader::decode_internet(&frame).is_err());
+            }
+        }
+    }
+
     use super::*;
 
     fn pieces(packet: &[u8], max_len: usize) -> Vec<Vec<u8>> {

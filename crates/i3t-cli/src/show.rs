@@ -26,6 +26,21 @@ pub fn local(state_dir: &Path, identity: &Identity, settings: Option<&Settings>)
     fields.add(t.state_dir, state_dir.display().to_string());
     if let Some(settings) = settings {
         fields.add(t.port, settings.port.to_string());
+        if let Some(id) = settings.exit_node {
+            fields.add("exit-node", id.to_string());
+        }
+        if let Some(guard) = settings.exit_guard {
+            fields.add("exit-guard", if guard { "on" } else { "unknown" }.to_owned());
+        }
+        if let Some(ip) = settings.exit_dns {
+            fields.add("exit-dns", ip.to_string());
+        }
+        if !settings.exit_candidates.is_empty() {
+            fields.add("exit-nodes", settings.exit_candidates.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
+        }
+        if let Some(name) = &settings.gateway_interface {
+            fields.add("gateway", name.clone());
+        }
         let declared = [(settings.can_exit, t.exit), (settings.can_relay, t.relay)];
         fields.add(t.declared, lang.list(declared.into_iter().filter_map(|(on, name)| on.then_some(name))));
         if let Some(address) = settings.relay_address {

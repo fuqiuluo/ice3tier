@@ -1,0 +1,376 @@
+//! 只管理自己的 PF 子锚和动态解析器。不替换主规则集、物理 DNS 或默认网关。
+#[cfg(test)]
+pub(super) mod probe;
+
+use super::{CommandError, Ipv4Addr, Machine, Path, Plan, Policy, Program, error};
+use std::fmt::Write;
+use std::path::PathBuf;
+
+const ANCHOR: &str = "com.apple/000.ice3tier";
+const DNS: &str = "State:/Network/Service/ice3tier-exit/DNS";
+
+fn run(machine: &mut impl Machine, program: Program, args: &[&str], input: Option<&str>) -> Result<String, CommandError> {
+    machine.run(program, &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), input)
+}
+
+fn pf(machine: &mut impl Machine, args: &[&str]) -> Result<String, CommandError> {
+    run(machine, Program::Pfctl, args, None)
+}
+
+fn interface(output: &str) -> Option<&str> {
+    output.lines().find_map(|line| line.trim().strip_prefix("interface:").map(str::trim))
+}
+
+pub(super) fn uplink(machine: &mut impl Machine) -> Result<u32, CommandError> {
+    let route = run(machine, Program::Route, &["-n", "get", "-inet", "default"], None)?;
+    let name = interface(&route).ok_or_else(|| error(Program::Route, "missing default interface"))?;
+    if name.starts_with("utun") || name == "lo0" {
+        return Err(error(Program::Route, "default interface is not a physical uplink"));
+    }
+    if_addrs::get_if_addrs()
+        .map_err(|e| error(Program::Route, e.to_string()))?
+        .iter()
+        .find(|i| i.name == name && i.ip().is_ipv4())
+        .and_then(|i| i.index)
+        .ok_or_else(|| error(Program::Route, "missing IPv4 interface index"))
+}
+
+fn validate(plan: &Plan) -> Result<(), CommandError> {
+    if !plan.device.strip_prefix("utun").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(error(Program::Pfctl, "invalid utun device"));
+    }
+    Ok(())
+}
+
+fn rules(policy: &Policy) -> Result<String, CommandError> {
+    let mut out = String::from("pass out quick on lo0 all no state\n");
+    if let Some(plan) = &policy.tunnel {
+        validate(plan)?;
+        writeln!(out, "pass out quick on {} inet from {} to any no state", plan.device, plan.own).expect("writing to String");
+        writeln!(out, "block drop in quick on ! {} inet from {} to any", plan.device, plan.cidr).expect("writing to String");
+    }
+    if let Some(port) = policy.udp {
+        writeln!(out, "pass out quick inet proto udp from any port {port} to any user 0 no state").expect("writing to String");
+    }
+    for (port, remote) in &policy.tcp {
+        let family = if remote.is_ipv4() { "inet" } else { "inet6" };
+        writeln!(
+            out,
+            "pass out quick {family} proto tcp from any port {port} to {} port {} user 0 flags any no state",
+            remote.ip(),
+            remote.port()
+        )
+        .expect("writing to String");
+    }
+    out.push_str(
+        "pass out quick inet proto udp from any port 68 to any port 67 no state\n\
+                  pass out quick inet6 proto icmp6 icmp6-type { routersol neighbrsol neighbradv } no state\n\
+                  block drop out quick all\n",
+    );
+    Ok(out)
+}
+
+#[derive(Default)]
+pub(super) struct Guard {
+    token: PathBuf,
+    snapshot: Option<String>,
+    cleared: bool,
+}
+
+impl Guard {
+    pub(super) fn init(&mut self, root: &Path) {
+        self.token = root.join("internet.pf-token");
+    }
+
+    fn token(&self, machine: &mut impl Machine) -> Result<Option<String>, CommandError> {
+        let Ok(value) = std::fs::read_to_string(&self.token) else { return Ok(None) };
+        if value.parse::<u64>().is_err() {
+            return Ok(None);
+        }
+        let refs = pf(machine, &["-s", "References"])?;
+        Ok(refs.split(|c: char| !c.is_ascii_digit()).any(|s| s == value).then_some(value))
+    }
+
+    fn enable(&self, machine: &mut impl Machine) -> Result<(), CommandError> {
+        if self.token(machine)?.is_some() && running(machine)? {
+            return Ok(());
+        }
+        let reference = pf(machine, &["-E"])?;
+        let token = reference
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                (name.trim() == "Token").then_some(value)
+            })
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or_else(|| error(Program::Pfctl, "missing PF enable token"))?;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.token)
+            .and_then(|mut f| write!(f, "{token}"))
+            .map_err(|e| error(Program::Pfctl, e.to_string()))
+    }
+
+    pub(super) fn apply(&mut self, machine: &mut impl Machine, policy: &Policy) -> Result<(), CommandError> {
+        let input = rules(policy)?;
+        if self.snapshot.is_some() && !matches!(self.check(machine), Ok(true)) {
+            self.cleared = false;
+        }
+        self.snapshot = None;
+        run(machine, Program::Pfctl, &["-a", ANCHOR, "-f", "-"], Some(&input))?;
+        self.enable(machine)?;
+        if !enabled(machine)? {
+            return Err(error(Program::Pfctl, "active com.apple/* PF anchor required"));
+        }
+        let snapshot = pf(machine, &["-a", ANCHOR, "-sr"])?;
+        if !snapshot.contains("block drop out quick") {
+            return Err(error(Program::Pfctl, "missing outbound block"));
+        }
+        // PF 已建立的 state 可以越过新规则。只清理本机非回环地址发起的旧连接。
+        if !self.cleared {
+            let mut addresses = std::collections::BTreeSet::new();
+            for addr in if_addrs::get_if_addrs().map_err(|e| error(Program::Pfctl, e.to_string()))? {
+                if !addr.ip().is_loopback() && !addr.ip().is_unspecified() {
+                    addresses.insert(addr.ip());
+                }
+            }
+            for ip in addresses {
+                pf(machine, &["-k", &ip.to_string()])?;
+            }
+            self.cleared = true;
+        }
+        self.snapshot = Some(snapshot);
+        Ok(())
+    }
+
+    pub(super) fn check(&self, machine: &mut impl Machine) -> Result<bool, CommandError> {
+        Ok(self.snapshot.is_some() && enabled(machine)? && Some(pf(machine, &["-a", ANCHOR, "-sr"])?) == self.snapshot)
+    }
+
+    pub(super) fn routes(&self, machine: &mut impl Machine, plan: &Plan, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
+        validate(plan)?;
+        for (network, probe) in [("0.0.0.0/1", "1.0.0.1"), ("128.0.0.0/1", "192.0.2.1")] {
+            let get = ["-n", "get", "-inet", probe];
+            if run(machine, Program::Route, &get, None).ok().as_deref().and_then(interface) != Some(&plan.device) {
+                run(machine, Program::Route, &["-n", "add", "-net", network, "-interface", &plan.device], None)?;
+                if interface(&run(machine, Program::Route, &get, None)?) != Some(&plan.device) {
+                    return Err(error(Program::Route, "utun route inactive"));
+                }
+            }
+        }
+        if let Some(ip) = dns {
+            let show = format!("show {DNS}\n");
+            let value = scutil(machine, &show)?;
+            if !value.contains(&format!("0 : {ip}\n")) || !value.contains(&format!("InterfaceName : {}\n", plan.device)) {
+                let script = format!(
+                    "d.init\nd.add ServerAddresses * {ip}\nd.add InterfaceName {}\nd.add SupplementalMatchDomains * \"\"\nd.add SearchOrder # 1\nset {DNS}\nshow {DNS}\n",
+                    plan.device
+                );
+                if !scutil(machine, &script)?.contains(&format!("0 : {ip}\n")) {
+                    return Err(error(Program::Scutil, "failed to set exit DNS"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_dns(&self, machine: &mut impl Machine) -> Result<(), CommandError> {
+        scutil(machine, &format!("remove {DNS}\n"))?;
+        Ok(())
+    }
+
+    pub(super) fn remove(&mut self, machine: &mut impl Machine) -> Result<(), CommandError> {
+        pf(machine, &["-a", ANCHOR, "-F", "rules"])?;
+        if let Some(token) = self.token(machine)? {
+            pf(machine, &["-X", &token])?;
+        }
+        if self.token.exists() {
+            std::fs::remove_file(&self.token).map_err(|e| error(Program::Pfctl, e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+fn running(machine: &mut impl Machine) -> Result<bool, CommandError> {
+    let info = pf(machine, &["-s", "info"])?;
+    Ok(info.lines().any(|line| line.starts_with("Status: Enabled")))
+}
+
+fn enabled(machine: &mut impl Machine) -> Result<bool, CommandError> {
+    if !running(machine)? {
+        return Ok(false);
+    }
+    // 先于系统锚执行的 quick 放行会让阻断失效。无法确认标准入口时不报告“已保护”。
+    for line in pf(machine, &["-sr"])?.lines().map(str::trim) {
+        if line == "anchor \"com.apple/*\" all" || line == "anchor \"com.apple/*\"" {
+            return Ok(true);
+        }
+        if line.starts_with("anchor ") || (line.starts_with("pass ") && line.split_whitespace().any(|word| word == "quick")) {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+fn scutil(machine: &mut impl Machine, script: &str) -> Result<String, CommandError> {
+    run(machine, Program::Scutil, &[], Some(script))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{Client, sync, withdraw};
+
+    fn plan() -> Plan {
+        Plan { device: "utun8".into(), own: Ipv4Addr::new(10, 66, 1, 2), cidr: "10.66.0.0/16".parse().unwrap() }
+    }
+
+    #[test]
+    fn pf_parses_the_generated_lock_and_scoped_permits_without_loading_them() {
+        let mut policy = Policy::default();
+        let locked = rules(&policy).unwrap();
+        assert!(!locked.contains("utun"));
+        policy.udp = Some(23330);
+        policy.tunnel = Some(plan());
+        policy.register(44111, "192.0.2.3:443".parse().unwrap());
+        policy.register(44112, "[2001:db8::1]:8443".parse().unwrap());
+        let connected = rules(&policy).unwrap();
+        assert!(connected.contains("on utun8 inet from 10.66.1.2 to any no state"));
+        assert!(connected.contains("block drop in quick on ! utun8 inet from 10.66.0.0/16"));
+        assert!(connected.contains("port 44111 to 192.0.2.3 port 443 user 0"));
+        assert!(connected.contains("port 44112 to 2001:db8::1 port 8443 user 0"));
+        assert!(connected.contains("port 23330 to any user 0"));
+        for script in [locked, connected] {
+            assert!(script.ends_with("block drop out quick all\n"));
+            // -n 只解析语法，不加载规则，不需要管理员权限。
+            run(&mut crate::machine::Shell, Program::Pfctl, &["-n", "-a", ANCHOR, "-f", "-"], Some(&script)).unwrap();
+        }
+        policy.tunnel.as_mut().unwrap().device = "en0".into();
+        assert!(rules(&policy).is_err());
+    }
+
+    #[derive(Default)]
+    struct Mock {
+        anchor: String,
+        missing_root: bool,
+        fail_revoke: bool,
+        fail_route: bool,
+        fail_dns: bool,
+        routes: Vec<String>,
+        dns: String,
+        unlocked: bool,
+    }
+    impl Machine for Mock {
+        fn run(&mut self, program: Program, args: &[String], input: Option<&str>) -> Result<String, CommandError> {
+            let cmd = args.join(" ");
+            let answer = match program {
+                Program::Pfctl if cmd == "-s info" => "Status: Enabled".into(),
+                Program::Pfctl if cmd == "-sr" && self.missing_root => String::new(),
+                Program::Pfctl if cmd == "-sr" => "anchor \"com.apple/*\" all\n".into(),
+                Program::Pfctl if cmd == "-E" => "pf enabled\nToken    : 12345\n".into(),
+                Program::Pfctl if cmd == "-s References" => "Token : 12345".into(),
+                Program::Pfctl if cmd.starts_with("-k ") => String::new(),
+                Program::Pfctl if cmd == format!("-a {ANCHOR} -f -") => {
+                    if self.fail_revoke {
+                        return Err(error(program, "failed to update anchor"));
+                    }
+                    let rules = input.unwrap();
+                    assert!(rules.ends_with("block drop out quick all\n"));
+                    self.anchor = rules.into();
+                    String::new()
+                }
+                Program::Pfctl if cmd == format!("-a {ANCHOR} -sr") => self.anchor.clone(),
+                Program::Pfctl if cmd == format!("-a {ANCHOR} -F rules") => {
+                    self.unlocked = true;
+                    self.anchor.clear();
+                    String::new()
+                }
+                Program::Pfctl if cmd == "-X 12345" => {
+                    assert!(self.unlocked);
+                    String::new()
+                }
+                Program::Route if cmd.starts_with("-n get -inet ") => {
+                    let idx = usize::from(cmd.ends_with("192.0.2.1"));
+                    if self.routes.len() > idx { "interface: utun8".into() } else { "interface: en0".into() }
+                }
+                Program::Route if cmd.starts_with("-n add -net ") => {
+                    assert!(cmd.ends_with(" -interface utun8"));
+                    if self.fail_route {
+                        return Err(error(program, "route conflict"));
+                    }
+                    self.routes.push(args[3].clone());
+                    String::new()
+                }
+                Program::Scutil => {
+                    let script = input.unwrap();
+                    if script.contains(&format!("set {DNS}\n")) && !self.fail_dns {
+                        assert!(script.contains("d.add ServerAddresses * 1.1.1.1\n"));
+                        self.dns = "0 : 1.1.1.1\nInterfaceName : utun8\n".into();
+                    } else if script == format!("remove {DNS}\n") {
+                        self.dns.clear();
+                    }
+                    self.dns.clone()
+                }
+                _ => panic!("unexpected {program} {cmd}"),
+            };
+            Ok(answer)
+        }
+    }
+
+    #[test]
+    fn partial_setup_or_link_loss_keeps_the_lock_until_explicit_off() {
+        let root = std::env::temp_dir().join(format!("i3t-pf-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut state = Client::default();
+        state.guard.init(&root);
+        let mut machine = Mock { missing_root: true, ..Mock::default() };
+        let plan = plan();
+        let dns = Some(Ipv4Addr::new(1, 1, 1, 1));
+        assert!(sync(&mut state, &mut machine, Some(&plan), dns).is_err());
+        assert!(machine.routes.is_empty());
+        assert!(!state.guard.check(&mut machine).unwrap());
+        machine.missing_root = false;
+        machine.fail_route = true;
+        assert!(sync(&mut state, &mut machine, Some(&plan), dns).is_err());
+        assert!(state.guard.check(&mut machine).unwrap());
+        assert!(!machine.anchor.contains("utun8"));
+        machine.fail_route = false;
+        machine.fail_dns = true;
+        assert!(sync(&mut state, &mut machine, Some(&plan), dns).is_err());
+        assert!(!machine.anchor.contains("utun8"));
+        assert!(state.policy.tunnel.is_none());
+        machine.fail_dns = false;
+        state.policy.udp = Some(20330);
+        state.policy.register(43210, "192.0.2.1:443".parse().unwrap());
+        sync(&mut state, &mut machine, Some(&plan), dns).unwrap();
+        assert!(machine.anchor.contains("on utun8 inet"));
+        assert_eq!(machine.routes, ["0.0.0.0/1", "128.0.0.0/1"]);
+        machine.fail_revoke = true;
+        assert!(withdraw(&mut state, &mut machine).is_err());
+        assert!(!state.guard.check(&mut machine).unwrap());
+        machine.fail_revoke = false;
+        sync(&mut state, &mut machine, None, None).unwrap();
+        assert!(!machine.anchor.contains("utun8"));
+        assert!(machine.dns.is_empty());
+        withdraw(&mut state, &mut machine).unwrap();
+        assert!(!machine.anchor.contains("utun8"));
+        assert!(machine.anchor.contains("port 20330") && machine.anchor.contains("port 43210"));
+        crate::desktop::lock_down(&mut state, &mut machine).unwrap();
+        assert!(!machine.anchor.contains("port 20330") && !machine.anchor.contains("port 43210"));
+        assert!(machine.anchor.ends_with("block drop out quick all\n"));
+        machine.anchor = "pass out all".into();
+        assert!(!state.guard.check(&mut machine).unwrap());
+        sync(&mut state, &mut machine, None, None).unwrap();
+        assert!(machine.anchor.ends_with("block drop out quick all\n"));
+        assert!(!machine.unlocked);
+        state.guard.remove(&mut machine).unwrap();
+        assert!(machine.unlocked);
+        std::fs::remove_dir(root).unwrap();
+    }
+}

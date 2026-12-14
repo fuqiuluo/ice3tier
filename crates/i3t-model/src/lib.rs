@@ -16,6 +16,7 @@
 
 pub mod admin;
 pub mod control;
+pub mod internet;
 pub mod local;
 pub mod netmap;
 pub mod update;

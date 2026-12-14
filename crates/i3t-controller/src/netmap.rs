@@ -90,12 +90,14 @@ pub struct Relation {
     pub inbound: bool,
     /// 本节点可以访问对端。
     pub outbound: bool,
+    pub gateway: bool,
+    pub client: bool,
 }
 
 impl Relation {
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        !self.inbound && !self.outbound
+        !self.inbound && !self.outbound && !self.gateway && !self.client
     }
 }
 
@@ -113,6 +115,15 @@ pub struct NetworkView {
 }
 
 impl NetworkView {
+    pub(crate) fn allows_internet(&self, access: &AccessMap<'_>, client: NodeId, gateway: NodeId) -> bool {
+        client != gateway
+            && self
+                .nodes
+                .get(&gateway)
+                .and_then(|node| node.exit.as_ref())
+                .is_some_and(|role| role.internet_groups.iter().any(|group| access.is_member(client, *group)))
+    }
+
     /// 从存储里读出一个网络。网络不存在时返回 `None`。
     ///
     /// # Errors
@@ -151,7 +162,9 @@ impl NetworkView {
     pub fn target_relations(&self, access: &AccessMap<'_>, node: NodeId) -> BTreeMap<NodeId, Relation> {
         let others = self.nodes.keys().copied().filter(|&other| other != node);
         others
-            .map(|other| (other, Relation { inbound: access.allows(other, node), outbound: access.allows(node, other) }))
+            .map(|other| {
+                (other, Relation { inbound: access.allows(other, node), outbound: access.allows(node, other), ..Relation::default() })
+            })
             .filter(|(_, relation)| !relation.is_empty())
             .collect()
     }
@@ -291,7 +304,10 @@ impl NetworkView {
                 reach: me.reach,
                 dial_out_only: me.dial_out_only,
                 relay: me.relay.as_ref().map(|settings| RelayRole { bandwidth_mbps: settings.bandwidth_mbps }),
-                exit: me.exit.clone(),
+                exit: me.exit.clone().map(|mut role| {
+                    role.internet_groups.clear();
+                    role
+                }),
                 proxies,
                 forwards,
                 forward_targets,
@@ -304,6 +320,17 @@ impl NetworkView {
             relays: relay_list,
             relay_clients,
             no_vnet,
+            internet: i3t_model::netmap::Internet {
+                clients: relations.iter().filter_map(|(&id, r)| r.client.then_some(id)).collect(),
+                dns: relations
+                    .iter()
+                    .filter(|(_, r)| r.gateway)
+                    .filter_map(|(&id, _)| {
+                        Some(i3t_model::netmap::GatewayDns { gateway: id, address: self.nodes.get(&id)?.exit.as_ref()?.internet_dns? })
+                    })
+                    .collect(),
+                gateways: relations.iter().filter_map(|(&id, r)| r.gateway.then_some(id)).collect(),
+            },
         })
     }
 

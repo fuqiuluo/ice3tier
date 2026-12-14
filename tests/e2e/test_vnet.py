@@ -1442,7 +1442,250 @@ def legacy(lab: Lab, work: Path, t: Checks) -> None:
         print(tail(a.read_log(), 30))
 
 
+def internet_grant(lab: Lab, work: Path, t: Checks) -> None:
+    """真实 controller 和动态 netmap。选出口要有授权，删组即时断流，down 时也可以退出公司模式。"""
+    from harness import create_groups, start_dns
+    controller = Controller(lab.host("ctl"), work)
+    controller.ctl("network", "create", "lab", "--cidr", "10.66.0.0/16")
+    create_groups(controller, "travel")
+    a = Node(lab.host("traveler"), work)
+    b = Node(lab.host("office"), work, declare=("exit",))
+    web = lab.host("saas")
+    start_whoami(web)
+    b.host.run("sysctl", "-qw", "net.ipv4.ip_forward=1")
+    add_node_config(b, '[gateway]\ninterface = "up0"\n')
+    b.join(controller)
+    a.join(controller, "travel")
+    if not installed(t, a, b):
+        return
+
+    def seen() -> str:
+        return a.host.run("curl", "-sS", "--max-time", "1", f"http://{web.ip}/", check=False).stdout
+
+    refused = a.i3t("set", "exit-node", str(b.id))
+    t.check("没有出口授权时拒绝切换，保持原网络", refused.returncode != 0 and seen() == a.host.ip)
+    start_dns(web, web.ip, 53, "travel.example", web.ip)
+    controller.ctl("exit", "enable", str(b.id), "--internet-group", "travel", "--internet-dns", web.ip)
+    wait_until(lambda: a.i3t("set", "exit-node", str(b.id)).returncode == 0, timeout=15, what="收到公司出口授权")
+    t.check("命令确认时已阻断直出", "i3t_internet" in a.host.run("nft", "list", "tables").stdout)
+    after = eventually_value(seen, lambda value: value == b.host.ip, timeout=25)
+    if not t.check("重启后经公司出口访问 SaaS", after == b.host.ip, after):
+        for n in (a, b):
+            print(tail(n.read_log(), 18))
+        return
+    summary = a.i3t("status", check=True).stdout
+    t.check("本机接口报告已确认的直出保护", any("exit-guard" in line and "on" in line for line in summary.splitlines()), summary[:450])
+    answer = a.host.run("dig", "@192.168.8.1", "+short", "+time=2", "+tries=1", "travel.example", check=False)
+    t.check("仅选择出口即可使用控制台指定 DNS", answer.stdout.strip() == web.ip and web.ip in summary, answer.stdout)
+    b.stop()
+    t.check("公司网关下线不恢复本地网络", not seen())
+    saved = a.i3t("status", check=True).stdout
+    t.check("网关下线后仍保留本机选择", any("exit-node" in line and "exit-nodes" not in line and
+            str(b.id) in line for line in saved.splitlines()), saved[:450])
+    b.log.write_text("")
+    b.start()
+    recovered = eventually_value(seen, lambda value: value == b.host.ip, timeout=30)
+    t.check("公司网关重新上线后只经原网关恢复", recovered == b.host.ip, recovered)
+    controller.ctl("group", "delete", "travel")
+    wait_until(lambda: not seen(), timeout=15, what="客户端收到撤权")
+    t.check("撤权后不能继续上网或直出", not seen())
+    a.i3t("down", check=True)
+    t.check("down 仍阻断直出", not seen())
+    a.stop()
+    a.host.run("nft", "delete", "table", "inet", "i3t_internet")
+    a.proc = a.host.spawn(binary("i3t"), "--state-dir", str(a.state), "run", log=a.log, env=a.env)
+    wait_until(lambda: "i3t_internet" in a.host.run("nft", "list", "tables").stdout, timeout=15, what="服务恢复保护规则")
+    t.check("保持 down 的服务重启后仍阻断直出", not seen())
+    a.host.run("nft", "delete", "table", "inet", "i3t_internet")
+    t.check("down 期间防火墙重载仍阻断", not seen())
+    wait_until(lambda: "i3t_internet" in a.host.run("nft", "list", "tables").stdout, timeout=15, what="down 期间自动恢复规则")
+    t.check("down 期间恢复了阻断链", not seen())
+    a.i3t("set", "exit-node", "off", check=True)
+    t.check("停机时明确退出公司模式可恢复网络", seen() == a.host.ip)
+
+
+def internet_restore(lab: Lab, work: Path, t: Checks) -> None:
+    """保留磁盘状态，换全新网络命名空间，模拟内核重启后路由或防火墙安装失败。"""
+    a = Node(lab.host("traveler"), work, 1)
+    b = Node(lab.host("office"), work, 2, declare=("exit",))
+    web = lab.host("saas")
+    start_whoami(web)
+    client = a.netmap(peers=[b.as_peer(inbound=False, outbound=False)])
+    client["internet"] = {"gateways": [b.id]}
+    add_node_config(a, '[network]\nexit_node = 2\n')
+    a.start_static(client)
+    if not installed(t, a):
+        return
+    a.i3t("down", check=True)
+    a.stop()
+
+    def seen() -> str:
+        return a.host.run("curl", "-s", "--max-time", "1", f"http://{web.ip}/", check=False).stdout
+
+    def firewall() -> bool:
+        return "policy drop" in a.host.run("nft", "list", "table", "inet", "i3t_internet", check=False).stdout
+
+    def routed() -> bool:
+        return all("52913" in a.host.run("ip", family, "rule").stdout for family in ("-4", "-6"))
+
+    def boot() -> None:
+        a.proc = a.host.spawn(binary("i3t"), "--state-dir", str(a.state), "run", "--static",
+                              str(a.state / "static-netmap.json"), log=a.log, env=a.env)
+
+    a.host = lab.host("preboot")
+    a.host.run(binary("i3t"), "--state-dir", str(a.state), "network", "protect")
+    t.check("网络启动前任务在 Core 尚未运行时已阻断直出", firewall() and routed() and not seen())
+
+    a.host = lab.host("routeconflict")
+    t.check("冷启动测试的物理网络可直连", seen() == a.host.ip)
+    a.host.run("ip", "rule", "add", "pref", "15913", "to", "192.0.2.0/24", "lookup", "main")
+    boot()
+    wait_until(firewall, timeout=12, what="路由冲突时先装防火墙")
+    t.check("冷启动路由冲突时仍无法直出", not seen() and "192.0.2.0/24" in a.host.run("ip", "rule").stdout)
+    wait_until(lambda: "prohibit" in a.host.run("ip", "rule").stdout, timeout=10, what="路由冲突时的紧急阻断")
+    a.host.run("nft", "delete", "table", "inet", "i3t_internet")
+    t.check("策略路由冲突且防火墙重载时紧急阻断仍有效", not seen())
+    a.host.run("ip", "rule", "del", "pref", "15913", "to", "192.0.2.0/24", "lookup", "main")
+    wait_until(routed, timeout=15, what="down 期间补齐策略路由")
+    wait_until(lambda: "prohibit" not in a.host.run("ip", "rule").stdout, timeout=10, what="常规保护恢复后撤下紧急规则")
+    t.check("解除路由冲突没有放行", firewall() and not seen())
+    a.stop()
+
+    a.host = lab.host("nftconflict")
+    a.host.run("nft", "add", "table", "inet", "i3t_internet")
+    boot()
+    wait_until(routed, timeout=12, what="防火墙冲突时保留策略路由")
+    t.check("防火墙被占用时保留双栈禁止路由且不覆盖他人的表", not seen() and not firewall())
+    a.host.run("nft", "delete", "table", "inet", "i3t_internet")
+    wait_until(firewall, timeout=15, what="down 期间防火墙恢复")
+    t.check("解除防火墙冲突没有放行", not seen())
+    a.i3t("set", "exit-node", "off", check=True)
+    t.check("仅明确关闭后恢复本地网络", seen() == a.host.ip)
+
+    # 首次启用时两个资源都被占用。即使 set 返回错误，已安装的保护也只能由用户解开。
+    a.host.run("ip", "rule", "add", "pref", "15913", "to", "192.0.2.0/24", "lookup", "main")
+    a.host.run("nft", "add", "table", "inet", "i3t_internet")
+    failed = a.i3t("set", "exit-node", "2")
+    t.check("首次启用失败也不会自动撤销紧急阻断", failed.returncode != 0 and not seen(), failed.stderr)
+    a.i3t("set", "exit-node", "off", check=True)
+    t.check("冲突未解除时也能明确关闭，保留其他程序的规则", seen() == a.host.ip and
+            "192.0.2.0/24" in a.host.run("ip", "rule").stdout and
+            "i3t_internet" in a.host.run("nft", "list", "tables").stdout)
+
+
+def internet(lab: Lab, work: Path, t: Checks) -> None:
+    """出差办公。只有网关授权的客户端，真实 TCP、UDP、ICMP、DNS 与故障阻断。"""
+    from harness import start_dns
+    a = Node(lab.host("traveler"), work, 1)
+    b = Node(lab.host("office"), work, 2, declare=("exit",))
+    r = Node(lab.host("r"), work, 9, declare=("relay",))
+    r.start_static(r.netmap(me={"relay": {}}, relays=[r.as_relay()], relay_clients=[a, b, r]))
+    web = lab.host("saas")
+    # 底层网络本身可走 IPv6，确保后面是保护规则在阻断。
+    # lab 的公网核心只路由 IPv4。另接一条可以直达 SaaS 的 IPv6 链路。
+    lablib.sh("ip", "link", "add", "leak6", "netns", a.host.name, "type", "veth",
+              "peer", "name", "leak6", "netns", web.name)
+    for host, last in ((a.host, 1), (web, 2)):
+        host.run("sysctl", "-qw", "net.ipv6.conf.leak6.disable_ipv6=0")
+        host.run("ip", "link", "set", "leak6", "up")
+        host.run("ip", "-6", "addr", "add", f"2001:db8:113::{last}/64", "dev", "leak6", "nodad")
+
+    def ipv6_ok() -> bool:
+        return a.host.run("ping", "-6", "-c1", "-W1", "2001:db8:113::2", check=False).returncode == 0
+
+    t.check("出差网络有可用的 IPv6", ipv6_ok())
+    start_ticker(web, 9001)
+    start_whoami(web)
+    start_whoami(b.host, 8080)
+    start_udp_echo(web, 5353)
+    start_digest_server(web, 9000)
+    start_dns(web, web.ip, 53, "service.example", web.ip)
+    b.host.run("sysctl", "-qw", "net.ipv4.ip_forward=1")
+    add_node_config(b, '[gateway]\ninterface = "up0"\n')
+    add_node_config(a, f'[network]\nexit_node = 2\nexit_dns = "{web.ip}"\n')
+    gateway = b.netmap(peers=[a.as_peer(inbound=False, outbound=False, attached=[(r, 5)])], me={"exit": {}}, relays=[r.as_relay()])
+    gateway["internet"] = {"clients": [a.id]}
+    client = a.netmap(peers=[b.as_peer(inbound=False, outbound=False, attached=[(r, 5)])], relays=[r.as_relay()])
+    client["internet"] = {"gateways": [b.id]}
+    b.start_static(gateway)
+    a.start_static(client)
+    if not installed(t, b, a):
+        return
+
+    def seen(ip: str, port: int = 80, timeout: int = 3) -> str:
+        return a.host.run("curl", "-sS", "--max-time", str(timeout), f"http://{ip}:{port}/", check=False).stdout
+
+    ip = seen(web.ip, timeout=10)
+    if not t.check("SaaS 看到公司网关的公网 IP", ip == b.host.ip, ip):
+        for n in (a, b):
+            print(n.host.run("ip", "rule").stdout, n.host.run("nft", "list", "ruleset").stdout, tail(n.read_log(), 16))
+        return
+    t.check("公司模式阻断 IPv6 直出", not ipv6_ok())
+    bypass = a.host.run("curl", "--interface", "up0", "-sS", "--max-time", "1", f"http://{web.ip}/", check=False)
+    t.check("应用指定物理接口也不能绕过公司出口", bypass.returncode != 0)
+    t.check("不能访问网关自己的虚拟和物理地址", not seen(b.virtual_ip, 8080, 1) and not seen(b.host.ip, 8080, 1))
+    b.host.run("nft", "delete", "table", "inet", "i3t_internet")
+    t.check("网关规则消失后仍不能访问网关本机", not seen(b.host.ip, 8080, 1))
+    wait_until(lambda: "i3t_internet" in b.host.run("nft", "list", "tables").stdout, timeout=15, what="网关重新安装转发规则")
+    recovered = eventually_value(lambda: seen(web.ip, timeout=1), lambda value: value == b.host.ip, timeout=20)
+    t.check("恢复网关规则后仍只经指定出口上网", recovered == b.host.ip and not seen(b.host.ip, 8080, 1))
+    echo = udp_dial(a.host, web.ip, 5353, b"hello")
+    t.check("UDP 从同一公司出口出去", bytes.fromhex(echo.get("data", "")).startswith(b.host.ip.encode()), str(echo))
+    t.check("ICMP Echo 经网关往返", received(ping(a, web.ip, count=2)) == 2)
+    answer = a.host.run("dig", "@192.168.8.1", "+short", "+time=2", "+tries=1", "service.example", check=False)
+    t.check("发给酒店解析器的 DNS 改走指定解析器", answer.stdout.strip() == web.ip, answer.stdout)
+    digest = send_checked(a.host, web.ip, 9000, 2 * MB)
+    t.check("单条 TCP 连接传输 2 MB 内容一致", digest.get("ok") is True, str(digest))
+    # 同一个 socket。先确认收到数据再切断直连，之后要收到远多于停顿期间缓存的数据。
+    reader = """
+import socket, sys
+with socket.create_connection((sys.argv[1], 9001), timeout=20) as conn:
+    print(len(conn.recv(64)), flush=True)
+    input()
+    print(len(conn.makefile('rb').read(32768)))
+"""
+    with subprocess.Popen(a.host.cmd(sys.executable, "-c", reader, web.ip), text=True, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as stream:
+        t.check("切换前在直连上收到数据", int(stream.stdout.readline() or "0") > 0 and
+                current_route(a, b).startswith("直连"), current_route(a, b))
+        isolate(b.host, a.host)
+        out, err = stream.communicate(input="go\n", timeout=30)
+        t.check("同一 TCP 连接在中继上继续收包", out.strip() == "32768" and
+                current_route(a, b).startswith("经 relay"), current_route(a, b) + err)
+    b.stop()
+    t.check("公司出口停止，不回落本地", not seen(web.ip, timeout=1))
+    # 断掉物理网络再恢复。此时本地已有可用默认路由，但公司出口仍然离线。
+    gateway_ip = a.host.run("ip", "-4", "route", "show", "default").stdout.split()[2]
+    a.host.run("ip", "link", "set", "up0", "down")
+    a.host.run("ip", "link", "set", "up0", "up")
+    a.host.run("ip", "route", "replace", "default", "via", gateway_ip, "dev", "up0")
+    t.check("物理网络恢复也不会绕过失联的公司出口", not seen(web.ip, timeout=1) and not ipv6_ok())
+    a.proc.kill()
+    a.proc.wait(timeout=5)
+    t.check("客户端异常退出后仍不能直出", not seen(web.ip, timeout=1))
+    a.host.run("nft", "delete", "table", "inet", "i3t_internet")
+    t.check("客户端和防火墙表同时消失，策略路由仍阻断双栈直出", not seen(web.ip, timeout=1) and not ipv6_ok())
+    marked = a.host.run(sys.executable, "-c", """
+import socket, sys
+with socket.socket() as s:
+    s.settimeout(1)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 123)
+    print(s.connect_ex((sys.argv[1], 80)))
+""", web.ip)
+    t.check("其他应用的 socket 标记不能绕过策略路由", int(marked.stdout) != 0)
+    a.start_static(client)
+    wait_until(lambda: a.host.run("ip", "link", "show", "i3t0", check=False).returncode == 0, timeout=15)
+    a.i3t("set", "exit-node", "off", check=True)
+    restored = eventually_value(lambda: seen(web.ip, timeout=1), lambda value: value == a.host.ip, timeout=12)
+    t.check("关闭公司模式后恢复原公网 IP", restored == a.host.ip, restored)
+    t.check("恢复本地 IPv6", ipv6_ok())
+    t.check("专用规则已移除", all("52913" not in a.host.run("ip", family, "rule").stdout and
+            "52913" not in a.host.run("ip", family, "route", "show", "table", "all").stdout for family in ("-4", "-6")) and
+            "i3t_internet" not in a.host.run("nft", "list", "tables").stdout)
+
+
 SCENARIOS = {
+    "internet": internet, "internet_grant": internet_grant, "internet_restore": internet_restore,
     "basics": basics, "rules": rules, "relay": relay, "tcp_relay": tcp_relay, "tcp_relay_flood": tcp_relay_flood, "nat": nat, "bundling": bundling, "firewall": firewall, "privilege": privilege,
     "overlap": overlap, "overlap_lan": overlap_lan, "renumbered": renumbered, "appears": appears, "own_port": own_port,
     "leftover": leftover, "restart": restart, "mtu": mtu, "forward": forward,

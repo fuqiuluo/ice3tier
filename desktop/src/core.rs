@@ -7,8 +7,9 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use i3t_local::{CallError, Client, Endpoint, Greeting, OpenError};
-use i3t_model::control::Route;
+use i3t_model::control::{Route, VnetState};
 use i3t_model::local::{ByeReason, CoreState, ErrorCode, Identity, JoinParams, LiveStatus, Role, method};
+use i3t_model::local::{Link as ControllerLink, SetParams, SettingChange, Settings};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -54,6 +55,81 @@ pub struct Node {
     pub identity: Identity,
     /// 网络里的其它设备，只在节点运行时有。
     pub peers: Vec<Peer>,
+    pub exit: Option<Exit>,
+}
+
+/// 选择只来自本机配置。在线状态和授权列表变化都不能隐式写回 exit-node。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exit {
+    pub selected: Option<u32>,
+    pub candidates: Vec<Gateway>,
+    pub state: ExitState,
+    pub can_select: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gateway {
+    pub id: u32,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitState {
+    Local,
+    Unsupported,
+    NeedsNetwork,
+    GuardUnknown,
+    Blocked,
+    Waiting,
+    Routed,
+}
+
+impl Exit {
+    fn from_core(settings: &Settings, status: Option<&LiveStatus>) -> Option<Self> {
+        let selected = settings.exit_node;
+        if selected.is_none() && settings.exit_candidates.is_empty() && settings.exit_guard.is_none() {
+            return None;
+        }
+        let route = |id| status.and_then(|s| s.routes.iter().find(|route| route.peer == id));
+        let mut candidates: Vec<_> = settings
+            .exit_candidates
+            .iter()
+            .map(|&id| {
+                let label = route(id).map_or_else(|| format!("#{id}"), |peer| format!("{} · #{id}", peer.name));
+                let label = match settings.exit_dns.filter(|_| selected == Some(id)) {
+                    Some(ip) => format!("{label} · DNS {ip}"),
+                    None => label,
+                };
+                Gateway { id, label }
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.label.cmp(&b.label));
+        let available = settings.exit_supported && settings.network && settings.firewall && settings.gateway_interface.is_none();
+        let online = status.is_some_and(|s| matches!(s.link, ControllerLink::Online | ControllerLink::Static));
+        let installed = status.is_some_and(|s| s.vnet.as_ref().is_some_and(|v| matches!(v.state, VnetState::Installed { .. })));
+        let state = match selected {
+            None if settings.exit_guard == Some(true) => ExitState::Blocked,
+            None if settings.exit_guard == Some(false) => ExitState::GuardUnknown,
+            None if !settings.exit_supported => ExitState::Unsupported,
+            None if !available => ExitState::NeedsNetwork,
+            None => ExitState::Local,
+            Some(_) if settings.exit_guard != Some(true) => ExitState::GuardUnknown,
+            Some(id) if !installed || !settings.exit_candidates.contains(&id) => ExitState::Blocked,
+            Some(id) if !online || route(id).is_none_or(|r| matches!(r.route, Route::None)) => ExitState::Waiting,
+            Some(_) => ExitState::Routed,
+        };
+        let can_select = available && installed && online && state != ExitState::GuardUnknown;
+        Some(Self { selected, candidates, state, can_select })
+    }
+
+    pub fn can_disable(&self) -> bool {
+        self.selected.is_some() || matches!(self.state, ExitState::Blocked | ExitState::GuardUnknown)
+    }
+
+    pub fn label(&self) -> Option<String> {
+        let id = self.selected?;
+        Some(self.candidates.iter().find(|g| g.id == id).map_or_else(|| format!("#{id}"), |g| g.label.clone()))
+    }
 }
 
 impl Node {
@@ -106,6 +182,7 @@ pub enum Action {
     Up,
     Down,
     Join(String),
+    ExitNode(Option<u32>),
     Restart,
     Leave,
     Elevated(Elevated),
@@ -117,6 +194,7 @@ pub enum Kind {
     Up,
     Down,
     Join,
+    ExitNode,
     Restart,
     Leave,
     Elevated(Elevated),
@@ -128,6 +206,7 @@ impl Action {
             Self::Up => Kind::Up,
             Self::Down => Kind::Down,
             Self::Join(_) => Kind::Join,
+            Self::ExitNode(_) => Kind::ExitNode,
             Self::Restart => Kind::Restart,
             Self::Leave => Kind::Leave,
             Self::Elevated(elevated) => Kind::Elevated(*elevated),
@@ -340,18 +419,24 @@ impl Worker {
 async fn poll(client: &mut Client) -> Result<Node, CallError> {
     let state: CoreState = client.call(method::STATE, Value::Null, ANSWER).await?;
     let identity: Identity = client.call(method::IDENTITY, Value::Null, ANSWER).await?;
-    let peers = if state == CoreState::Running {
+    let status = if state == CoreState::Running {
         match client.call::<LiveStatus>(method::STATUS, Value::Null, ANSWER).await {
-            Ok(status) => peers(&status),
-            // 刚好停下了（`wrong_state`）：这一轮没有设备。
-            Err(CallError::Failed(_)) => Vec::new(),
+            Ok(status) => Some(status),
+            Err(CallError::Failed(_)) => None,
             Err(error) => return Err(error),
         }
     } else {
-        Vec::new()
+        None
     };
+    // 即使处于 down 或重连中，也要保留显示当前选择和显式退出的入口。
+    let exit = match client.call::<Settings>(method::SETTINGS, Value::Null, ANSWER).await {
+        Ok(settings) => Exit::from_core(&settings, status.as_ref()),
+        Err(CallError::Failed(_) | CallError::Unreadable(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let peers = status.as_ref().map(peers).unwrap_or_default();
     let welcome = client.welcome();
-    Ok(Node { version: welcome.version.clone(), role: welcome.role, state, identity, peers })
+    Ok(Node { version: welcome.version.clone(), role: welcome.role, state, identity, peers, exit })
 }
 
 /// 网络里的设备：通的在前，再按名字排。
@@ -374,6 +459,11 @@ fn peers(status: &LiveStatus) -> Vec<Peer> {
     peers
 }
 
+fn exit_change(id: Option<u32>) -> SetParams {
+    let value = id.map_or_else(|| "off".to_owned(), |id| id.to_string());
+    SetParams { changes: vec![SettingChange { setting: "exit-node".to_owned(), value }] }
+}
+
 /// 做一件经 RPC 的事。
 async fn act(client: &mut Client, action: Action) -> Result<(), CallError> {
     let (name, params, wait) = match action {
@@ -381,6 +471,7 @@ async fn act(client: &mut Client, action: Action) -> Result<(), CallError> {
         Action::Down => (method::DOWN, Value::Null, SLOW_ANSWER),
         Action::Restart => (method::RESTART, Value::Null, ANSWER),
         Action::Leave => (method::LEAVE, Value::Null, SLOW_ANSWER),
+        Action::ExitNode(id) => (method::SET, serde_json::json!(exit_change(id)), SLOW_ANSWER),
         Action::Join(token) => {
             let params = JoinParams { token: token.trim().to_owned(), can_relay: false, can_exit: false };
             (method::JOIN, serde_json::to_value(params).map_err(|error| CallError::Io(std::io::Error::other(error)))?, SLOW_ANSWER)
@@ -415,6 +506,53 @@ mod tests {
 
     fn route(name: &str, route: &Route) -> LiveRoute {
         serde_json::from_value(serde_json::json!({"peer": 1, "name": name, "virtual_ip": null, "route": route})).unwrap()
+    }
+
+    #[test]
+    fn a_lost_route_or_grant_cannot_switch_off_the_selected_exit() {
+        let mut settings = Settings { network: true, firewall: true, exit_supported: true, ..Settings::default() };
+        assert!(Exit::from_core(&settings, None).is_none());
+        let mut status = LiveStatus { link: ControllerLink::Online, ..LiveStatus::default() };
+        status.routes.push(route("Office", &Route::Direct { addr: "192.0.2.1:7000".parse().unwrap() }));
+        status.vnet = Some(
+            serde_json::from_value(serde_json::json!({
+                "state": "installed", "device": "i3t0", "mtu": 1280, "names": {"state": "no_resolver"}
+            }))
+            .unwrap(),
+        );
+        settings.exit_candidates = vec![1, 5];
+        let local = Exit::from_core(&settings, Some(&status)).unwrap();
+        assert_eq!(local.state, ExitState::Local);
+        assert!(local.can_select);
+        settings.exit_node = Some(1);
+        let read = |s: &Settings, live: Option<&LiveStatus>| Exit::from_core(s, live).unwrap();
+        assert_eq!(read(&settings, Some(&status)).state, ExitState::GuardUnknown);
+        settings.exit_guard = Some(true);
+        settings.exit_dns = Some("11.0.0.14".parse().unwrap());
+        let with_dns = read(&settings, Some(&status));
+        assert_eq!(with_dns.label().as_deref(), Some("Office · #1 · DNS 11.0.0.14"));
+        assert_eq!(with_dns.candidates.iter().filter(|g| g.label.contains("DNS")).count(), 1);
+        settings.exit_dns = None;
+        let connected = read(&settings, Some(&status));
+        assert_eq!(connected.label().as_deref(), Some("Office · #1"));
+        assert_eq!(connected.state, ExitState::Routed);
+        status.link = ControllerLink::Offline;
+        let offline = read(&settings, Some(&status));
+        assert!(!offline.can_select);
+        assert_eq!(offline.state, ExitState::Waiting);
+        assert_eq!(offline.selected, Some(1));
+        status.link = ControllerLink::Online;
+        status.routes.clear();
+        assert_eq!(read(&settings, Some(&status)).state, ExitState::Waiting);
+        settings.exit_candidates.clear();
+        for live in [Some(&status), None] {
+            let exit = read(&settings, live);
+            assert_eq!((exit.selected, exit.state), (Some(1), ExitState::Blocked));
+            assert!(exit.can_disable());
+            assert_eq!(exit.label().as_deref(), Some("#1"));
+        }
+        assert_eq!(serde_json::json!(exit_change(Some(5))), serde_json::json!({"changes":[{"setting":"exit-node","value":"5"}]}));
+        assert_eq!(exit_change(None).changes[0].value, "off");
     }
 
     #[test]
@@ -523,6 +661,7 @@ mod tests {
             state,
             identity: Identity { network: network.map(str::to_owned), ..Identity::default() },
             peers: Vec::new(),
+            exit: None,
         };
         assert!(node(CoreState::Down, Some("corp")).joined());
         assert!(!node(CoreState::Unjoined, None).joined());

@@ -212,6 +212,17 @@ impl Controller {
         let node = inner.store.atomically(|store| {
             let mut node = require_node(store, network.id, id)?;
             change(&mut node)?;
+            if let Some(exit) = &node.exit {
+                if exit.internet_dns.is_some_and(|ip| network.cidr.contains(&ip) || i3t_model::internet::not_public(ip).is_some()) {
+                    return Err(Error::invalid_field("internet_dns", "not_public", "公司出口 DNS 必须是组网外的公网 IPv4 地址"));
+                }
+                if exit.internet_dns.is_some() && exit.ports.as_ref().is_some_and(|ports| !ports.contains(&53)) {
+                    return Err(Error::invalid_field("internet_dns", "port_blocked", "使用公司出口 DNS 需要允许端口 53"));
+                }
+                for group in &exit.internet_groups {
+                    super::groups::require_group(store, network.id, *group)?;
+                }
+            }
             store.update_node(&node)?;
             let params = json!({ "node": id, "node_name": node.name });
             store.log_refs(now, Some(network.id), action, &format!("节点 {}", node.name), &[LogRef::node(id)], params)?;
@@ -446,6 +457,12 @@ fn check_relay_settings(settings: RelaySettings) -> Result<RelaySettings, Error>
 }
 
 fn check_exit_settings(mut settings: ExitRole) -> Result<ExitRole, Error> {
+    settings.internet_groups.sort_unstable();
+    settings.internet_groups.dedup();
+    if !settings.internet_groups.is_empty() && (settings.upstream_socks5.is_some() || settings.family == i3t_model::netmap::IpFamily::Ipv6)
+    {
+        return Err(Error::invalid_field("internet_groups", "incompatible", "透明上网需要 IPv4 且不能经上游代理"));
+    }
     if let Some(ports) = &mut settings.ports {
         if ports.contains(&0) {
             return Err(Error::invalid_field("ports", "zero", "端口不能为 0"));

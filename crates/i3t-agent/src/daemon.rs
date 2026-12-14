@@ -98,6 +98,12 @@ pub async fn run(setup: Setup, shutdown: impl Future<Output = ()>) -> anyhow::Re
             None
         }
     };
+    // 使用公司出口时，Core 重启不能等到节点上线才保护。down、吊销、退避时也可能一直没有 TUN。
+    let restore = shared.state.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || crate::vnet::restore_client(&restore)).await? {
+        tracing::error!(%error, "无法完整恢复公司出口的直出阻断，将持续重试");
+    }
+    let guard = tokio::spawn(crate::vnet::watch_client(shared.state.path().to_owned()));
     let mut keeper = Core {
         shared: Arc::clone(&shared),
         rpc,
@@ -113,6 +119,7 @@ pub async fn run(setup: Setup, shutdown: impl Future<Output = ()>) -> anyhow::Re
     };
     tokio::pin!(shutdown);
     let outcome = keeper.keep(shutdown).await;
+    guard.abort();
     tracing::info!("节点程序停止");
     // 订阅了 `state` 的先看到这个阶段，然后每条连接收到 `bye`。
     keeper.set_state(match outcome {
@@ -235,7 +242,10 @@ impl Backend for Front {
             }
             match asked.method.as_str() {
                 method::IDENTITY => value(&shared.identity().map_err(|error| internal(t, &format!("{error:#}")))?, t),
-                method::SETTINGS => value(&shared.settings().map_err(|error| internal(t, &format!("{error:#}")))?, t),
+                method::SETTINGS => {
+                    let settings = tokio::task::spawn_blocking(move || shared.settings()).await.map_err(|error| internal(t, &error))?;
+                    value(&settings.map_err(|error| internal(t, &format!("{error:#}")))?, t)
+                }
                 method::HOSTS => value(&shared.hosts().map_err(|error| internal(t, &format!("{error:#}")))?, t),
                 method::LOCAL_LIST => {
                     // 按名字找账户可能要问目录服务（LDAP 之类），慢：放到阻塞线程上，不卡住别的连接。
@@ -299,6 +309,11 @@ impl Shared {
     fn settings(&self) -> anyhow::Result<Settings> {
         let path = self.state.config_path();
         let config = Config::load(&path)?;
+        let map = self.netmap().ok().flatten();
+        let exit_dns = match (map.as_ref(), config.network.exit_node) {
+            (Some(map), Some(id)) => map.exit_dns(id, config.network.exit_dns),
+            _ => config.network.exit_dns,
+        };
         Ok(Settings {
             port: config.port,
             can_exit: config.declare.exit,
@@ -307,6 +322,12 @@ impl Shared {
             throughput_tests: config.tests.throughput,
             profile: config.performance.profile.spelling().to_owned(),
             network: config.network.enabled,
+            exit_node: config.network.exit_node.map(i3t_proto::NodeId::get),
+            exit_dns,
+            exit_supported: crate::vnet::EXIT_SUPPORTED,
+            exit_guard: crate::vnet::client_guard(self.state.path(), config.network.exit_node.is_some()),
+            exit_candidates: map.map(|map| map.exit_candidates().map(i3t_proto::NodeId::get).collect()).unwrap_or_default(),
+            gateway_interface: config.gateway.map(|gateway| gateway.interface),
             firewall: config.network.firewall,
             mtu: config.network.mtu,
             offload: config.network.offload,
@@ -389,7 +410,7 @@ enum Applied {
     /// 什么也没改（只有不再起作用的 `can-forward`）。
     Nothing,
     /// 写进了配置文件。`switched_off`：其中关掉了虚拟网卡或者防火墙。
-    Changed { switched_off: bool },
+    Changed { switched_off: bool, exit_off: bool },
 }
 
 /// 一个正在运行（或者正在起来）的节点。
@@ -626,6 +647,8 @@ impl Core {
                         let _ = stopped.await;
                     }));
                     runtime.shutdown_timeout(TEARDOWN);
+                    #[cfg(any(target_os = "macos", windows))]
+                    crate::vnet::desktop_node_stopped();
                     result
                 }
                 Err(error) => Err(anyhow::Error::new(error).context("建立节点的运行时")),
@@ -767,7 +790,7 @@ impl Core {
         }
         tracing::info!(who = %asked.who, method = %asked.method, "本机接口：收到操作");
         match asked.method.as_str() {
-            method::SET => match self.set(&asked) {
+            method::SET => match self.set(&asked).await {
                 Err(refusal) => {
                     answer(reply, Err(refusal));
                     Flow::Keep
@@ -776,11 +799,19 @@ impl Core {
                     answer(reply, value(&SetResult { restarted: false }, t));
                     Flow::Keep
                 }
-                Ok(Applied::Changed { switched_off }) => {
+                Ok(Applied::Changed { switched_off, exit_off }) => {
                     // 节点在运行的要重启；配置有误、退避着的这就按新的配置起来。别的阶段（没加入、停着……）下次起来时生效。
                     let restarted = node.is_some() || matches!(state, CoreState::ConfigError { .. } | CoreState::Backoff { .. });
-                    answer(reply, value(&SetResult { restarted }, t));
                     let flow = self.restart(node, RestartReason::Settings).await;
+                    // 退出公司模式是明确解除阻断的操作。即便节点处于 down，也不能等下次启动。
+                    if exit_off {
+                        let root = self.shared.state.path().to_owned();
+                        if let Err(error) = crate::vnet::release_client(root).await {
+                            answer(reply, Err(internal(t, &format!("{error:#}"))));
+                            return flow;
+                        }
+                    }
+                    answer(reply, value(&SetResult { restarted }, t));
                     // 关了虚拟网卡或者防火墙：节点（有的话）已经停下、拆了自己的规则，被杀掉的进程留下的这时拆掉。
                     // 节点没在运行（停着、没加入、退避着）时也拆，不用等它下次起来。
                     if switched_off {
@@ -842,7 +873,7 @@ impl Core {
     }
 
     /// `set`：全部校验过才写，写一次。返回有没有真的改了什么。
-    fn set(&self, asked: &Asked) -> Result<Applied, Refusal> {
+    async fn set(&self, asked: &Asked) -> Result<Applied, Refusal> {
         let t = asked.t;
         let params: SetParams = serde_json::from_value(asked.params.clone()).map_err(|error| bad_request(t, &error))?;
         // 名字、值写得不对：说明本身就是给人看的，不再套一层"请求有误"。
@@ -859,15 +890,45 @@ impl Core {
         if changes.iter().all(|change| matches!(change, Change::CanForward(_))) {
             return Ok(Applied::Nothing);
         }
+        let selection = changes.iter().rev().find_map(|change| match change {
+            Change::ExitNode(id) => Some(*id),
+            _ => None,
+        });
+        if let Some(Some(id)) = selection {
+            let map = self.shared.netmap().map_err(|error| internal(t, &format!("{error:#}")))?;
+            if !map.is_some_and(|map| map.exit_candidates().any(|candidate| candidate == id)) {
+                return Err((ErrorCode::BadRequest, format!("exit-node {id} is not an available authorized gateway")));
+            }
+        }
+        let exit_off = selection == Some(None);
         let switched_off = changes.iter().any(|change| matches!(change, Change::Network(false) | Change::Firewall(false)));
-        Config::apply(&self.shared.state.config_path(), &changes).map_err(|error| {
+        let state = &self.shared.state;
+        let commit = async {
+            let path = state.config_path();
+            if !matches!(selection, Some(Some(_))) || crate::vnet::is_client(state.path()) {
+                return Config::apply(&path, &changes);
+            }
+            let updated = Config::edited(&path, &changes)?;
+            let config = Config::parse(&updated)?;
+            if matches!(self.shared.source, Source::Controller) {
+                let info = state.controller()?.context("missing controller")?;
+                crate::control::cache_controller(state, &info.address).await?;
+            }
+            // 首次切换先保护直出。后续切换沿用原来的保护，直到新 TUN 就绪。
+            let root = state.path().to_owned();
+            tokio::task::spawn_blocking(move || crate::vnet::prepare_internet(&root, config.network, false)).await??;
+            // 保护已经生效。持久化失败时保留标记和阻断，不能自动恢复直连。
+            crate::state::replace_config_file(&path, updated.as_bytes())?;
+            Ok(())
+        };
+        commit.await.map_err(|error| {
             if error.chain().any(|cause| cause.is::<InvalidConfig>()) {
                 (ErrorCode::BadRequest, format!("{error:#}"))
             } else {
                 internal(t, &format!("{error:#}"))
             }
         })?;
-        Ok(Applied::Changed { switched_off })
+        Ok(Applied::Changed { switched_off, exit_off })
     }
 
     /// `join`：注册，记下 controller 和它给的 netmap，然后把节点运行起来。

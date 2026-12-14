@@ -1,4 +1,6 @@
-import { type ExitInput, type ExitSettings, type IpFamily, type ServiceClass } from '@/api/types'
+import { type ExitInput, type ExitSettings, type GroupId, type IpFamily, type ServiceClass } from '@/api/types'
+import { t } from '@/i18n'
+import { parseIpv4 } from '@/lib/cidr'
 import { type ByteUnit, bytesToField } from '@/lib/format'
 import {
   parseOptionalBytes,
@@ -10,6 +12,8 @@ import {
 
 /** 出口设置的表单。节点详情页和出口页的"启用出口"对话框用的是同一个。 */
 export interface ExitFormState {
+  internetGroups: GroupId[]
+  internetDns: string
   limitPorts: boolean
   ports: string
   lan: boolean
@@ -28,6 +32,8 @@ export function exitFormFrom(settings: ExitSettings | null): ExitFormState {
   const quota = bytesToField(settings?.quota_bytes ?? null)
   return {
     // 第一次启用时端口不限；要限制再选"仅限"，自己填。
+    internetGroups: settings?.internet_groups ?? [],
+    internetDns: settings?.internet_dns ?? '',
     limitPorts: settings !== null && settings.ports !== null,
     ports: settings?.ports?.join(', ') ?? '',
     lan: settings?.lan ?? false,
@@ -43,6 +49,7 @@ export function exitFormFrom(settings: ExitSettings | null): ExitFormState {
 }
 
 export interface ExitFormProblems {
+  internetDns: string | null
   ports: string | null
   upstream: string | null
   quota: string | null
@@ -52,6 +59,7 @@ export interface ExitFormProblems {
 
 export function exitFormProblems(state: ExitFormState): ExitFormProblems {
   return {
+    internetDns: state.internetDns.trim() !== '' && parseIpv4(state.internetDns) === null ? t.validate.ipFormat : null,
     ports: state.limitPorts ? parsePortList(state.ports).error : null,
     upstream: state.upstream.trim() === '' ? null : validateSocketAddr(state.upstream),
     quota: parseOptionalBytes(state.quota, state.quotaUnit).error,
@@ -76,6 +84,8 @@ function quotaBytes(state: ExitFormState): number | null {
 export function exitFormToInput(state: ExitFormState): ExitInput {
   const quota = quotaBytes(state)
   return {
+    ...(state.internetDns.trim() ? { internet_dns: state.internetDns.trim() } : {}),
+    ...(state.internetGroups.length ? { internet_groups: state.internetGroups } : {}),
     ports: state.limitPorts ? parsePortList(state.ports).ports : null,
     lan: state.lan,
     upstream_socks5: state.upstream.trim() === '' ? null : state.upstream.trim(),

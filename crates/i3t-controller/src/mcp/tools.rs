@@ -350,6 +350,8 @@ fn exit_settings() -> Vec<(&'static str, Value)> {
             "ports",
             json!({ "type": ["array", "null"], "items": { "type": "integer", "minimum": 1, "maximum": 65535 }, "description": "Internet ports allowed; null or omitted = any" }),
         ),
+        ("internet_dns", text("Public IPv4 DNS resolver to use through this gateway (optional, requires port 53)")),
+        ("internet_groups", list(id("Group id"), "Groups allowed to use this Linux gateway for global IPv4 routing (default none)")),
         ("lan", flag("Also allow targets on the exit's own LAN (default false)")),
         ("upstream_socks5", text("Hand flows to this SOCKS5 proxy (ip:port) instead of connecting directly")),
         (
@@ -1079,6 +1081,8 @@ mod tests {
         same("node_update", &["node"], &update_node);
         same("relay_enable", &["node"], &RelaySettings { bandwidth_mbps: Some(100) });
         let exit = ExitRole {
+            internet_groups: vec![GroupId(1)],
+            internet_dns: Some("11.0.0.14".parse().unwrap()),
             ports: Some(vec![443]),
             lan: true,
             upstream_socks5: Some(address),

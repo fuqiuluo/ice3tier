@@ -187,6 +187,7 @@ pub(crate) mod tests {
             relays: Vec::new(),
             relay_clients: Vec::new(),
             no_vnet: Vec::new(),
+            internet: Default::default(),
         }
     }
 

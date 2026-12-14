@@ -14,6 +14,24 @@
 
 pub mod addr_query;
 pub mod ifaddr;
+
+/// 只给 i3t 底层拨号使用，业务代理创建的 socket 不得继承此标记。
+pub const BYPASS_MARK: u32 = 0x1380_0113;
+static BYPASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_gateway_bypass(enabled: bool) {
+    BYPASS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn mark_underlay<S: std::os::fd::AsFd>(socket: &S) -> std::io::Result<()> {
+    if BYPASS.load(std::sync::atomic::Ordering::Relaxed) {
+        socket2::SockRef::from(socket).set_mark(BYPASS_MARK)?;
+    }
+    Ok(())
+}
+#[cfg(any(target_os = "macos", windows))]
+pub mod desktop;
 pub mod lan;
 pub mod port;
 pub mod portmap;

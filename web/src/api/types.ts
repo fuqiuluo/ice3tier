@@ -300,6 +300,8 @@ export interface Reachability {
 }
 
 export interface ExitSettings {
+  internet_groups?: GroupId[]
+  internet_dns?: string
   /** `null` 表示不限制端口。 */
   ports: number[] | null
   lan: boolean
@@ -316,6 +318,8 @@ export interface ExitSettings {
 }
 
 export interface ExitInput {
+  internet_groups?: GroupId[]
+  internet_dns?: string
   /** `null` 表示不限制（省略时也是，0.1.9 起；更早的 controller 省略时是 `[80, 443]`，所以界面总是写上）。 */
   ports?: number[] | null
   lan?: boolean

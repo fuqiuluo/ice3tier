@@ -55,6 +55,7 @@ const onEnter = (save: () => void) => (event: KeyboardEvent<HTMLInputElement>) =
  */
 function useExitForm(network: Network, node: NodeDetail, exit: ExitSettings) {
   const save = useSaveExit(network, node)
+  const groups = useQuery(q.groups(network.id))
   const savedKey = JSON.stringify(exit)
   const [synced, setSynced] = useState(savedKey)
   const [form, setForm] = useState(() => exitFormFrom(exit))
@@ -80,6 +81,7 @@ function useExitForm(network: Network, node: NodeDetail, exit: ExitSettings) {
   }
 
   return {
+    groups,
     form,
     setForm,
     commit,
@@ -100,6 +102,7 @@ function ExitSettingsList({ node, ctl }: { node: NodeDetail; ctl: ExitForm }) {
   const ids = { lan: useId(), quota: useId(), family: useId(), connects: useId(), ports: useId(), upstream: useId() }
   const classId = useId()
   const upstreamInput = useId()
+  const dnsId = useId()
   const savedUpstream = node.exit?.upstream_socks5 ?? null
   // 开关打开、地址还没填时，开关要看起来开着：这个状态只在页面上，服务器上还是没有代理。
   const [upstreamOpened, setUpstreamOpened] = useState(false)
@@ -108,6 +111,47 @@ function ExitSettingsList({ node, ctl }: { node: NodeDetail; ctl: ExitForm }) {
   return (
     <div>
       <div className="divide-y">
+        <SettingRow label={d.exitInternet} description={d.exitInternetHint} stacked>
+          {ctl.groups.isPending && <SkeletonBlock className="h-6 w-40" />}
+          {ctl.groups.isError && <FormError message={ctl.groups.error.message} />}
+          <div role="group" aria-label={d.exitInternet} className="flex flex-wrap gap-x-5 gap-y-2">
+            {ctl.groups.data?.map((group) => {
+              const selected = form.internetGroups.includes(group.id)
+              return (
+                <label key={group.id} className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    className="size-4 accent-primary"
+                    checked={selected}
+                    disabled={save.pending || (!selected && (upstreamOn || form.family === 'ipv6'))}
+                    onChange={() =>
+                      commit({
+                        ...form,
+                        internetGroups: selected
+                          ? form.internetGroups.filter((id) => id !== group.id)
+                          : [...form.internetGroups, group.id],
+                      })
+                    }
+                  />
+                  {group.name}
+                </label>
+              )
+            })}
+          </div>
+        </SettingRow>
+
+        <SettingRow label={d.exitDns} description={d.exitDnsHint} htmlFor={dnsId} error={shown('internetDns')}>
+          <Input
+            id={dnsId}
+            className="w-44 font-mono"
+            value={form.internetDns}
+            disabled={save.pending}
+            onChange={(event) => setForm({ ...form, internetDns: event.target.value })}
+            onBlur={() => commit(form, 'internetDns')}
+            onKeyDown={onEnter(() => commit(form, 'internetDns'))}
+          />
+        </SettingRow>
+
         <SettingRow label={d.exitFormLan} hint={d.exitFormLanHint} htmlFor={ids.lan}>
           <Switch id={ids.lan} checked={form.lan} onCheckedChange={(lan) => commit({ ...form, lan })} />
         </SettingRow>

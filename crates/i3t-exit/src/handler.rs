@@ -163,6 +163,18 @@ impl<S: System, C: Connector + Datagrams> Exit<S, C> {
         self
     }
 
+    /// 透明上网的内层 IP 包与代理流量共用账期。
+    #[must_use]
+    pub fn admit_ip_packet(&self, bytes: usize) -> bool {
+        self.limits.admit_datagram(bytes)
+    }
+
+    /// 与代理出口共用每个节点、每个目标地址的建连预算。透明转发以初始 SYN 计数。
+    #[must_use]
+    pub fn admit_ip_connect(&self, peer: NodeId, target: SocketAddr) -> bool {
+        self.limits.admit_connect(peer, &target.to_string())
+    }
+
     /// 返回当前配额用量，供装配层定期持久化，并在下次启动时通过 [`with_quota_state`](Self::with_quota_state) 恢复。
     #[must_use]
     pub fn quota_state(&self) -> QuotaState {

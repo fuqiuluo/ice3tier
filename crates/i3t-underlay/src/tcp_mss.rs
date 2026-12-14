@@ -169,7 +169,24 @@ mod xnu {
 ///
 /// 创建 socket 或建立连接失败时，原样返回操作系统错误。
 pub async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
+    dial(addr, false).await
+}
+
+/// 只供到 controller 和中继的连接使用。
+pub async fn connect_underlay(addr: SocketAddr) -> io::Result<TcpStream> {
+    dial(addr, true).await
+}
+
+async fn dial(addr: SocketAddr, underlay: bool) -> io::Result<TcpStream> {
     let socket = new_socket(addr)?;
+    if underlay {
+        #[cfg(target_os = "linux")]
+        crate::mark_underlay(&socket)?;
+        #[cfg(any(target_os = "macos", windows))]
+        if crate::desktop::active() && !addr.ip().is_loopback() {
+            crate::desktop::prepare_tcp(&socket, addr).await?;
+        }
+    }
     clamp(&socket);
     let stream = socket.connect(addr).await?;
     clamp_connected(&stream);
@@ -197,7 +214,7 @@ pub async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr
 pub async fn connect_host(host: &str) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::InvalidInput, "主机名未解析出任何地址");
     for addr in tokio::net::lookup_host(host).await? {
-        match connect(addr).await {
+        match connect_underlay(addr).await {
             Ok(stream) => return Ok(stream),
             Err(error) => last = error,
         }

@@ -506,9 +506,28 @@ impl Session {
     async fn exit_command(&self, command: ExitCommand) -> anyhow::Result<()> {
         let network = self.network().await?.id;
         match command {
-            ExitCommand::Enable { node, ports, lan, upstream_socks5, quota, reset_day, family, connects_per_minute, class, optimistic } => {
+            ExitCommand::Enable {
+                internet_groups,
+                internet_dns,
+                node,
+                ports,
+                lan,
+                upstream_socks5,
+                quota,
+                reset_day,
+                family,
+                connects_per_minute,
+                class,
+                optimistic,
+            } => {
                 let node = self.node(network, &node).await?;
+                let mut groups = Vec::new();
+                for name in internet_groups {
+                    groups.push(self.group(network, &name).await?.id);
+                }
                 let settings = ExitRole {
+                    internet_groups: groups,
+                    internet_dns,
                     ports: ports.0,
                     lan,
                     upstream_socks5,

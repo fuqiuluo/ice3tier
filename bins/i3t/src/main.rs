@@ -137,6 +137,9 @@ enum LocalCommand {
 
 #[derive(Subcommand)]
 enum NetworkCommand {
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Protect,
     Status,
     Cleanup,
 }
@@ -209,7 +212,7 @@ fn command(lang: Lang) -> clap::Command {
         .mut_subcommand("set", |sub| {
             sub.about(h.set)
                 .mut_arg("setting", |arg| {
-                    arg.value_name("can-exit|can-relay|relay-address|throughput-tests|profile|network|firewall|mtu|offload|lane-pool")
+                    arg.value_name("can-exit|can-relay|relay-address|throughput-tests|profile|network|exit-node|exit-dns|firewall|mtu|offload|lane-pool")
                 })
                 .mut_arg("value", |arg| arg.value_name("on|off|low-footprint|balanced|high-throughput|IP:PORT|576-1500|0-64"))
         })
@@ -347,6 +350,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 |settings| settings.port,
             );
             tune(port, apply)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(target_os = "linux")]
+        Command::Network { command: NetworkCommand::Protect } => {
+            i3t_agent::vnet::restore_client(&StateDir::open(dir)?)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Network { command: NetworkCommand::Status } => {

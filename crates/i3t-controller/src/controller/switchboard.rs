@@ -150,7 +150,7 @@ impl Switchboard {
     pub(crate) fn signal(&mut self, session: Admitted, to: NodeId, signal: Signal) {
         let from = session.node;
         let knows = |node: NodeId, peer: NodeId| self.lines.get(&node).is_some_and(|line| line.peers.contains(&peer));
-        if !self.is_current(session) || !(knows(from, to) && knows(to, from)) {
+        if !(self.is_current(session) && knows(from, to) && knows(to, from)) {
             tracing::debug!(%from, %to, "丢弃信令：两个节点互不为对端，或者目的节点不在线");
             return;
         }

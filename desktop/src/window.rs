@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use i3t_model::local::CoreState;
 
-use crate::core::{Action, Kind, Link, Node, Path};
+use crate::core::{Action, Exit, ExitState, Kind, Link, Node, Path};
 use crate::desk::{Desk, Joined, Notice, Tone, headline, node_headline};
 use crate::service::{Elevated, Service};
 use crate::texts::{self, Choice, t};
@@ -84,6 +84,7 @@ fn snapshots(handle: AnyWindowHandle, cx: &mut App) {
 pub struct Panel {
     desk: Entity<Desk>,
     token: Entity<InputState>,
+    choosing_exit: bool,
     /// 画的时候用的语言：换了语言时输入框的提示跟着换。
     language: &'static str,
     /// 节点在退避时，按时重画倒计时：后台只在 Core 的回答变了时才交来更新，退避时它每次都一样。
@@ -113,7 +114,7 @@ impl Panel {
                 }
             }),
         ];
-        Self { desk, token, language: texts::code(), countdown: None, _subscriptions: subscriptions }
+        Self { desk, token, choosing_exit: false, language: texts::code(), countdown: None, _subscriptions: subscriptions }
     }
 
     fn act(&self, action: Action, cx: &mut Context<Self>) {
@@ -329,6 +330,92 @@ impl Panel {
             .into_any_element()
     }
 
+    /// 公司出口与节点的连接开关独立。停机、失联和撤权时仍展示原选择。
+    fn company_exit(&self, node: &Node, exit: &Exit, busy: Option<Kind>, cx: &mut Context<Self>) -> AnyElement {
+        let can_change = busy.is_none() && node.can_operate();
+        let can_pick = can_change && node.state == CoreState::Running && exit.can_select;
+        let settled = matches!(
+            node.state,
+            CoreState::Running
+                | CoreState::Down
+                | CoreState::Revoked
+                | CoreState::Rejected
+                | CoreState::Unjoined
+                | CoreState::Backoff { .. }
+        );
+        let (hint, tone) = match exit.state {
+            ExitState::Unsupported => (t!("exit-unsupported"), Tone::Quiet),
+            ExitState::NeedsNetwork => (t!("exit-needs-network"), Tone::Quiet),
+            ExitState::GuardUnknown => (t!("exit-guard-unknown"), Tone::Bad),
+            ExitState::Blocked => (t!("exit-blocked"), Tone::Bad),
+            ExitState::Waiting => (t!("exit-waiting"), Tone::Busy),
+            ExitState::Routed => (t!("exit-routed"), Tone::Good),
+            ExitState::Local => (t!("exit-hint"), Tone::Quiet),
+        };
+        let title = exit.label().unwrap_or_else(|| if exit.can_disable() { t!("exit-locked") } else { t!("exit-local") });
+        let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
+        let choosing = self.choosing_exit && can_pick;
+        let mut card = v_flex()
+            .id("company-exit")
+            .px_4()
+            .py_3()
+            .gap_2()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(dot(tone_color(tone, cx)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_xs().text_color(muted).child(t!("exit-title")))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(title)),
+                    )
+                    .when(!exit.candidates.is_empty() && !matches!(exit.state, ExitState::Unsupported | ExitState::NeedsNetwork), |row| {
+                        row.child(
+                            Button::new("exit-picker")
+                                .small()
+                                .label(if choosing { t!("menu-cancel") } else { t!("exit-choose") })
+                                .disabled(!can_pick)
+                                .loading(busy == Some(Kind::ExitNode))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.choosing_exit = !this.choosing_exit;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(div().text_xs().text_color(if tone == Tone::Bad { tone_color(tone, cx) } else { muted }).child(hint));
+        if choosing {
+            for gateway in &exit.candidates {
+                let id = gateway.id;
+                let chosen = Some(id) == exit.selected;
+                let label = if chosen { format!("✓ {}", gateway.label) } else { gateway.label.clone() };
+                card = card.child(
+                    Button::new(SharedString::from(format!("exit-node-{id}"))).small().w_full().label(label).disabled(chosen).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.choosing_exit = false;
+                            this.act(Action::ExitNode(Some(id)), cx);
+                        }),
+                    ),
+                );
+            }
+        }
+        if exit.can_disable() {
+            card = card.child(h_flex().justify_end().child(
+                Button::new("exit-off").ghost().xsmall().label(t!("exit-off")).disabled(!can_change || !settled).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.choosing_exit = false;
+                        this.confirm(&t!("exit-question"), &t!("exit-detail"), &t!("exit-confirm"), Action::ExitNode(None), window, cx);
+                    },
+                )),
+            ));
+        }
+        card.into_any_element()
+    }
+
     /// 节点在运行：本机，和网络里的设备。点一行复制它的地址。
     fn devices(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
         let name = node.identity.node.clone().unwrap_or_default();
@@ -475,6 +562,10 @@ impl Render for Panel {
         self.count_down(&link, cx);
         let header = self.header(&link, busy, cx);
         let notice = notice.map(|notice| self.notice(&notice, cx));
+        let exit = match &link {
+            Link::Connected(node) => node.exit.as_ref().map(|exit| self.company_exit(node, exit, busy, cx)),
+            _ => None,
+        };
         let body = self.body(&link, busy, system, cx);
         let footer = self.footer(&link, busy, system, cx);
         let theme = cx.theme();
@@ -485,7 +576,7 @@ impl Render for Panel {
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
             .child(header)
             .children(notice)
-            .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().child(body))
+            .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().children(exit).child(body))
             .child(footer)
     }
 }
@@ -542,7 +633,7 @@ mod tests {
             virtual_ip: joined.then(|| std::net::Ipv4Addr::new(10, 66, 0, 1)),
             ..Identity::default()
         };
-        Node { version: "0.1.34".into(), role, state, identity, peers: Vec::new() }
+        Node { version: "0.1.34".into(), role, state, identity, peers: Vec::new(), exit: None }
     }
 
     /// 开一个窗口，界面看到的是 `link`。返回窗口、窗口里的界面，和界面发给后台的请求。
@@ -739,6 +830,54 @@ mod tests {
         for state in [broken, CoreState::Starting, restarting, CoreState::Joining, CoreState::Stopping, CoreState::Unknown] {
             window_has_leave(cx, connected(state, Role::Operator), false);
         }
+    }
+
+    fn with_exit(role: Role, selected: Option<u32>) -> Link {
+        let mut node = node(CoreState::Running, role);
+        node.exit = Some(Exit {
+            selected,
+            candidates: vec![crate::core::Gateway { id: 7, label: "Office · #7".to_owned() }],
+            state: if selected.is_some() { ExitState::Routed } else { ExitState::Local },
+            can_select: true,
+        });
+        Link::Connected(Box::new(node))
+    }
+
+    #[gpui_kit::test]
+    fn the_picker_only_sends_a_chosen_gateway_and_never_falls_back_on_withdrawal(cx: &mut TestAppContext) {
+        let (_, window, mut sent, updates) = open_live(cx, with_exit(Role::Operator, None));
+        click(window, "exit-picker");
+        assert!(acted(&mut sent).is_none());
+        click(window, "exit-node-7");
+        assert_eq!(acted(&mut sent), Some(Action::ExitNode(Some(7))));
+        updates.try_send(Update::Done(Kind::ExitNode, Ok(()))).unwrap();
+        updates.try_send(Update::Link(with_exit(Role::Operator, Some(7)))).unwrap();
+        let mut stopped = node(CoreState::Down, Role::Operator);
+        stopped.exit = Some(Exit { selected: Some(7), candidates: vec![], state: ExitState::Blocked, can_select: false });
+        updates.try_send(Update::Link(Link::Connected(Box::new(stopped)))).unwrap();
+        window.run_until_parked();
+        assert!(acted(&mut sent).is_none());
+        window.update(|window, _| assert!(window.try_find("exit-picker").is_none()));
+        click(window, "exit-off");
+        assert!(window.has_pending_prompt());
+        assert!(acted(&mut sent).is_none());
+        window.simulate_prompt_answer(&t!("menu-cancel"));
+        window.run_until_parked();
+        assert!(acted(&mut sent).is_none());
+        click(window, "exit-off");
+        window.simulate_prompt_answer(&t!("exit-confirm"));
+        window.run_until_parked();
+        assert_eq!(acted(&mut sent), Some(Action::ExitNode(None)));
+    }
+
+    #[gpui_kit::test]
+    fn a_reader_cannot_choose_or_disable_an_exit(cx: &mut TestAppContext) {
+        let (_, window, mut sent) = open(cx, with_exit(Role::Reader, Some(7)));
+        click(window, "exit-picker");
+        click(window, "exit-off");
+        assert!(!window.has_pending_prompt());
+        assert!(acted(&mut sent).is_none());
+        window.update(|window, _| assert!(window.try_find("exit-node-7").is_none()));
     }
 
     #[gpui_kit::test]

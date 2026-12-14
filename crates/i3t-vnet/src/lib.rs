@@ -29,10 +29,13 @@
 //! - [`names`]：内置 DNS 应答与 `/etc/hosts` 区块管理。
 
 mod bundle;
+#[cfg(any(target_os = "macos", windows))]
+pub mod desktop;
 pub mod device;
 pub mod engine;
 pub mod filter;
 pub mod fragments;
+pub mod gateway;
 pub mod ipv4;
 pub mod legacy;
 pub mod machine;
