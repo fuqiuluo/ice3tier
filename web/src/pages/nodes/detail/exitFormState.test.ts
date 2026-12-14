@@ -8,6 +8,19 @@ import { exitFormFrom, exitFormProblems, exitFormToInput, exitFormValid } from '
 const GB = 1024 ** 3
 
 describe('出口设置的表单', () => {
+  it('出口 DNS 随设置保存，允许清除，格式错误时不提交', () => {
+    const form = exitFormFrom(makeExitSettings({ internet_groups: [2], internet_dns: '11.0.0.14' }))
+    expect(exitFormToInput({ ...form, internetGroups: [3] }).internet_dns).toBe('11.0.0.14')
+    expect(exitFormToInput({ ...form, internetDns: ' ' }).internet_dns).toBeUndefined()
+    expect(exitFormValid({ ...form, internetDns: '123.300.1.1' })).toBe(false)
+  })
+
+  it('修改端口时保留出差分组，取消最后一个授权时恢复默认值', () => {
+    const form = exitFormFrom(makeExitSettings({ internet_groups: [2, 4] }))
+    expect(exitFormToInput({ ...form, limitPorts: true, ports: '443' }).internet_groups).toEqual([2, 4])
+    expect(exitFormToInput({ ...form, internetGroups: [] }).internet_groups).toBeUndefined()
+  })
+
   it('第一次启用：默认值（端口不限），提交的是 PUT 要的全部字段', () => {
     expect(exitFormToInput(exitFormFrom(null))).toEqual({
       ports: null,

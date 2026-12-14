@@ -65,6 +65,8 @@ const HELP: Help = Help {
     relay_list: "中继列表及可达节点数",
     bandwidth: "带宽上限",
     exit_group: "出口",
+    internet_dns: "客户端选用本出口时使用的公网 IPv4 DNS，需要允许端口 53",
+    internet_groups: "允许此分组通过 Linux 网关全局上网，可多次指定。省略将清空授权",
     exit_enable: "启用出口或修改设置。节点要先声明：i3t set can-exit on",
     exit_ports: "允许的互联网端口：默认 any 不限；写 80,443 这样的列表就只允许这些",
     exit_lan: "允许访问它的局域网",

@@ -181,6 +181,10 @@ fn world(map: Netmap, connected: &[u32], dial_delay: Duration) -> World {
 
 /// `underlay` 是节点自己的 UDP 端口（[`Packets::underlay_port`]）。
 fn world_on(map: Netmap, connected: &[u32], dial_delay: Duration, underlay: Option<u16>) -> World {
+    world_internet(map, connected, dial_delay, underlay, InternetMode::Off)
+}
+
+fn world_internet(map: Netmap, connected: &[u32], dial_delay: Duration, underlay: Option<u16>, mode: InternetMode) -> World {
     let (app, from_kernel) = mpsc::unbounded_channel();
     let (to_kernel, kernel) = mpsc::unbounded_channel();
     let (sent, wire) = mpsc::unbounded_channel();
@@ -208,7 +212,8 @@ fn world_on(map: Netmap, connected: &[u32], dial_delay: Duration, underlay: Opti
     });
     let (netmap, netmap_rx) = watch::channel(Arc::new(map));
     let counters = Arc::new(Counters::default());
-    let engine = tokio::spawn(Engine::new(Arc::clone(&device), Arc::new(net.clone()), netmap_rx, Arc::clone(&counters)).run());
+    let engine =
+        tokio::spawn(Engine::new(Arc::clone(&device), Arc::new(net.clone()), netmap_rx, Arc::clone(&counters)).with_internet(mode).run());
     World { app, kernel, wire, peers, net, device, netmap, counters, engine }
 }
 
@@ -247,6 +252,73 @@ fn whole(packet: &[u8]) -> Vec<u8> {
     PacketHeader::Whole.encode(&mut frame);
     frame.extend_from_slice(packet);
     frame
+}
+
+fn internet_frame(packet: &[u8]) -> Vec<u8> {
+    let mut frame = whole(packet);
+    PacketHeader::on_internet(&mut frame);
+    frame
+}
+
+#[tokio::test]
+async fn internet_only_accepts_replies_for_the_selected_gateway_and_live_flow() {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false), peer(3, false, false)]), &[]);
+    map.internet.gateways = vec![node(2), node(3)];
+    let mut w = world_internet(map.clone(), &[2, 3], Duration::ZERO, Some(NODE_PORT), InternetMode::Client(node(2)));
+    let remote = [11, 22, 33, 44];
+    let out = tcp(ME, remote, (43000, 443), 0x02);
+    let reply = tcp(remote, ME, (443, 43000), 0x12);
+    w.peer_sends(2, internet_frame(&reply));
+    w.nothing_to_kernel().await;
+    w.app_sends(out.clone());
+    assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&out))));
+    w.peer_sends(3, internet_frame(&reply));
+    w.peer_sends(2, whole(&reply));
+    w.peer_sends(2, internet_frame(&tcp(remote, ME, (443, 43001), 0x12)));
+    w.peer_sends(2, internet_frame(&tcp(remote, ME, (443, 43000), 0x02)));
+    w.peer_sends(2, internet_frame(&reply));
+    assert_eq!(w.kernel_gets().await, reply);
+    w.nothing_to_kernel().await;
+    map.internet.gateways.clear();
+    w.netmap.send_replace(Arc::new(map.clone()));
+    w.peer_sends(2, internet_frame(&reply));
+    w.app_sends(out);
+    w.nothing_to_kernel().await;
+    w.nothing_on_wire().await;
+    map.internet.gateways.push(node(2));
+    w.netmap.send_replace(Arc::new(map));
+    w.peer_sends(2, internet_frame(&reply));
+    w.nothing_to_kernel().await;
+}
+
+#[tokio::test]
+async fn gateway_rejects_spoofed_sources_lan_and_ungranted_or_revoked_peers() {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false), peer(3, true, true)]), &[]);
+    map.me.exit = Some(i3t_model::netmap::ExitRole { ports: Some(vec![443]), ..Default::default() });
+    map.internet.clients = vec![node(2)];
+    let mode = InternetMode::Gateway {
+        local: Arc::new([Ipv4Addr::new(11, 0, 0, 10)].into()),
+        charge: Arc::new(|_| true),
+        connect: Arc::new(|_, _| true),
+    };
+    let mut w = world_internet(map.clone(), &[2, 3], Duration::ZERO, Some(NODE_PORT), mode);
+    let remote = [11, 22, 33, 44];
+    let query = udp(B, remote, (43000, 443), b"hello");
+    w.peer_sends(2, whole(&query));
+    w.peer_sends(2, whole(&tcp(B, ME, (43000, 443), 0x10)));
+    w.peer_sends(2, internet_frame(&udp(C, remote, (43000, 443), b"spoof")));
+    w.peer_sends(3, internet_frame(&udp(C, remote, (43000, 443), b"no")));
+    w.peer_sends(2, internet_frame(&udp(B, remote, (43000, 53), b"no")));
+    for dest in [C, [11, 0, 0, 10], [169, 254, 169, 254], [192, 168, 1, 1], [127, 0, 0, 1]] {
+        w.peer_sends(2, internet_frame(&tcp(B, dest, (43000, 443), 0x02)));
+    }
+    w.peer_sends(2, internet_frame(&query));
+    assert_eq!(w.kernel_gets().await, query);
+    w.nothing_to_kernel().await;
+    map.internet.clients.clear();
+    w.netmap.send_replace(Arc::new(map));
+    w.peer_sends(2, internet_frame(&query));
+    w.nothing_to_kernel().await;
 }
 
 /// 合着 `packets` 的一帧。

@@ -332,6 +332,21 @@ pub(crate) mod testing {
         packet(TCP, source, destination, &segment)
     }
 
+    /// 在回归测试的临时 TUN 上完成内核发起的连接，不需要外部服务器。
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn syn_ack(syn: &super::Ipv4<'_>) -> Vec<u8> {
+        assert_eq!(syn.conversation(), super::Conversation::TcpOpen);
+        let segment = syn.payload();
+        let sport = u16::from_be_bytes(segment[..2].try_into().unwrap());
+        let dport = u16::from_be_bytes(segment[2..4].try_into().unwrap());
+        let seq = u32::from_be_bytes(segment[4..8].try_into().unwrap());
+        let mut reply = tcp(syn.destination().octets(), syn.source().octets(), (dport, sport), 0x12);
+        reply[28..32].copy_from_slice(&seq.wrapping_add(1).to_be_bytes());
+        let sum = checksum(&[&reply[12..20], &[0, TCP, 0, 20], &reply[20..]].concat());
+        reply[36..38].copy_from_slice(&sum.to_be_bytes());
+        reply
+    }
+
     pub(crate) fn udp(source: [u8; 4], destination: [u8; 4], ports: (u16, u16), data: &[u8]) -> Vec<u8> {
         let mut datagram = Vec::new();
         datagram.extend_from_slice(&ports.0.to_be_bytes());

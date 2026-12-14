@@ -133,7 +133,7 @@ static ZH: Texts = Texts {
     same_proxy_address: |addr| format!("proxy.socks5 与 proxy.http 不能使用相同地址 {addr}"),
     unknown_setting: |other| {
         format!(
-            "未知设置项 {other}：支持 can-exit、can-relay、relay-address、throughput-tests、profile、network、firewall、mtu、offload、lane-pool"
+            "未知设置项 {other}：支持 can-exit、can-relay、relay-address、throughput-tests、profile、network、exit-node、exit-dns、firewall、mtu、offload、lane-pool"
         )
     },
     not_a_switch: |other| format!("\"{other}\" 不是有效的开关值：请填写 on 或 off"),
@@ -235,7 +235,7 @@ static EN: Texts = Texts {
     same_proxy_address: |addr| format!("proxy.socks5 and proxy.http can't share the address {addr}"),
     unknown_setting: |other| {
         format!(
-            "No setting {other}: possible values: can-exit, can-relay, relay-address, throughput-tests, profile, network, firewall, mtu, offload, lane-pool"
+            "No setting {other}: possible values: can-exit, can-relay, relay-address, throughput-tests, profile, network, exit-node, exit-dns, firewall, mtu, offload, lane-pool"
         )
     },
     not_a_switch: |other| format!("\"{other}\" isn't a switch value: write on or off"),
@@ -374,6 +374,9 @@ profile = "balanced"
 # 执行 i3t set network off 可关闭，执行 i3t network status 可查看已安装状态。
 [network]
 enabled = true
+# Linux、macOS 和 Windows 客户端出差办公。授权后可执行 i3t set exit-node 2，改成 off 才恢复本地出口。节点停止后仍阻断直出。
+# exit_node = 2
+# exit_dns = "1.1.1.1"  # 换成公司允许的公网 IPv4 解析器
 # 防火墙：放行经虚拟网卡入站的流量，丢弃经其他网卡入站但源地址属于虚拟地址段的流量（Linux），放行虚拟地址段（Windows）。
 # 设为 false（i3t set firewall off）时程序不修改任何防火墙规则，虚拟网卡流量由本机防火墙自行管理。
 firewall = true
@@ -458,6 +461,9 @@ profile = "balanced"
 # the program. Proxies and port forwards work without it. i3t set network off turns it off; i3t network status lists what is installed.
 [network]
 enabled = true
+# Company exit on Linux, macOS and Windows. Use i3t set exit-node 2 when authorized. Direct traffic stays blocked until exit-node off.
+# exit_node = 2
+# exit_dns = "1.1.1.1"  # Replace with an approved public IPv4 resolver
 # Firewall: accept what arrives on the adapter and drop packets claiming the virtual range from other interfaces (Linux),
 # accept the virtual range (Windows). false (i3t set firewall off) makes the program touch no rules at all.
 firewall = true

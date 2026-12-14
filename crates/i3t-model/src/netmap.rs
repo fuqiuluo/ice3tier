@@ -35,9 +35,47 @@ pub struct Netmap {
     /// 数据包仍会发送，但对端无虚拟网卡时无法接收。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub no_vnet: Vec<NodeId>,
+    /// 透明上网的双向授权和普通节点互访分开计算。
+    #[serde(default, skip_serializing_if = "Internet::is_empty")]
+    pub internet: Internet,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Internet {
+    /// 本节点可以选择哪些网关。
+    #[serde(default)]
+    pub gateways: Vec<NodeId>,
+    /// 仅下发获授权网关指定的 DNS。使用列表便于带 type 标签的控制帧反序列化。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns: Vec<GatewayDns>,
+    /// 哪些节点可以经本节点上网。
+    #[serde(default)]
+    pub clients: Vec<NodeId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayDns {
+    pub gateway: NodeId,
+    pub address: Ipv4Addr,
+}
+
+impl Internet {
+    fn is_empty(&self) -> bool {
+        self.gateways.is_empty() && self.clients.is_empty()
+    }
 }
 
 impl Netmap {
+    #[must_use]
+    pub fn exit_dns(&self, gateway: NodeId, fallback: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+        self.internet.dns.iter().find(|entry| entry.gateway == gateway).map(|entry| entry.address).or(fallback)
+    }
+
+    /// 已授权、有对端信息且没有报告关闭虚拟网卡的候选出口。
+    pub fn exit_candidates(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.internet.gateways.iter().copied().filter(|id| !self.no_vnet.contains(id) && self.peer(*id).is_some())
+    }
+
     #[must_use]
     pub fn peer(&self, id: NodeId) -> Option<&Peer> {
         self.peers.iter().find(|peer| peer.id == id)
@@ -379,6 +417,11 @@ pub struct RelayRole {
 /// 出口不设带宽上限。为兼容旧配置仍接受 `bandwidth_mbps` 字段但不生效（未知字段一律忽略）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitRole {
+    /// 允许经本节点透明上网的分组。controller 编译为节点编号后清空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internet_groups: Vec<crate::admin::GroupId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internet_dns: Option<Ipv4Addr>,
     /// 互联网目标允许的端口。没有值（默认）表示不限制；写了列表就只允许这些。局域网目标不受它限制。
     /// 不管端口一律不连的地址（私有、回环、链路本地、运营商级 NAT、云平台元数据、节点和覆盖网的地址）照样不连。
     #[serde(default)]
@@ -415,6 +458,8 @@ pub struct ExitRole {
 impl Default for ExitRole {
     fn default() -> Self {
         Self {
+            internet_groups: Vec::new(),
+            internet_dns: None,
             ports: None,
             lan: false,
             upstream_socks5: None,

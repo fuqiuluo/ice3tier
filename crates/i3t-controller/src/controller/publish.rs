@@ -237,6 +237,13 @@ impl Inner {
             for other in others {
                 self.reconcile_direction(access, seed, other, now, &mut batch);
                 self.reconcile_direction(access, other, seed, now, &mut batch);
+                // 分组变动和撤权必须同步给另一端，即使两边没有普通访问规则。
+                if !batch.contains(&other) {
+                    let before = self.sync.get(&seed).and_then(|s| s.relations.get(&other));
+                    if self.internet_relation(view, access, seed, other) != before.map(|r| (r.gateway, r.client)).unwrap_or_default() {
+                        batch.insert(other);
+                    }
+                }
             }
         }
         batch
@@ -283,13 +290,25 @@ impl Inner {
         }
     }
 
+    fn internet_relation(&self, view: &NetworkView, access: &AccessMap<'_>, id: NodeId, peer: NodeId) -> (bool, bool) {
+        let supported = |id| self.live.get(&id).is_some_and(|live| live.protocol >= i3t_model::control::INTERNET_REVISION);
+        if !supported(id) || !supported(peer) {
+            return (false, false);
+        }
+        let permits = |from, via| self.live.get(&via).is_some_and(|live| live.internet_gateway) && view.allows_internet(access, from, via);
+        (permits(id, peer), permits(peer, id))
+    }
+
     /// `id` 的 netmap 里现在该写的访问关系：规则算出来的，减去还在等对端确认的。
     fn effective_relations(&self, view: &NetworkView, access: &AccessMap<'_>, id: NodeId) -> BTreeMap<NodeId, Relation> {
         let others = view.nodes.keys().copied().filter(|&other| other != id);
         others
             .filter_map(|peer| {
                 let theirs = self.sync.get(&peer)?;
+                let (gateway, client) = self.internet_relation(view, access, id, peer);
                 let relation = Relation {
+                    gateway,
+                    client,
                     inbound: access.allows(peer, id) || theirs.may_still_dial(id),
                     outbound: access.allows(id, peer) && theirs.has_confirmed_accepting(id),
                 };

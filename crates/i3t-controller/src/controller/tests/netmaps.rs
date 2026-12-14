@@ -14,6 +14,57 @@ fn relay_settings() -> RelaySettings {
 }
 
 #[test]
+fn internet_grants_are_independent_of_access_rules_and_revoked_at_both_ends() {
+    let mut lab = Lab::new();
+    let network = lab.network("office").id;
+    drop_default_rule(&lab, network);
+    let group = lab.group(network, "travel");
+    let mut client = join_speaking(&mut lab, network, PROTOCOL_REVISION);
+    let mut other = join_speaking(&mut lab, network, PROTOCOL_REVISION);
+    let hello = Hello { declared: CAN_DO_ALL, internet_gateway: true, ..super::super::testing::modern_hello("0.2.1") };
+    let mut gateway = lab.join_as(network, &hello);
+    let mut old = join_speaking(&mut lab, network, i3t_model::control::INTERNET_REVISION - 1);
+    let member = |groups| UpdateNode { groups: Some(groups), ..UpdateNode::default() };
+    lab.controller.update_node(network, client.id, &member(vec![group])).unwrap();
+    lab.controller.update_node(network, old.id, &member(vec![group])).unwrap();
+    lab.settle(&mut [&mut client, &mut other, &mut gateway, &mut old]);
+
+    let dns = "11.0.0.14".parse().unwrap();
+    let role = ExitRole { internet_groups: vec![group], internet_dns: Some(dns), ..ExitRole::default() };
+    for invalid in [
+        ExitRole { internet_dns: Some("192.168.1.1".parse().unwrap()), ..role.clone() },
+        ExitRole { ports: Some(vec![443]), ..role.clone() },
+    ] {
+        assert!(lab.controller.enable_exit(network, gateway.id, invalid).is_err());
+    }
+    lab.controller.enable_exit(network, gateway.id, role).unwrap();
+    lab.settle(&mut [&mut client, &mut other, &mut gateway, &mut old]);
+    assert_eq!(client.netmap().internet.gateways, vec![gateway.id]);
+    let frame = i3t_model::control::ToNode::Snapshot(Box::new(client.netmap().clone()));
+    let encoded = serde_json::to_vec(&frame).unwrap();
+    let i3t_model::control::ToNode::Snapshot(decoded) = serde_json::from_slice(&encoded).unwrap() else { panic!() };
+    assert_eq!(decoded.exit_dns(gateway.id, Some("11.0.0.5".parse().unwrap())), Some(dns));
+    assert!(other.netmap().internet.dns.is_empty() && old.netmap().internet.dns.is_empty());
+    assert_eq!(gateway.netmap().internet.clients, vec![client.id]);
+    assert!(gateway.netmap().me.exit.as_ref().unwrap().internet_groups.is_empty());
+    assert_eq!(relations(client.netmap()), vec![(gateway.id, false, false)]);
+    assert_eq!(relations(gateway.netmap()), vec![(client.id, false, false)]);
+    assert!(other.netmap().peers.is_empty() && old.netmap().peers.is_empty());
+
+    lab.controller.update_node(network, client.id, &member(vec![])).unwrap();
+    lab.settle(&mut [&mut client, &mut gateway]);
+    assert!(client.netmap().internet.dns.is_empty());
+    assert!(client.netmap().internet.gateways.is_empty() && gateway.netmap().internet.clients.is_empty());
+    assert!(client.netmap().peers.is_empty() && gateway.netmap().peers.is_empty());
+    lab.controller.update_node(network, other.id, &member(vec![group])).unwrap();
+    lab.settle(&mut [&mut other, &mut gateway]);
+    assert_eq!(gateway.netmap().internet.clients, vec![other.id]);
+    lab.controller.delete_group(network, group).unwrap();
+    lab.settle(&mut [&mut other, &mut gateway]);
+    assert!(other.netmap().internet.gateways.is_empty() && gateway.netmap().internet.clients.is_empty());
+}
+
+#[test]
 fn the_default_network_is_fully_connected() {
     let mut lab = Lab::new();
     let network = lab.network("home");

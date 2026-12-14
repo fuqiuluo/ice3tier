@@ -39,6 +39,9 @@
 //!
 //! 丢包日志按原因限流：每种丢包原因首次触发时记录一次，此后每分钟最多记录一次并附带统计计数。
 
+mod internet;
+use internet::Internet;
+pub use internet::InternetMode;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::Ipv4Addr;
@@ -211,6 +214,7 @@ struct Index {
     cidr: Ipv4Net,
     /// 网络级开关：是否启用小包聚合发送（[`crate::bundle`]）。
     bundle: bool,
+    ports: Option<Vec<u16>>,
     by_ip: HashMap<Ipv4Addr, PeerInfo>,
     by_id: HashMap<NodeId, PeerInfo>,
 }
@@ -225,6 +229,8 @@ struct PeerInfo {
     outbound: bool,
     /// 该对端是否声明未启用虚拟网卡。
     no_vnet: bool,
+    gateway: bool,
+    client: bool,
 }
 
 impl Index {
@@ -238,10 +244,13 @@ impl Index {
                 inbound: peer.inbound,
                 outbound: peer.outbound,
                 no_vnet: netmap.no_vnet.contains(&peer.id),
+                gateway: netmap.internet.gateways.contains(&peer.id),
+                client: netmap.me.exit.is_some() && netmap.internet.clients.contains(&peer.id),
             })
             .collect();
         Self {
             own: netmap.me.virtual_ip,
+            ports: netmap.me.exit.as_ref().and_then(|role| role.ports.clone()),
             cidr: netmap.network.cidr,
             bundle: netmap.network.bundle_small_packets,
             by_ip: peers.iter().map(|peer| (peer.ip, *peer)).collect(),
@@ -250,15 +259,17 @@ impl Index {
     }
 
     /// 检测并同步最新的 netmap 变更。
-    fn follow(&mut self, netmap: &mut watch::Receiver<Arc<Netmap>>) {
+    fn follow(&mut self, netmap: &mut watch::Receiver<Arc<Netmap>>, internet: &Internet) {
         if netmap.has_changed().unwrap_or(false) {
             *self = Self::of(&netmap.borrow_and_update());
+            internet.updated(self);
         }
     }
 }
 
 /// 虚拟网卡数据包转发引擎。构造后调用 [`run`](Self::run) 启动。
 pub struct Engine<D, P> {
+    mode: InternetMode,
     device: Arc<D>,
     packets: Arc<P>,
     netmap: watch::Receiver<Arc<Netmap>>,
@@ -279,14 +290,22 @@ pub enum Stopped {
 impl<D: Device, P: Packets> Engine<D, P> {
     #[must_use]
     pub fn new(device: Arc<D>, packets: Arc<P>, netmap: watch::Receiver<Arc<Netmap>>, counters: Arc<Counters>) -> Self {
-        Self { device, packets, netmap, counters }
+        Self { device, packets, netmap, counters, mode: InternetMode::Off }
+    }
+
+    #[must_use]
+    pub fn with_internet(mut self, mode: InternetMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// 并发运行出站与入站转发循环，直至虚拟网卡读取失败或连接层关闭。丢弃该 future 即可停止。
     pub async fn run(self) -> Stopped {
         let replies = Arc::new(Mutex::new(Replies::default()));
         let underlay_port = self.packets.underlay_port();
+        let internet = Internet::new(self.mode);
         let mut outbound = Outbound {
+            internet: internet.clone(),
             device: Arc::clone(&self.device),
             sender: self.packets.packet_sender(),
             netmap: self.netmap.clone(),
@@ -305,6 +324,8 @@ impl<D: Device, P: Packets> Engine<D, P> {
             released: Vec::new(),
         };
         let mut inbound = Inbound {
+            internet,
+            line_pieces: Reassembly::default(),
             device: self.device,
             packets: self.packets,
             netmap: self.netmap.clone(),
@@ -353,6 +374,7 @@ struct Waiting {
 }
 
 struct Outbound<D, S> {
+    internet: Internet,
     device: Arc<D>,
     sender: S,
     netmap: watch::Receiver<Arc<Netmap>>,
@@ -423,7 +445,12 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
                                 // 等着这个首片的后续分片跟在它后面走。首片没走成的话，它们也不走。
                                 let released = std::mem::take(&mut self.released);
                                 match peer {
-                                    Some(peer) => {
+                                    Some((peer, true)) => {
+                                        let mut frame = frame.to_vec();
+                                        PacketHeader::on_internet(&mut frame);
+                                        self.send(peer, frame.into(), &dialed_tx);
+                                    }
+                                    Some((peer, false)) => {
                                         self.offer(peer, frame, &dialed_tx);
                                         for held in released {
                                             self.offer(peer, held, &dialed_tx);
@@ -512,8 +539,8 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
     }
 
     /// 解析本机出站数据包并确定目标对端；不符合转发条件的包在此丢弃或排队回复 ICMP 不可达，返回 `None`。
-    fn route(&mut self, frame: &Bytes) -> Option<NodeId> {
-        self.index.follow(&mut self.netmap);
+    fn route(&mut self, frame: &Bytes) -> Option<(NodeId, bool)> {
+        self.index.follow(&mut self.netmap, &self.internet);
         let packet = &frame[1..];
         let ip = match Ipv4::parse(packet) {
             Ok(ip) => ip,
@@ -524,6 +551,22 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
                 return None;
             }
         };
+        // 网关读到内核回包时源是公网地址，目标是入口。普通组网仍要求源等于本机。
+        if !matches!(self.internet.mode, InternetMode::Off)
+            && (ip.source() != self.index.own || !self.index.cidr.contains(&ip.destination()))
+        {
+            if ip.is_fragment() || (ip.source() == self.index.own && !self.screen(&ip, frame)) {
+                return None;
+            }
+            let Some(id) = self.internet.route(&ip, &self.index) else {
+                self.log.note(&self.counters, Loss::NotAllowed, &ip.destination());
+                return None;
+            };
+            if self.refused.get(&id).is_some_and(|until| Instant::now() < *until) {
+                return None;
+            }
+            return Some((id, true));
+        }
         if ip.source() != self.index.own {
             self.log.note(&self.counters, Loss::BadSource, &ip.source());
             return None;
@@ -540,14 +583,16 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
         match peer {
             None => self.unreachable(&ip, Unreachable::Host, Loss::Unreachable, &destination),
             Some(peer) if peer.no_vnet || refused => self.unreachable(&ip, Unreachable::Host, Loss::Unreachable, &destination),
-            Some(peer) if !peer.outbound && matches!(ip.conversation(), Conversation::TcpOpen | Conversation::IcmpRequest) => {
+            Some(peer)
+                if !peer.outbound && (!peer.inbound || matches!(ip.conversation(), Conversation::TcpOpen | Conversation::IcmpRequest)) =>
+            {
                 self.unreachable(&ip, Unreachable::Prohibited, Loss::NotAllowed, &destination);
             }
             Some(peer) => {
                 if !peer.inbound {
                     self.replies.lock().expect("replies mutex poisoned").sent(&ip, Instant::now());
                 }
-                return Some(peer.id);
+                return Some((peer.id, false));
             }
         }
         None
@@ -627,7 +672,7 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
                     let _ = dialed.send((peer, result));
                 });
             }
-            Err(DatagramSendError::TooLarge { max, .. }) => self.send_pieces(peer, &frame[1..], max),
+            Err(DatagramSendError::TooLarge { max, .. }) => self.send_pieces(peer, &frame, max),
             Err(DatagramSendError::Unsupported(_)) => {
                 let detail = format!("对端 {peer} 不支持数据报传输");
                 self.log.note(&self.counters, Loss::Unreachable, &detail);
@@ -644,13 +689,20 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
     }
 
     /// 数据包超出当前数据报上限（`max` 字节）时，将其拆分为两片发送。
-    fn send_pieces(&mut self, peer: NodeId, packet: &[u8], max: usize) {
+    fn send_pieces(&mut self, peer: NodeId, frame: &[u8], max: usize) {
+        let extra = if PacketHeader::is_internet(frame) { PacketHeader::LINE_LEN } else { 0 };
+        let packet = &frame[1 + extra..];
+        let max = max.saturating_sub(extra);
         self.message = self.message.wrapping_add(1);
         let pieces = match PacketPieces::split(self.message, packet, max) {
             Ok(pieces) => pieces,
             Err(error) => return self.log.note(&self.counters, Loss::Unreachable, &error),
         };
         for piece in pieces {
+            let mut piece = piece;
+            if extra > 0 {
+                PacketHeader::on_internet(&mut piece);
+            }
             if let Err(error) = self.sender.queue_packet(peer, Bytes::from(piece)) {
                 return self.log.note(&self.counters, Loss::Unreachable, &error);
             }
@@ -665,11 +717,16 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
             Ok(()) => {
                 self.refused.remove(&peer);
                 tracing::debug!(%peer, queued = waiting.frames.len(), "到对端的连接已建立，开始发送等待队列中的数据包");
+                self.index.follow(&mut self.netmap, &self.internet);
                 for frame in waiting.frames {
+                    if PacketHeader::is_internet(&frame) && !self.index.by_id.get(&peer).is_some_and(|info| self.internet.authorized(*info))
+                    {
+                        continue;
+                    }
                     let len = frame.len() - 1;
                     match self.sender.queue_packet(peer, frame.clone()) {
                         Ok(()) => self.counters.sent(len),
-                        Err(DatagramSendError::TooLarge { max, .. }) => self.send_pieces(peer, &frame[1..], max),
+                        Err(DatagramSendError::TooLarge { max, .. }) => self.send_pieces(peer, &frame, max),
                         Err(error) => self.log.note(&self.counters, Loss::Unreachable, &error),
                     }
                 }
@@ -679,6 +736,9 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
                 self.refused.retain(|_, until| Instant::now() < *until);
                 self.refused.insert(peer, Instant::now() + REFUSE_FOR);
                 for frame in waiting.frames {
+                    if PacketHeader::is_internet(&frame) {
+                        continue;
+                    }
                     if let Ok(ip) = Ipv4::parse(&frame[1..]) {
                         let destination = ip.destination();
                         self.unreachable(&ip, Unreachable::Host, Loss::Unreachable, &destination);
@@ -690,6 +750,8 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
 }
 
 struct Inbound<D, P> {
+    internet: Internet,
+    line_pieces: Reassembly,
     device: Arc<D>,
     packets: Arc<P>,
     netmap: watch::Receiver<Arc<Netmap>>,
@@ -711,7 +773,7 @@ impl<D: Device, P: Packets> Inbound<D, P> {
             if self.packets.recv_packets(&mut batch, INBOUND_BATCH).await == 0 {
                 return Stopped::Closed;
             }
-            self.index.follow(&mut self.netmap);
+            self.index.follow(&mut self.netmap, &self.internet);
             for datagram in batch.drain(..) {
                 self.admit(datagram, &mut admitted);
             }
@@ -740,6 +802,32 @@ impl<D: Device, P: Packets> Inbound<D, P> {
     /// 解码对端发来的数据帧（重组数据报分片或展开小包聚合帧），逐包校验并将允许放行的数据包追加至 `admitted`。
     fn admit(&mut self, datagram: Datagram, admitted: &mut Vec<Bytes>) {
         let Datagram { peer, payload } = datagram;
+        if PacketHeader::is_internet(&payload) {
+            let Some(sender) = self.index.by_id.get(&peer).copied().filter(|info| self.internet.authorized(*info)) else {
+                return self.log.note(&self.counters, Loss::NotAllowed, &peer);
+            };
+            let packet = match PacketHeader::decode_internet(&payload) {
+                Ok((PacketHeader::Whole, body)) => payload.slice_ref(body),
+                Ok((PacketHeader::Piece(fragment), body)) => {
+                    match self.line_pieces.accept(peer, fragment, payload.slice_ref(body), Instant::now()) {
+                        Assembled::Packet(packet) => packet,
+                        Assembled::Waiting => return,
+                        Assembled::Broken => return self.log.note(&self.counters, Loss::Malformed, &peer),
+                    }
+                }
+                _ => return self.log.note(&self.counters, Loss::Malformed, &peer),
+            };
+            if let Ok(ip) = Ipv4::parse(&packet)
+                && self.internet.admit(&ip, sender, &self.index)
+                && !(ip.destination() == self.index.own
+                    && matches!(ip.conversation(), Conversation::Udp {destination,..} if Some(destination) == self.underlay_port))
+            {
+                admitted.push(packet);
+            } else {
+                self.log.note(&self.counters, Loss::NotAllowed, &peer);
+            }
+            return;
+        }
         match PacketHeader::decode(&payload) {
             Ok((PacketHeader::Whole, _)) => self.admit_packet(peer, payload.slice(PacketHeader::WHOLE_LEN..), admitted),
             Ok((PacketHeader::Piece(fragment), _)) => {
@@ -771,6 +859,9 @@ impl<D: Device, P: Packets> Inbound<D, P> {
         let Some(sender) = self.index.by_id.get(&peer).copied() else {
             return self.log.note(&self.counters, Loss::BadSource, &format!("节点 {peer} 不在当前 netmap 中"));
         };
+        if !sender.inbound && !sender.outbound {
+            return self.log.note(&self.counters, Loss::NotAllowed, &peer);
+        }
         if ip.source() != sender.ip {
             let detail = format!("节点 {peer}（{}）发来的数据包源 IP 为 {}", sender.ip, ip.source());
             return self.log.note(&self.counters, Loss::BadSource, &detail);

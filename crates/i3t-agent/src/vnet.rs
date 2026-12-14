@@ -27,7 +27,7 @@ use i3t_model::Netmap;
 use i3t_model::control::{Firewall, NameService, RuleState, VnetCause, VnetReport, VnetState};
 use i3t_model::netmap::ForwardProtocol;
 use i3t_vnet::device::{DeviceError, DeviceSpec, Platform, Tun};
-use i3t_vnet::engine::{Counters, Engine, Stopped};
+use i3t_vnet::engine::{Counters, Engine, InternetMode, Stopped};
 use i3t_vnet::machine::{Shell, missing_privilege};
 use i3t_vnet::names::Names;
 use i3t_vnet::plan::Plan;
@@ -38,6 +38,35 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::Network;
+
+pub(crate) const EXIT_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
+
+#[cfg(any(target_os = "macos", windows))]
+use i3t_vnet::desktop as client;
+
+#[cfg(not(any(target_os = "macos", windows)))]
+mod client {
+    use super::{Ipv4Addr, Plan, Shell};
+    pub(super) use gateway::protected;
+    use i3t_underlay::BYPASS_MARK;
+    use i3t_vnet::{CommandError, gateway};
+
+    pub(super) fn protect(shell: &mut Shell, _: &std::path::Path) -> Result<(), CommandError> {
+        gateway::protect(shell, BYPASS_MARK)
+    }
+    pub(super) fn configure(shell: &mut Shell, plan: &Plan, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
+        gateway::client(shell, plan, BYPASS_MARK, dns)
+    }
+    pub(super) fn maintain(shell: &mut Shell, plan: Option<&Plan>, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
+        gateway::maintain(shell, plan, BYPASS_MARK, dns)
+    }
+    pub(super) fn suspend(shell: &mut Shell) -> Result<(), CommandError> {
+        gateway::protect(shell, BYPASS_MARK)
+    }
+    pub(super) fn disable(shell: &mut Shell) -> Result<(), CommandError> {
+        gateway::disable(shell, Some(BYPASS_MARK))
+    }
+}
 
 /// 装着、或者因为重叠或网卡坏了没装的时候，隔多久再查一次。读一遍网卡的地址（Linux 上再加一个 `ip` 命令），几毫秒的 CPU；
 /// 机器后来进了一个重叠的网络时，最多这么久它就不再被切断。
@@ -71,6 +100,8 @@ impl Vnet {
     /// "本节点的端口"时用的正是本机的地址，所以出口要知道这个监听在哪里、绕开它。
     pub(crate) fn start(
         network: Network,
+        gateway: Option<String>,
+        mode: InternetMode,
         netmap: watch::Receiver<Arc<Netmap>>,
         endpoint: Arc<Endpoint>,
         own_listeners: OwnListeners,
@@ -91,6 +122,9 @@ impl Vnet {
                 endpoint,
                 own_listeners,
                 counters: Arc::clone(&counters),
+                gateway,
+                mode,
+                dns: network.exit_dns,
                 firewall: network.firewall,
                 mtu: network.mtu,
                 offload: network.offload,
@@ -128,6 +162,119 @@ impl Vnet {
             tracing::error!(%error, "虚拟网卡任务异常结束，系统中可能残留防火墙规则，将在下次启动时清理");
         }
     }
+}
+
+// 每个网络命名空间只有一套公司出口规则。Core、节点任务和显式解锁必须串行，
+// 尤其不能让一次迟到的巡检在用户确认退出后重新上锁。
+static CLIENT_TUN: Mutex<Option<(Plan, Option<Ipv4Addr>)>> = Mutex::new(None);
+
+/// 节点线程结束后再撤回底层端口，避免重启网卡时切断仍在工作的控制器连接。
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn desktop_node_stopped() {
+    let mut active = CLIENT_TUN.lock().expect("client guard mutex poisoned");
+    *active = None;
+    if let Err(error) = client::stop_node(&mut Shell) {
+        tracing::error!(%error, "撤回出口底层端口许可失败，将继续巡检");
+    }
+}
+
+pub(crate) async fn watch_client(root: PathBuf) {
+    loop {
+        tokio::time::sleep(RECHECK).await;
+        let dir = root.clone();
+        blocking(move |shell| {
+            let active = CLIENT_TUN.lock().expect("client guard mutex poisoned");
+            if !is_client(&dir) {
+                return;
+            }
+            let (plan, dns) = active.as_ref().map_or((None, None), |(p, dns)| (Some(p), *dns));
+            if let Err(error) = client::maintain(shell, plan, dns) {
+                tracing::error!(%error, "公司出口保护规则检查失败，将持续重试");
+            }
+        })
+        .await;
+    }
+}
+
+/// 客户端正在保护或上次未能清理干净时，桌面端仍要显示明确的退出操作。
+pub(crate) fn client_guard(root: &std::path::Path, selected: bool) -> Option<bool> {
+    if !selected && !is_client(root) {
+        return None;
+    }
+    Some(client::protected(&mut Shell).unwrap_or(false))
+}
+
+pub(crate) fn is_client(root: &std::path::Path) -> bool {
+    let marker = root.join("internet.active");
+    // 损坏或读不出来的标记不能被当成可以自动清理的服务端标记。
+    if crate::state::ensure_not_reparse_or_symlink(&marker).is_err() {
+        return true;
+    }
+    match std::fs::read(marker) {
+        Ok(bytes) => bytes != b"server",
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+/// systemd 的网络启动前任务和 Core 都使用此入口。只恢复阻断，绝不在这里放行。
+///
+/// # Errors
+///
+/// 内核拒绝安装规则，或公司模式的状态无法写入。
+pub fn restore_client(state: &crate::state::StateDir) -> anyhow::Result<()> {
+    if is_client(state.path()) {
+        client::protect(&mut Shell, state.path())?;
+    } else if let Ok(config) = crate::config::Config::load(&state.config_path())
+        && config.network.exit_node.is_some()
+    {
+        prepare_internet(state.path(), config.network, false)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn release_client(root: std::path::PathBuf) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let mut active = CLIENT_TUN.lock().expect("client guard mutex poisoned");
+        let marker = root.join("internet.active");
+        crate::state::ensure_not_reparse_or_symlink(&marker)?;
+        if marker.try_exists()? && std::fs::read(&marker)? != b"server" {
+            client::disable(&mut Shell)?;
+            std::fs::remove_file(marker)?;
+            *active = None;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// 保留一份本实例的清理凭据。节点/TUN 意外退出时，客户端继续阻止业务直出。
+pub(crate) fn prepare_internet(root: &std::path::Path, network: Network, serving: bool) -> anyhow::Result<()> {
+    let marker = root.join("internet.active");
+    crate::state::ensure_not_reparse_or_symlink(&marker)?;
+    let mut active = CLIENT_TUN.lock().expect("client guard mutex poisoned");
+    *active = None;
+    let client = network.exit_node.is_some();
+    let existing = marker.try_exists()?;
+    if !client && existing {
+        if std::fs::read(&marker)? != b"server" {
+            // 例如重新注册清空了旧网络的节点编号。没有出口不等于用户同意恢复直连。
+            if serving {
+                anyhow::bail!("Disable client protection with i3t set exit-node off before serving as a gateway");
+            }
+            return Ok(client::protect(&mut Shell, root)?);
+        }
+        #[cfg(target_os = "linux")]
+        i3t_vnet::gateway::disable(&mut Shell, None)?;
+        std::fs::remove_file(&marker)?;
+    }
+    if client || serving {
+        crate::state::replace_config_file(&marker, if client { b"client" } else { b"server" })?;
+    }
+    // 一旦写入选择标记，安装失败也要继续阻断。只有显式 exit-node off 能解除。
+    if client {
+        client::protect(&mut Shell, root)?;
+    }
+    Ok(())
 }
 
 /// 在阻塞线程里执行系统命令。
@@ -177,6 +324,9 @@ async fn remove_legacy() {
 
 /// 虚拟网卡用到的节点的部分。
 struct Parts {
+    gateway: Option<String>,
+    mode: InternetMode,
+    dns: Option<Ipv4Addr>,
     netmap: watch::Receiver<Arc<Netmap>>,
     endpoint: Arc<Endpoint>,
     /// 节点的程序自己在监听的地址的那张表，名字服务登记在里面。
@@ -190,6 +340,13 @@ struct Parts {
 }
 
 impl Parts {
+    fn exit_dns(&self, map: &Netmap) -> Option<Ipv4Addr> {
+        match self.mode {
+            InternetMode::Client(id) => map.exit_dns(id, self.dns),
+            _ => None,
+        }
+    }
+
     fn shape(&self, netmap: &Netmap) -> Shape {
         Shape::of(Platform::CURRENT, self.mtu, self.offload, &netmap.network)
     }
@@ -262,6 +419,10 @@ async fn supervise(parts: Parts, status: watch::Sender<Status>, mut stop: onesho
                         tracing::info!("本节点虚拟 IP 或网络地址段已变更，将重新初始化虚拟网卡");
                         break true;
                     }
+                    if parts.exit_dns(&current) != parts.exit_dns(&next) {
+                        tracing::info!("公司出口 DNS 已更改，将在直出保护下重新配置网卡");
+                        break true;
+                    }
                     let (was, now) = (parts.shape(&current), parts.shape(&next));
                     if was != now {
                         tracing::info!(?was, ?now, "网络虚拟网卡 MTU 或分片卸载配置已变更，将重新初始化虚拟网卡");
@@ -290,6 +451,12 @@ async fn supervise(parts: Parts, status: watch::Sender<Status>, mut stop: onesho
                     status.send_replace(Status::of(VnetState::Failed { cause: VnetCause::DeviceFailed { detail } }));
                 }
                 _ = recheck.tick(), if watching => {
+                    if let Some(server) = session.as_ref().and_then(|s| s.server.clone())
+                        && let Err(error) = blocking(move |shell| server.check(shell)).await
+                    {
+                        tracing::error!(%error, "网关规则、地址或出口异常，停止转发并重新安装");
+                        break true;
+                    }
                     let cidr = netmap.borrow().network.cidr;
                     let own = session.as_ref().map(|session| session.device_name.clone());
                     match blocking(move |shell| overlap::find(shell, Platform::CURRENT, cidr, own.as_deref())).await {
@@ -335,6 +502,8 @@ struct Session {
     firewall: bool,
     status: Status,
     names: Option<NameResponder>,
+    server: Option<i3t_vnet::gateway::Server>,
+    is_client: bool,
 }
 
 /// 路径层那边"虚拟网卡装着"的开关（`Endpoint::set_vnet_installed`）：创建时打开，丢弃时关上。
@@ -413,15 +582,59 @@ impl Session {
         } else {
             Firewall::default()
         };
+        let mut mode = parts.mode.clone();
+        let mut server = None;
+        if parts.gateway.is_some() || matches!(parts.mode, InternetMode::Client(_)) {
+            let (setup_plan, gateway, dns) = (plan.clone(), parts.gateway.clone(), parts.exit_dns(netmap));
+            let result = if platform == Platform::Linux && firewall.guard != RuleState::On {
+                Err(VnetCause::DeviceFailed { detail: "Internet mode requires anti-spoofing rules".to_owned() })
+            } else {
+                blocking(move |shell| match gateway {
+                    Some(iface) => i3t_vnet::gateway::server(shell, &setup_plan, &iface).map(Some),
+                    None => {
+                        let mut active = CLIENT_TUN.lock().expect("client guard mutex poisoned");
+                        client::configure(shell, &setup_plan, dns)?;
+                        *active = Some((setup_plan, dns));
+                        Ok(None)
+                    }
+                })
+                .await
+                .map_err(setup::cause)
+            };
+            match result {
+                Ok(Some(snapshot)) => {
+                    if let InternetMode::Gateway { local, .. } = &mut mode {
+                        *local = Arc::clone(&snapshot.local);
+                    }
+                    server = Some(snapshot);
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    drop(tun);
+                    let _ = blocking(move |shell| setup::remove_firewall(shell, platform, &device_name)).await;
+                    return Err(reason);
+                }
+            }
+        }
         let (names, responder) = start_names(parts, own, &device_name, &netmap.network.domain).await;
-        let engine = Engine::new(Arc::new(tun), Arc::clone(&parts.endpoint), parts.netmap.clone(), Arc::clone(&parts.counters));
+        let engine =
+            Engine::new(Arc::new(tun), Arc::clone(&parts.endpoint), parts.netmap.clone(), Arc::clone(&parts.counters)).with_internet(mode);
         // 开关交给搬包的任务：网卡在它手里，它停了开关才关。两样东西先后丢弃，谁先谁后无所谓（只差在同一次丢弃里）。
         let engine = tokio::spawn(async move {
             let _installed = installed;
             engine.run().await
         });
         let status = Status { state: VnetState::Installed { device: device_name.clone(), mtu, names }, firewall };
-        let session = Self { device_name, plan, domain: netmap.network.domain.clone(), firewall: parts.firewall, status, names: responder };
+        let session = Self {
+            device_name,
+            plan,
+            server,
+            is_client: matches!(parts.mode, InternetMode::Client(_)),
+            domain: netmap.network.domain.clone(),
+            firewall: parts.firewall,
+            status,
+            names: responder,
+        };
         Ok((session, engine))
     }
 
@@ -457,6 +670,21 @@ impl Session {
             let _stopped = engine.await;
         }
         // 网卡已经释放，路径层也知道了（`engine` 是 `None` 时，任务自己停下来的那一刻就是）。
+        if self.is_client {
+            blocking(|shell| {
+                let mut active = CLIENT_TUN.lock().expect("client guard mutex poisoned");
+                *active = None;
+                if let Err(error) = client::suspend(shell) {
+                    tracing::error!(%error, "网卡关闭后恢复直出保护失败");
+                }
+            })
+            .await;
+        }
+        if self.server.is_some()
+            && let Err(error) = blocking(|shell| i3t_vnet::gateway::disable(shell, None)).await
+        {
+            tracing::warn!(%error, "未能清理出口规则");
+        }
         if self.firewall {
             let (platform, device) = (Platform::CURRENT, self.device_name.clone());
             match blocking(move |shell| setup::remove_firewall(shell, platform, &device)).await {
@@ -667,7 +895,8 @@ mod tests {
         let key = Arc::new(i3t_crypto::NodeKey::generate().unwrap());
         let config = i3t_conn::EndpointConfig { key, bind: "127.0.0.1:0".parse().unwrap(), netmap: rx.clone(), addr_servers: Vec::new() };
         let endpoint = Arc::new(Endpoint::bind(config).unwrap());
-        let vnet = Vnet::start(Network { enabled: false, ..Network::default() }, rx, endpoint, OwnListeners::default());
+        let vnet =
+            Vnet::start(Network { enabled: false, ..Network::default() }, None, InternetMode::Off, rx, endpoint, OwnListeners::default());
         assert_eq!(vnet.report().state, VnetState::Off);
         assert_eq!(vnet.report().firewall, Firewall::default());
         vnet.stop().await;

@@ -88,7 +88,7 @@ impl Controller {
 
     /// 删掉一个分组：从成员节点上、从预设了它的注册令牌上去掉它，删掉用到它的规则。都在一个事务里。
     ///
-    /// 只经由这些规则才被允许的访问随即撤销，和删掉一条规则一样。没有规则用到它时谁能访问谁不变，不用重算。
+    /// 只经由这些规则才被允许的访问随即撤销，和删掉一条规则一样。出口授权也可能直接引用此分组。
     ///
     /// # Errors
     ///
@@ -96,11 +96,21 @@ impl Controller {
     pub fn delete_group(&self, network: NetworkId, id: GroupId) -> Result<DeletedGroup, Error> {
         let mut inner = self.lock();
         let now = inner.clock.now();
-        let deleted = inner.store.atomically(|store| {
+        let (deleted, revoked) = inner.store.atomically(|store| {
             let group = require_group(store, network, id)?;
             refuse_builtin(&group)?;
-            let nodes: Vec<NodeRef> =
-                store.nodes(network)?.iter().filter(|node| node.groups.contains(&id)).map(NodeRecord::to_ref).collect();
+            let mut records = store.nodes(network)?;
+            let nodes: Vec<NodeRef> = records.iter().filter(|node| node.groups.contains(&id)).map(NodeRecord::to_ref).collect();
+            let mut revoked = false;
+            for node in &mut records {
+                if let Some(exit) = &mut node.exit
+                    && exit.internet_groups.contains(&id)
+                {
+                    exit.internet_groups.retain(|group| *group != id);
+                    store.update_node(node)?;
+                    revoked = true;
+                }
+            }
             let rules: Vec<Rule> = store.rules(network)?.into_iter().filter(|rule| rule.src.id == id || rule.dst.id == id).collect();
             let tokens = store.pending_tokens_with_group(id)?;
             for rule in &rules {
@@ -117,10 +127,10 @@ impl Controller {
             let detail =
                 format!("删除分组 {}：从 {node_count} 个节点移除，删除 {rule_count} 条规则，从 {token_count} 个注册令牌移除", group.name);
             store.log_refs(now, Some(network), action::GROUP_DELETE, &detail, &refs, params)?;
-            Ok::<_, Error>(DeletedGroup { id, name: group.name, nodes, rules, tokens })
+            Ok::<_, Error>((DeletedGroup { id, name: group.name, nodes, rules, tokens }, revoked))
         })?;
         tracing::info!(%network, group = %id, name = %deleted.name, nodes = deleted.nodes.len(), rules = deleted.rules.len(), "删除分组");
-        if !deleted.rules.is_empty() {
+        if revoked || !deleted.rules.is_empty() {
             inner.refresh(network, Seeds::All, None)?;
             self.wake_if_needed(&inner);
         }

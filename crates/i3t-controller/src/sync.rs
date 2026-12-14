@@ -208,7 +208,7 @@ mod tests {
     }
 
     fn inbound() -> Relation {
-        Relation { inbound: true, outbound: false }
+        Relation { inbound: true, outbound: false, ..Relation::default() }
     }
 
     /// 测试开始之后第 `secs` 秒。
@@ -244,7 +244,7 @@ mod tests {
     fn a_revoked_destination_is_released_only_by_a_late_enough_ack() {
         let mut sync = NodeSync::with_state(
             NetmapState { version: 4, ..NetmapState::default() },
-            [(id(2), Relation { inbound: false, outbound: true })].into(),
+            [(id(2), Relation { inbound: false, outbound: true, ..Relation::default() })].into(),
         );
         sync.begin_undialing(id(2), true, at(0));
         sync.state.version = 5;
@@ -299,7 +299,10 @@ mod tests {
     #[test]
     fn before_its_version_has_gone_out_a_grant_keeps_waiting_and_a_revocation_still_times_out() {
         let timeout = Duration::from_secs(10);
-        let mut sync = NodeSync::with_state(NetmapState::default(), [(id(3), Relation { inbound: false, outbound: true })].into());
+        let mut sync = NodeSync::with_state(
+            NetmapState::default(),
+            [(id(3), Relation { inbound: false, outbound: true, ..Relation::default() })].into(),
+        );
         sync.begin_accepting(id(2), true, at(0));
         sync.begin_undialing(id(3), true, at(0));
         // 新的一版还没定下来。撤销到点就不等，不然对端永远等不到头；授权等多久都谈不上它迟迟不确认。
@@ -315,7 +318,10 @@ mod tests {
     #[test]
     fn a_grant_counts_its_wait_from_when_its_version_went_out() {
         let timeout = Duration::from_secs(10);
-        let mut sync = NodeSync::with_state(NetmapState::default(), [(id(3), Relation { inbound: false, outbound: true })].into());
+        let mut sync = NodeSync::with_state(
+            NetmapState::default(),
+            [(id(3), Relation { inbound: false, outbound: true, ..Relation::default() })].into(),
+        );
         sync.begin_accepting(id(2), true, at(0));
         sync.begin_undialing(id(3), true, at(0));
         // 版本号过了很久才定下来。
@@ -337,9 +343,11 @@ mod tests {
 
     #[test]
     fn a_revocation_counts_as_not_dialing_from_the_moment_it_is_registered() {
-        let both = Relation { inbound: true, outbound: true };
-        let mut sync =
-            NodeSync::with_state(NetmapState::default(), [(id(2), Relation { inbound: false, outbound: true }), (id(3), both)].into());
+        let both = Relation { inbound: true, outbound: true, ..Relation::default() };
+        let mut sync = NodeSync::with_state(
+            NetmapState::default(),
+            [(id(2), Relation { inbound: false, outbound: true, ..Relation::default() }), (id(3), both)].into(),
+        );
         sync.begin_undialing(id(2), true, at(0));
         sync.begin_undialing(id(3), true, at(0));
         assert!(!sync.dials(id(2)) && !sync.knows(id(2)), "只有这一个方向的关系，收回了就没有关系了");

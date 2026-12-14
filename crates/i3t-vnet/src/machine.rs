@@ -18,6 +18,10 @@ pub enum Program {
     Resolvectl,
     /// Windows PowerShell（`powershell.exe`），用于管理 Windows 防火墙规则。
     PowerShell,
+    Pfctl,
+    Route,
+    Scutil,
+    Wfp,
 }
 
 impl Program {
@@ -29,6 +33,10 @@ impl Program {
             Self::Iptables => "iptables",
             Self::Resolvectl => "resolvectl",
             Self::PowerShell => "powershell",
+            Self::Pfctl => "pfctl",
+            Self::Route => "route",
+            Self::Scutil => "scutil",
+            Self::Wfp => "WFP",
         }
     }
 }
@@ -169,7 +177,11 @@ impl Machine for Shell {
         }
         let output = child.wait_with_output().map_err(io)?;
         if output.status.success() {
-            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if program == Program::Pfctl && args == ["-E"] {
+                text.push_str(&String::from_utf8_lossy(&output.stderr));
+            }
+            return Ok(text);
         }
         Err(CommandError::Failed {
             program,

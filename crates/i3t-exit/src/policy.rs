@@ -7,38 +7,13 @@
 //! 这里是固定的那一部分（按 IANA 的特殊用途地址登记表）。本机网卡的网段和覆盖网的地址段随机器和网络而变，
 //! 由调用者另外检查。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 
-use ipnet::{Ipv4Net, Ipv6Net};
-
-const fn v4(a: u8, b: u8, c: u8, d: u8, prefix_len: u8) -> Ipv4Net {
-    Ipv4Net::new_assert(Ipv4Addr::new(a, b, c, d), prefix_len)
-}
+use ipnet::Ipv6Net;
 
 const fn v6(first: u16, second: u16, prefix_len: u8) -> Ipv6Net {
     Ipv6Net::new_assert(Ipv6Addr::new(first, second, 0, 0, 0, 0, 0, 0), prefix_len)
 }
-
-/// 不放行的 IPv4 网段，以及它是什么。
-const BLOCKED_V4: [(Ipv4Net, &str); 16] = [
-    (v4(0, 0, 0, 0, 8), "「本网络」地址"),
-    (v4(10, 0, 0, 0, 8), "私有地址"),
-    (v4(100, 64, 0, 0, 10), "运营商级 NAT 地址"),
-    (v4(127, 0, 0, 0, 8), "回环地址"),
-    (v4(169, 254, 0, 0, 16), "链路本地地址"),
-    (v4(172, 16, 0, 0, 12), "私有地址"),
-    (v4(192, 0, 0, 0, 24), "协议保留地址"),
-    (v4(192, 0, 2, 0, 24), "文档用地址"),
-    (v4(192, 88, 99, 0, 24), "6to4 中继地址"),
-    (v4(192, 168, 0, 0, 16), "私有地址"),
-    (v4(198, 18, 0, 0, 15), "基准测试用地址"),
-    (v4(198, 51, 100, 0, 24), "文档用地址"),
-    (v4(203, 0, 113, 0, 24), "文档用地址"),
-    (v4(224, 0, 0, 0, 4), "组播地址"),
-    (v4(240, 0, 0, 0, 4), "保留地址"),
-    // Azure 的平台服务地址。它是一个公网地址，只在云主机内部可达，作用和元数据地址一样。
-    (v4(168, 63, 129, 16, 32), "云平台的元数据地址"),
-];
 
 /// IPv6 全球单播地址均位于该网段内。该网段之外的地址（未指定、回环、映射、NAT64、唯一本地、链路本地、组播等）一律拒绝。
 const GLOBAL_UNICAST_V6: Ipv6Net = v6(0x2000, 0, 3);
@@ -57,7 +32,7 @@ const BLOCKED_V6: [(Ipv6Net, &str); 4] = [
 /// IPv4 映射的 IPv6 地址按里面的 IPv4 地址判断。
 pub(crate) fn not_public(ip: IpAddr) -> Option<&'static str> {
     match ip.to_canonical() {
-        IpAddr::V4(ip) => BLOCKED_V4.iter().find(|(net, _)| net.contains(&ip)).map(|&(_, what)| what),
+        IpAddr::V4(ip) => i3t_model::internet::not_public(ip),
         IpAddr::V6(ip) if !GLOBAL_UNICAST_V6.contains(&ip) => Some("不是全球单播的 IPv6 地址"),
         IpAddr::V6(ip) => BLOCKED_V6.iter().find(|(net, _)| net.contains(&ip)).map(|&(_, what)| what),
     }

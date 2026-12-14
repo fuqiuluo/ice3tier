@@ -174,6 +174,8 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     for section in config.retired() {
         tracing::info!(section, "配置文件中的该节已废弃（透明访问已由虚拟网卡取代，见 [network]），将忽略该配置，可安全删除");
     }
+    let protected = config.network.exit_node.is_some() || crate::vnet::is_client(state.path());
+    i3t_underlay::set_gateway_bypass(protected);
     let (key, initial) = match &source {
         Source::Controller => {
             let key = state.key()?.ok_or(StopError::NotJoined)?;
@@ -185,6 +187,16 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         Source::Controller => Some(state.controller()?.ok_or(StopError::NotJoined)?),
         Source::Static(_) => None,
     };
+
+    let root = state.path().to_owned();
+    let network = config.network;
+    let serving = config.gateway.is_some();
+    tokio::task::spawn_blocking(move || crate::vnet::prepare_internet(&root, network, serving)).await??;
+    #[cfg(any(target_os = "macos", windows))]
+    if protected {
+        let port = config.port;
+        tokio::task::spawn_blocking(move || i3t_vnet::desktop::start_node(port)).await??;
+    }
 
     // 更新启动检查必须在连接 controller 和绑定端口之前执行：若上次替换的新版本未获确认，将在此回退并请求重启。
     let updater = controller.is_some().then(|| updater_for(&state, &program));
@@ -227,6 +239,7 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         "节点启动"
     );
     let addr_servers = match &controller {
+        Some(info) if protected && info.address.parse::<SocketAddr>().is_err() => crate::control::cached_controllers(&state, &info.address),
         // 解析失败（或者解析不出来、一直等着）时仅少一个外部地址探测目标，不影响启动，也不拖住停下和重启。
         Some(controller) => tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host(&controller.address))
             .await
@@ -276,7 +289,6 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         .with_routes(Arc::clone(&routes));
     let access = Arc::new(access);
     // 虚拟网卡默认启用，初始化失败时记录原因，其余功能不受影响。其内置 DNS 服务登记到入口的自有监听表中。
-    let vnet = Arc::new(Vnet::start(config.network, local_rx.clone(), Arc::clone(&endpoint), access.own_listeners()));
     // 出口不替别人连本节点自己对外的地址（反射地址、路由器映射出来的地址），这些地址数据面最清楚。
     // 两份都要：候选端点里有本机网卡上的地址，"别人看到的地址"在只经 relay 的节点上也有。
     // 别的节点访问本节点的端口时，出口也不去连这个程序自己的监听（入口的代理和端口转发、虚拟网卡的名字服务）：
@@ -297,6 +309,28 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         .with_forward_health(access.forward_health())
         .with_routes(routes);
     let exit = Arc::new(exit);
+    use i3t_vnet::engine::InternetMode;
+    let mode = if let Some(id) = config.network.exit_node {
+        InternetMode::Client(id)
+    } else if config.gateway.is_some() {
+        let quota = Arc::clone(&exit);
+        let budget = Arc::clone(&exit);
+        InternetMode::Gateway {
+            local: Arc::default(),
+            charge: Arc::new(move |len| quota.admit_ip_packet(len)),
+            connect: Arc::new(move |peer, addr| budget.admit_ip_connect(peer, addr)),
+        }
+    } else {
+        InternetMode::Off
+    };
+    let vnet = Arc::new(Vnet::start(
+        config.network,
+        config.gateway.as_ref().map(|g| g.interface.clone()),
+        mode,
+        local_rx.clone(),
+        Arc::clone(&endpoint),
+        access.own_listeners(),
+    ));
     let follow_lanes = tokio::spawn(Arc::clone(&lanes).follow(local_rx.clone()));
     // 主动测试：测量服务和出口一起接别的节点开过来的流；结果经长连接送给 controller。
     let (test_reports_tx, test_reports) = mpsc::channel(32);
@@ -676,6 +710,9 @@ pub(crate) fn local_entries(config: &Config) -> Vec<LocalEntry> {
 pub fn localize(netmap: &Netmap, config: &Config) -> Netmap {
     let mut netmap = netmap.clone();
     let declared = config.declare;
+    if !declared.exit || config.gateway.is_none() {
+        netmap.internet.clients.clear();
+    }
     if !declared.exit && netmap.me.exit.take().is_some() {
         tracing::warn!("controller 已将本节点配置为出口，但本机未声明可作为出口，该配置未生效。如需启用请执行 i3t set can-exit on");
     }

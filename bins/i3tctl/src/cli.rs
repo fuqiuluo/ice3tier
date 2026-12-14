@@ -288,6 +288,10 @@ pub enum RelayCommand {
 #[derive(Subcommand)]
 pub enum ExitCommand {
     Enable {
+        #[arg(long = "internet-group")]
+        internet_groups: Vec<String>,
+        #[arg(long)]
+        internet_dns: Option<std::net::Ipv4Addr>,
         node: String,
         #[arg(long, default_value = "any")]
         ports: PortList,
@@ -904,6 +908,8 @@ fn describe(command: clap::Command, h: &Help, v: &Values) -> clap::Command {
             sub.about(h.exit_group)
                 .mut_subcommand("enable", |sub| {
                     sub.about(h.exit_enable)
+                        .mut_arg("internet_dns", |arg| group(arg.help(h.internet_dns)))
+                        .mut_arg("internet_groups", |arg| group(arg.help(h.internet_groups)))
                         .mut_arg("node", node)
                         .mut_arg("ports", |arg| arg.help(h.exit_ports).value_name(v.ports))
                         .mut_arg("lan", |arg| arg.help(h.exit_lan))

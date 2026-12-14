@@ -7,7 +7,7 @@ use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Task};
 use i3t_model::local::CoreState;
 use tokio::sync::mpsc;
 
-use crate::core::{Action, Kind, Link, Node, Request, Update};
+use crate::core::{Action, ExitState, Kind, Link, Node, Request, Update};
 use crate::service::Service;
 use crate::settings;
 use crate::texts::{self, Choice, t};
@@ -173,7 +173,11 @@ pub fn headline(link: &Link) -> (String, Tone) {
 /// 连上了时，按节点的阶段。
 pub fn node_headline(node: &Node) -> (String, Tone) {
     match &node.state {
-        CoreState::Running => (t!("status-running"), Tone::Good),
+        CoreState::Running => match node.exit.as_ref().map(|exit| exit.state) {
+            Some(ExitState::GuardUnknown) => (t!("status-exit-warning"), Tone::Bad),
+            Some(ExitState::Waiting | ExitState::Blocked) => (t!("status-exit-waiting"), Tone::Busy),
+            _ => (t!("status-running"), Tone::Good),
+        },
         CoreState::Down => (t!("status-down"), Tone::Quiet),
         CoreState::Unjoined => (t!("status-unjoined"), Tone::Quiet),
         CoreState::Revoked => (t!("status-revoked"), Tone::Bad),

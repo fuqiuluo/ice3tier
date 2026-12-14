@@ -476,7 +476,16 @@ pub fn node_detail(detail: &NodeDetail, names: &Names) {
         || t.disabled.to_owned(),
         |exit| {
             let ports = exit.ports.as_ref().map_or_else(|| t.unlimited.to_owned(), |ports| lang.list(ports));
-            (t.exit_settings)(&ports, &yes_no(exit.lan), &optional(exit.upstream_socks5))
+            let settings = (t.exit_settings)(&ports, &yes_no(exit.lan), &optional(exit.upstream_socks5));
+            let settings = match exit.internet_dns {
+                Some(ip) => format!("{settings} · internet-dns {ip}"),
+                None => settings,
+            };
+            if exit.internet_groups.is_empty() {
+                settings
+            } else {
+                format!("{settings} · internet-groups [{}]", lang.list(&exit.internet_groups))
+            }
         },
     );
     fields.add(t.exit, exit);

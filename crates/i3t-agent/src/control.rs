@@ -14,6 +14,7 @@
 //! 无法解析的帧会被跳过，连接仍可使用。常见原因是 controller 发送了当前版本无法识别的消息。
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -419,7 +420,7 @@ impl Worker {
     /// 连接 controller。连接建立前收到的请求同样立即通知调用方当前不可处理，避免阻塞至连接超时。
     async fn connect(&mut self) -> anyhow::Result<TlsStream<TcpStream>> {
         // 长连接出的错只进日志，日志是中文的。
-        let connecting = connect(&self.setup.controller, &self.setup.key, &CONNECT_ZH);
+        let connecting = connect_runtime(&self.setup);
         tokio::pin!(connecting);
         loop {
             tokio::select! {
@@ -683,6 +684,81 @@ fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(mut reader: R) -> Reader 
         }
     });
     Reader { messages, task }
+}
+
+// 首行是原始域名及端口。旧版只保存了一个地址，同样可以作为候选地址读取。
+pub(crate) fn cached_controllers(state: &StateDir, host: &str) -> Vec<SocketAddr> {
+    let file = state.path().join("internet.controller");
+    if crate::state::ensure_not_reparse_or_symlink(&file).is_err() {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
+    let mut lines = text.lines();
+    if lines.next() != Some(host) {
+        return Vec::new();
+    }
+    lines.filter_map(|s| s.parse().ok()).collect()
+}
+
+fn save_controllers(state: &StateDir, host: &str, addresses: &[SocketAddr]) -> anyhow::Result<()> {
+    let file = state.path().join("internet.controller");
+    crate::state::ensure_not_reparse_or_symlink(&file)?;
+    let text = std::iter::once(host.to_owned()).chain(addresses.iter().map(ToString::to_string)).collect::<Vec<_>>().join("\n");
+    crate::state::replace_config_file(&file, text.as_bytes())?;
+    Ok(())
+}
+
+async fn resolve(host: &str) -> anyhow::Result<Vec<SocketAddr>> {
+    let mut addresses = Vec::new();
+    for addr in timeout(Duration::from_secs(5), tokio::net::lookup_host(host)).await?? {
+        if !addresses.contains(&addr) {
+            addresses.push(addr);
+        }
+    }
+    ensure!(!addresses.is_empty(), "controller has no addresses");
+    Ok(addresses)
+}
+
+pub(crate) async fn cache_controller(state: &StateDir, host: &str) -> anyhow::Result<()> {
+    if host.parse::<SocketAddr>().is_err() {
+        save_controllers(state, host, &resolve(host).await?)?;
+    }
+    Ok(())
+}
+
+async fn connect_runtime(setup: &LinkSetup) -> anyhow::Result<TlsStream<TcpStream>> {
+    let host = &setup.controller.address;
+    if host.parse::<SocketAddr>().is_ok() || !crate::vnet::is_client(setup.state.path()) {
+        return connect(&setup.controller, &setup.key, &CONNECT_ZH).await;
+    }
+    let cached = cached_controllers(&setup.state, host);
+    let mut candidates = cached.clone();
+    let mut last = None;
+    // 缓存全部失效才通过受保护的系统 DNS 刷新。每个地址单独限时并核验公钥。
+    for refresh in [false, true] {
+        if refresh {
+            candidates = resolve(host).await?;
+        }
+        for (i, address) in candidates.iter().enumerate() {
+            if refresh && cached.contains(address) {
+                continue;
+            }
+            let target = ControllerInfo { address: address.to_string(), key: setup.controller.key };
+            match connect(&target, &setup.key, &CONNECT_ZH).await {
+                Ok(stream) => {
+                    if refresh || i != 0 {
+                        candidates.swap(0, i);
+                        if let Err(error) = save_controllers(&setup.state, host, &candidates) {
+                            tracing::warn!(%error, "无法更新控制器地址缓存");
+                        }
+                    }
+                    return Ok(stream);
+                }
+                Err(error) => last = Some(error),
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow!("controller has no usable addresses")))
 }
 
 /// 连上 controller 并完成 TLS 握手。`said` 是出错时的说明：交互的命令用当前语言的，长连接用中文的（它只进日志）。
@@ -1311,6 +1387,26 @@ mod tests {
         let (mut stream, _) = controller.accept().await;
         let _: ToController = expect(&mut stream).await;
         assert_eq!(expect_report(&mut stream).await.update, Some(UpdateStatus::WaitingForIdle { version: Version::new(0, 2, 0) }));
+    }
+
+    #[tokio::test]
+    async fn protected_link_tries_every_address_and_remembers_the_authenticated_one() {
+        let controller = FakeController::start().await;
+        let (_dir, state) = temp_state();
+        let (mut setup, _hello) = setup(&controller, state.clone(), QUIET);
+        let address = controller.listener.local_addr().unwrap();
+        let host = format!("localhost:{}", address.port());
+        setup.controller.address.clone_from(&host);
+        let stale = "127.0.0.1:0".parse().unwrap();
+        std::fs::write(state.path().join("internet.active"), b"client").unwrap();
+        for seeds in [vec![stale, address], vec![stale]] {
+            save_controllers(&state, &host, &seeds).unwrap();
+            let (connected, _) = tokio::join!(connect_runtime(&setup), controller.accept());
+            assert_eq!(connected.unwrap().get_ref().0.peer_addr().unwrap(), address);
+            assert_eq!(cached_controllers(&state, &host).first(), Some(&address));
+            assert!(cached_controllers(&state, "other:443").is_empty());
+            assert!(crate::vnet::is_client(state.path()));
+        }
     }
 
     #[tokio::test]

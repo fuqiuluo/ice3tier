@@ -67,10 +67,13 @@ pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 /// - 4：支持 [`ToNode::Test`]、[`ToNode::TestEnd`]，回复 [`ToController::TestReport`]（主动测试），
 ///   在 [`Hello::throughput_tests`] 中表明本机是否接受吞吐测试。
 /// - 5：`udp_fallback` 拨号方按需拨号：仅当本节点这一跳无 UDP 路径时拨号，UDP 恢复一段时间后释放。
+/// - 6：支持按分组下发的透明出口授权，能区分普通组网与出口专用数据帧。
 ///
 /// 代理的 [`lane`](crate::netmap::Proxy::lane)（只有选了 ice3proxy 的代理的流走它）没有升版：认识 ice3proxy 的旧节点拿到
 /// `always` 时照它自己的做法，把到那个对端的 TCP 流（端口转发也在内）都放到 ice3proxy 上，代理的流照样走 ice3proxy。
-pub const PROTOCOL_REVISION: u32 = 5;
+pub const PROTOCOL_REVISION: u32 = 6;
+/// 能区分只提供透明上网的对端与普通互访对端。
+pub const INTERNET_REVISION: u32 = 6;
 
 /// 从这一版节点协议起节点懂 ice3proxy。
 pub const LANE_REVISION: u32 = 3;
@@ -299,6 +302,9 @@ pub struct Hello {
     /// 节点说的节点协议是第几版，见 [`PROTOCOL_REVISION`]。最初那一版的节点不报，读成 0。
     #[serde(default)]
     pub protocol: u32,
+    /// 本机配置了透明上网的出口接口。旧的代理出口默认不承担 IP 转发。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internet_gateway: bool,
     /// 节点能不能自己更新。不懂更新的旧版本节点不报，读成 `None`。
     #[serde(default)]
     pub self_update: Option<SelfUpdate>,

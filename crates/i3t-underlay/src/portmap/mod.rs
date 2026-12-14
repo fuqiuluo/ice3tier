@@ -225,6 +225,8 @@ impl UdpGateway {
     async fn exchange<T>(&self, request: &[u8], accept: impl Fn(&[u8]) -> Option<Result<T, Refused>>) -> Result<T, MapError> {
         // 每个请求用一个新的、只和网关通信的 socket：别的地址来的包内核不会交上来。
         let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(self.local), 0)).await?;
+        #[cfg(target_os = "linux")]
+        crate::mark_underlay(&socket)?;
         socket.connect(self.addr).await?;
         let mut buf = [0u8; MAX_REPLY_LEN];
         let mut wait = self.first_wait;

@@ -41,6 +41,8 @@ const USER: &str = "i3t";
 /// 状态目录所在的文件系统不许执行程序时，Core 的程序放在这里。
 const NOEXEC_DIR: &str = "/opt/i3t";
 
+const GUARD: &str = "i3t-exit-guard.service";
+const GUARD_TEXT: &str = include_str!("../../../../deploy/systemd/i3t-exit-guard.service");
 const UNIT_TEXT: &str = include_str!("../../../../deploy/systemd/i3t.service");
 const POLKIT_TEXT: &str = include_str!("../../../../deploy/polkit/50-i3t-resolved.rules");
 /// 不要虚拟网卡：服务不拿任何能力。
@@ -74,6 +76,8 @@ pub(super) fn install(seed: &Seed, options: &Install, running: &Running) -> anyh
     if defined {
         say(&(t.defining)(&format!("{UNITS}/{UNIT}")));
     }
+    let guard = GUARD_TEXT.replace("/var/lib/i3t/bin/i3t", &core.display().to_string());
+    defined |= units.put(GUARD, guard.as_bytes(), ROOT, 0o644)?;
     let moved = noexec.then(|| {
         let (core, dir) = (core.display(), bin.path().display());
         format!("[Service]\nExecStart=\nExecStart={core} run\nExecStopPost=\nExecStopPost=-{core} network cleanup\nReadWritePaths={dir}\n")
@@ -251,6 +255,7 @@ pub(super) fn uninstall() -> anyhow::Result<()> {
     succeeds("systemctl", &["disable", "--now", UNIT]);
     if let Some(units) = place::existing(Path::new(UNITS))? {
         units.remove(UNIT)?;
+        units.remove(GUARD)?;
     }
     super::remove_tree(Path::new(DROP_INS))?;
     if let Ok(Some(dir)) = place::existing(Path::new(POLKIT_DIR)) {
@@ -362,6 +367,9 @@ mod tests {
     #[test]
     fn the_unit_and_the_polkit_rule_are_the_files_in_deploy() {
         assert!(UNIT_TEXT.contains("ExecStart=/var/lib/i3t/bin/i3t run"));
+        assert!(UNIT_TEXT.contains(GUARD));
+        assert!(GUARD_TEXT.contains("Before=network-pre.target"));
+        assert!(GUARD_TEXT.contains("ExecStart=/var/lib/i3t/bin/i3t network protect"));
         assert!(POLKIT_TEXT.contains("subject.user == \"i3t\""));
     }
 }

@@ -42,6 +42,9 @@ pub struct Config {
     pub performance: PerformanceConfig,
     #[serde(default)]
     pub network: Network,
+    /// 明确允许透明转发，并限制最终的出接口。仅声明 can-exit 不会启用它。
+    #[serde(default)]
+    pub gateway: Option<Gateway>,
     #[serde(default)]
     pub lane: Lane,
     /// 原透明访问配置（`[intercept]`），已由虚拟网卡取代：仍接受但不生效，节点启动时记录日志（[`Config::retired`]）。
@@ -124,6 +127,12 @@ impl Config {
         if changes.iter().all(|change| matches!(change, Change::CanForward(_))) {
             return Ok(());
         }
+        let updated = Self::edited(path, changes)?;
+        crate::state::replace_config_file(path, updated.as_bytes()).with_context(|| (texts().write_config)(path))
+    }
+
+    /// 先校验整份配置。首次切到公司出口时要在落盘和重启之前确保已阻断直出。
+    pub(crate) fn edited(path: &Path, changes: &[Change]) -> anyhow::Result<String> {
         crate::state::ensure_not_reparse_or_symlink(path).with_context(|| (texts().read_config)(path))?;
         Self::write_template_if_missing(path)?;
         let text = fs::read_to_string(path).with_context(|| (texts().read_config)(path))?;
@@ -132,7 +141,9 @@ impl Config {
         for &change in changes {
             let (section, key) = change.setting().key();
             // 文件里还没有这一节（更早的版本写的、手写的）：加成一节。直接按下标写会写成一行 `节 = { 键 = 值 }`。
-            if document.get(section).is_none() && !matches!(change, Change::RelayAddress(None) | Change::CanForward(_)) {
+            if document.get(section).is_none()
+                && !matches!(change, Change::ExitNode(None) | Change::ExitDns(None) | Change::RelayAddress(None) | Change::CanForward(_))
+            {
                 document[section] = toml_edit::table();
             }
             match change {
@@ -143,7 +154,9 @@ impl Config {
                 Change::Profile(profile) => document[section][key] = toml_edit::value(profile.spelling()),
                 Change::Mtu(mtu) | Change::LanePool(mtu) => document[section][key] = toml_edit::value(i64::from(mtu)),
                 Change::RelayAddress(Some(address)) => document[section][key] = toml_edit::value(address.to_string()),
-                Change::RelayAddress(None) => {
+                Change::ExitNode(Some(id)) => document[section][key] = toml_edit::value(i64::from(id.get())),
+                Change::ExitDns(Some(ip)) => document[section][key] = toml_edit::value(ip.to_string()),
+                Change::ExitDns(None) | Change::ExitNode(None) | Change::RelayAddress(None) => {
                     if let Some(table) = document.get_mut(section).and_then(toml_edit::Item::as_table_like_mut) {
                         table.remove(key);
                     }
@@ -157,7 +170,7 @@ impl Config {
         {
             return Err(error).with_context(|| (texts().config_error)(path));
         }
-        crate::state::replace_config_file(path, updated.as_bytes()).with_context(|| (texts().write_config)(path))
+        Ok(updated)
     }
 
     /// 让 `account` 以 `role`（[`Role::Reader`] 或 [`Role::Operator`]）使用本机 RPC：写进 `[local]` 对应的那一列，
@@ -229,6 +242,28 @@ impl Config {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        if self.network.exit_node.is_some() || self.gateway.is_some() {
+            if !crate::vnet::EXIT_SUPPORTED {
+                bail!("Company exit requires Linux, macOS or Windows");
+            }
+            if !self.network.enabled || !self.network.firewall {
+                bail!("Global IPv4 routing requires network and firewall");
+            }
+        }
+        if let Some(gateway) = &self.gateway {
+            if !cfg!(target_os = "linux") {
+                bail!("Serving as a company gateway requires Linux");
+            }
+            if !self.declare.exit || self.network.exit_node.is_some() {
+                bail!("A gateway requires can-exit and cannot use another gateway");
+            }
+            if !i3t_vnet::gateway::valid_interface(&gateway.interface) {
+                bail!("Invalid gateway interface");
+            }
+        }
+        if self.network.exit_dns.is_some_and(|ip| i3t_model::internet::not_public(ip).is_some()) {
+            bail!("exit_dns must be a public IPv4 resolver");
+        }
         if self.port == 0 {
             bail!(texts().port_zero);
         }
@@ -283,6 +318,7 @@ impl Default for Config {
             tests: Tests::default(),
             performance: PerformanceConfig::default(),
             network: Network::default(),
+            gateway: None,
             lane: Lane::default(),
             retired_intercept: None,
             log: Log::default(),
@@ -357,6 +393,8 @@ impl Capability {
 /// 预备连接数，和不再起作用的 `can-forward`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
+    ExitNode,
+    ExitDns,
     Declare(Capability),
     /// 以前的"声明可以作为端口转发的目标"。现在由管理员在 controller 上打开，这一项照收、什么也不改，
     /// 照着旧的说明和脚本执行也不出错。
@@ -383,6 +421,8 @@ impl Setting {
     /// 在配置文件里的位置：节和键。
     const fn key(self) -> (&'static str, &'static str) {
         match self {
+            Self::ExitNode => ("network", "exit_node"),
+            Self::ExitDns => ("network", "exit_dns"),
             Self::Declare(capability) => ("declare", capability.key()),
             // 以前写在这里；现在不写（见 `Config::set`）。
             Self::CanForward => ("declare", "forward"),
@@ -415,6 +455,16 @@ impl Setting {
             other => Err(anyhow::anyhow!((t.not_a_switch)(other))),
         };
         Ok(match self {
+            Self::ExitDns => Change::ExitDns(if value == "off" {
+                None
+            } else {
+                Some(value.parse().context("exit-dns expects a public IPv4 address or off")?)
+            }),
+            Self::ExitNode => Change::ExitNode(if value == "off" {
+                None
+            } else {
+                Some(value.parse().context("exit-node expects a non-zero node ID or off")?)
+            }),
             Self::Declare(capability) => Change::Declare(capability, switch()?),
             Self::CanForward => Change::CanForward(switch()?),
             Self::ThroughputTests => Change::ThroughputTests(switch()?),
@@ -445,7 +495,7 @@ impl Setting {
 }
 
 /// 命令行上的写法：`can-exit`、`can-relay`、`can-forward`、`relay-address`、`throughput-tests`、`profile`、`network`、`firewall`、`mtu`、
-/// `offload`、`lane-pool`。
+/// `offload`、`lane-pool`、`exit-node`、`exit-dns`。
 impl FromStr for Setting {
     type Err = anyhow::Error;
 
@@ -458,6 +508,8 @@ impl Setting {
     /// 读命令行上的写法，出错的说明用 `t` 的语言。
     pub(crate) fn parse_in(text: &str, t: &Texts) -> anyhow::Result<Self> {
         match text {
+            "exit-node" => Ok(Self::ExitNode),
+            "exit-dns" => Ok(Self::ExitDns),
             "can-exit" => Ok(Self::Declare(Capability::Exit)),
             "can-relay" => Ok(Self::Declare(Capability::Relay)),
             "can-forward" => Ok(Self::CanForward),
@@ -477,6 +529,8 @@ impl Setting {
 impl fmt::Display for Setting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ExitNode => f.write_str("exit-node"),
+            Self::ExitDns => f.write_str("exit-dns"),
             Self::Declare(capability) => capability.fmt(f),
             Self::CanForward => f.write_str("can-forward"),
             Self::RelayAddress => f.write_str("relay-address"),
@@ -494,6 +548,8 @@ impl fmt::Display for Setting {
 /// `i3t set` 的一次修改：哪一项，改成什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
+    ExitNode(Option<i3t_proto::NodeId>),
+    ExitDns(Option<std::net::Ipv4Addr>),
     Declare(Capability, bool),
     /// 什么也不改，见 [`Setting::CanForward`]。
     CanForward(bool),
@@ -512,6 +568,8 @@ impl Change {
     #[must_use]
     pub const fn setting(self) -> Setting {
         match self {
+            Self::ExitNode(_) => Setting::ExitNode,
+            Self::ExitDns(_) => Setting::ExitDns,
             Self::Declare(capability, _) => Setting::Declare(capability),
             Self::CanForward(_) => Setting::CanForward,
             Self::RelayAddress(_) => Setting::RelayAddress,
@@ -540,7 +598,9 @@ impl fmt::Display for Change {
             Self::Mtu(mtu) => mtu.fmt(f),
             Self::LanePool(pool) => pool.fmt(f),
             Self::RelayAddress(Some(address)) => address.fmt(f),
-            Self::RelayAddress(None) => f.write_str("off"),
+            Self::ExitNode(Some(id)) => id.get().fmt(f),
+            Self::ExitDns(Some(ip)) => ip.fmt(f),
+            Self::ExitDns(None) | Self::ExitNode(None) | Self::RelayAddress(None) => f.write_str("off"),
         }
     }
 }
@@ -732,6 +792,12 @@ fn profile_spelling<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
     text.parse().map_err(|_| serde::de::Error::custom((texts().unknown_profile)(&text)))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gateway {
+    pub interface: String,
+}
+
 /// 虚拟网卡（`[network]`）：本机的程序用虚拟 IP 访问别的节点。默认打开。
 ///
 /// 它会修改本机网络配置（网卡、地址、路由及两条防火墙规则），因此仅在本机开关，controller 仅展示状态。
@@ -739,6 +805,10 @@ fn profile_spelling<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
+    #[serde(default)]
+    pub exit_node: Option<i3t_proto::NodeId>,
+    #[serde(default)]
+    pub exit_dns: Option<std::net::Ipv4Addr>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// 是否由程序添加两条防火墙规则（类似 Tailscale 的 `--netfilter-mode`）。关闭时不修改任何防火墙规则。
@@ -760,7 +830,7 @@ const fn default_mtu() -> u16 {
 
 impl Default for Network {
     fn default() -> Self {
-        Self { enabled: true, firewall: true, mtu: default_mtu(), offload: true }
+        Self { enabled: true, firewall: true, mtu: default_mtu(), offload: true, exit_node: None, exit_dns: None }
     }
 }
 
@@ -1005,8 +1075,27 @@ mod tests {
     }
 
     #[test]
+    fn internet_requires_an_explicit_safe_gateway_or_a_client_with_firewall() {
+        let server = "[declare]\nexit=true\n[gateway]\ninterface='eth0'\n";
+        assert_eq!(Config::parse(server).is_ok(), cfg!(target_os = "linux"));
+        assert_eq!(Config::parse("[network]\nexit_node=2").is_ok(), cfg!(any(target_os = "linux", target_os = "macos", windows)));
+        for config in [
+            "[gateway]\ninterface='eth0'",
+            "[network]\nexit_node=0",
+            "[network]\nexit_node=2\nfirewall=false",
+            "[network]\nexit_node=2\nenabled=false",
+            "[network]\nexit_dns='192.168.1.1'",
+            "[declare]\nexit=true\n[gateway]\ninterface='eth0; flush ruleset'",
+            "[declare]\nexit=true\n[gateway]\ninterface='lo'",
+        ] {
+            assert!(Config::parse(config).is_err(), "{config}");
+        }
+        assert!(Config::parse(&format!("{server}[network]\nexit_node=1")).is_err());
+    }
+
+    #[test]
     fn the_network_is_on_by_default_and_both_switches_keep_the_comments() {
-        assert_eq!(Config::default().network, Network { enabled: true, firewall: true, mtu: 1280, offload: true });
+        assert_eq!(Config::default().network, Network { enabled: true, firewall: true, mtu: 1280, offload: true, ..Network::default() });
         assert_eq!(Config::parse("[network]\n").unwrap().network, Network::default(), "没写就是开着");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");

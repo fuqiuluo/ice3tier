@@ -202,6 +202,7 @@ mod tests {
             relays: vec![relay(3, "hk")],
             relay_clients: Vec::new(),
             no_vnet: Vec::new(),
+            internet: Default::default(),
         }
     }
 

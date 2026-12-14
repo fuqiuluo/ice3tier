@@ -131,3 +131,21 @@ error-no-pkexec = 这台电脑上没有 pkexec。请在终端里执行：{ $comm
 error-no-account = 不知道当前是哪个账户：{ $error }
 # 选的语言记不进 `desktop.json`：这次照样换，下次启动时还是原来的。
 error-settings = 语言的选择没能记下来（{ $path }）：{ $error }
+
+status-exit-warning = 直连保护待检查
+status-exit-waiting = 等待公司出口
+exit-title = 公司出口
+exit-local = 本地直连
+exit-locked = 直连已锁定
+exit-choose = 选择出口
+exit-hint = 选择后重启节点。断网或出口失联时不会自动恢复本地直连。
+exit-routed = 已连接公司网关。出口不可用时阻断直连。
+exit-waiting = 正在等待公司出口，已阻断本地直连。
+exit-blocked = 出口不可用，已阻断本地直连。恢复连接后仍使用原出口。
+exit-guard-unknown = 无法确认直连保护，暂停敏感操作并检查本机防火墙。
+exit-unsupported = 当前 Core 不支持公司出口。请更新 Linux、macOS 或 Windows 客户端。
+exit-needs-network = 请在客户端启用虚拟网卡和防火墙，并关闭网关服务。
+exit-off = 关闭公司出口
+exit-question = 恢复本地直连？
+exit-detail = 关闭后，本机应用将使用当前网络的公网 IP。公司出口断开时的直连保护也会解除。
+exit-confirm = 恢复本地直连

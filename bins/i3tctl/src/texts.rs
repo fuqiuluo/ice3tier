@@ -94,6 +94,8 @@ pub struct Help {
     pub bandwidth: &'static str,
     pub exit_group: &'static str,
     pub exit_enable: &'static str,
+    pub internet_dns: &'static str,
+    pub internet_groups: &'static str,
     pub exit_ports: &'static str,
     pub exit_lan: &'static str,
     pub exit_upstream: &'static str,

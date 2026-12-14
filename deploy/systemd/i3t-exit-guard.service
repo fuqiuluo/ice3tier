@@ -1,0 +1,22 @@
+[Unit]
+Description=Restore ice3tier company exit protection before network configuration
+DefaultDependencies=no
+After=local-fs.target nftables.service
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/var/lib/i3t/internet.active
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/var/lib/i3t/bin/i3t network protect
+Environment=I3T_STATE_DIR=/var/lib/i3t
+User=i3t
+Group=i3t
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/i3t

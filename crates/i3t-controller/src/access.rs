@@ -26,7 +26,7 @@ impl<'a> AccessMap<'a> {
         Self { groups: nodes.into_iter().collect(), all, rules: rules.iter().filter(|rule| rule.enabled).collect() }
     }
 
-    fn is_member(&self, node: NodeId, group: GroupId) -> bool {
+    pub(crate) fn is_member(&self, node: NodeId, group: GroupId) -> bool {
         self.groups.get(&node).is_some_and(|groups| group == self.all || groups.contains(&group))
     }
 

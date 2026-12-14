@@ -627,6 +627,10 @@ export interface Messages {
       exitFormPortsLimited: string
       exitFormPortsAny: string
       exitFormPortsHint: string
+      exitDns: string
+      exitDnsHint: string
+      exitInternet: string
+      exitInternetHint: string
       exitFormLan: string
       exitFormLanHint: string
       exitFormQuota: string

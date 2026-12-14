@@ -65,6 +65,8 @@ const HELP: Help = Help {
     relay_list: "Relays and how many nodes reach them",
     bandwidth: "Bandwidth limit",
     exit_group: "Exits",
+    internet_dns: "Public IPv4 DNS resolver for clients using this gateway. Requires port 53",
+    internet_groups: "Grant this group access to the Linux IPv4 gateway. Repeat for more groups. Omission clears grants",
     exit_enable: "Enable or change an exit. The node declares it first: i3t set can-exit on",
     exit_ports: "Allowed internet ports: any (the default) or a list such as 80,443 to allow only those",
     exit_lan: "Allow its LAN",

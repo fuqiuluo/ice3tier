@@ -3,7 +3,7 @@
 use i3t_model::Netmap;
 use i3t_model::control::{EnrollToken, Hello, PROTOCOL_REVISION};
 
-use crate::config::{Capability, Config};
+use crate::config::{Capability, Change, Config};
 use crate::control;
 use crate::program::Program;
 use crate::state::{ControllerInfo, StateDir};
@@ -52,6 +52,10 @@ pub async fn join(state: &StateDir, token: &str, options: JoinOptions, program: 
     for (capability, _) in declared.into_iter().filter(|&(_, on)| on) {
         Config::set_declared(&config_path, capability, true)?;
     }
+    // 节点编号只在原 controller 中有意义。重新注册不能把上个网络的出口和解析器带过去。
+    if config.network.exit_node.is_some() && state.path().join("internet.active").try_exists()? {
+        Config::apply(&config_path, &[Change::ExitNode(None), Change::ExitDns(None)])?;
+    }
     state.save_controller(&controller)?;
     state.save_netmap(&netmap)?;
     Ok(netmap)
@@ -67,6 +71,7 @@ pub fn hello(config: &Config, program: &Program) -> Hello {
         port: config.port,
         hostname: hostname(),
         protocol: PROTOCOL_REVISION,
+        internet_gateway: config.gateway.is_some(),
         self_update: Some(program.self_update()),
         throughput_tests: config.tests.throughput,
     }

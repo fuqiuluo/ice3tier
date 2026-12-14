@@ -165,7 +165,7 @@ pub async fn connect_first(addrs: &[SocketAddr]) -> io::Result<(TcpStream, Socke
         tokio::select! {
             () = tokio::time::sleep_until(next_start), if more => {
                 if let Some(addr) = pending.next() {
-                    attempts.spawn(async move { (addr, tokio::time::timeout(CONNECT_TIMEOUT, tcp_mss::connect(addr)).await) });
+                    attempts.spawn(async move { (addr, tokio::time::timeout(CONNECT_TIMEOUT, tcp_mss::connect_underlay(addr)).await) });
                 }
                 next_start = tokio::time::Instant::now() + CONNECT_STAGGER;
             }

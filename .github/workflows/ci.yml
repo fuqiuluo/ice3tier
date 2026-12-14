@@ -114,6 +114,16 @@ jobs:
           esac
           # 没带上那个环境变量的话测试什么也不做就通过：看它真的建了网卡。
           grep -q '网卡 ' device-test.txt
+      - name: Check company exit routing and fail-closed behavior
+        if: runner.os == 'macOS' || runner.os == 'Windows'
+        shell: bash
+        run: |
+          program=$(cat test-program.txt)
+          elevated=()
+          if [[ "$RUNNER_OS" == macOS ]]; then elevated=(sudo); fi
+          # 两块临时网卡，PF 或 WFP 只阻断测试地址。单独起进程隔离节点的拨号设置。
+          "${elevated[@]}" "$program" --ignored --exact desktop::probe::real_desktop_exit --nocapture | tee exit-test.txt
+          grep -q 'test result: ok. 1 passed' exit-test.txt
 
   # 安装脚本在真的 systemd（ubuntu）和 launchd（macOS）上装一遍：不带令牌装、sudo i3t join 加入并启动、
   # 校验虚拟网卡与防火墙状态、覆盖重装、保留状态卸载再装、彻底卸载；Linux 上还测 controller 首次安装与原位升级。

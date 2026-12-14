@@ -290,6 +290,20 @@ pub struct Settings {
     /// 虚拟网卡开着。
     #[serde(default)]
     pub network: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_node: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_dns: Option<std::net::Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_candidates: Vec<u32>,
+    /// 本机 Core 支持阻断直出和路由接管。老 Core 不显示可操作的入口。
+    #[serde(default)]
+    pub exit_supported: bool,
+    /// Some(true) 表示已经在系统中确认了客户端的直出阻断规则。未选择时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_guard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_interface: Option<String>,
     #[serde(default)]
     pub firewall: bool,
     #[serde(default)]
