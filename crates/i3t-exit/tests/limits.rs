@@ -226,3 +226,21 @@ async fn a_udp_forward_on_a_virtual_ip_is_relayed_to_another_node_through_a_seco
     client.send("10.66.0.2", 5300, b"denied").await;
     service.assert_untouched(Duration::from_millis(300)).await;
 }
+
+/// 透明上网不经过建流：管理员改了配额和建连预算，下一个包、下一个 SYN 就按新的算，不等状态采样。
+#[tokio::test]
+async fn transparent_packets_follow_new_limits_at_once() {
+    let world = World::new().await;
+    let _ = world.gw.exit.stats();
+    world
+        .gw
+        .update(|netmap| {
+            netmap.me.exit = Some(ExitRole { quota_bytes: Some(1000), connects_per_minute: Some(1), ..ExitRole::default() });
+            netmap.internet.clients.push(node(LAPTOP));
+        })
+        .await;
+    let target = "11.0.0.20:443".parse().unwrap();
+    assert!(world.gw.exit.admit_ip_connect(node(LAPTOP), target));
+    assert!(!world.gw.exit.admit_ip_connect(node(LAPTOP), target), "每分钟只能建一次");
+    assert!(!world.gw.exit.admit_ip_packet(1024), "超过了 1000 字节的配额");
+}

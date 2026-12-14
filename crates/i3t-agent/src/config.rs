@@ -361,7 +361,7 @@ pub struct Declare {
 
 impl From<Declare> for Declared {
     fn from(declare: Declare) -> Self {
-        Self { exit: declare.exit, relay: declare.relay, relay_address: declare.relay_address }
+        Self { exit: declare.exit, relay: declare.relay, relay_address: declare.relay_address, internet_gateway: false }
     }
 }
 

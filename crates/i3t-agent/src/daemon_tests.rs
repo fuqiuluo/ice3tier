@@ -606,3 +606,36 @@ async fn changing_settings_while_the_token_file_waits_to_retry_does_not_join_aga
     drop(client);
     assert_eq!(core.shut_down().await, Outcome::Stopped);
 }
+
+/// controller 说离线的网关列在候选里，但不能新选：选了本机马上断网。它上线以后才轮到别的检查
+/// （这里的配置没开虚拟网卡，被配置检查拦下，不会真的去装阻断）。
+#[tokio::test]
+async fn an_offline_gateway_cannot_be_chosen() {
+    let core = Running::fixed(free_port());
+    let mut client = core.client().await;
+    running(&mut client).await;
+    let file = core.dir.path().join("static.json");
+    let gateway = NodeKey::generate().unwrap().public();
+    let write = |offline: bool| {
+        let mut map = serde_json::to_value(netmap(2)).unwrap();
+        map["peers"] =
+            json!([{ "id": 2, "key": gateway, "name": "office", "virtual_ip": "10.66.0.2", "inbound": false, "outbound": false }]);
+        map["internet"] = json!({ "gateways": [2], "clients": [], "offline": if offline { json!([2]) } else { json!([]) } });
+        std::fs::write(&file, serde_json::to_vec(&map).unwrap()).unwrap();
+    };
+    let message = |result: Result<Value, CallError>| match result {
+        Err(CallError::Failed(failure)) => (failure.code, failure.message),
+        other => panic!("选出口应该被拒绝：{other:?}"),
+    };
+    write(true);
+    let settings: Settings = call(&mut client, method::SETTINGS, Value::Null).await.unwrap();
+    assert_eq!((settings.exit_candidates, settings.exit_offline), (vec![2], vec![2]));
+    let (code, said) = message(call(&mut client, method::SET, set("exit-node", "2")).await);
+    assert_eq!(code, ErrorCode::BadRequest);
+    assert!(said.contains("offline"), "{said}");
+    write(false);
+    let (_, said) = message(call(&mut client, method::SET, set("exit-node", "2")).await);
+    assert!(!said.contains("offline"), "{said}");
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}

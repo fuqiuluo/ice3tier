@@ -21,8 +21,7 @@ fn internet_grants_are_independent_of_access_rules_and_revoked_at_both_ends() {
     let group = lab.group(network, "travel");
     let mut client = join_speaking(&mut lab, network, PROTOCOL_REVISION);
     let mut other = join_speaking(&mut lab, network, PROTOCOL_REVISION);
-    let hello = Hello { declared: CAN_DO_ALL, internet_gateway: true, ..super::super::testing::modern_hello("0.2.1") };
-    let mut gateway = lab.join_as(network, &hello);
+    let mut gateway = lab.join_as(network, &gateway_hello());
     let mut old = join_speaking(&mut lab, network, i3t_model::control::INTERNET_REVISION - 1);
     let member = |groups| UpdateNode { groups: Some(groups), ..UpdateNode::default() };
     lab.controller.update_node(network, client.id, &member(vec![group])).unwrap();
@@ -45,14 +44,16 @@ fn internet_grants_are_independent_of_access_rules_and_revoked_at_both_ends() {
     let i3t_model::control::ToNode::Snapshot(decoded) = serde_json::from_slice(&encoded).unwrap() else { panic!() };
     assert_eq!(decoded.exit_dns(gateway.id, Some("11.0.0.5".parse().unwrap())), Some(dns));
     assert!(other.netmap().internet.dns.is_empty() && old.netmap().internet.dns.is_empty());
-    assert_eq!(gateway.netmap().internet.clients, vec![client.id]);
+    // 网关一侧的授权只看配置：旧版本的节点也在分组里，网关认它；它自己说不懂透明上网，看不到网关，也不会发这种帧。
+    assert_eq!(gateway.netmap().internet.clients, vec![client.id, old.id]);
     assert!(gateway.netmap().me.exit.as_ref().unwrap().internet_groups.is_empty());
     assert_eq!(relations(client.netmap()), vec![(gateway.id, false, false)]);
-    assert_eq!(relations(gateway.netmap()), vec![(client.id, false, false)]);
-    assert!(other.netmap().peers.is_empty() && old.netmap().peers.is_empty());
+    assert_eq!(relations(gateway.netmap()), vec![(client.id, false, false), (old.id, false, false)]);
+    assert!(other.netmap().peers.is_empty() && old.netmap().peers.is_empty() && old.netmap().internet.gateways.is_empty());
 
     lab.controller.update_node(network, client.id, &member(vec![])).unwrap();
-    lab.settle(&mut [&mut client, &mut gateway]);
+    lab.controller.update_node(network, old.id, &member(vec![])).unwrap();
+    lab.settle(&mut [&mut client, &mut gateway, &mut old]);
     assert!(client.netmap().internet.dns.is_empty());
     assert!(client.netmap().internet.gateways.is_empty() && gateway.netmap().internet.clients.is_empty());
     assert!(client.netmap().peers.is_empty() && gateway.netmap().peers.is_empty());
@@ -572,6 +573,61 @@ fn the_proxy_view_carries_what_both_ends_report_about_their_lanes_and_how_old_it
     assert_eq!(sides, expected, "两头各自报的、和对方之间的 lane，刚报的");
     assert!(view.lane_effect.unwrap().effective);
     assert!(lab.controller.proxy(network.id, plain.id).unwrap().lanes.is_empty(), "没选 ice3proxy 的代理不列这一对的 lane");
+}
+
+/// 配了公司出口转发接口的节点的自我介绍。
+fn gateway_hello() -> Hello {
+    Hello { declared: Declared { internet_gateway: true, ..CAN_DO_ALL }, ..super::super::testing::modern_hello("0.2.1") }
+}
+
+/// 网关和客户端各自和 controller 断开、按任意顺序重连（controller 重启就是这样），两边的授权都不变：
+/// 数据面不经过 controller，不能因为谁先连上来就把对方从 netmap 里拿掉。离线只作为显示用的提示下发给客户端。
+#[test]
+fn internet_grants_do_not_follow_who_is_connected_to_the_controller() {
+    let mut lab = Lab::new();
+    let network = lab.network("office").id;
+    drop_default_rule(&lab, network);
+    let group = lab.group(network, "travel");
+    let mut client = join_speaking(&mut lab, network, PROTOCOL_REVISION);
+    let enrolled = lab.join_as(network, &gateway_hello());
+    let gateway_key = enrolled.key;
+    lab.controller.disconnect(enrolled.session);
+    let mut gateway = lab.connect_as(gateway_key, &gateway_hello()).unwrap();
+    lab.controller.update_node(network, client.id, &UpdateNode { groups: Some(vec![group]), ..UpdateNode::default() }).unwrap();
+    lab.controller.enable_exit(network, gateway.id, ExitRole { internet_groups: vec![group], ..ExitRole::default() }).unwrap();
+    lab.settle(&mut [&mut client, &mut gateway]);
+    assert_eq!(client.netmap().exit_candidates().collect::<Vec<_>>(), vec![gateway.id]);
+    assert!(!client.netmap().exit_offline(gateway.id));
+
+    // 网关和 controller 断开：客户端照旧能用它，只多一个"离线"的提示。
+    lab.controller.disconnect(gateway.session);
+    lab.settle(&mut [&mut client]);
+    assert_eq!(client.netmap().internet.gateways, vec![gateway.id]);
+    assert!(client.netmap().exit_offline(gateway.id));
+
+    // controller 重启后客户端先连上：它拿到的 netmap 里网关还在。
+    let client_key = client.key;
+    lab.controller.disconnect(client.session);
+    let mut client = lab.connect_as(client_key, &super::super::testing::modern_hello("0.1.19")).unwrap();
+    lab.settle(&mut [&mut client]);
+    assert_eq!(client.netmap().internet.gateways, vec![gateway.id]);
+    assert!(client.netmap().exit_offline(gateway.id));
+
+    // 网关重新连上：客户端的提示随之撤掉。客户端再断开，网关那边的授权也不变。
+    let mut gateway = lab.connect_as(gateway_key, &gateway_hello()).unwrap();
+    lab.settle(&mut [&mut client, &mut gateway]);
+    assert!(!client.netmap().exit_offline(gateway.id));
+    assert_eq!(gateway.netmap().internet.clients, vec![client.id]);
+    lab.controller.disconnect(client.session);
+    lab.settle(&mut [&mut gateway]);
+    assert_eq!(gateway.netmap().internet.clients, vec![client.id]);
+
+    // 网关的新版本不再声明能转发（去掉了 `[gateway]`）：存进数据库，客户端那边的授权跟着撤掉。
+    let mut client = lab.connect_as(client_key, &super::super::testing::modern_hello("0.1.19")).unwrap();
+    lab.controller.disconnect(gateway.session);
+    let mut gateway = lab.connect_as(gateway_key, &Hello { declared: CAN_DO_ALL, ..super::super::testing::modern_hello("0.2.1") }).unwrap();
+    lab.settle(&mut [&mut client, &mut gateway]);
+    assert!(client.netmap().internet.gateways.is_empty() && gateway.netmap().internet.clients.is_empty());
 }
 
 /// 一个说着指定版本节点协议的节点加入，保持在线。

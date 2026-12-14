@@ -288,7 +288,7 @@ pub(crate) fn modern_hello(version: &str) -> Hello {
     }
 }
 
-pub(crate) const CAN_DO_ALL: Declared = Declared { exit: true, relay: true, relay_address: None };
+pub(crate) const CAN_DO_ALL: Declared = Declared { exit: true, relay: true, relay_address: None, internet_gateway: false };
 
 /// 新建一个代理的请求：在 `node` 的 `bind` 上监听，经 `exit` 出去，其余取默认（`mixed`、启用、不写名字和用户名密码）。
 pub(crate) fn proxy(node: NodeId, bind: &str, exit: NodeId) -> CreateProxy {

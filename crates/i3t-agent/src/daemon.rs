@@ -103,7 +103,7 @@ pub async fn run(setup: Setup, shutdown: impl Future<Output = ()>) -> anyhow::Re
     if let Err(error) = tokio::task::spawn_blocking(move || crate::vnet::restore_client(&restore)).await? {
         tracing::error!(%error, "无法完整恢复公司出口的直出阻断，将持续重试");
     }
-    let guard = tokio::spawn(crate::vnet::watch_client(shared.state.path().to_owned()));
+    let guard = tokio::spawn(crate::vnet::watch_client());
     let mut keeper = Core {
         shared: Arc::clone(&shared),
         rpc,
@@ -326,7 +326,12 @@ impl Shared {
             exit_dns,
             exit_supported: crate::vnet::EXIT_SUPPORTED,
             exit_guard: crate::vnet::client_guard(self.state.path(), config.network.exit_node.is_some()),
-            exit_candidates: map.map(|map| map.exit_candidates().map(i3t_proto::NodeId::get).collect()).unwrap_or_default(),
+            exit_routed: crate::vnet::client_routed(),
+            exit_candidates: map.as_ref().map(|map| map.exit_candidates().map(i3t_proto::NodeId::get).collect()).unwrap_or_default(),
+            exit_offline: map
+                .as_ref()
+                .map(|map| map.exit_candidates().filter(|id| map.exit_offline(*id)).map(i3t_proto::NodeId::get).collect())
+                .unwrap_or_default(),
             gateway_interface: config.gateway.map(|gateway| gateway.interface),
             firewall: config.network.firewall,
             mtu: config.network.mtu,
@@ -575,6 +580,13 @@ impl Core {
     /// 用 `--join-token-file` 的令牌加入。连不上 controller 时返回 `Err`：隔这么久再试。
     async fn join_with_the_token<S: Future<Output = ()>>(&mut self, shutdown: Shutdown<'_, S>) -> Result<Flow, Duration> {
         let Some(token) = self.join_token.clone() else { return Ok(Flow::Keep) };
+        if crate::vnet::is_client(self.shared.state.path()) {
+            tracing::error!("公司模式的直出阻断还开着，先不用 --join-token-file 的令牌加入；执行 i3t set exit-node off 之后接着试");
+            self.set_state(CoreState::Unjoined);
+            let wait = self.delay;
+            self.delay = (self.delay * 2).min(LONGEST_RETRY);
+            return Err(wait);
+        }
         self.set_state(CoreState::Joining);
         let joining = join::join(&self.shared.state, &token, JoinOptions::default(), &self.shared.program);
         let joined = tokio::select! {
@@ -647,8 +659,7 @@ impl Core {
                         let _ = stopped.await;
                     }));
                     runtime.shutdown_timeout(TEARDOWN);
-                    #[cfg(any(target_os = "macos", windows))]
-                    crate::vnet::desktop_node_stopped();
+                    crate::vnet::node_stopped();
                     result
                 }
                 Err(error) => Err(anyhow::Error::new(error).context("建立节点的运行时")),
@@ -896,8 +907,13 @@ impl Core {
         });
         if let Some(Some(id)) = selection {
             let map = self.shared.netmap().map_err(|error| internal(t, &format!("{error:#}")))?;
-            if !map.is_some_and(|map| map.exit_candidates().any(|candidate| candidate == id)) {
+            let Some(map) = map.filter(|map| map.exit_candidates().any(|candidate| candidate == id)) else {
                 return Err((ErrorCode::BadRequest, format!("exit-node {id} is not an available authorized gateway")));
+            };
+            // 离线只是 controller 的提示，已经选中的不受影响；新选一个离线的网关会让本机马上断网，先拦下。
+            let current = Config::load(&self.shared.state.config_path()).ok().and_then(|config| config.network.exit_node);
+            if map.exit_offline(id) && current != Some(id) {
+                return Err((ErrorCode::BadRequest, format!("exit-node {id} is offline")));
             }
         }
         let exit_off = selection == Some(None);
@@ -947,6 +963,11 @@ impl Core {
                 return Flow::Keep;
             }
         };
+        // 阻断开着时连不上 controller（桌面端只放行运行中的节点的端口，系统 DNS 也被拦着），也不该为了加入网络放开它。
+        if crate::vnet::is_client(self.shared.state.path()) {
+            let _ = reply.send(Err((ErrorCode::EnrollFailed, t.rpc.exit_locked.to_owned())));
+            return Flow::Keep;
+        }
         self.set_state(CoreState::Joining);
         let options = JoinOptions { can_exit: params.can_exit, can_relay: params.can_relay };
         let joining = join::join(&self.shared.state, &params.token, options, &self.shared.program);

@@ -124,6 +124,7 @@ exit-title = Company gateway
 exit-local = Local connection
 exit-locked = Direct traffic blocked
 exit-choose = Choose gateway
+exit-offline = offline
 exit-hint = Selecting a gateway restarts the node. Network or gateway outages never switch you back to a local connection.
 exit-routed = Connected to the company gateway. Direct traffic is blocked if it fails.
 exit-waiting = Waiting for the company gateway. Direct traffic is blocked.

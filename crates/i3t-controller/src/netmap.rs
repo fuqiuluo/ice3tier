@@ -90,7 +90,11 @@ pub struct Relation {
     pub inbound: bool,
     /// 本节点可以访问对端。
     pub outbound: bool,
+    /// 本节点可以经这个对端透明上网。只由配置和数据库里的声明决定，不看对端在不在线。
     pub gateway: bool,
+    /// 上面那个网关此刻没有连着 controller。只给界面和选择时的校验用，节点转发不看它。
+    pub gateway_offline: bool,
+    /// 这个对端可以经本节点透明上网。
     pub client: bool,
 }
 
@@ -115,13 +119,14 @@ pub struct NetworkView {
 }
 
 impl NetworkView {
+    /// `client` 可以经 `gateway` 透明上网：网关声明过能转发（存在数据库里），管理员给 `client` 所在的分组授了权。
+    /// 只看配置和声明，不看谁在线：网关和 controller 断开时数据面照常工作，授权不能跟着变。
     pub(crate) fn allows_internet(&self, access: &AccessMap<'_>, client: NodeId, gateway: NodeId) -> bool {
         client != gateway
-            && self
-                .nodes
-                .get(&gateway)
-                .and_then(|node| node.exit.as_ref())
-                .is_some_and(|role| role.internet_groups.iter().any(|group| access.is_member(client, *group)))
+            && self.nodes.get(&gateway).is_some_and(|node| {
+                node.declared.internet_gateway
+                    && node.exit.as_ref().is_some_and(|role| role.internet_groups.iter().any(|group| access.is_member(client, *group)))
+            })
     }
 
     /// 从存储里读出一个网络。网络不存在时返回 `None`。
@@ -330,6 +335,7 @@ impl NetworkView {
                     })
                     .collect(),
                 gateways: relations.iter().filter_map(|(&id, r)| r.gateway.then_some(id)).collect(),
+                offline: relations.iter().filter_map(|(&id, r)| (r.gateway && r.gateway_offline).then_some(id)).collect(),
             },
         })
     }

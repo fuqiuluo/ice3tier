@@ -290,7 +290,6 @@ impl Inner {
             tx_bytes: 0,
             rx_bytes: 0,
             protocol: hello.protocol,
-            internet_gateway: hello.internet_gateway,
             update: None,
             order: None,
             enrolling,

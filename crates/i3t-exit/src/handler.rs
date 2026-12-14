@@ -82,6 +82,8 @@ pub struct Exit<S = Os, C: Datagrams = Endpoint> {
     counters: Counters,
     contexts: ContextLimit,
     limits: Limits,
+    /// 透明上网的包不经过建流，配额和建连预算靠它跟上 netmap（[`Self::follow_limits`]）。
+    limits_netmap: Mutex<watch::Receiver<Arc<Netmap>>>,
     /// 正在排空时有值：给发起方看的说明。
     draining: Mutex<Option<String>>,
     datagram_idle_timeout: Duration,
@@ -110,7 +112,11 @@ enum Admitted<S, R> {
 impl<S: System, C: Connector + Datagrams> Exit<S, C> {
     #[must_use]
     pub fn new(netmap: watch::Receiver<Arc<Netmap>>, outbound: Outbound<S>, connector: Arc<C>) -> Self {
+        // 第一次问的时候按当时的 netmap 配置一次。
+        let mut limits_netmap = netmap.clone();
+        limits_netmap.mark_changed();
         Self {
+            limits_netmap: Mutex::new(limits_netmap),
             netmap,
             outbound,
             connector,
@@ -166,13 +172,24 @@ impl<S: System, C: Connector + Datagrams> Exit<S, C> {
     /// 透明上网的内层 IP 包与代理流量共用账期。
     #[must_use]
     pub fn admit_ip_packet(&self, bytes: usize) -> bool {
+        self.follow_limits();
         self.limits.admit_datagram(bytes)
     }
 
     /// 与代理出口共用每个节点、每个目标地址的建连预算。透明转发以初始 SYN 计数。
     #[must_use]
     pub fn admit_ip_connect(&self, peer: NodeId, target: SocketAddr) -> bool {
+        self.follow_limits();
         self.limits.admit_connect(peer, &target.to_string())
+    }
+
+    /// netmap 换过就按新的配额和建连预算配置，下一个包就按新的算。代理的流在建流时配置；透明上网没有建流这一步，
+    /// 每个包都要经过这里，所以只比一下 netmap 的版本计数，换了才配置。
+    fn follow_limits(&self) {
+        let mut netmap = self.limits_netmap.lock().expect("limits netmap mutex poisoned");
+        if netmap.has_changed().unwrap_or(false) {
+            self.limits.configure(netmap.borrow_and_update().me.exit.as_ref());
+        }
     }
 
     /// 返回当前配额用量，供装配层定期持久化，并在下次启动时通过 [`with_quota_state`](Self::with_quota_state) 恢复。

@@ -138,6 +138,7 @@ exit-title = 公司出口
 exit-local = 本地直连
 exit-locked = 直连已锁定
 exit-choose = 选择出口
+exit-offline = 离线
 exit-hint = 选择后重启节点。断网或出口失联时不会自动恢复本地直连。
 exit-routed = 已连接公司网关。出口不可用时阻断直连。
 exit-waiting = 正在等待公司出口，已阻断本地直连。

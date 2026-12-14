@@ -1,8 +1,8 @@
 //! 每次只选一个出口，切换时重建引擎。物理路径切换不重建 TUN 或流表。
 //! 此处只承载透明上网，不接受从出口主动发起的连接。
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use i3t_model::internet::not_public;
@@ -16,12 +16,31 @@ pub enum InternetMode {
     #[default]
     Off,
     Client(NodeId),
-    /// 节点装好 Linux 转发规则之后才启用。两个方向都扣除出口账期配额。
+    /// 只在 `ready` 说能转发时转发。两个方向都扣除出口账期配额。
     Gateway {
-        local: Arc<std::collections::BTreeSet<Ipv4Addr>>,
+        ready: Readiness,
         charge: Arc<dyn Fn(usize) -> bool + Send + Sync>,
         connect: Arc<dyn Fn(NodeId, std::net::SocketAddr) -> bool + Send + Sync>,
     },
+}
+
+/// 网关此刻能不能转发，能的话本机有哪些 IPv4 地址（发往它们的请求一律拒绝）。巡检写，引擎每个包读。
+/// 虚拟网卡重装时同一个值留着用，新网卡在第一次对账之前不转发。
+#[derive(Clone, Default)]
+pub struct Readiness(Arc<RwLock<Option<Arc<BTreeSet<Ipv4Addr>>>>>);
+
+impl Readiness {
+    /// 换成对账的结果。返回能不能转发是不是变了。
+    pub fn set(&self, local: Option<Arc<BTreeSet<Ipv4Addr>>>) -> bool {
+        let mut current = self.0.write().expect("readiness lock poisoned");
+        let changed = current.is_some() != local.is_some();
+        *current = local;
+        changed
+    }
+
+    fn local(&self) -> Option<Arc<BTreeSet<Ipv4Addr>>> {
+        self.0.read().expect("readiness lock poisoned").clone()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -81,25 +100,42 @@ impl Flows {
         if protocol == TCP {
             life.tcp(flags, now);
         } else {
-            life.deadline = now + Duration::from_secs(if protocol == UDP { 180 } else { 30 });
+            life.deadline = now + idle(protocol);
         }
         true
     }
 
-    fn accept(&mut self, flow: &Flow, flags: Option<u8>, now: Instant) -> bool {
+    fn accept(&mut self, flow: &Flow, reply: Reply, now: Instant) -> bool {
         let Some(life) = self.entries.get_mut(flow) else { return false };
         if life.deadline <= now {
             return false;
         }
-        if let Some(flags) = flags {
-            if flags & RST != 0 {
+        match reply {
+            Reply::Tcp(flags) if flags & RST != 0 => {
                 self.entries.remove(flow);
-            } else {
-                life.tcp(flags, now);
             }
+            Reply::Tcp(flags) => life.tcp(flags, now),
+            // 只收不发的 UDP 流（推送、下行的媒体）靠回包续期，和 Linux 的连接跟踪一样。
+            Reply::Other => life.deadline = now + idle(flow.protocol),
+            Reply::Error => {}
         }
         true
     }
+}
+
+/// 客户端收到的回包对它所属的那条流意味着什么。
+#[derive(Clone, Copy)]
+enum Reply {
+    Tcp(u8),
+    /// UDP 和 ICMP 回显的应答：续期。
+    Other,
+    /// ICMP 差错：只检查它引用的流还在，不续期也不关闭。
+    Error,
+}
+
+/// 非 TCP 的流多久没有包就忘掉。
+fn idle(protocol: u8) -> Duration {
+    Duration::from_secs(if protocol == UDP { 180 } else { 30 })
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -159,9 +195,11 @@ impl Internet {
         Self { mode, ..Self::default() }
     }
 
+    /// 撤权（或者网关从 netmap 里没了）时清掉流表，之后的回包一律不收。网关暂时报告没装虚拟网卡不算撤权：
+    /// 那时发不出也收不到，等它恢复，原来的连接还能接着用。
     pub(super) fn updated(&self, index: &Index) {
         if let InternetMode::Client(id) = self.mode
-            && !index.by_id.get(&id).is_some_and(|peer| self.authorized(*peer))
+            && !index.by_id.get(&id).is_some_and(|peer| peer.gateway)
         {
             self.flows.lock().expect("internet mutex poisoned").entries.clear();
         }
@@ -209,8 +247,9 @@ impl Internet {
         }
         match &self.mode {
             InternetMode::Off => false,
-            InternetMode::Gateway { charge, connect, local } => {
-                if ip.source() != peer.ip || local.is_empty() || local.contains(&ip.destination()) {
+            InternetMode::Gateway { charge, connect, ready } => {
+                let Some(local) = ready.local() else { return false };
+                if ip.source() != peer.ip || local.contains(&ip.destination()) {
                     return false;
                 }
                 let Some(flow) = request(ip, index) else { return false };
@@ -226,9 +265,14 @@ impl Internet {
             }
             InternetMode::Client(_) => {
                 let Some(flow) = response(ip, index.own, index) else { return false };
-                // ICMP 差错只检查引用的会话，不能续期或关闭它。
-                let flags = (ip.protocol() == TCP).then(|| ip.payload()[13]);
-                self.flows.lock().expect("internet mutex poisoned").accept(&flow, flags, Instant::now())
+                let reply = if ip.is_icmp_error() {
+                    Reply::Error
+                } else if ip.protocol() == TCP {
+                    Reply::Tcp(ip.payload()[13])
+                } else {
+                    Reply::Other
+                };
+                self.flows.lock().expect("internet mutex poisoned").accept(&flow, reply, Instant::now())
             }
         }
     }
@@ -251,18 +295,35 @@ mod tests {
         }
         assert!(!flows.remember(key(65_000), SYN, now));
         assert!(flows.remember(Flow { protocol: UDP, remote_port: 53, ..key(1) }, 0, now));
-        assert!(flows.accept(&key(1), Some(RST), now));
-        assert!(!flows.accept(&key(1), Some(0x10), now));
+        assert!(flows.accept(&key(1), Reply::Tcp(RST), now));
+        assert!(!flows.accept(&key(1), Reply::Tcp(0x10), now));
         assert!(flows.remember(key(2), RST, now));
-        assert!(!flows.accept(&key(2), Some(0x10), now));
-        assert!(flows.accept(&key(3), Some(FIN), now));
+        assert!(!flows.accept(&key(2), Reply::Tcp(0x10), now));
+        assert!(flows.accept(&key(3), Reply::Tcp(FIN), now));
         assert!(flows.remember(key(3), 0x10, now));
         assert!(flows.remember(key(4), 0x10, now));
         assert!(flows.remember(key(5), FIN, now));
-        assert!(flows.accept(&key(5), Some(0x10), now));
+        assert!(flows.accept(&key(5), Reply::Tcp(0x10), now));
         let later = now + Duration::from_secs(121);
         assert!(flows.remember(key(65_000), SYN, later));
-        assert!(flows.accept(&key(4), Some(0x10), later));
+        assert!(flows.accept(&key(4), Reply::Tcp(0x10), later));
         assert_eq!(flows.entries.len(), 3);
+    }
+
+    /// 客户端只发过一次请求、之后一直在收的 UDP 流：回包续期，不会在 180 秒时被掐断。ICMP 差错不续期。
+    #[test]
+    fn replies_keep_a_receive_only_udp_flow_alive_but_icmp_errors_do_not() {
+        let mut flows = Flows::default();
+        let now = Instant::now();
+        let stream = Flow { protocol: UDP, remote_port: 4444, ..key(40_000) };
+        assert!(flows.remember(Flow { protocol: UDP, remote_port: 4444, ..key(40_000) }, 0, now));
+        for second in 1..=200 {
+            assert!(flows.accept(&stream, Reply::Other, now + Duration::from_secs(second)), "第 {second} 秒的回包被丢了");
+        }
+        let quiet = now + Duration::from_secs(200);
+        for second in 1..180 {
+            assert!(flows.accept(&stream, Reply::Error, quiet + Duration::from_secs(second)));
+        }
+        assert!(!flows.accept(&stream, Reply::Other, quiet + Duration::from_secs(180)));
     }
 }

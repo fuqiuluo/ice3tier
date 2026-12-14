@@ -296,12 +296,18 @@ pub struct Settings {
     pub exit_dns: Option<std::net::Ipv4Addr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exit_candidates: Vec<u32>,
+    /// `exit_candidates` 里 controller 此刻看不到在线的。只是提示：已经选中的照常使用，没选的不让新选。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_offline: Vec<u32>,
     /// 本机 Core 支持阻断直出和路由接管。老 Core 不显示可操作的入口。
     #[serde(default)]
     pub exit_supported: bool,
     /// Some(true) 表示已经在系统中确认了客户端的直出阻断规则。未选择时为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_guard: Option<bool>,
+    /// 经出口的路由和放行已经配好。网卡装着但还没配好时为假：这时业务流量仍被阻断，巡检在接着配。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exit_routed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_interface: Option<String>,
     #[serde(default)]

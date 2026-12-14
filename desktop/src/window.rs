@@ -392,14 +392,18 @@ impl Panel {
             for gateway in &exit.candidates {
                 let id = gateway.id;
                 let chosen = Some(id) == exit.selected;
-                let label = if chosen { format!("✓ {}", gateway.label) } else { gateway.label.clone() };
+                let label = if gateway.offline { format!("{} · {}", gateway.label, t!("exit-offline")) } else { gateway.label.clone() };
+                let label = if chosen { format!("✓ {label}") } else { label };
                 card = card.child(
-                    Button::new(SharedString::from(format!("exit-node-{id}"))).small().w_full().label(label).disabled(chosen).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                    Button::new(SharedString::from(format!("exit-node-{id}")))
+                        .small()
+                        .w_full()
+                        .label(label)
+                        .disabled(chosen || gateway.offline)
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.choosing_exit = false;
                             this.act(Action::ExitNode(Some(id)), cx);
-                        }),
-                    ),
+                        })),
                 );
             }
         }
@@ -836,7 +840,7 @@ mod tests {
         let mut node = node(CoreState::Running, role);
         node.exit = Some(Exit {
             selected,
-            candidates: vec![crate::core::Gateway { id: 7, label: "Office · #7".to_owned() }],
+            candidates: vec![crate::core::Gateway { id: 7, label: "Office · #7".to_owned(), offline: false }],
             state: if selected.is_some() { ExitState::Routed } else { ExitState::Local },
             can_select: true,
         });
@@ -868,6 +872,19 @@ mod tests {
         window.simulate_prompt_answer(&t!("exit-confirm"));
         window.run_until_parked();
         assert_eq!(acted(&mut sent), Some(Action::ExitNode(None)));
+    }
+
+    /// controller 说离线的网关列出来但不能新选：选了本机马上断网。已经选中的照常显示。
+    #[gpui_kit::test]
+    fn an_offline_gateway_is_listed_but_cannot_be_chosen(cx: &mut TestAppContext) {
+        let mut link = with_exit(Role::Operator, None);
+        if let Link::Connected(node) = &mut link {
+            node.exit.as_mut().unwrap().candidates[0].offline = true;
+        }
+        let (_, window, mut sent) = open(cx, link);
+        click(window, "exit-picker");
+        click(window, "exit-node-7");
+        assert!(acted(&mut sent).is_none());
     }
 
     #[gpui_kit::test]

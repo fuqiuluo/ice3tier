@@ -71,6 +71,8 @@ pub struct Exit {
 pub struct Gateway {
     pub id: u32,
     pub label: String,
+    /// controller 此刻看不到它在线。只是提示：选中的照常用，没选的不能新选。
+    pub offline: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +102,7 @@ impl Exit {
                     Some(ip) => format!("{label} · DNS {ip}"),
                     None => label,
                 };
-                Gateway { id, label }
+                Gateway { id, label, offline: settings.exit_offline.contains(&id) }
             })
             .collect();
         candidates.sort_by(|a, b| a.label.cmp(&b.label));
@@ -115,7 +117,7 @@ impl Exit {
             None => ExitState::Local,
             Some(_) if settings.exit_guard != Some(true) => ExitState::GuardUnknown,
             Some(id) if !installed || !settings.exit_candidates.contains(&id) => ExitState::Blocked,
-            Some(id) if !online || route(id).is_none_or(|r| matches!(r.route, Route::None)) => ExitState::Waiting,
+            Some(id) if !online || !settings.exit_routed || route(id).is_none_or(|r| matches!(r.route, Route::None)) => ExitState::Waiting,
             Some(_) => ExitState::Routed,
         };
         let can_select = available && installed && online && state != ExitState::GuardUnknown;
@@ -533,6 +535,8 @@ mod tests {
         assert_eq!(with_dns.label().as_deref(), Some("Office · #1 · DNS 11.0.0.14"));
         assert_eq!(with_dns.candidates.iter().filter(|g| g.label.contains("DNS")).count(), 1);
         settings.exit_dns = None;
+        assert_eq!(read(&settings, Some(&status)).state, ExitState::Waiting, "经网卡的路由还没配好");
+        settings.exit_routed = true;
         let connected = read(&settings, Some(&status));
         assert_eq!(connected.label().as_deref(), Some("Office · #1"));
         assert_eq!(connected.state, ExitState::Routed);

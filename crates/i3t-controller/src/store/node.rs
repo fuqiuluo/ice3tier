@@ -510,7 +510,8 @@ mod tests {
         node.name = "nas-01".to_owned();
         node.groups = [store.insert_group(network, "servers").unwrap(), store.insert_group(network, "home").unwrap()].into();
         store.set_node_groups(id, &node.groups).unwrap();
-        node.declared = Declared { exit: true, relay: true, relay_address: Some("203.0.113.9:40330".parse().unwrap()) };
+        node.declared =
+            Declared { exit: true, relay: true, relay_address: Some("203.0.113.9:40330".parse().unwrap()), internet_gateway: true };
         node.forward_target = true;
         node.relay = Some(RelaySettings { bandwidth_mbps: Some(200) });
         node.exit = Some(ExitRole { ports: None, lan: true, ..ExitRole::default() });
