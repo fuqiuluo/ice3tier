@@ -1639,6 +1639,25 @@ def internet(lab: Lab, work: Path, t: Checks) -> None:
     b.host.run("ip", "route", "replace", "default", "via", via, "dev", "up0")
     back = eventually_value(lambda: seen(web.ip, timeout=1), lambda value: value == b.host.ip, timeout=20)
     t.check("网关上游恢复后自动接着转发", back == b.host.ip, back + tail(b.read_log(), 8))
+    # 防火墙重载清掉了防伪造规则：两种角色的巡检都把它装回去，经网卡的业务接着通。
+    for node, role in ((b, "网关"), (a, "客户端")):
+        node.host.run("nft", "delete", "table", "ip", "i3t0")
+        wait_until(lambda: "table ip i3t0" in node.host.run("nft", "list", "tables").stdout,  # noqa: B023 - 当场等完
+                   timeout=15, what=f"{role}装回防伪造规则")
+    again = eventually_value(lambda: seen(web.ip, timeout=1), lambda value: value == b.host.ip, timeout=20)
+    t.check("防伪造规则装回之后接着经公司出口上网", again == b.host.ip, again)
+    # 客户端的基础阻断有一层没能确认（IPv6 的优先级被别人占了）：经网卡的放行收回，状态是 pending；冲突解除后自己恢复。
+    foreign = ("pref", "15913", "to", "2001:db8:ffff::/48", "lookup", "main")
+    a.host.run("ip", "-6", "rule", "add", *foreign)
+    wait_until(lambda: not seen(web.ip, timeout=1), timeout=15, what="基础阻断没确认时收回经网卡的放行")
+    status = a.i3t("status", check=True).stdout
+    t.check("基础阻断没确认时报告 pending，也不能直出",
+            any("exit-route" in line and "pending" in line for line in status.splitlines()) and not ipv6_ok(), status[:600])
+    a.host.run("ip", "-6", "rule", "del", *foreign)
+    resumed = eventually_value(lambda: seen(web.ip, timeout=1), lambda value: value == b.host.ip, timeout=20)
+    status = a.i3t("status", check=True).stdout
+    t.check("冲突解除后自己恢复经公司出口上网", resumed == b.host.ip and
+            any("exit-route" in line and "on" in line.split() for line in status.splitlines()), resumed + status[:600])
     echo = udp_dial(a.host, web.ip, 5353, b"hello")
     t.check("UDP 从同一公司出口出去", bytes.fromhex(echo.get("data", "")).startswith(b.host.ip.encode()), str(echo))
     t.check("ICMP Echo 经网关往返", received(ping(a, web.ip, count=2)) == 2)

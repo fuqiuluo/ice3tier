@@ -351,6 +351,41 @@ async fn gateway_rejects_spoofed_sources_lan_and_ungranted_or_revoked_peers() {
     w.nothing_to_kernel().await;
 }
 
+/// 网关暂停时回包也不发回入口（也不计费）；流表留着，恢复后原来的连接接着回。
+#[tokio::test]
+async fn a_paused_gateway_holds_the_replies_too() {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false)]), &[]);
+    map.me.exit = Some(i3t_model::netmap::ExitRole::default());
+    map.internet.clients = vec![node(2)];
+    let ready = super::Readiness::default();
+    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    let charged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let charge = {
+        let charged = Arc::clone(&charged);
+        Arc::new(move |len| {
+            charged.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+            true
+        })
+    };
+    let mode = InternetMode::Gateway { ready: ready.clone(), charge, connect: Arc::new(|_, _| true) };
+    let mut w = world_internet(map, &[2], Duration::ZERO, Some(NODE_PORT), mode);
+    let remote = [11, 22, 33, 44];
+    let query = udp(B, remote, (43000, 443), b"hello");
+    w.peer_sends(2, internet_frame(&query));
+    assert_eq!(w.kernel_gets().await, query);
+    let reply = udp(remote, B, (443, 43000), b"world");
+    w.app_sends(reply.clone());
+    assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&reply))));
+    ready.set(None);
+    let before = charged.load(std::sync::atomic::Ordering::Relaxed);
+    w.app_sends(reply.clone());
+    w.nothing_on_wire().await;
+    assert_eq!(charged.load(std::sync::atomic::Ordering::Relaxed), before, "没发出去的回包不计费");
+    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    w.app_sends(reply.clone());
+    assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&reply))));
+}
+
 /// 合着 `packets` 的一帧。
 fn bundle(packets: &[&[u8]]) -> Vec<u8> {
     let mut frame = Vec::new();
