@@ -66,15 +66,19 @@ pub fn install_firewall(machine: &mut impl Machine, platform: Platform, plan: &P
     }
 }
 
-/// 防伪造规则装在哪一种后端里。
-enum GuardTable {
-    /// nftables 表，带着装好之后读回来的规范写法。
-    Nft(String),
+/// 防伪造规则装进了哪一种后端。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardBackend {
+    Nft,
     Raw,
 }
 
 /// 装防伪造规则：优先 nftables 表，装不上时改用 iptables 的 raw 表。`found` 是预先列出的 raw 表规则。
-fn install_guard(machine: &mut impl Machine, plan: &Plan, found: Result<Vec<GuardRule>, CommandError>) -> Result<GuardTable, CommandError> {
+fn install_guard(
+    machine: &mut impl Machine,
+    plan: &Plan,
+    found: Result<Vec<GuardRule>, CommandError>,
+) -> Result<GuardBackend, CommandError> {
     match machine.run(Program::Nft, &args(&["-f", "-"]), Some(&linux::guard_script(&plan.device, plan.own, plan.cidr))) {
         Ok(_) => {
             // nftables 表已生效：清理此前无 nft 时添加的 raw 表防伪造规则。若无法读取 raw 表（如缺少 iptables、
@@ -84,12 +88,18 @@ fn install_guard(machine: &mut impl Machine, plan: &Plan, found: Result<Vec<Guar
                     let _stale = delete_guard_rule(machine, rule);
                 }
             }
-            // 读不回来也算装上了：下一次对账读到的和它不一样，再装一遍。
-            Ok(GuardTable::Nft(guard_table(machine, &plan.device).unwrap_or_default()))
+            Ok(GuardBackend::Nft)
         }
         // 没有 nft，或者有却装不上这张表（nftables 0.9.1 之前不认 `priority raw`、内核没有 nf_tables 等）：改用 iptables 的 raw 表。
-        Err(nft) => install_raw_guard(machine, plan, found).map(|()| GuardTable::Raw).map_err(|raw| guard_error(nft, raw)),
+        Err(nft) => install_raw_guard(machine, plan, found).map(|()| GuardBackend::Raw).map_err(|raw| guard_error(nft, raw)),
     }
+}
+
+/// [`Guard`] 上次确认过的规则。
+enum GuardTable {
+    /// nftables 表，带着装好之后读回来的规范写法。
+    Nft(String),
+    Raw,
 }
 
 fn guard_table(machine: &mut impl Machine, device: &str) -> Result<String, CommandError> {
@@ -118,22 +128,27 @@ impl Guard {
     ///
     /// # Errors
     ///
-    /// 两种后端都装不上。
+    /// 两种后端都装不上，或者装完读不回来：这一轮没能确认。
     pub fn reconcile(&mut self, machine: &mut impl Machine) -> Result<(), CommandError> {
         match &self.installed {
             Some(GuardTable::Nft(known)) if guard_table(machine, &self.plan.device).is_ok_and(|table| table == *known) => {
                 return Ok(());
             }
-            // raw 表的安装本身先核对第 1、2 条，对的就不动。
+            // raw 表的安装本身先核对第 1、2 条，对的就不动。iptables 用不了了（比如换成了只有 nft 的系统）就重新选后端。
             Some(GuardTable::Raw) => {
                 let found = raw_guard_rules(machine);
-                return install_raw_guard(machine, &self.plan, found);
+                if install_raw_guard(machine, &self.plan, found).is_ok() {
+                    return Ok(());
+                }
             }
             _ => {}
         }
         self.installed = None;
         let found = raw_guard_rules(machine);
-        self.installed = Some(install_guard(machine, &self.plan, found)?);
+        self.installed = Some(match install_guard(machine, &self.plan, found)? {
+            GuardBackend::Nft => GuardTable::Nft(guard_table(machine, &self.plan.device)?),
+            GuardBackend::Raw => GuardTable::Raw,
+        });
         Ok(())
     }
 }
@@ -368,6 +383,8 @@ pub(crate) mod fake {
         /// INPUT 链里有规则就有 `filter` 表，`raw` 表的链里有规则就有 `raw` 表。
         pub(crate) legacy_unreadable: bool,
         pub(crate) no_resolver: bool,
+        /// `nft list table` 失败（读的时候出了别的错）。装表照常。
+        pub(crate) unlistable: bool,
         pub(crate) log: Vec<String>,
     }
 
@@ -453,7 +470,9 @@ pub(crate) mod fake {
                 }
                 Program::Nft if line.starts_with("list table ip ") => {
                     let name = &line["list table ip ".len()..];
-                    if self.tables.contains(name) {
+                    if self.unlistable {
+                        Err(failed(program, 1, "Error: cache initialization failed: Interrupted system call"))
+                    } else if self.tables.contains(name) {
                         Ok(format!("table ip {name} {{\n\tchain guard {{\n\t}}\n}}\n"))
                     } else {
                         Err(failed(program, 1, "Error: No such file or directory"))
@@ -545,6 +564,28 @@ mod tests {
 
         let mut fake = Fake { missing: vec![Program::Nft, Program::Iptables], ..Fake::default() };
         assert!(Guard::new(&plan("i3t0")).reconcile(&mut fake).is_err());
+    }
+
+    /// 装完读不回来的表不算确认，下一轮重来；raw 表那边的 iptables 用不了了（升级成只有 nft 的系统）就改回 nftables。
+    #[test]
+    fn the_guard_counts_only_once_read_back_and_leaves_a_broken_iptables() {
+        let mut fake = Fake { unlistable: true, ..Fake::default() };
+        let mut guard = Guard::new(&plan("i3t0"));
+        assert!(guard.reconcile(&mut fake).is_err(), "表写进去了，可是读不回来");
+        assert!(fake.tables.contains("i3t0"));
+        fake.unlistable = false;
+        guard.reconcile(&mut fake).unwrap();
+
+        let mut fake = Fake { nft_rejects: Some(TOO_OLD), ..Fake::default() };
+        let mut guard = Guard::new(&plan("i3t0"));
+        guard.reconcile(&mut fake).unwrap();
+        assert_eq!(fake.raw, [GUARD, TO_US]);
+        (fake.nft_rejects, fake.missing) = (None, vec![Program::Iptables]);
+        guard.reconcile(&mut fake).unwrap();
+        assert!(fake.tables.contains("i3t0"));
+        fake.log.clear();
+        guard.reconcile(&mut fake).unwrap();
+        assert_eq!(fake.log, ["nft list table ip i3t0"], "之后按 nftables 核对");
     }
 
     #[test]

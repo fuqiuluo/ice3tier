@@ -210,8 +210,8 @@ fn secure_routes(machine: &mut impl Machine, family: &str, plan: Option<&Plan>, 
     result
 }
 
-/// 客户端的阻断在本网络命名空间里的样子。巡检每一轮按顺序调用 [`Self::protect`]、[`Self::route`]、[`Self::permit`]：
-/// 基础阻断不看网卡和解析器，网卡的参数错了、路由装不上，都不妨碍它；经网卡的放行只在这一轮其余各步都确认之后才加上，
+/// 客户端的阻断在本网络命名空间里的样子。巡检每一轮调用 [`Self::protect`]、[`Self::route`]、[`Self::permit`]：
+/// 基础阻断不看网卡和解析器，网卡的参数错了、路由装不上，都不妨碍它；经网卡的放行只在这一轮其余各项都确认之后才加上，
 /// 否则收回。
 pub struct ClientRules {
     mark: u32,
@@ -276,7 +276,8 @@ impl ClientRules {
     ///
     /// # Errors
     ///
-    /// nft 装不上。这时内核里还是原来那张表；下一轮的 [`Self::protect`] 不再认它，按不放行重装。
+    /// nft 装不上，或者装了读不回来。这时内核里可能还是原来那张表，也可能已经放行了：调用方先停止经网关收发，
+    /// 下一轮的 [`Self::protect`] 不再认这张表，按不放行重装。
     pub fn permit(&mut self, machine: &mut impl Machine, tunnel: Option<(&Plan, Option<Ipv4Addr>)>) -> Result<(), CommandError> {
         if self.table.is_some() && self.permitted.as_ref().map(|(plan, dns)| (plan, *dns)) == tunnel {
             return Ok(());

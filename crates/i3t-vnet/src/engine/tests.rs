@@ -254,6 +254,13 @@ fn whole(packet: &[u8]) -> Vec<u8> {
     frame
 }
 
+/// 经 `gateway` 上网、本端已经就绪的客户端。
+fn client_of(gateway: NodeId) -> InternetMode {
+    let ready = super::Gate::default();
+    ready.set(true);
+    InternetMode::Client { gateway, ready }
+}
+
 fn internet_frame(packet: &[u8]) -> Vec<u8> {
     let mut frame = whole(packet);
     PacketHeader::on_internet(&mut frame);
@@ -264,7 +271,7 @@ fn internet_frame(packet: &[u8]) -> Vec<u8> {
 async fn internet_only_accepts_replies_for_the_selected_gateway_and_live_flow() {
     let mut map = netmap(&serde_json::json!([peer(2, false, false), peer(3, false, false)]), &[]);
     map.internet.gateways = vec![node(2), node(3)];
-    let mut w = world_internet(map.clone(), &[2, 3], Duration::ZERO, Some(NODE_PORT), InternetMode::Client(node(2)));
+    let mut w = world_internet(map.clone(), &[2, 3], Duration::ZERO, Some(NODE_PORT), client_of(node(2)));
     let remote = [11, 22, 33, 44];
     let out = tcp(ME, remote, (43000, 443), 0x02);
     let reply = tcp(remote, ME, (443, 43000), 0x12);
@@ -297,7 +304,7 @@ async fn internet_only_accepts_replies_for_the_selected_gateway_and_live_flow() 
 async fn a_gateway_briefly_without_its_adapter_keeps_the_flows() {
     let mut map = netmap(&serde_json::json!([peer(2, false, false)]), &[]);
     map.internet.gateways = vec![node(2)];
-    let mut w = world_internet(map.clone(), &[2], Duration::ZERO, Some(NODE_PORT), InternetMode::Client(node(2)));
+    let mut w = world_internet(map.clone(), &[2], Duration::ZERO, Some(NODE_PORT), client_of(node(2)));
     let remote = [11, 22, 33, 44];
     let out = tcp(ME, remote, (43000, 443), 0x02);
     let reply = tcp(remote, ME, (443, 43000), 0x12);
@@ -384,6 +391,58 @@ async fn a_paused_gateway_holds_the_replies_too() {
     ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
     w.app_sends(reply.clone());
     assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&reply))));
+}
+
+/// 网关暂停之前已经排着等建连的回包，建连之后也不发。
+#[tokio::test]
+async fn a_paused_gateway_drops_the_replies_waiting_for_a_connection() {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false)]), &[]);
+    map.me.exit = Some(i3t_model::netmap::ExitRole::default());
+    map.internet.clients = vec![node(2)];
+    let ready = super::Readiness::default();
+    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    let mode = InternetMode::Gateway { ready: ready.clone(), charge: Arc::new(|_| true), connect: Arc::new(|_, _| true) };
+    let mut w = world_internet(map, &[], Duration::from_millis(200), Some(NODE_PORT), mode);
+    let remote = [11, 22, 33, 44];
+    let query = udp(B, remote, (43000, 443), b"hello");
+    w.peer_sends(2, internet_frame(&query));
+    assert_eq!(w.kernel_gets().await, query);
+    let reply = udp(remote, B, (443, 43000), b"world");
+    w.app_sends(reply.clone());
+    // 等引擎把回包放进等待队列，再暂停。
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    ready.set(None);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    w.nothing_on_wire().await;
+    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    w.app_sends(reply.clone());
+    assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&reply))));
+}
+
+/// 客户端这一端没就绪（巡检没确认，或者系统里的放行收回失败）时两个方向都不经网关；流表留着，就绪之后原来的连接接着用。
+#[tokio::test]
+async fn a_client_whose_gate_is_closed_neither_sends_nor_takes() {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false)]), &[]);
+    map.internet.gateways = vec![node(2)];
+    let ready = super::Gate::default();
+    let mode = InternetMode::Client { gateway: node(2), ready: ready.clone() };
+    let mut w = world_internet(map, &[2], Duration::ZERO, Some(NODE_PORT), mode);
+    let remote = [11, 22, 33, 44];
+    let out = tcp(ME, remote, (43000, 443), 0x02);
+    let reply = tcp(remote, ME, (443, 43000), 0x12);
+    w.app_sends(out.clone());
+    w.nothing_on_wire().await;
+    assert!(ready.set(true));
+    w.app_sends(out.clone());
+    assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&out))));
+    assert!(ready.set(false));
+    w.peer_sends(2, internet_frame(&reply));
+    w.nothing_to_kernel().await;
+    w.app_sends(out);
+    w.nothing_on_wire().await;
+    ready.set(true);
+    w.peer_sends(2, internet_frame(&reply));
+    assert_eq!(w.kernel_gets().await, reply);
 }
 
 /// 合着 `packets` 的一帧。

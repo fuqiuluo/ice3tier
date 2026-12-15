@@ -1653,6 +1653,10 @@ def internet(lab: Lab, work: Path, t: Checks) -> None:
     status = a.i3t("status", check=True).stdout
     t.check("基础阻断没确认时报告 pending，也不能直出",
             any("exit-route" in line and "pending" in line for line in status.splitlines()) and not ipv6_ok(), status[:600])
+    # 防伪造规则跟着网卡，各项各自维护：基础阻断没确认时也照样装回。
+    a.host.run("nft", "delete", "table", "ip", "i3t0")
+    wait_until(lambda: "table ip i3t0" in a.host.run("nft", "list", "tables").stdout, timeout=15,
+               what="基础阻断没确认时客户端照样装回防伪造规则")
     a.host.run("ip", "-6", "rule", "del", *foreign)
     resumed = eventually_value(lambda: seen(web.ip, timeout=1), lambda value: value == b.host.ip, timeout=20)
     status = a.i3t("status", check=True).stdout

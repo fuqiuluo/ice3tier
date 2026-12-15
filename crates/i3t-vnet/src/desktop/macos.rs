@@ -225,7 +225,7 @@ fn scutil(machine: &mut impl Machine, script: &str) -> Result<String, CommandErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop::{Client, base, grant, withdraw};
+    use crate::desktop::{Client, base, grant, routes, withdraw};
 
     fn plan() -> Plan {
         Plan { device: "utun8".into(), own: Ipv4Addr::new(10, 66, 1, 2), cidr: "10.66.0.0/16".parse().unwrap() }
@@ -262,6 +262,7 @@ mod tests {
         fail_revoke: bool,
         fail_route: bool,
         fail_dns: bool,
+        fail_clear: bool,
         routes: Vec<String>,
         dns: String,
         unlocked: bool,
@@ -313,6 +314,9 @@ mod tests {
                         assert!(script.contains("d.add ServerAddresses * 1.1.1.1\n"));
                         self.dns = "0 : 1.1.1.1\nInterfaceName : utun8\n".into();
                     } else if script == format!("remove {DNS}\n") {
+                        if self.fail_clear {
+                            return Err(error(program, "SCDynamicStore busy"));
+                        }
                         self.dns.clear();
                     }
                     self.dns.clone()
@@ -323,19 +327,18 @@ mod tests {
         }
     }
 
-    /// 巡检的一轮：基础阻断，经网卡的路由和解析器，都确认了才放行，否则收回。
+    /// 巡检的一轮：基础阻断、经网卡的路由和解析器各自确认，都确认了才放行，否则收回。
     fn check(state: &mut Client, machine: &mut Mock, tunnel: Option<(&Plan, Option<Ipv4Addr>)>) -> Result<(), CommandError> {
-        let ready = base(state, machine).and_then(|()| match tunnel {
-            Some((plan, dns)) => state.guard.routes(machine, plan, dns),
+        let base = base(state, machine);
+        let path = match tunnel {
+            Some((plan, dns)) => routes(state, machine, plan, dns),
             None => Ok(()),
-        });
-        match ready {
-            Ok(()) => grant(state, machine, tunnel.map(|(plan, _)| plan)),
-            Err(error) => {
-                let _withdrawn = grant(state, machine, None);
-                Err(error)
-            }
+        };
+        let permitted = base.and(path).and_then(|()| grant(state, machine, tunnel.map(|(plan, _)| plan)));
+        if permitted.is_err() {
+            let _withdrawn = grant(state, machine, None);
         }
+        permitted
     }
 
     #[test]
@@ -348,16 +351,14 @@ mod tests {
         let plan = plan();
         let tunnel = Some((&plan, Some(Ipv4Addr::new(1, 1, 1, 1))));
         assert!(check(&mut state, &mut machine, tunnel).is_err());
-        assert!(machine.routes.is_empty(), "阻断没确认就不装经网卡的路由");
         assert!(!state.guard.check(&mut machine).unwrap());
+        // 阻断没确认时业务也引进网卡：网卡那边不转，总比走物理网卡好。解析器跟着放行一起收回。
+        assert_eq!(machine.routes, ["0.0.0.0/1", "128.0.0.0/1"]);
+        assert!(!machine.anchor.contains("utun8") && machine.dns.is_empty());
         machine.missing_root = false;
-        machine.fail_route = true;
-        assert!(check(&mut state, &mut machine, tunnel).is_err());
-        assert!(state.guard.check(&mut machine).unwrap());
-        assert!(!machine.anchor.contains("utun8"));
-        machine.fail_route = false;
         machine.fail_dns = true;
         assert!(check(&mut state, &mut machine, tunnel).is_err());
+        assert!(state.guard.check(&mut machine).unwrap());
         assert!(!machine.anchor.contains("utun8"), "路由装上了、解析器没有：不放行");
         assert!(state.policy.tunnel.is_none());
         machine.fail_dns = false;
@@ -374,6 +375,16 @@ mod tests {
         machine.fail_route = false;
         check(&mut state, &mut machine, tunnel).unwrap();
         assert!(machine.anchor.contains("on utun8 inet") && !machine.dns.is_empty());
+        // 收回时 PF 撤成了、解析器没撤掉：下一轮接着撤，不因为 PF 已经不放行就当作撤完了。
+        machine.routes.clear();
+        (machine.fail_route, machine.fail_clear) = (true, true);
+        assert!(check(&mut state, &mut machine, tunnel).is_err());
+        assert!(!machine.anchor.contains("utun8") && !machine.dns.is_empty());
+        machine.fail_clear = false;
+        assert!(check(&mut state, &mut machine, tunnel).is_err());
+        assert!(machine.dns.is_empty(), "上一轮没撤掉的解析器这一轮撤掉");
+        machine.fail_route = false;
+        check(&mut state, &mut machine, tunnel).unwrap();
         machine.fail_revoke = true;
         assert!(withdraw(&mut state, &mut machine).is_err());
         assert!(!state.guard.check(&mut machine).unwrap());

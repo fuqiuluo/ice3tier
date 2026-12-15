@@ -27,7 +27,7 @@ use i3t_model::Netmap;
 use i3t_model::control::{Firewall, NameService, RuleState, VnetCause, VnetReport, VnetState};
 use i3t_model::netmap::ForwardProtocol;
 use i3t_vnet::device::{DeviceError, DeviceSpec, Platform, Tun};
-use i3t_vnet::engine::{Counters, Engine, InternetMode, Readiness, Stopped};
+use i3t_vnet::engine::{Counters, Engine, Gate, InternetMode, Readiness, Stopped};
 use i3t_vnet::machine::{Shell, missing_privilege};
 use i3t_vnet::names::Names;
 use i3t_vnet::plan::Plan;
@@ -209,7 +209,7 @@ fn client_lock() -> std::sync::MutexGuard<'static, ClientLock> {
 
 /// 阻断落到系统上的那一层：Linux 上是 nft 和策略路由，桌面端是 PF、WFP 和端口许可。测试换成假的。
 ///
-/// 巡检的每一轮按顺序调用 [`Self::protect`]、[`Self::guard`]、[`Self::route`]、[`Self::permit`]，见 [`ClientLock::reconcile`]。
+/// 巡检的每一轮调用 [`Self::protect`]、[`Self::guard`]、[`Self::route`]、[`Self::permit`]，见 [`ClientLock::reconcile`]。
 trait Backend {
     /// 底层 socket（节点的 UDP 端口、控制器和中继的连接）要不要绕开阻断。整个进程只有一个开关，只在这里改。
     fn bypass(&mut self, on: bool);
@@ -305,13 +305,25 @@ struct Tunnel {
     plan: Plan,
     dns: Option<Ipv4Addr>,
     antispoof: Antispoof,
-    /// 最近一轮巡检确认了全部各步，放行着经网卡的业务。下一轮任何一步没确认就收回放行、清掉它。
-    ready: bool,
+    /// 引擎经网关收发的开关：最近一轮巡检确认了全部各项、系统里放行着才开。系统里的放行收回失败、收回到一半时，
+    /// 业务也不经网关出去。
+    ready: Gate,
+}
+
+/// 注销了（网卡关了、重新上锁、解锁）就关上开关：引擎可能还在跑，不能靠它自己停。
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.ready.set(false);
+    }
 }
 
 impl ClientLock {
     const fn new() -> Self {
         Self { on: false, tunnel: None }
+    }
+
+    fn routed(&self) -> bool {
+        self.on && self.tunnel.as_ref().is_some_and(|tunnel| tunnel.ready.is_open())
     }
 
     /// 上锁：先让底层 socket 绕开，再装阻断。只有经网卡之外的放行（节点自己的 UDP、控制器和中继的连接）。
@@ -332,12 +344,20 @@ impl ClientLock {
         Ok(())
     }
 
-    /// 网卡建好了：登记，然后巡检一轮。没就绪也登记着，之后的巡检接着配。
-    fn attach(&mut self, backend: &mut impl Backend, plan: Plan, dns: Option<Ipv4Addr>, antispoof: Antispoof) -> Result<(), CommandError> {
+    /// 网卡建好了：登记，然后巡检一轮。没就绪也登记着，之后的巡检接着配。`ready` 是引擎经网关收发的开关。
+    fn attach(
+        &mut self,
+        backend: &mut impl Backend,
+        plan: Plan,
+        dns: Option<Ipv4Addr>,
+        antispoof: Antispoof,
+        ready: Gate,
+    ) -> Result<(), CommandError> {
         if !self.on {
             return Err(CommandError::Io { program: Program::Route, detail: "company exit lock is not engaged".to_owned() });
         }
-        self.tunnel = Some(Tunnel { plan, dns, antispoof, ready: false });
+        ready.set(false);
+        self.tunnel = Some(Tunnel { plan, dns, antispoof, ready });
         self.reconcile(backend)
     }
 
@@ -356,13 +376,16 @@ impl ClientLock {
         if self.on { backend.node_stopped() } else { Ok(()) }
     }
 
-    /// 巡检一轮，顺序不能换：
+    /// 巡检一轮。各项各自维护，一项出错不跳过别的项：
     ///
-    /// 1. 基础阻断。不看网卡的参数，所以网卡那边出什么错都不妨碍它。
-    /// 2. 有网卡时：解析器合法、防伪造规则在、经网卡的路由（和解析器）在，缺了的补上。
-    /// 3. 前面全部在这一轮确认了才放行经网卡的业务，否则收回。就绪只看这一轮的结果。
+    /// - 基础阻断。不看网卡的参数，网卡那边出什么错都不妨碍它。
+    /// - 有网卡时：防伪造规则，它跟着网卡，解析器写错了也照样维护；解析器合法的话，经网卡的路由（和解析器）缺了就补。
+    ///   路由不等基础阻断：阻断出了问题时业务进网卡，引擎不转，总比走物理网卡好。
     ///
-    /// 返回这一轮第一个没确认的那一步的错误。
+    /// 全部在这一轮确认了才在系统里放行经网卡的业务，放行也确认了才打开引擎的开关。任何一项没确认（包括放行本身）就先关
+    /// 开关，再收回系统里的放行：收回失败时，引擎也不经网关收发。
+    ///
+    /// 返回这一轮第一个没确认的那一项的错误。
     fn reconcile(&mut self, backend: &mut impl Backend) -> Result<(), CommandError> {
         if !self.on {
             return Ok(());
@@ -372,20 +395,18 @@ impl ClientLock {
             // 网卡关闭时没能收回的放行，在这里接着收。
             return base.and(backend.permit(None));
         };
-        let checked = base
-            .and_then(|()| valid_dns(&tunnel.plan, tunnel.dns))
-            .and_then(|()| backend.guard(&mut tunnel.antispoof))
-            .and_then(|()| backend.route(&tunnel.plan, tunnel.dns));
-        tunnel.ready = false;
-        match checked {
+        let guard = backend.guard(&mut tunnel.antispoof);
+        let path = valid_dns(&tunnel.plan, tunnel.dns).and_then(|()| backend.route(&tunnel.plan, tunnel.dns));
+        let permitted = base.and(guard).and(path).and_then(|()| backend.permit(Some((&tunnel.plan, tunnel.dns))));
+        match permitted {
             Ok(()) => {
-                backend.permit(Some((&tunnel.plan, tunnel.dns)))?;
-                tunnel.ready = true;
+                tunnel.ready.set(true);
                 Ok(())
             }
             Err(error) => {
+                tunnel.ready.set(false);
                 if let Err(withdraw) = backend.permit(None) {
-                    tracing::error!(%withdraw, "收回经网卡的放行失败，下一轮重装阻断");
+                    tracing::error!(%withdraw, "收回经网卡的放行失败，引擎已停止经网关收发，下一轮重装阻断");
                 }
                 Err(error)
             }
@@ -408,10 +429,9 @@ pub(crate) fn client_locked() -> bool {
     client_lock().on
 }
 
-/// 经出口的路由和放行这一刻是好的：最近一轮巡检全部确认、放行着。要等锁，在阻塞线程里调。
+/// 经出口的路由和放行这一刻是好的：最近一轮巡检全部确认、放行着，引擎经网关收发。要等锁，在阻塞线程里调。
 pub(crate) fn client_routed() -> bool {
-    let lock = client_lock();
-    lock.on && lock.tunnel.as_ref().is_some_and(|tunnel| tunnel.ready)
+    client_lock().routed()
 }
 
 /// 节点的 UDP 端口绑好了：桌面端放行它。
@@ -435,7 +455,7 @@ pub(crate) async fn watch_client() {
         failure = blocking(move |_| {
             let mut lock = client_lock();
             let result = lock.reconcile(&mut System);
-            let routed = lock.tunnel.as_ref().is_some_and(|tunnel| tunnel.ready);
+            let routed = lock.routed();
             drop(lock);
             match result {
                 Ok(()) => {
@@ -601,7 +621,7 @@ struct Parts {
 impl Parts {
     fn exit_dns(&self, map: &Netmap) -> Option<Ipv4Addr> {
         match self.mode {
-            InternetMode::Client(id) => map.exit_dns(id, self.dns),
+            InternetMode::Client { gateway, .. } => map.exit_dns(gateway, self.dns),
             _ => None,
         }
     }
@@ -778,10 +798,12 @@ struct GatewayRole {
 
 impl GatewayRole {
     /// 对一次账，把能不能转发交给引擎：防伪造规则、转发规则、上游、本机地址这一轮都确认了才转发。
+    /// 防伪造规则和转发规则各自维护，一项出错不跳过另一项。
     async fn reconcile(self) -> Self {
         let (mut role, result) = blocking(move |shell| {
             let mut role = self;
-            let result = role.antispoof.reconcile(shell).and_then(|()| role.forwarding.reconcile(shell));
+            let guard = role.antispoof.reconcile(shell);
+            let result = guard.and(role.forwarding.reconcile(shell));
             (role, result)
         })
         .await;
@@ -893,10 +915,10 @@ impl Session {
                 Err(error) => tracing::warn!(%error, "公司出口网关的设置有误，这块网卡不做转发"),
             }
         }
-        let is_client = matches!(parts.mode, InternetMode::Client(_));
-        if is_client {
-            let (tunnel, dns, antispoof) = (plan.clone(), parts.exit_dns(netmap), Antispoof::of(parts, &plan));
-            if let Err(error) = blocking(move |_| client_lock().attach(&mut System, tunnel, dns, antispoof)).await {
+        let is_client = matches!(parts.mode, InternetMode::Client { .. });
+        if let InternetMode::Client { ready, .. } = &parts.mode {
+            let (tunnel, dns, antispoof, ready) = (plan.clone(), parts.exit_dns(netmap), Antispoof::of(parts, &plan), ready.clone());
+            if let Err(error) = blocking(move |_| client_lock().attach(&mut System, tunnel, dns, antispoof, ready)).await {
                 tracing::warn!(%error, "公司出口的路由和放行还没有确认，直出保持阻断，巡检时接着配");
             }
         }
@@ -1181,7 +1203,7 @@ mod tests {
     }
 
     fn ready(lock: &ClientLock) -> bool {
-        lock.tunnel.as_ref().is_some_and(|tunnel| tunnel.ready)
+        lock.routed()
     }
 
     /// 底层 socket 绕不绕开阻断只跟着锁走：上锁就绕开，明确解锁才恢复。以前它在节点启动时另算一份，
@@ -1207,14 +1229,14 @@ mod tests {
     #[test]
     fn nothing_late_locks_again_after_an_explicit_release() {
         let (mut lock, mut system) = engaged();
-        lock.attach(&mut system, tunnel(), None, Antispoof::Exempt).unwrap();
+        lock.attach(&mut system, tunnel(), None, Antispoof::Exempt, Gate::default()).unwrap();
         lock.release(&mut system).unwrap();
         system.taken();
         lock.detach(&mut system).unwrap();
         lock.node_stopped(&mut system).unwrap();
         lock.node_started(&mut system, 20330).unwrap();
         lock.reconcile(&mut system).unwrap();
-        assert!(lock.attach(&mut system, tunnel(), None, Antispoof::Exempt).is_err());
+        assert!(lock.attach(&mut system, tunnel(), None, Antispoof::Exempt, Gate::default()).is_err());
         assert!(system.taken().is_empty() && !system.bypass);
     }
 
@@ -1224,7 +1246,7 @@ mod tests {
     fn the_tunnel_is_permitted_only_while_every_step_holds() {
         let (mut lock, mut system) = engaged();
         system.failing = vec!["route"];
-        assert!(lock.attach(&mut system, tunnel(), None, Antispoof::Exempt).is_err());
+        assert!(lock.attach(&mut system, tunnel(), None, Antispoof::Exempt, Gate::default()).is_err());
         assert!(!ready(&lock));
         assert_eq!(system.taken(), ["protect i3t0", "guard", "route i3t0", "permit -"]);
         system.failing.clear();
@@ -1238,7 +1260,7 @@ mod tests {
         system.failing = vec!["guard"];
         assert!(lock.reconcile(&mut system).is_err());
         assert!(!ready(&lock));
-        assert_eq!(system.taken(), ["protect i3t0", "guard", "permit -"], "防伪造规则不在：不放行");
+        assert_eq!(system.taken(), ["protect i3t0", "guard", "route i3t0", "permit -"], "防伪造规则不在：路由照样维护，不放行");
         system.failing.clear();
         lock.reconcile(&mut system).unwrap();
         assert!(ready(&lock));
@@ -1248,30 +1270,58 @@ mod tests {
         assert_eq!(system.taken(), ["protect i3t0", "guard", "route i3t0", "permit i3t0", "permit -", "protect -", "permit -"]);
     }
 
-    /// 基础阻断坏了（例如 IPv6 的优先级被别人占了、装上了紧急规则）：这一轮不碰网卡的路由，也不放行。
+    /// 基础阻断坏了（例如 IPv6 的优先级被别人占了、装上了紧急规则）：不放行。防伪造规则和网卡的路由照样维护，
+    /// 业务进网卡，引擎不转。
     #[test]
     fn a_broken_base_protection_never_permits_the_tunnel() {
         let (mut lock, mut system) = engaged();
         system.failing = vec!["protect"];
-        assert!(lock.attach(&mut system, tunnel(), None, Antispoof::Exempt).is_err());
+        assert!(lock.attach(&mut system, tunnel(), None, Antispoof::Exempt, Gate::default()).is_err());
         assert!(lock.reconcile(&mut system).is_err());
         assert!(!ready(&lock));
-        assert_eq!(system.taken(), ["protect i3t0", "permit -", "protect i3t0", "permit -"]);
+        let round = ["protect i3t0", "guard", "route i3t0", "permit -"];
+        assert_eq!(system.taken(), [round, round].concat());
     }
 
-    /// 本机填的解析器不合法（这里是一个落在网络网段里的公网地址）只让经网卡的放行不开，每一轮的基础阻断照常补。
+    /// 本机填的解析器不合法（这里是一个落在网络网段里的公网地址）只让经网卡的路由和放行不开。基础阻断和网卡的防伪造
+    /// 规则每一轮照常补。
     #[test]
     fn a_bad_resolver_never_stops_the_base_protection() {
         let (mut lock, mut system) = engaged();
         let plan = Plan { cidr: "11.0.0.0/16".parse().unwrap(), own: Ipv4Addr::new(11, 0, 0, 1), ..tunnel() };
         let dns = Ipv4Addr::new(11, 0, 0, 14);
         assert!(i3t_model::internet::not_public(dns).is_none());
-        assert!(lock.attach(&mut system, plan, Some(dns), Antispoof::Exempt).is_err());
+        assert!(lock.attach(&mut system, plan, Some(dns), Antispoof::Exempt, Gate::default()).is_err());
         assert!(lock.reconcile(&mut system).is_err());
         assert!(!ready(&lock));
-        assert_eq!(system.taken(), ["protect i3t0", "permit -", "protect i3t0", "permit -"]);
+        let round = ["protect i3t0", "guard", "permit -"];
+        assert_eq!(system.taken(), [round, round].concat());
         let private = Ipv4Addr::new(192, 168, 1, 1);
-        assert!(lock.attach(&mut system, tunnel(), Some(private), Antispoof::Exempt).is_err());
+        assert!(lock.attach(&mut system, tunnel(), Some(private), Antispoof::Exempt, Gate::default()).is_err());
+    }
+
+    /// 系统里的放行装了却没能确认（nft 写进去了、读回来失败），连收回也失败：系统里可能还放行着，引擎的开关关着，
+    /// 业务照样不经网关。确认之后才开。
+    #[test]
+    fn the_engine_stays_closed_while_the_permit_is_unconfirmed() {
+        let (mut lock, mut system) = engaged();
+        let gate = Gate::default();
+        lock.attach(&mut system, tunnel(), None, Antispoof::Exempt, gate.clone()).unwrap();
+        assert!(gate.is_open() && ready(&lock));
+        system.taken();
+        system.failing = vec!["permit"];
+        assert!(lock.reconcile(&mut system).is_err());
+        assert!(!gate.is_open() && !ready(&lock));
+        assert_eq!(system.taken(), ["protect i3t0", "guard", "route i3t0", "permit i3t0", "permit -"]);
+        system.failing.clear();
+        lock.reconcile(&mut system).unwrap();
+        assert!(gate.is_open());
+        // 网卡注销了（关了、重新上锁、解锁）开关就关上，不等引擎自己停。
+        lock.detach(&mut system).unwrap();
+        assert!(!gate.is_open());
+        lock.attach(&mut system, tunnel(), None, Antispoof::Exempt, gate.clone()).unwrap();
+        lock.engage(&mut system, std::path::Path::new("/state")).unwrap();
+        assert!(!gate.is_open());
     }
 
     /// 装阻断失败也算上了锁：巡检一直重试，不会因为第一次没装上就当作没锁。
