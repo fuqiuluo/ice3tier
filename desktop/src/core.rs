@@ -7,7 +7,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use i3t_local::{CallError, Client, Endpoint, Greeting, OpenError};
-use i3t_model::control::{Route, VnetState};
+use i3t_model::control::{NameService, Route, VnetState};
 use i3t_model::local::{ByeReason, CoreState, ErrorCode, Identity, JoinParams, LiveStatus, Role, method};
 use i3t_model::local::{Link as ControllerLink, SetParams, SettingChange, Settings};
 use serde_json::Value;
@@ -56,6 +56,27 @@ pub struct Node {
     /// 网络里的其它设备，只在节点运行时有。
     pub peers: Vec<Peer>,
     pub exit: Option<Exit>,
+    pub gateway: Option<GatewayReport>,
+}
+
+/// 只有网关本机有这些上游核验结果，客户端不能从隧道连通推断上游正常。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayReport {
+    pub phase: String,
+    pub interface: Option<String>,
+    pub wan: bool,
+    pub subnets: Vec<String>,
+}
+
+impl GatewayReport {
+    fn from_core(settings: &Settings) -> Option<Self> {
+        (!matches!(settings.gateway_phase.as_str(), "" | "off")).then(|| Self {
+            phase: settings.gateway_phase.clone(),
+            interface: settings.gateway_interface.clone(),
+            wan: settings.gateway_wan,
+            subnets: settings.gateway_subnets.clone(),
+        })
+    }
 }
 
 /// 选择只来自本机配置。在线状态和授权列表变化都不能隐式写回 exit-node。
@@ -65,6 +86,21 @@ pub struct Exit {
     pub candidates: Vec<Gateway>,
     pub state: ExitState,
     pub can_select: bool,
+    pub phase: String,
+    pub options: ExitOptions,
+    pub authorization: String,
+    pub cached: bool,
+    pub subnets: Vec<String>,
+    pub domains: Vec<String>,
+    pub error: Option<String>,
+    pub guard: Option<bool>,
+    pub dns_failed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitOptions {
+    pub subnets_only: bool,
+    pub allow_lan: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +125,13 @@ pub enum ExitState {
 impl Exit {
     fn from_core(settings: &Settings, status: Option<&LiveStatus>) -> Option<Self> {
         let selected = settings.exit_node;
-        if selected.is_none() && settings.exit_candidates.is_empty() && settings.exit_guard.is_none() {
+        let phase = settings.exit_phase.as_str();
+        if matches!(phase, "" | "off")
+            && selected.is_none()
+            && settings.exit_candidates.is_empty()
+            && settings.exit_guard.is_none()
+            && settings.exit_error.is_none()
+        {
             return None;
         }
         let route = |id| status.and_then(|s| s.routes.iter().find(|route| route.peer == id));
@@ -110,22 +152,66 @@ impl Exit {
         let online = status.is_some_and(|s| matches!(s.link, ControllerLink::Online | ControllerLink::Static));
         let installed = status.is_some_and(|s| s.vnet.as_ref().is_some_and(|v| matches!(v.state, VnetState::Installed { .. })));
         let state = match selected {
+            _ if !matches!(phase, "off" | "protected" | "") => ExitState::GuardUnknown,
             None if settings.exit_guard == Some(true) => ExitState::Blocked,
             None if settings.exit_guard == Some(false) => ExitState::GuardUnknown,
             None if !settings.exit_supported => ExitState::Unsupported,
             None if !available => ExitState::NeedsNetwork,
             None => ExitState::Local,
-            Some(_) if settings.exit_guard != Some(true) => ExitState::GuardUnknown,
-            Some(id) if !installed || !settings.exit_candidates.contains(&id) => ExitState::Blocked,
-            Some(id) if !online || !settings.exit_routed || route(id).is_none_or(|r| matches!(r.route, Route::None)) => ExitState::Waiting,
+            Some(_) if phase != "protected" || settings.exit_guard != Some(true) => ExitState::GuardUnknown,
+            Some(_) if settings.exit_authorization == "revoked" => ExitState::Blocked,
+            Some(_) if settings.exit_authorization != "granted" || !installed => ExitState::Waiting,
+            Some(id) if !settings.exit_routed || route(id).is_none_or(|r| matches!(r.route, Route::None)) => ExitState::Waiting,
             Some(_) => ExitState::Routed,
         };
-        let can_select = available && installed && online && state != ExitState::GuardUnknown;
-        Some(Self { selected, candidates, state, can_select })
+        let can_select = available && installed && online && state != ExitState::GuardUnknown && matches!(phase, "off" | "protected");
+        Some(Self {
+            selected,
+            candidates,
+            state,
+            can_select,
+            phase: phase.to_owned(),
+            options: ExitOptions { subnets_only: settings.exit_mode == "subnets", allow_lan: settings.exit_allow_lan },
+            authorization: settings.exit_authorization.clone(),
+            cached: status.is_some() && !online && matches!(settings.exit_authorization.as_str(), "granted" | "revoked"),
+            subnets: settings.exit_subnets.clone(),
+            domains: settings.exit_domains.clone(),
+            error: settings.exit_error.clone(),
+            guard: settings.exit_guard,
+            dns_failed: status
+                .and_then(|s| s.vnet.as_ref())
+                .is_some_and(|v| matches!(v.state, VnetState::Installed { names: NameService::Failed { .. }, .. })),
+        })
     }
 
     pub fn can_disable(&self) -> bool {
-        self.selected.is_some() || matches!(self.state, ExitState::Blocked | ExitState::GuardUnknown)
+        matches!(self.phase.as_str(), "arming" | "protected" | "preparing" | "finishing" | "releasing")
+    }
+
+    pub fn locked(&self) -> bool {
+        self.selected.is_some() || !matches!(self.phase.as_str(), "" | "off") || self.guard.is_some()
+    }
+
+    pub fn phase_label(&self) -> String {
+        match self.phase.as_str() {
+            "off" => t!("exit-phase-off"),
+            "arming" => t!("exit-phase-arming"),
+            "protected" if self.guard == Some(true) => t!("exit-phase-protected"),
+            "preparing" => t!("exit-phase-preparing"),
+            "finishing" => t!("exit-phase-finishing"),
+            "releasing" => t!("exit-phase-releasing"),
+            "review" => t!("exit-phase-review"),
+            _ => t!("exit-guard-unknown"),
+        }
+    }
+
+    pub fn path_label(&self) -> String {
+        match self.state {
+            ExitState::Routed => t!("exit-unchecked"),
+            ExitState::Blocked => t!("exit-denied"),
+            ExitState::Waiting if self.error.is_none() => t!("exit-wait"),
+            _ => t!("exit-paused"),
+        }
     }
 
     pub fn label(&self) -> Option<String> {
@@ -157,7 +243,7 @@ impl Node {
             self.state,
             CoreState::Running | CoreState::Down | CoreState::Backoff { .. } | CoreState::Revoked | CoreState::Rejected
         );
-        settled && self.joined() && self.managed() && self.can_operate()
+        settled && self.joined() && self.managed() && self.can_operate() && !self.exit.as_ref().is_some_and(Exit::locked)
     }
 }
 
@@ -184,7 +270,7 @@ pub enum Action {
     Up,
     Down,
     Join(String),
-    ExitNode(Option<u32>),
+    ExitNode(Option<(u32, ExitOptions)>),
     Restart,
     Leave,
     Elevated(Elevated),
@@ -230,6 +316,7 @@ pub enum Request {
 #[derive(Debug)]
 pub enum Update {
     Link(Link),
+    Recovered,
     /// 一件事做完了；没做成时是按当前语言写好的说明，用户取消了提权时是 `Ok`。
     Done(Kind, Result<(), String>),
 }
@@ -373,6 +460,10 @@ impl Worker {
         let again = self.again.clone();
         tokio::task::spawn_blocking(move || {
             let done = match service::run(elevated) {
+                Outcome::Done if elevated == Elevated::Recover => {
+                    let _ = updates.send_blocking(Update::Recovered);
+                    Ok(())
+                }
                 Outcome::Done | Outcome::Cancelled => Ok(()),
                 Outcome::Failed(said) => Err(said),
             };
@@ -405,7 +496,7 @@ impl Worker {
     }
 
     fn publish(&mut self, link: Link) -> Result<(), Closed> {
-        if self.last.as_ref() == Some(&link) {
+        if self.last.as_ref() == Some(&link) && !matches!(&link, Link::Connected(node) if node.exit.is_some()) {
             return Ok(());
         }
         self.last = Some(link.clone());
@@ -431,14 +522,14 @@ async fn poll(client: &mut Client) -> Result<Node, CallError> {
         None
     };
     // 即使处于 down 或重连中，也要保留显示当前选择和显式退出的入口。
-    let exit = match client.call::<Settings>(method::SETTINGS, Value::Null, ANSWER).await {
-        Ok(settings) => Exit::from_core(&settings, status.as_ref()),
-        Err(CallError::Failed(_) | CallError::Unreadable(_)) => None,
+    let (exit, gateway) = match client.call::<Settings>(method::SETTINGS, Value::Null, ANSWER).await {
+        Ok(settings) => (Exit::from_core(&settings, status.as_ref()), GatewayReport::from_core(&settings)),
+        Err(CallError::Failed(_) | CallError::Unreadable(_)) => (None, None),
         Err(error) => return Err(error),
     };
     let peers = status.as_ref().map(peers).unwrap_or_default();
     let welcome = client.welcome();
-    Ok(Node { version: welcome.version.clone(), role: welcome.role, state, identity, peers, exit })
+    Ok(Node { version: welcome.version.clone(), role: welcome.role, state, identity, peers, exit, gateway })
 }
 
 /// 网络里的设备：通的在前，再按名字排。
@@ -461,9 +552,18 @@ fn peers(status: &LiveStatus) -> Vec<Peer> {
     peers
 }
 
-fn exit_change(id: Option<u32>) -> SetParams {
-    let value = id.map_or_else(|| "off".to_owned(), |id| id.to_string());
-    SetParams { changes: vec![SettingChange { setting: "exit-node".to_owned(), value }] }
+/// 选择、模式和局域网例外一起提交，避免中间短暂启用另一种模式。
+fn exit_change(target: Option<(u32, ExitOptions)>) -> SetParams {
+    let change = |setting: &str, value: &str| SettingChange { setting: setting.into(), value: value.into() };
+    let changes = match target {
+        Some((id, options)) => vec![
+            change("exit-node", &id.to_string()),
+            change("exit-mode", if options.subnets_only { "subnets" } else { "full" }),
+            change("exit-allow-lan", if options.allow_lan { "on" } else { "off" }),
+        ],
+        None => vec![change("exit-node", "off")],
+    };
+    SetParams { changes }
 }
 
 /// 做一件经 RPC 的事。
@@ -512,7 +612,8 @@ mod tests {
 
     #[test]
     fn a_lost_route_or_grant_cannot_switch_off_the_selected_exit() {
-        let mut settings = Settings { network: true, firewall: true, exit_supported: true, ..Settings::default() };
+        let mut settings =
+            Settings { network: true, firewall: true, exit_supported: true, exit_phase: "off".into(), ..Settings::default() };
         assert!(Exit::from_core(&settings, None).is_none());
         let mut status = LiveStatus { link: ControllerLink::Online, ..LiveStatus::default() };
         status.routes.push(route("Office", &Route::Direct { addr: "192.0.2.1:7000".parse().unwrap() }));
@@ -530,6 +631,8 @@ mod tests {
         let read = |s: &Settings, live: Option<&LiveStatus>| Exit::from_core(s, live).unwrap();
         assert_eq!(read(&settings, Some(&status)).state, ExitState::GuardUnknown);
         settings.exit_guard = Some(true);
+        settings.exit_phase = "protected".into();
+        settings.exit_authorization = "granted".into();
         settings.exit_dns = Some("11.0.0.14".parse().unwrap());
         let with_dns = read(&settings, Some(&status));
         assert_eq!(with_dns.label().as_deref(), Some("Office · #1 · DNS 11.0.0.14"));
@@ -543,19 +646,36 @@ mod tests {
         status.link = ControllerLink::Offline;
         let offline = read(&settings, Some(&status));
         assert!(!offline.can_select);
-        assert_eq!(offline.state, ExitState::Waiting);
+        assert_eq!(offline.state, ExitState::Routed);
+        assert!(offline.cached);
         assert_eq!(offline.selected, Some(1));
         status.link = ControllerLink::Online;
         status.routes.clear();
         assert_eq!(read(&settings, Some(&status)).state, ExitState::Waiting);
         settings.exit_candidates.clear();
+        settings.exit_authorization = "revoked".into();
         for live in [Some(&status), None] {
             let exit = read(&settings, live);
             assert_eq!((exit.selected, exit.state), (Some(1), ExitState::Blocked));
             assert!(exit.can_disable());
             assert_eq!(exit.label().as_deref(), Some("#1"));
         }
-        assert_eq!(serde_json::json!(exit_change(Some(5))), serde_json::json!({"changes":[{"setting":"exit-node","value":"5"}]}));
+        for phase in ["arming", "preparing", "finishing", "releasing", "review"] {
+            settings.exit_phase = phase.into();
+            let exit = read(&settings, Some(&status));
+            assert!(!exit.can_select);
+            assert_eq!(exit.can_disable(), phase != "review");
+            assert_eq!(exit.state, ExitState::GuardUnknown);
+        }
+        let options = ExitOptions { subnets_only: true, allow_lan: false };
+        assert_eq!(
+            serde_json::json!(exit_change(Some((5, options)))),
+            serde_json::json!({"changes":[
+                {"setting":"exit-node","value":"5"},
+                {"setting":"exit-mode","value":"subnets"},
+                {"setting":"exit-allow-lan","value":"off"}
+            ]})
+        );
         assert_eq!(exit_change(None).changes[0].value, "off");
     }
 
@@ -666,6 +786,7 @@ mod tests {
             identity: Identity { network: network.map(str::to_owned), ..Identity::default() },
             peers: Vec::new(),
             exit: None,
+            gateway: None,
         };
         assert!(node(CoreState::Down, Some("corp")).joined());
         assert!(!node(CoreState::Unjoined, None).joined());

@@ -165,6 +165,7 @@ const KIND_OPEN_STREAM: u8 = 0x01;
 const KIND_OPEN_DATAGRAMS: u8 = 0x02;
 const KIND_OPEN_MEASURE: u8 = 0x03;
 const KIND_OPEN_PING: u8 = 0x04;
+const KIND_OPEN_DNS: u8 = 0x05;
 
 const FLAG_CLASS: u8 = 0b0000_0011;
 const FLAG_CREDENTIAL: u8 = 0b0000_0100;
@@ -613,6 +614,17 @@ pub enum Opening {
     Datagrams(OpenDatagrams),
     Measure(OpenMeasure),
     Ping(OpenPing),
+    Dns(OpenDns),
+}
+
+/// 由网关代查一条 DNS 请求。双向均使用两字节长度前缀，客户端不能指定上游地址。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OpenDns;
+
+impl OpenDns {
+    pub fn encode(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[KIND_OPEN_DNS, 0]);
+    }
 }
 
 /// 往返测量的 OPEN：接受方马上回一个成功的 REPLY。从写出它到读到 REPLY 就是这对节点的连接上的一个往返（`i3t ping`）。
@@ -649,6 +661,8 @@ impl Opening {
             (KIND_OPEN_STREAM, flags) => Open::after_kind(reader, flags).map(Self::Stream),
             (KIND_OPEN_DATAGRAMS, flags) => OpenDatagrams::after_kind(reader, flags).map(Self::Datagrams),
             (KIND_OPEN_MEASURE, mode) => OpenMeasure::after_kind(reader, mode).map(Self::Measure),
+            (KIND_OPEN_DNS, 0) => Ok(Self::Dns(OpenDns)),
+            (KIND_OPEN_DNS, flags) => Err(DecodeError::ReservedFlags(flags).into()),
             (KIND_OPEN_PING, flags) => OpenPing::after_kind(flags).map(Self::Ping),
             (kind, _) => Err(DecodeError::UnknownKind(kind).into()),
         })
@@ -1266,7 +1280,11 @@ mod tests {
             assert_eq!(read_incrementally(&bytes, Opening::decode), Ok((Opening::Datagrams(request), bytes.len())));
         }
         assert_eq!(Opening::decode(&[0x00, 0]), Err(DecodeError::UnknownKind(0x00)));
-        assert_eq!(Opening::decode(&[0x05, 0]), Err(DecodeError::UnknownKind(0x05)));
+        assert_eq!(Opening::decode(&[0x06, 0]), Err(DecodeError::UnknownKind(0x06)));
+        assert_eq!(Opening::decode(&[0x05, 1]), Err(DecodeError::ReservedFlags(1)));
+        let mut dns = Vec::new();
+        OpenDns.encode(&mut dns);
+        assert_eq!(read_incrementally(&dns, Opening::decode), Ok((Opening::Dns(OpenDns), 2)));
         let mut ping = Vec::new();
         OpenPing.encode(&mut ping);
         assert_eq!(ping.len(), OpenPing::LEN);

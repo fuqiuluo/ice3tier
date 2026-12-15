@@ -194,7 +194,7 @@ fn say(line: &str) {
 }
 
 /// 要 root 或管理员。
-fn require_admin() -> anyhow::Result<()> {
+pub(crate) fn require_admin() -> anyhow::Result<()> {
     if platform::is_admin() { Ok(()) } else { bail!(texts().service.needs_admin) }
 }
 

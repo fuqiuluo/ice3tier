@@ -1,18 +1,23 @@
 import { type ExitInput, type ExitSettings, type GroupId, type IpFamily, type ServiceClass } from '@/api/types'
 import { t } from '@/i18n'
-import { parseIpv4 } from '@/lib/cidr'
+import { cidrContains, formatCidr, parseCidr, parseIpv4 } from '@/lib/cidr'
 import { type ByteUnit, bytesToField } from '@/lib/format'
 import {
   parseOptionalBytes,
   parseOptionalPositiveInt,
   parsePortList,
   parseResetDay,
+  splitList,
   validateSocketAddr,
 } from '@/lib/validate'
 
 /** 出口设置的表单。节点详情页和出口页的"启用出口"对话框用的是同一个。 */
 export interface ExitFormState {
   internetGroups: GroupId[]
+  internetInterface: string
+  internetSubnets: string
+  internetDomains: string
+  optimistic: boolean | null
   internetDns: string
   limitPorts: boolean
   ports: string
@@ -33,6 +38,10 @@ export function exitFormFrom(settings: ExitSettings | null): ExitFormState {
   return {
     // 第一次启用时端口不限；要限制再选"仅限"，自己填。
     internetGroups: settings?.internet_groups ?? [],
+    internetInterface: settings?.internet_interface ?? '',
+    internetSubnets: settings?.internet_subnets?.join(', ') ?? '',
+    internetDomains: settings?.internet_domains?.join(', ') ?? '',
+    optimistic: settings?.optimistic ?? null,
     internetDns: settings?.internet_dns ?? '',
     limitPorts: settings !== null && settings.ports !== null,
     ports: settings?.ports?.join(', ') ?? '',
@@ -49,6 +58,8 @@ export function exitFormFrom(settings: ExitSettings | null): ExitFormState {
 }
 
 export interface ExitFormProblems {
+  internetSubnets: string | null
+  internetDomains: string | null
   internetDns: string | null
   ports: string | null
   upstream: string | null
@@ -57,8 +68,31 @@ export interface ExitFormProblems {
   connects: string | null
 }
 
+const privateRanges = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'].map(parseCidr)
+
+function validSubnet(value: string): boolean {
+  const subnet = parseCidr(value)
+  return (
+    subnet !== null &&
+    formatCidr(subnet) === value &&
+    privateRanges.some((range) => range && cidrContains(range, subnet))
+  )
+}
+
+function validSuffix(value: string): boolean {
+  const name = value.toLowerCase().replace(/\.$/, '')
+  return (
+    name.length <= 253 &&
+    /[a-z]/.test(name) &&
+    !/(^|\.)i3t$/.test(name) &&
+    name.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+  )
+}
+
 export function exitFormProblems(state: ExitFormState): ExitFormProblems {
   return {
+    internetSubnets: splitList(state.internetSubnets).every(validSubnet) ? null : t.nodes.detail.exitSubnetsInvalid,
+    internetDomains: splitList(state.internetDomains).every(validSuffix) ? null : t.nodes.detail.exitDomainsInvalid,
     internetDns: state.internetDns.trim() !== '' && parseIpv4(state.internetDns) === null ? t.validate.ipFormat : null,
     ports: state.limitPorts ? parsePortList(state.ports).error : null,
     upstream: state.upstream.trim() === '' ? null : validateSocketAddr(state.upstream),
@@ -83,7 +117,13 @@ function quotaBytes(state: ExitFormState): number | null {
 /** `PUT …/exit` 是整个替换：每一项都写上，不写的会回到默认值。 */
 export function exitFormToInput(state: ExitFormState): ExitInput {
   const quota = quotaBytes(state)
+  const subnets = splitList(state.internetSubnets)
+  const domains = splitList(state.internetDomains)
   return {
+    ...(state.optimistic === null ? {} : { optimistic: state.optimistic }),
+    ...(state.internetInterface ? { internet_interface: state.internetInterface } : {}),
+    ...(subnets.length ? { internet_subnets: subnets } : {}),
+    ...(domains.length ? { internet_domains: domains } : {}),
     ...(state.internetDns.trim() ? { internet_dns: state.internetDns.trim() } : {}),
     ...(state.internetGroups.length ? { internet_groups: state.internetGroups } : {}),
     ports: state.limitPorts ? parsePortList(state.ports).ports : null,

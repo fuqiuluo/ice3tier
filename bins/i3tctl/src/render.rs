@@ -477,6 +477,13 @@ pub fn node_detail(detail: &NodeDetail, names: &Names) {
         |exit| {
             let ports = exit.ports.as_ref().map_or_else(|| t.unlimited.to_owned(), |ports| lang.list(ports));
             let settings = (t.exit_settings)(&ports, &yes_no(exit.lan), &optional(exit.upstream_socks5));
+            let settings = if let Some(name) = &exit.internet_interface {
+                let subnets = lang.list(&exit.internet_subnets);
+                let domains = lang.list(&exit.internet_domains);
+                format!("{settings} · internet-interface {name} · internet-subnets [{subnets}] · internet-domains [{domains}]")
+            } else {
+                settings
+            };
             let settings = match exit.internet_dns {
                 Some(ip) => format!("{settings} · internet-dns {ip}"),
                 None => settings,
@@ -499,6 +506,10 @@ pub fn node_detail(detail: &NodeDetail, names: &Names) {
         fields.add(t.vnet, vnet_summary(vnet));
     }
     fields.add("netmap", (t.netmap_versions)(node.netmap_version, node.sent_version, node.acked_version));
+    if node.declared.internet_managed {
+        let names = detail.internet_interfaces.iter().map(|entry| format!("{} ({})", entry.name, entry.address));
+        fields.add(t.internet_interfaces, lang.list(names));
+    }
     fields.add(t.endpoints, lang.list(&detail.endpoints));
     fields.add(t.observed, optional(detail.observed_endpoint));
     let egress = node.egress_ip.map(|ip| node.country.as_ref().map_or_else(|| ip.to_string(), |country| format!("{ip} {country}")));

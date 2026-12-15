@@ -11,12 +11,7 @@ const MAX_TITLE_LEN: usize = 64;
 /// 不能全是数字：命令行里节点既可以用编号也可以用名字指代，全是数字的名字分不清是哪一种。
 pub(super) fn label(what: &str, raw: &str) -> Result<String, Error> {
     let name = raw.trim().to_ascii_lowercase();
-    let well_formed = !name.is_empty()
-        && name.len() <= MAX_LABEL_LEN
-        && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        && !name.starts_with('-')
-        && !name.ends_with('-');
-    if !well_formed {
+    if !valid_label(&name) {
         return Err(Error::invalid(
             "malformed",
             format!("{what}的名字 {raw:?} 不合法：只能用字母、数字和连字符，不能以连字符开头或结尾，最长 {MAX_LABEL_LEN} 个字符"),
@@ -26,6 +21,15 @@ pub(super) fn label(what: &str, raw: &str) -> Result<String, Error> {
         return Err(Error::invalid("all_digits", format!("{what}的名字 {raw:?} 不合法：不能全是数字")));
     }
     Ok(name)
+}
+
+/// 已转为小写的 DNS 标签，允许纯数字标签。
+pub(super) fn valid_label(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_LABEL_LEN
+        && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
 }
 
 /// 从节点上报的主机名中提取合法的节点名称；无法提取时返回 `None`，节点将命名为 `node-<编号>`。

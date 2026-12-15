@@ -235,6 +235,7 @@ pub(crate) struct Live {
     /// 连接的序号。旧连接收尾时靠它知道自己已经被新连接顶替了。
     pub(crate) conn: u64,
     pub(crate) network: NetworkId,
+    pub(crate) internet_interfaces: Vec<i3t_model::control::GatewayInterface>,
     pub(crate) mapping_varies: Option<bool>,
     pub(crate) flows: u32,
     pub(crate) tx_bytes: u64,

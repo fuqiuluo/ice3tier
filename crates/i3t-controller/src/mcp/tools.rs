@@ -348,10 +348,13 @@ fn exit_settings() -> Vec<(&'static str, Value)> {
     vec![
         (
             "ports",
-            json!({ "type": ["array", "null"], "items": { "type": "integer", "minimum": 1, "maximum": 65535 }, "description": "Internet ports allowed; null or omitted = any" }),
+            json!({ "type": ["array", "null"], "items": { "type": "integer", "minimum": 1, "maximum": 65535 }, "description": "Allowed internet and company subnet ports. Null or omitted allows any port" }),
         ),
-        ("internet_dns", text("Public IPv4 DNS resolver to use through this gateway (optional, requires port 53)")),
-        ("internet_groups", list(id("Group id"), "Groups allowed to use this Linux gateway for global IPv4 routing (default none)")),
+        ("internet_interface", text("Linux public uplink name from the node's internet_interfaces report")),
+        ("internet_subnets", list(text("Private IPv4 CIDR"), "Company subnets outside the overlay")),
+        ("internet_domains", list(text("DNS suffix"), "Company DNS suffixes for subnets mode")),
+        ("internet_dns", text("Public or company IPv4 DNS server. Defaults to the managed gateway's system resolver")),
+        ("internet_groups", list(id("Group id"), "Groups allowed to use the internet and all company subnets (default none)")),
         ("lan", flag("Also allow targets on the exit's own LAN (default false)")),
         ("upstream_socks5", text("Hand flows to this SOCKS5 proxy (ip:port) instead of connecting directly")),
         (
@@ -1082,6 +1085,9 @@ mod tests {
         same("relay_enable", &["node"], &RelaySettings { bandwidth_mbps: Some(100) });
         let exit = ExitRole {
             internet_groups: vec![GroupId(1)],
+            internet_interface: Some("eth0".to_owned()),
+            internet_subnets: vec!["10.1.0.0/16".parse().unwrap()],
+            internet_domains: vec!["corp.example".to_owned()],
             internet_dns: Some("11.0.0.14".parse().unwrap()),
             ports: Some(vec![443]),
             lan: true,

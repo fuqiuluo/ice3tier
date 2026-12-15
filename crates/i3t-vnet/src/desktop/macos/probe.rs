@@ -60,7 +60,7 @@ impl Scope {
         println!("probe PF stats: {stats:?}");
     }
     pub(in crate::desktop) fn route(&mut self, plan: &Plan) {
-        self.guard.routes(&mut self.fixture, plan, None).unwrap();
+        self.guard.routes(&mut self.fixture, plan, None, &Policy::default()).unwrap();
         // 实际上联有默认路由。这里第一块 utun 只有自动生成的非作用域网段路由；
         // 当更精确的网段路由出现后，Darwin 可能无法再对该接口单独选路。
         let interfaces = if_addrs::get_if_addrs().unwrap();

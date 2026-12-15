@@ -509,6 +509,9 @@ impl Session {
             ExitCommand::Enable {
                 internet_groups,
                 internet_dns,
+                internet_interface,
+                internet_subnets,
+                internet_domains,
                 node,
                 ports,
                 lan,
@@ -528,6 +531,9 @@ impl Session {
                 let settings = ExitRole {
                     internet_groups: groups,
                     internet_dns,
+                    internet_interface,
+                    internet_subnets,
+                    internet_domains,
                     ports: ports.0,
                     lan,
                     upstream_socks5,

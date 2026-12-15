@@ -48,6 +48,9 @@ pub struct Internet {
     /// 仅下发获授权网关指定的 DNS。使用列表便于带 type 标签的控制帧反序列化。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns: Vec<GatewayDns>,
+    /// 控制台选卡的公司出口，只有授权客户端能看到。网卡名和分组留在网关侧。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<GatewayPolicy>,
     /// 哪些节点可以经本节点上网。
     #[serde(default)]
     pub clients: Vec<NodeId>,
@@ -63,6 +66,26 @@ pub struct GatewayDns {
     pub address: Ipv4Addr,
 }
 
+/// 即使公司网段和后缀都为空，也保留该项，以便客户端选择网关代查 DNS。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayPolicy {
+    pub gateway: NodeId,
+    #[serde(default)]
+    pub subnets: Vec<Ipv4Net>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+}
+
+/// 只接受不含主机位的 RFC 1918 网段，且不能和组网地址段交叠。
+#[must_use]
+pub fn valid_company_subnet(subnet: Ipv4Net, overlay: Ipv4Net) -> bool {
+    subnet.addr() == subnet.network()
+        && subnet.network().is_private()
+        && subnet.broadcast().is_private()
+        && !subnet.contains(&overlay.network())
+        && !overlay.contains(&subnet.network())
+}
+
 impl Internet {
     fn is_empty(&self) -> bool {
         self.gateways.is_empty() && self.clients.is_empty()
@@ -70,9 +93,30 @@ impl Internet {
 }
 
 impl Netmap {
+    fn exit_policy(&self, gateway: NodeId) -> Option<&GatewayPolicy> {
+        self.internet.policies.iter().find(|entry| entry.gateway == gateway)
+    }
+
+    #[must_use]
+    pub fn exit_subnets(&self, gateway: NodeId) -> &[Ipv4Net] {
+        self.exit_policy(gateway).map_or(&[], |policy| &policy.subnets)
+    }
+
+    #[must_use]
+    pub fn exit_domains(&self, gateway: NodeId) -> &[String] {
+        self.exit_policy(gateway).map_or(&[], |policy| &policy.domains)
+    }
+
+    #[must_use]
+    pub fn exit_managed(&self, gateway: NodeId) -> bool {
+        self.exit_policy(gateway).is_some()
+    }
+
     #[must_use]
     pub fn exit_dns(&self, gateway: NodeId, fallback: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
-        self.internet.dns.iter().find(|entry| entry.gateway == gateway).map(|entry| entry.address).or(fallback)
+        let explicit = self.internet.dns.iter().find(|entry| entry.gateway == gateway).map(|entry| entry.address);
+        // 控制台未指定时由网关代查，不能沿用设备上一个出口的解析器。
+        if self.exit_managed(gateway) { explicit } else { explicit.or(fallback) }
     }
 
     /// 已授权、有对端信息且没有报告关闭虚拟网卡的候选出口。包括此刻离线的（[`Self::exit_offline`]）。
@@ -432,8 +476,17 @@ pub struct ExitRole {
     pub internet_groups: Vec<crate::admin::GroupId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internet_dns: Option<Ipv4Addr>,
-    /// 互联网目标允许的端口。没有值（默认）表示不限制；写了列表就只允许这些。局域网目标不受它限制。
-    /// 不管端口一律不连的地址（私有、回环、链路本地、运营商级 NAT、云平台元数据、节点和覆盖网的地址）照样不连。
+    /// 公网流量固定经该 Linux 网卡转发。旧节点由本机指定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internet_interface: Option<String>,
+    /// 与公网使用同一份分组授权的公司内网。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internet_subnets: Vec<Ipv4Net>,
+    /// 仅内网模式下，公司 DNS 负责的后缀及其子域。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internet_domains: Vec<String>,
+    /// 公网和公司内网转发共用的目标端口白名单。默认不限，设置后只转发所列的 TCP/UDP 端口。
+    /// 普通代理的 LAN 目标另由 `lan` 控制，不受此限制。公司内网必须单独列入 `internet_subnets`。
     #[serde(default)]
     pub ports: Option<Vec<u16>>,
     /// 允许把流送往本机网卡直连的网段。
@@ -465,11 +518,25 @@ pub struct ExitRole {
     pub optimistic: Option<bool>,
 }
 
+impl ExitRole {
+    /// 撤回公司出口资格时保留普通代理出口的独立设置。
+    pub fn clear_internet(&mut self) {
+        self.internet_groups.clear();
+        self.internet_interface = None;
+        self.internet_subnets.clear();
+        self.internet_domains.clear();
+        self.internet_dns = None;
+    }
+}
+
 impl Default for ExitRole {
     fn default() -> Self {
         Self {
             internet_groups: Vec::new(),
             internet_dns: None,
+            internet_interface: None,
+            internet_subnets: Vec::new(),
+            internet_domains: Vec::new(),
             ports: None,
             lan: false,
             upstream_socks5: None,

@@ -48,6 +48,7 @@ pub(crate) enum Arrival<S, R> {
     Datagrams(DatagramArrival<S, R>),
     Measure(MeasureRequest<S, R>),
     Ping { peer: NodeId, send: S, recv: R },
+    Dns { peer: NodeId, send: S, recv: R },
 }
 
 /// 一条读出了数据报上下文的 OPEN 的流。
@@ -67,6 +68,7 @@ impl<S: SendStream, R: RecvStream> Arrival<S, R> {
             Ok(Opening::Stream(open)) => Ok(Self::Stream(Request { peer, open, send, recv, received: Instant::now() })),
             Ok(Opening::Datagrams(open)) => Ok(Self::Datagrams(DatagramArrival { peer, open, send, recv })),
             Ok(Opening::Measure(open)) => Ok(Self::Measure(MeasureRequest { peer, open, send, recv })),
+            Ok(Opening::Dns(_)) => Ok(Self::Dns { peer, send, recv }),
             Ok(Opening::Ping(_)) => Ok(Self::Ping { peer, send, recv }),
             Err(error) => {
                 let code = StreamCode(Reason::ProtocolError.to_wire());
@@ -90,6 +92,7 @@ impl<S: SendStream, R: RecvStream> Request<S, R> {
             Arrival::Stream(request) => Ok(request),
             Arrival::Datagrams(DatagramArrival { mut send, mut recv, .. })
             | Arrival::Measure(MeasureRequest { mut send, mut recv, .. })
+            | Arrival::Dns { mut send, mut recv, .. }
             | Arrival::Ping { mut send, mut recv, .. } => {
                 let code = StreamCode(Reason::ProtocolError.to_wire());
                 send.reset(code);
@@ -193,6 +196,8 @@ async fn answer_ping(peer: NodeId, mut send: impl SendStream, mut recv: impl Rec
 pub enum Screening {
     /// 读它的 OPEN，交给处理者。
     Admit,
+    /// 只允许代查 DNS，不能借此使用普通代理、测量或数据报。
+    DnsOnly,
     /// 它发来的东西一个字节也不读，回这个拒绝。
     Refuse(Reply),
     /// 不读也不回，两个方向带着这个原因码立刻重置。
@@ -248,6 +253,11 @@ pub trait Handler: Send + Sync + 'static {
         Screening::Admit
     }
 
+    /// 默认不提供网关 DNS。
+    fn handle_dns<S: SendStream, R: RecvStream>(&self, _peer: NodeId, _send: S, _recv: R) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
     /// 处理一条流直到它结束。每条流在自己的任务里调用，互不阻塞。
     fn handle<S: SendStream, R: RecvStream>(&self, request: Request<S, R>) -> impl Future<Output = ()> + Send;
 
@@ -293,8 +303,9 @@ pub async fn serve<A: Acceptor + Datagrams, H: Handler>(acceptor: &A, handler: A
         };
         let Some(mut incoming) = incoming else { return };
         let peer = incoming.peer;
-        match handler.screen(peer, in_progress.of(peer)) {
-            Screening::Admit => {}
+        let screening = handler.screen(peer, in_progress.of(peer));
+        match screening {
+            Screening::Admit | Screening::DnsOnly => {}
             Screening::Reset(reason) => {
                 let code = StreamCode(reason.to_wire());
                 incoming.send.reset(code);
@@ -314,6 +325,8 @@ pub async fn serve<A: Acceptor + Datagrams, H: Handler>(acceptor: &A, handler: A
         tokio::spawn(async move {
             let _entry = entry;
             match Arrival::read(incoming, OPEN_DEADLINE).await {
+                Ok(Arrival::Dns { peer, send, recv }) => handler.handle_dns(peer, send, recv).await,
+                Ok(_) if screening == Screening::DnsOnly => {}
                 Ok(Arrival::Stream(request)) => handler.handle(request).await,
                 Ok(Arrival::Datagrams(arrival)) => handler.handle_datagrams(datagram::Request::new(arrival, mux, transport)).await,
                 Ok(Arrival::Measure(request)) => handler.handle_measure(request).await,

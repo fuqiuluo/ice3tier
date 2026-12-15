@@ -140,6 +140,12 @@ enum NetworkCommand {
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     Protect,
+    /// Remove company exit protection while Core is stopped (administrator only)
+    Recover {
+        /// Confirm that traffic may leave directly over the local network
+        #[arg(long)]
+        yes: bool,
+    },
     Status,
     Cleanup,
 }
@@ -212,7 +218,7 @@ fn command(lang: Lang) -> clap::Command {
         .mut_subcommand("set", |sub| {
             sub.about(h.set)
                 .mut_arg("setting", |arg| {
-                    arg.value_name("can-exit|can-relay|relay-address|throughput-tests|profile|network|exit-node|exit-dns|firewall|mtu|offload|lane-pool")
+                    arg.value_name("can-exit|can-relay|relay-address|throughput-tests|profile|network|exit-node|exit-mode|exit-allow-lan|exit-dns|firewall|mtu|offload|lane-pool")
                 })
                 .mut_arg("value", |arg| arg.value_name("on|off|low-footprint|balanced|high-throughput|IP:PORT|576-1500|0-64"))
         })
@@ -354,7 +360,29 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         #[cfg(target_os = "linux")]
         Command::Network { command: NetworkCommand::Protect } => {
-            i3t_agent::vnet::restore_client(&StateDir::open(dir)?)?;
+            let state = StateDir::open(dir)?;
+            let _lease = state.network_lease()?;
+            i3t_agent::vnet::restore_client(&state)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Network { command: NetworkCommand::Recover { yes } } => {
+            service::require_admin()?;
+            if !yes {
+                if !std::io::stdin().is_terminal() {
+                    bail!("confirm with --yes to restore direct network access");
+                }
+                eprintln!("解除公司出口保护后，流量可以从本地网络直出。确认继续？ [y/N]");
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
+                    bail!("cancelled");
+                }
+            }
+            if !dir.is_dir() {
+                bail!("missing state directory {}", dir.display());
+            }
+            i3t_agent::vnet::recover(&StateDir::open(dir)?)?;
+            println!("Company exit off. DNS, routes, firewall and recovery record cleared.");
             Ok(ExitCode::SUCCESS)
         }
         Command::Network { command: NetworkCommand::Status } => {

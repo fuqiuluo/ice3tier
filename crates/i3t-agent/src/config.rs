@@ -154,6 +154,8 @@ impl Config {
                 Change::Profile(profile) => document[section][key] = toml_edit::value(profile.spelling()),
                 Change::Mtu(mtu) | Change::LanePool(mtu) => document[section][key] = toml_edit::value(i64::from(mtu)),
                 Change::RelayAddress(Some(address)) => document[section][key] = toml_edit::value(address.to_string()),
+                Change::ExitMode(mode) => document[section][key] = toml_edit::value(mode.as_str()),
+                Change::ExitAllowLan(enabled) => document[section][key] = toml_edit::value(enabled),
                 Change::ExitNode(Some(id)) => document[section][key] = toml_edit::value(i64::from(id.get())),
                 Change::ExitDns(Some(ip)) => document[section][key] = toml_edit::value(ip.to_string()),
                 Change::ExitDns(None) | Change::ExitNode(None) | Change::RelayAddress(None) => {
@@ -361,7 +363,13 @@ pub struct Declare {
 
 impl From<Declare> for Declared {
     fn from(declare: Declare) -> Self {
-        Self { exit: declare.exit, relay: declare.relay, relay_address: declare.relay_address, internet_gateway: false }
+        Self {
+            exit: declare.exit,
+            relay: declare.relay,
+            relay_address: declare.relay_address,
+            internet_gateway: false,
+            internet_managed: false,
+        }
     }
 }
 
@@ -393,6 +401,8 @@ impl Capability {
 /// 预备连接数，和不再起作用的 `can-forward`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
+    ExitMode,
+    ExitAllowLan,
     ExitNode,
     ExitDns,
     Declare(Capability),
@@ -421,6 +431,8 @@ impl Setting {
     /// 在配置文件里的位置：节和键。
     const fn key(self) -> (&'static str, &'static str) {
         match self {
+            Self::ExitMode => ("network", "exit_mode"),
+            Self::ExitAllowLan => ("network", "exit_allow_lan"),
             Self::ExitNode => ("network", "exit_node"),
             Self::ExitDns => ("network", "exit_dns"),
             Self::Declare(capability) => ("declare", capability.key()),
@@ -455,6 +467,12 @@ impl Setting {
             other => Err(anyhow::anyhow!((t.not_a_switch)(other))),
         };
         Ok(match self {
+            Self::ExitMode => Change::ExitMode(match value {
+                "full" => ExitMode::Full,
+                "subnets" => ExitMode::Subnets,
+                _ => anyhow::bail!("exit-mode expects full or subnets"),
+            }),
+            Self::ExitAllowLan => Change::ExitAllowLan(switch()?),
             Self::ExitDns => Change::ExitDns(if value == "off" {
                 None
             } else {
@@ -508,6 +526,8 @@ impl Setting {
     /// 读命令行上的写法，出错的说明用 `t` 的语言。
     pub(crate) fn parse_in(text: &str, t: &Texts) -> anyhow::Result<Self> {
         match text {
+            "exit-mode" => Ok(Self::ExitMode),
+            "exit-allow-lan" => Ok(Self::ExitAllowLan),
             "exit-node" => Ok(Self::ExitNode),
             "exit-dns" => Ok(Self::ExitDns),
             "can-exit" => Ok(Self::Declare(Capability::Exit)),
@@ -529,6 +549,8 @@ impl Setting {
 impl fmt::Display for Setting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ExitMode => f.write_str("exit-mode"),
+            Self::ExitAllowLan => f.write_str("exit-allow-lan"),
             Self::ExitNode => f.write_str("exit-node"),
             Self::ExitDns => f.write_str("exit-dns"),
             Self::Declare(capability) => capability.fmt(f),
@@ -548,6 +570,8 @@ impl fmt::Display for Setting {
 /// `i3t set` 的一次修改：哪一项，改成什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
+    ExitMode(ExitMode),
+    ExitAllowLan(bool),
     ExitNode(Option<i3t_proto::NodeId>),
     ExitDns(Option<std::net::Ipv4Addr>),
     Declare(Capability, bool),
@@ -568,6 +592,8 @@ impl Change {
     #[must_use]
     pub const fn setting(self) -> Setting {
         match self {
+            Self::ExitMode(_) => Setting::ExitMode,
+            Self::ExitAllowLan(_) => Setting::ExitAllowLan,
             Self::ExitNode(_) => Setting::ExitNode,
             Self::ExitDns(_) => Setting::ExitDns,
             Self::Declare(capability, _) => Setting::Declare(capability),
@@ -598,6 +624,8 @@ impl fmt::Display for Change {
             Self::Mtu(mtu) => mtu.fmt(f),
             Self::LanePool(pool) => pool.fmt(f),
             Self::RelayAddress(Some(address)) => address.fmt(f),
+            Self::ExitMode(mode) => f.write_str(mode.as_str()),
+            Self::ExitAllowLan(enabled) => f.write_str(if *enabled { "on" } else { "off" }),
             Self::ExitNode(Some(id)) => id.get().fmt(f),
             Self::ExitDns(Some(ip)) => ip.fmt(f),
             Self::ExitDns(None) | Self::ExitNode(None) | Self::RelayAddress(None) => f.write_str("off"),
@@ -798,6 +826,24 @@ pub struct Gateway {
     pub interface: String,
 }
 
+/// 客户端手动选择的转发范围，兼容只有 exit_node 的旧配置。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExitMode {
+    #[default]
+    Full,
+    Subnets,
+}
+
+impl ExitMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Subnets => "subnets",
+        }
+    }
+}
+
 /// 虚拟网卡（`[network]`）：本机的程序用虚拟 IP 访问别的节点。默认打开。
 ///
 /// 它会修改本机网络配置（网卡、地址、路由及两条防火墙规则），因此仅在本机开关，controller 仅展示状态。
@@ -807,6 +853,10 @@ pub struct Gateway {
 pub struct Network {
     #[serde(default)]
     pub exit_node: Option<i3t_proto::NodeId>,
+    #[serde(default)]
+    pub exit_mode: ExitMode,
+    #[serde(default = "default_true")]
+    pub exit_allow_lan: bool,
     #[serde(default)]
     pub exit_dns: Option<std::net::Ipv4Addr>,
     #[serde(default = "default_true")]
@@ -830,7 +880,16 @@ const fn default_mtu() -> u16 {
 
 impl Default for Network {
     fn default() -> Self {
-        Self { enabled: true, firewall: true, mtu: default_mtu(), offload: true, exit_node: None, exit_dns: None }
+        Self {
+            enabled: true,
+            firewall: true,
+            mtu: default_mtu(),
+            offload: true,
+            exit_node: None,
+            exit_mode: ExitMode::Full,
+            exit_allow_lan: true,
+            exit_dns: None,
+        }
     }
 }
 

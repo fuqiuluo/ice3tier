@@ -68,10 +68,13 @@ pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 ///   在 [`Hello::throughput_tests`] 中表明本机是否接受吞吐测试。
 /// - 5：`udp_fallback` 拨号方按需拨号：仅当本节点这一跳无 UDP 路径时拨号，UDP 恢复一段时间后释放。
 /// - 6：支持按分组下发的透明出口授权，能区分普通组网与出口专用数据帧。
+/// - 7：支持控制台选卡的公司出口及其内网和 DNS 策略。
 ///
 /// 代理的 [`lane`](crate::netmap::Proxy::lane)（只有选了 ice3proxy 的代理的流走它）没有升版：认识 ice3proxy 的旧节点拿到
 /// `always` 时照它自己的做法，把到那个对端的 TCP 流（端口转发也在内）都放到 ice3proxy 上，代理的流照样走 ice3proxy。
-pub const PROTOCOL_REVISION: u32 = 6;
+pub const PROTOCOL_REVISION: u32 = 7;
+/// 控制台指定公司网关的网卡，支持公司内网和 DNS 代查。
+pub const MANAGED_EXIT_REVISION: u32 = 7;
 /// 能区分只提供透明上网的对端与普通互访对端。
 pub const INTERNET_REVISION: u32 = 6;
 
@@ -354,6 +357,9 @@ pub struct Declared {
     /// 节点离线时授权关系不变，客户端不会因为网关和 controller 断开而丢掉它。旧版本的节点不报。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub internet_gateway: bool,
+    /// Linux 节点声明了出口能力，支持控制台选卡。只有管理员选好网卡并授权后才能作为公司网关。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internet_managed: bool,
 }
 
 impl Declared {
@@ -372,6 +378,25 @@ impl Declared {
     }
 }
 
+/// 供管理员选择的出口网卡，一个 IPv4 地址对应一项。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct GatewayInterface {
+    pub name: String,
+    pub address: std::net::Ipv4Addr,
+}
+
+impl GatewayInterface {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        crate::internet::valid_interface(&self.name)
+            && !self.address.is_unspecified()
+            && !self.address.is_loopback()
+            && !self.address.is_link_local()
+            && !self.address.is_multicast()
+            && !self.address.is_broadcast()
+    }
+}
+
 /// 节点的定期上报，默认每 10 秒一次。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Report {
@@ -383,6 +408,9 @@ pub struct Report {
     /// 并在其落入网络地址段时发出提醒。旧版本节点不上报，解析为 `None`。使用切片而非 `Vec` 是为了减小消息枚举尺寸。
     #[serde(default)]
     pub local_addresses: Option<Box<[IpAddr]>>,
+    /// 声明了公司出口能力的节点上报可选的网卡及地址。仅用于管理，不参与对端发现。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internet_interfaces: Vec<GatewayInterface>,
     /// 映射端口是否随对端变化。仅在查询过两个以上观测点后才可判定；若为 `true`，该主机所在网络通常无法打洞。
     #[serde(default)]
     pub mapping_varies: Option<bool>,

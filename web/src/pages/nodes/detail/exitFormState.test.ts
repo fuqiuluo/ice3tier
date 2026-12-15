@@ -21,6 +21,25 @@ describe('出口设置的表单', () => {
     expect(exitFormToInput({ ...form, internetGroups: [] }).internet_groups).toBeUndefined()
   })
 
+  it('网卡、内网和分域解析策略在改动其他设置后保留，撤权后可清空', () => {
+    const policy = {
+      internet_interface: 'eth1',
+      internet_subnets: ['192.168.5.0/24', '10.5.6.20/32'],
+      internet_domains: ['office.example', 'intranet'],
+      internet_dns: '192.168.5.53',
+      optimistic: false,
+    }
+    const form = exitFormFrom(makeExitSettings(policy))
+    expect(exitFormToInput({ ...form, internetGroups: [4] })).toMatchObject(policy)
+    expect(exitFormValid(form)).toBe(true)
+    expect(exitFormValid({ ...form, internetDomains: 'dev.i3t' })).toBe(false)
+    expect(exitFormValid({ ...form, internetDomains: '*.office.example' })).toBe(false)
+    expect(exitFormValid({ ...form, internetSubnets: '10.0.0.3/24' })).toBe(false)
+    expect(exitFormValid({ ...form, internetSubnets: '172.16.0.0/11' })).toBe(false)
+    expect(exitFormToInput({ ...form, internetSubnets: ' ' }).internet_subnets).toBeUndefined()
+    expect(exitFormToInput({ ...form, internetDomains: ' ' }).internet_domains).toBeUndefined()
+  })
+
   it('第一次启用：默认值（端口不限），提交的是 PUT 要的全部字段', () => {
     expect(exitFormToInput(exitFormFrom(null))).toEqual({
       ports: null,

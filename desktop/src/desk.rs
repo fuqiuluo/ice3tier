@@ -30,6 +30,7 @@ pub struct Joined;
 
 pub struct Desk {
     pub link: Link,
+    pub last_exit: Option<(String, crate::core::Exit)>,
     /// 正在做的事：它的按钮转圈，别的按钮置灰。
     pub busy: Option<Kind>,
     pub notice: Option<Notice>,
@@ -53,8 +54,17 @@ impl Desk {
         settings: Option<PathBuf>,
         cx: &mut App,
     ) -> Entity<Self> {
-        let desk =
-            cx.new(|_| Self { link: Link::Connecting, busy: None, notice: None, system, language, settings, requests, fading: None });
+        let desk = cx.new(|_| Self {
+            link: Link::Connecting,
+            last_exit: None,
+            busy: None,
+            notice: None,
+            system,
+            language,
+            settings,
+            requests,
+            fading: None,
+        });
         let weak = desk.downgrade();
         cx.spawn(async move |cx| {
             while let Ok(update) = updates.recv().await {
@@ -69,7 +79,20 @@ impl Desk {
 
     fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         match update {
-            Update::Link(link) => self.link = link,
+            Update::Link(link) => {
+                if let Link::Connected(node) = &link {
+                    self.last_exit = node
+                        .exit
+                        .clone()
+                        .filter(crate::core::Exit::locked)
+                        .map(|exit| (i3t_model::local::timestamp(std::time::SystemTime::now(), false), exit));
+                }
+                self.link = link;
+            }
+            Update::Recovered => {
+                self.last_exit = None;
+                self.notice = Some(Notice::Note(t!("exit-recovered")));
+            }
             Update::Done(kind, done) => {
                 if self.busy == Some(kind) {
                     self.busy = None;

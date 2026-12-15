@@ -51,6 +51,16 @@ pub use machine::{Capability, CommandError, Machine, Program};
 pub use plan::Plan;
 pub use survey::Survey;
 
+/// 需要阻断直出的范围。即使网关离线或授权失效，仍然独立于当前的转发策略。
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitScope {
+    pub subnets_only: bool,
+    pub allow_lan: bool,
+    pub subnets: Vec<ipnet::Ipv4Net>,
+    pub domains: Vec<String>,
+}
+
 /// 创建虚拟网卡时传入内核的名称模板。`%d` 由内核替换为首个未占用的编号，通常为 `i3t0`。
 pub const DEVICE_PATTERN: &str = "i3t%d";
 

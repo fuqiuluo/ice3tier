@@ -1,6 +1,12 @@
-//! Linux 单线路透明上网。只使用本程序拥有的表和规则。不修改宿主机 main 表和 sysctl。
+//! Linux 公司内网与公网出口。只使用本程序拥有的表和规则。不修改宿主机 main 表和 sysctl。
 //! 客户端阻断规则跨 TUN 重建保留，明确退出公司模式才撤销。
+mod client_policy;
+mod subnets;
+use crate::engine::GatewayPaths;
 use crate::{CommandError, Machine, Plan, Program};
+pub use client_policy::residual;
+pub use i3t_model::internet::valid_interface;
+use ipnet::Ipv4Net;
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -32,15 +38,6 @@ fn bypass(mark: u32) -> String {
     format!("pref 15912 iif lo fwmark {mark:#x}/0xffffffff table main protocol 213")
 }
 
-#[must_use]
-pub fn valid_interface(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 15
-        && !matches!(name, "lo" | "." | "..")
-        && !crate::is_device_name(name)
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-}
-
 fn error(detail: impl Into<String>) -> CommandError {
     CommandError::Io { program: Program::Ip, detail: detail.into() }
 }
@@ -68,8 +65,8 @@ fn current(machine: &mut impl Machine) -> Result<Option<String>, CommandError> {
     }
 }
 
-fn owned(machine: &mut impl Machine) -> Result<bool, CommandError> {
-    Ok(current(machine)?.is_some())
+fn client_table(table: &str) -> bool {
+    table.contains("chain protect {") || table.contains("chain dns {")
 }
 
 /// 直接检查本网络命名空间中的保护链。不能仅凭配置文件或上次运行留下的标记报告已阻断。
@@ -80,18 +77,71 @@ pub fn protected(machine: &mut impl Machine) -> Result<bool, CommandError> {
 }
 
 fn replace(machine: &mut impl Machine, rules: &str) -> Result<(), CommandError> {
-    let delete = if owned(machine)? { format!("delete table inet {TABLE}\n") } else { String::new() };
+    let delete = match current(machine)? {
+        Some(table) if client_table(&table) != client_table(rules) => return Err(error("previous company exit role still active")),
+        Some(_) => format!("delete table inet {TABLE}\n"),
+        None => String::new(),
+    };
     let script = format!("{delete}table inet {TABLE} {{\ncomment \"{OWNER}\"\n{rules}\n}}\n");
     machine.run(Program::Nft, &["-f".into(), "-".into()], Some(&script))?;
     Ok(())
 }
 
-fn client_rules(mark: u32, permit: Option<(&Plan, Option<Ipv4Addr>)>) -> String {
+// 只有当前在物理网卡上直连的私网才可能成为例外。路由失效时 nft 还会核对实际出接口。
+fn local_lans(scope: &crate::ExitScope) -> Result<BTreeSet<(ipnet::Ipv4Net, String)>, CommandError> {
+    let mut lans = BTreeSet::new();
+    if !scope.subnets_only && scope.allow_lan {
+        for link in if_addrs::get_if_addrs().map_err(|e| error(e.to_string()))? {
+            let if_addrs::IfAddr::V4(addr) = link.addr else { continue };
+            if !valid_interface(&link.name) || !addr.ip.is_private() {
+                continue;
+            }
+            let Ok(net) = ipnet::Ipv4Net::with_netmask(addr.ip, addr.netmask) else { continue };
+            let net = net.trunc();
+            if net.network().is_private()
+                && net.broadcast().is_private()
+                && !scope.subnets.iter().any(|company| company.contains(&net.network()) && company.prefix_len() <= net.prefix_len())
+            {
+                lans.insert((net, link.name));
+            }
+        }
+    }
+    Ok(lans)
+}
+
+fn client_rules(
+    mark: u32,
+    scope: &crate::ExitScope,
+    lans: &BTreeSet<(ipnet::Ipv4Net, String)>,
+    permit: Option<(&Plan, Option<Ipv4Addr>)>,
+) -> String {
     let mut allow = String::new();
     let mut redirect = String::new();
+    let mut exceptions = String::new();
+    // 任何允许直出的地址例外之前都要拦下未成功重定向的 DNS，包括 IPv6 DNS。
+    if !scope.subnets_only || !scope.domains.is_empty() {
+        exceptions.push_str("meta l4proto { udp, tcp } th dport 53 drop\n");
+    }
+    for net in &scope.subnets {
+        exceptions.push_str(&format!("ip daddr {net} drop\n"));
+    }
+    for (net, device) in lans {
+        exceptions.push_str(&format!("oifname \"{device}\" ip daddr {net} accept\n"));
+    }
+    if scope.subnets_only {
+        exceptions.push_str("accept\n");
+    }
+
     if let Some((plan, dns)) = permit {
         allow = format!("oifname \"{}\" ip saddr {} accept", plan.device, plan.own);
         if let Some(dns) = dns {
+            // OUTPUT 的 oif 可能仍是重定向前的物理网卡。只有目的地址仍属本机时，
+            // 才放行刚刚改送本机解析器的请求，网卡消失后不允许它落到物理网络。
+            if dns == plan.own {
+                allow.push_str(&format!(
+                    "\n ct status dnat ip daddr {dns} fib daddr type local meta l4proto {{ udp, tcp }} th dport 53 accept"
+                ));
+            }
             // 包括系统解析器发往酒店 DNS 的 UDP 与 TCP 请求。保留本机 stub 和节点名解析。
             redirect = format!(
                 r#"chain dns {{
@@ -111,135 +161,17 @@ chain protect {{
  ip protocol udp udp sport 68 udp dport 67 accept
  icmpv6 type {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert }} ip6 hoplimit 255 accept
  {allow}
+ {exceptions}
 }}"#
     )
-}
-
-fn ours_local(rule: &serde_json::Value) -> bool {
-    rule["iif"] == "lo" && (rule["protocol"] == "213" || rule["protocol"] == 213) && rule["src"] == "all" && rule.get("not").is_none()
-}
-
-#[derive(Default)]
-struct Policy {
-    lookup: bool,
-    bypass: bool,
-    legacy: bool,
-    emergency: bool,
-    block: bool,
-    tunnel: bool,
-}
-
-fn in_table(entry: &serde_json::Value) -> bool {
-    entry["table"] == ROUTES || entry["table"] == 52913
-}
-
-fn rules(machine: &mut impl Machine, family: &str) -> Result<Vec<serde_json::Value>, CommandError> {
-    let raw = run(machine, Program::Ip, &format!("-j {family} rule show"))?;
-    serde_json::from_str(&raw).map_err(|e| error(e.to_string()))
-}
-
-fn emergency(rule: &serde_json::Value) -> bool {
-    rule["priority"] == 1 && rule["action"] == "prohibit" && ours_local(rule) && rule.get("fwmark").is_none()
-}
-
-fn policy(machine: &mut impl Machine, family: &str, plan: Option<&Plan>, mark: u32, installing: bool) -> Result<Policy, CommandError> {
-    let mut out = Policy::default();
-    inspect_rules(machine, family, mark, installing, &mut out)?;
-    inspect_routes(machine, family, plan, installing, &mut out)?;
-    Ok(out)
-}
-
-fn inspect_rules(machine: &mut impl Machine, family: &str, mark: u32, installing: bool, out: &mut Policy) -> Result<(), CommandError> {
-    for rule in rules(machine, family)? {
-        if emergency(&rule) {
-            out.emergency = true;
-        } else if rule["priority"] == PRIORITY - 1 {
-            if out.bypass || !ours_local(&rule) || rule["table"] != "main" || rule["fwmark"] != format!("{mark:#x}") {
-                if !installing {
-                    continue;
-                }
-                return Err(error(format!("{family} rule priority 15912 already in use")));
-            }
-            out.bypass = true;
-        } else if rule["priority"] == PRIORITY || in_table(&rule) {
-            if rule["priority"] != PRIORITY || !in_table(&rule) || !ours_local(&rule) {
-                if !installing {
-                    continue;
-                }
-                return Err(error(format!("{family} rule priority 15913 or table 52913 already in use")));
-            }
-            if rule.get("fwmark").is_none() && !out.lookup {
-                out.lookup = true;
-            } else if rule["fwmark"] == "0" && !out.legacy {
-                out.legacy = true;
-            } else if installing {
-                return Err(error(format!("{family} conflicting policy for table 52913")));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn inspect_routes(
-    machine: &mut impl Machine,
-    family: &str,
-    plan: Option<&Plan>,
-    installing: bool,
-    out: &mut Policy,
-) -> Result<(), CommandError> {
-    let raw = run(machine, Program::Ip, &format!("-j {family} route show table all"))?;
-    let routes: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(|e| error(e.to_string()))?;
-    for route in routes.iter().filter(|r| in_table(r)) {
-        let ours = route["dst"] == "default" && (route["protocol"] == "213" || route["protocol"] == 213);
-        if ours && !out.block && route["type"] == "prohibit" && route["metric"] == 32000 {
-            out.block = true;
-        } else if ours
-            && !out.tunnel
-            && family == "-4"
-            && plan.is_some_and(|p| route["dev"] == p.device && route["prefsrc"] == p.own.to_string())
-        {
-            out.tunnel = true;
-        } else if installing {
-            return Err(error(format!("{family} route table 52913 already in use")));
-        }
-    }
-    Ok(())
-}
-
-// 三层保护各自安装。策略冲突不能跳过防火墙，nft 失败不能撤掉已经生效的禁止路由。`plan` 只用来认出本程序装的那条
-// 经网卡的默认路由，这里不装它。
-fn routes(machine: &mut impl Machine, family: &str, plan: Option<&Plan>, mark: u32) -> Result<(), CommandError> {
-    let existing = policy(machine, family, plan, mark, true)?;
-    if !existing.block {
-        run(machine, Program::Ip, &format!("{family} route add {BLOCK}"))?;
-    }
-    if !existing.bypass {
-        run(machine, Program::Ip, &format!("{family} rule add {}", bypass(mark)))?;
-    }
-    if !existing.lookup {
-        run(machine, Program::Ip, &format!("{family} rule add {RULE}"))?;
-    }
-    if existing.legacy {
-        run(machine, Program::Ip, &format!("{family} rule del {LEGACY}"))?;
-    }
-    if existing.emergency {
-        run(machine, Program::Ip, &format!("{family} rule del {EMERGENCY}"))?;
-    }
-    Ok(())
-}
-
-fn secure_routes(machine: &mut impl Machine, family: &str, plan: Option<&Plan>, mark: u32) -> Result<(), CommandError> {
-    let result = routes(machine, family, plan, mark);
-    if result.is_err() && !rules(machine, family).is_ok_and(|list| list.iter().any(emergency)) {
-        run(machine, Program::Ip, &format!("{family} rule add {EMERGENCY}"))?;
-    }
-    result
 }
 
 /// 客户端的阻断在本网络命名空间里的样子。巡检每一轮调用 [`Self::protect`]、[`Self::route`]、[`Self::permit`]：
 /// 基础阻断不看网卡和解析器，网卡的参数错了、路由装不上，都不妨碍它；经网卡的放行只在这一轮其余各项都确认之后才加上，
 /// 否则收回。
 pub struct ClientRules {
+    scope: crate::ExitScope,
+    lans: BTreeSet<(ipnet::Ipv4Net, String)>,
     mark: u32,
     /// 上次装好之后从 nft 读回来的规范写法。读到的不一样（被别的工具删了、改了）就按基础阻断重装，放行等这一轮确认之后再加。
     table: Option<String>,
@@ -251,7 +183,28 @@ impl ClientRules {
     /// `mark` 是底层 socket 的标记：带着它的包绕开阻断。
     #[must_use]
     pub const fn new(mark: u32) -> Self {
-        Self { mark, table: None, permitted: None }
+        Self {
+            mark,
+            table: None,
+            permitted: None,
+            lans: BTreeSet::new(),
+            scope: crate::ExitScope { subnets_only: false, allow_lan: false, subnets: Vec::new(), domains: Vec::new() },
+        }
+    }
+
+    /// 状态查询必须和上次完整安装后的内容逐项一致，不能只看默认策略。
+    ///
+    /// # Errors
+    /// nft 表无法读取或不属于本程序。
+    pub fn verified(&self, machine: &mut impl Machine) -> Result<bool, CommandError> {
+        Ok(self.table.is_some() && self.table == current(machine)?)
+    }
+
+    pub fn set_scope(&mut self, scope: &crate::ExitScope) {
+        if self.scope != *scope {
+            self.scope.clone_from(scope);
+            self.table = None;
+        }
     }
 
     /// 基础阻断：nft 的保护链，IPv4 和 IPv6 的策略规则和禁止路由。别人占了优先级或者专用表时装紧急规则。
@@ -261,9 +214,14 @@ impl ClientRules {
     ///
     /// 任何一层没能确认。三层各自安装，一层失败不跳过另外两层。
     pub fn protect(&mut self, machine: &mut impl Machine, tunnel: Option<&Plan>) -> Result<(), CommandError> {
+        let lans = local_lans(&self.scope).unwrap_or_default();
+        if lans != self.lans {
+            self.lans = lans;
+            self.table = None;
+        }
         let firewall = self.firewall(machine);
-        let v4 = secure_routes(machine, "-4", tunnel, self.mark);
-        let v6 = secure_routes(machine, "-6", None, self.mark);
+        let v4 = client_policy::secure(machine, "-4", tunnel, self);
+        let v6 = client_policy::secure(machine, "-6", None, self);
         firewall.and(v4).and(v6)
     }
 
@@ -277,7 +235,7 @@ impl ClientRules {
 
     fn install(&mut self, machine: &mut impl Machine, permit: Option<(&Plan, Option<Ipv4Addr>)>) -> Result<(), CommandError> {
         (self.table, self.permitted) = (None, None);
-        replace(machine, &client_rules(self.mark, permit))?;
+        replace(machine, &client_rules(self.mark, &self.scope, &self.lans, permit))?;
         self.table = Some(current(machine)?.ok_or_else(|| error("client rules missing"))?);
         self.permitted = permit.map(|(plan, dns)| (plan.clone(), dns));
         Ok(())
@@ -292,10 +250,7 @@ impl ClientRules {
         if !crate::is_device_name(&plan.device) {
             return Err(error("invalid tun"));
         }
-        if !policy(machine, "-4", Some(plan), self.mark, true)?.tunnel {
-            run(machine, Program::Ip, &format!("-4 route add default dev {} src {} table {ROUTES} protocol 213", plan.device, plan.own))?;
-        }
-        Ok(())
+        client_policy::tunnel(machine, plan, self)
     }
 
     /// 放行经网卡的业务（`Some`，带着解析器时把本机发出的 DNS 请求改发给它），或者收回（`None`）。和表里现在的一样就不动。
@@ -312,15 +267,21 @@ impl ClientRules {
     }
 }
 
-fn addresses() -> Result<BTreeSet<Ipv4Addr>, CommandError> {
-    let interfaces = if_addrs::get_if_addrs().map_err(|e| error(e.to_string()))?;
-    Ok(interfaces
-        .into_iter()
-        .filter_map(|i| match i.ip() {
-            std::net::IpAddr::V4(ip) => Some(ip),
-            std::net::IpAddr::V6(_) => None,
-        })
-        .collect())
+fn addresses(plan: &Plan, wan: &str) -> Result<(BTreeSet<Ipv4Addr>, bool), CommandError> {
+    let mut local = BTreeSet::new();
+    let mut tunnel = false;
+    let mut upstream = false;
+    for link in if_addrs::get_if_addrs().map_err(|e| error(e.to_string()))? {
+        if let std::net::IpAddr::V4(ip) = link.ip() {
+            local.insert(ip);
+            tunnel |= link.name == plan.device && ip == plan.own;
+            upstream |= link.name == wan && !ip.is_unspecified();
+        }
+    }
+    if !tunnel {
+        return Err(error("missing gateway address on tunnel"));
+    }
+    Ok((local, upstream))
 }
 
 fn forwarding_enabled() -> Result<(), CommandError> {
@@ -418,14 +379,43 @@ fn our_rule(rule: &serde_json::Value) -> bool {
         && line_table(rule)
         && by_us(rule)
         && rule["src"] == "all"
-        && rule["iif"].is_string()
-        && ["not", "fwmark", "oif", "dst", "uidrange", "ipproto", "sport", "dport"].iter().all(|key| rule.get(key).is_none())
+        && rule["iif"].as_str().is_some_and(crate::is_device_name)
+        && rule.as_object().is_some_and(|fields| {
+            fields.keys().all(|key| matches!(key.as_str(), "priority" | "src" | "iif" | "iif_detached" | "table" | "protocol"))
+        })
+}
+
+/// ip rule del 只比较指定的字段。相同协议、表、优先级和 iif 的外部规则如果多了 fwmark 等条件，
+/// 而且排在自有规则之前，删除命令会先删掉它。此时保留这条自有规则，报告清理未完成。
+fn ambiguous_removal(earlier: &[serde_json::Value], target: &serde_json::Value, ours: impl Fn(&serde_json::Value) -> bool) -> bool {
+    let table = |entry: &serde_json::Value| match &entry["table"] {
+        serde_json::Value::String(name) if name == "main" => Some(254),
+        serde_json::Value::String(name) => name.parse::<u64>().ok(),
+        number => number.as_u64(),
+    };
+    earlier.iter().any(|entry| {
+        !ours(entry)
+            && by_us(entry)
+            && entry["priority"] == target["priority"]
+            && entry["iif"] == target["iif"]
+            && table(entry) == table(target)
+            && entry["action"] == target["action"]
+            && (target.get("dst").is_none() || (entry["dst"] == target["dst"] && entry["dstlen"] == target["dstlen"]))
+    })
 }
 
 /// 删掉本程序的一条规则的参数。带着协议号：同一个优先级、同一块网卡、同一张表上还有别人的规则时，内核只删本程序的。
 fn rule_removal(rule: &serde_json::Value) -> String {
     let iif = rule["iif"].as_str().map(|iif| format!(" iif {iif}")).unwrap_or_default();
     format!("-4 rule del pref {LINE_PRIORITY}{iif} table {LINE_TABLE} protocol 213")
+}
+
+fn line_fallback(entry: &serde_json::Value) -> bool {
+    entry["type"] == "unreachable" && entry["dst"] == "default" && metric(entry) == FALLBACK_METRIC
+}
+
+fn our_route(entry: &serde_json::Value) -> bool {
+    by_us(entry) && (line_fallback(entry) || (entry["dev"].as_str().is_some_and(valid_interface) && Uplink::of(entry, None).is_some()))
 }
 
 /// 删掉专用表里本程序的一条路由的参数。带着协议号，理由同上。
@@ -445,24 +435,27 @@ fn route_removal(entry: &serde_json::Value) -> Option<String> {
 ///
 /// 没有冲突时先装兜底，再换上要的路由，再删多余的：表里任何时候都有兜底，从虚拟网卡进来的包不会落到 main 表、
 /// 改走别的网卡。最后是规则：虚拟网卡换了名字留下的旧规则删掉，缺了就加。
-fn steer(machine: &mut impl Machine, interface: &str, device: &str, uplinks: &[Uplink]) -> Result<(), CommandError> {
-    let rules = listed(machine, "-j -4 rule show")?;
+fn steer(
+    machine: &mut impl Machine,
+    interface: &str,
+    device: &str,
+    uplinks: &[Uplink],
+    rules: &[serde_json::Value],
+) -> Result<(), CommandError> {
     let existing = line_routes(machine)?;
     let related: Vec<&serde_json::Value> = rules.iter().filter(|rule| rule["priority"] == LINE_PRIORITY || line_table(rule)).collect();
-    if !related.iter().all(|rule| our_rule(rule)) || !existing.iter().all(by_us) {
+    if !related.iter().all(|rule| our_rule(rule)) || !existing.iter().all(our_route) {
         let conflict = error(format!("rule priority {LINE_PRIORITY} or route table {LINE_TABLE} already in use"));
         return remove_steering(machine).and(Err(conflict));
     }
-    let fallback =
-        |entry: &serde_json::Value| entry["type"] == "unreachable" && entry["dst"] == "default" && metric(entry) == FALLBACK_METRIC;
-    if !existing.iter().any(fallback) {
+    if !existing.iter().any(line_fallback) {
         run(machine, Program::Ip, &format!("-4 route replace {LINE_FALLBACK}"))?;
     }
     let present: Vec<Uplink> = existing.iter().filter_map(|entry| Uplink::of(entry, Some(interface))).collect();
     for uplink in uplinks.iter().filter(|uplink| !present.contains(uplink)) {
         run(machine, Program::Ip, &format!("-4 route replace {}", uplink.spec(interface)))?;
     }
-    for entry in existing.iter().filter(|entry| !fallback(entry)) {
+    for entry in existing.iter().filter(|entry| !line_fallback(entry)) {
         let wanted = Uplink::of(entry, Some(interface)).is_some_and(|uplink| uplinks.contains(&uplink));
         // 同一个 metric 的已经被上面的 `replace` 换掉了。
         let replaced = Uplink::of(entry, None).is_some_and(|old| uplinks.iter().any(|uplink| uplink.metric == old.metric));
@@ -490,15 +483,19 @@ fn remove_steering(machine: &mut impl Machine) -> Result<(), CommandError> {
     let mut result = Ok(());
     match listed(machine, "-j -4 rule show") {
         Ok(rules) => {
-            for rule in rules.iter().filter(|rule| our_rule(rule)) {
-                result = result.and(run(machine, Program::Ip, &rule_removal(rule)).map(|_| ()));
+            for (pos, rule) in rules.iter().enumerate().filter(|(_, rule)| our_rule(rule)) {
+                if ambiguous_removal(&rules[..pos], rule, our_rule) {
+                    result = result.and(Err(error(format!("ambiguous gateway rule at priority {LINE_PRIORITY}"))));
+                } else {
+                    result = result.and(run(machine, Program::Ip, &rule_removal(rule)).map(|_| ()));
+                }
             }
         }
         Err(e) => result = Err(e),
     }
     match line_routes(machine) {
         Ok(routes) => {
-            for removal in routes.iter().filter(|entry| by_us(entry)).filter_map(route_removal) {
+            for removal in routes.iter().filter(|entry| our_route(entry)).filter_map(route_removal) {
                 result = result.and(run(machine, Program::Ip, &removal).map(|_| ()));
             }
         }
@@ -507,14 +504,13 @@ fn remove_steering(machine: &mut impl Machine) -> Result<(), CommandError> {
     result
 }
 
-/// 网关的转发：本程序的 nft 规则、只走出口网卡的选路、出口网卡的上游、本机地址。
-///
-/// 不跟着虚拟网卡一起装、一起拆：网卡装着时每次巡检对一次账（[`Self::reconcile`]），结果交给引擎决定转不转发。
-/// 上游断了（拔线、DHCP 续租失败、PPPoE 重拨时网卡整个消失）、开机时还没拿到默认路由、本机多了一个地址，
-/// 都只是暂时不转发，网关自己的组网照常，上游回来后下一次巡检就恢复。
+/// 网关每次巡检都核实共享防火墙、TUN 和本机地址，再分别判断公网和每个公司网段。
+/// 上游断开、网卡暂时消失或主表缺路由时只暂停对应路径，下一次巡检自动恢复。
 pub struct Forwarding {
     plan: Plan,
     interface: String,
+    subnets: Vec<Ipv4Net>,
+    lan: BTreeSet<(Ipv4Net, String)>,
     /// 上次装好之后从 nft 读回来的规范写法。读到的和它不一样（被别的工具删了、改了）就重装。
     rules: Option<String>,
 }
@@ -527,12 +523,46 @@ impl Forwarding {
         if !valid_interface(interface) || !crate::is_device_name(&plan.device) {
             return Err(error("invalid gateway interface"));
         }
-        Ok(Self { plan: plan.clone(), interface: interface.to_owned(), rules: None })
+        Ok(Self { plan: plan.clone(), interface: interface.to_owned(), subnets: Vec::new(), lan: BTreeSet::new(), rules: None })
+    }
+
+    /// 修改公司网段。收窄范围在引擎收到 netmap 时立刻生效，扩展则等下一次巡检核实。
+    ///
+    /// # Errors
+    ///
+    /// 网段不在 RFC 1918 内、非规范网段或与覆盖网重叠。
+    pub fn set_subnets(&mut self, subnets: &[Ipv4Net]) -> Result<(), CommandError> {
+        if !subnets.iter().all(|net| i3t_model::netmap::valid_company_subnet(*net, self.plan.cidr)) {
+            return Err(error("invalid company subnet"));
+        }
+        let mut subnets = subnets.to_vec();
+        subnets.sort_unstable();
+        subnets.dedup();
+        if subnets != self.subnets {
+            self.subnets = subnets;
+            self.rules = None;
+        }
+        Ok(())
     }
 
     fn script(&self) -> String {
+        use std::fmt::Write;
         let (device, interface, own, cidr) = (&self.plan.device, &self.interface, self.plan.own, self.plan.cidr);
-        // 不在 FORWARD 链放宽其它管理工具的拒绝策略。只允许指定出接口，禁止宿主机 DNAT 改写目标。
+        let mut requests = String::new();
+        let mut replies = String::new();
+        // 回包按连接原来的目的地址认，兼容来自中间路由器的 ICMP 差错。
+        for (subnet, outgoing) in &self.lan {
+            // 防止两个巡检之间外部策略把内网包送到未核实的出口。
+            let _ = writeln!(
+                requests,
+                r#" iifname "{device}" oifname "{outgoing}" ip saddr {cidr} ip daddr {subnet} ct state {{ new, established, related }} accept"#
+            );
+            let _ = writeln!(
+                replies,
+                r#" oifname "{device}" ip daddr {cidr} ct original ip daddr {subnet} ct state {{ established, related }} accept"#
+            );
+        }
+        // 仅授权的内网可走 main。对外网和内网都做出接口伪装，不要求公司路由器认识覆盖网。
         format!(
             r#"chain input {{
  type filter hook input priority filter; policy accept;
@@ -541,49 +571,76 @@ impl Forwarding {
 chain forward {{
  type filter hook forward priority filter; policy accept;
  iifname "{device}" ct status dnat drop
+ iifname "{device}" oifname "{device}" drop
+{requests} iifname "{device}" ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} drop
  iifname "{device}" oifname "{interface}" ip saddr {cidr} ct state {{ new, established, related }} accept
  iifname "{device}" drop
- iifname "{interface}" oifname "{device}" ip daddr {cidr} ct state {{ established, related }} accept
+{replies} iifname "{interface}" oifname "{device}" ip daddr {cidr} ct state {{ established, related }} accept
  oifname "{device}" drop
 }}
 chain translate {{
  type nat hook postrouting priority 100; policy accept;
- iifname "{device}" oifname "{interface}" ip saddr {cidr} masquerade
+ iifname "{device}" ip saddr {cidr} masquerade
 }}"#
         )
     }
 
-    /// 让规则是本程序装的那一份，让选路跟着出口网卡（专用表照抄它此刻的默认路由），再看上游和本机地址。能转发时返回
-    /// 网关此刻的本机 IPv4 地址（引擎拒绝发往它们的请求），不能时返回原因。上游不通时规则照样留着：它们只放行这块网卡
-    /// 和指定的出口之间的转发，留着没有坏处，上游一回来就能用。
+    fn paths(&mut self, machine: &mut impl Machine) -> Result<(bool, Vec<Ipv4Net>), CommandError> {
+        let rules = listed(machine, "-j -4 rule show")?;
+        let available = subnets::available(machine, &self.subnets, &rules, &self.plan);
+        // 出口网卡消失也保留不可达兜底。专用表冲突时不能动它，但公司网段完全不需要这张表。
+        let upstream = uplinks(machine, &self.interface);
+        let wan = steer(machine, &self.interface, &self.plan.device, upstream.as_deref().unwrap_or_default(), &rules);
+        let lan = subnets::reconcile(machine, &rules, &self.plan.device, &self.subnets);
+        // 初次启用就发现全部路径存在资源冲突，不安装防火墙，不改动其他程序在使用的资源。
+        if self.rules.is_none()
+            && (lan.is_err() || self.subnets.is_empty())
+            && let Err(e) = wan
+        {
+            return Err(e);
+        }
+        let wan = match wan.and(upstream) {
+            Ok(routes) => !routes.is_empty(),
+            Err(error) => {
+                tracing::warn!(%error, "公网出口不可用");
+                false
+            }
+        };
+        let routes = match lan.and(available) {
+            Ok(nets) => nets,
+            Err(error) => {
+                tracing::warn!(%error, "公司内网选路不可用");
+                BTreeSet::new()
+            }
+        };
+        if self.lan != routes {
+            self.lan = routes;
+            self.rules = None;
+        }
+        let mut subnets: Vec<_> = self.lan.iter().map(|&(net, _)| net).collect();
+        subnets.dedup();
+        Ok((wan, subnets))
+    }
+
+    /// 公共条件通过才返回本轮结果。出口断开或部分公司网段没有路由时，其余路径继续转发。
     ///
     /// # Errors
     ///
-    /// 客户端的阻断还在、规则装不上、专用表或优先级被别人占着、出口网卡不在或没有默认路由、没开转发、虚拟 IP 不在本机。
-    pub fn reconcile(&mut self, machine: &mut impl Machine) -> Result<Arc<BTreeSet<Ipv4Addr>>, CommandError> {
+    /// 客户端阻断仍在、系统资源冲突、规则无法核实、没有打开内核转发或虚拟 IP 不在本机。
+    pub fn reconcile(&mut self, machine: &mut impl Machine) -> Result<Arc<GatewayPaths>, CommandError> {
         let table = current(machine)?;
-        if table.as_ref().is_some_and(|table| table.contains("chain protect {")) {
+        if table.as_deref().is_some_and(client_table) {
             return Err(error("client protection still active"));
         }
+        let (wan, subnets) = self.paths(machine)?;
         if table.is_none() || table != self.rules {
             self.rules = None;
             replace(machine, &self.script())?;
             self.rules = Some(current(machine)?.ok_or_else(|| error("gateway rules missing"))?);
         }
-        // 网卡不在、读不出它的路由时，专用表里只留兜底：照样装好规则，不让从虚拟网卡进来的包落到 main 表。
-        let uplinks = uplinks(machine, &self.interface);
-        let steered = steer(machine, &self.interface, &self.plan.device, uplinks.as_deref().unwrap_or_default());
-        let uplinks = uplinks?;
-        steered?;
         forwarding_enabled()?;
-        if uplinks.is_empty() {
-            return Err(error(format!("no active default route on {}", self.interface)));
-        }
-        let local = addresses()?;
-        if !local.contains(&self.plan.own) {
-            return Err(error("missing gateway address"));
-        }
-        Ok(Arc::new(local))
+        let (local, has_address) = addresses(&self.plan, &self.interface)?;
+        Ok(Arc::new(GatewayPaths { wan: wan && has_address, subnets, local, interface: self.interface.clone() }))
     }
 }
 
@@ -593,35 +650,17 @@ chain translate {{
 ///
 /// 无法查询 nft 表或任一地址族的策略规则和路由。
 pub fn preflight(machine: &mut impl Machine, mark: u32) -> Result<(), CommandError> {
-    read_table(machine)?;
+    if current(machine)?.is_some_and(|table| !client_table(&table)) {
+        return Err(error("gateway policy still active"));
+    }
     for family in ["-4", "-6"] {
-        policy(machine, family, None, mark, false)?;
+        client_policy::inspect(machine, family, None, mark)?;
     }
     Ok(())
 }
 
-fn remove_policy(machine: &mut impl Machine, family: &str, mark: u32) -> Result<(), CommandError> {
-    // 一张表读不出来也要撤掉能核实的规则，尤其是装专用路由失败时留下的紧急阻断。
-    let mut existing = Policy::default();
-    let rules = inspect_rules(machine, family, mark, false, &mut existing);
-    let routes = inspect_routes(machine, family, None, false, &mut existing);
-    let mut result = rules.and(routes);
-    for (present, item, rule) in [
-        (existing.legacy, "rule", LEGACY),
-        (existing.bypass, "rule", bypass(mark).as_str()),
-        (existing.emergency, "rule", EMERGENCY),
-        (existing.lookup, "rule", RULE),
-        (existing.block, "route", BLOCK),
-    ] {
-        if present {
-            result = result.and(run(machine, Program::Ip, &format!("{family} {item} del {rule}")).map(|_| ()));
-        }
-    }
-    result
-}
-
 fn remove_table(machine: &mut impl Machine, client: bool) -> Result<(), CommandError> {
-    if read_table(machine)?.is_some_and(|table| ours(&table) && table.contains("chain protect {") == client) {
+    if read_table(machine)?.is_some_and(|table| ours(&table) && client_table(&table) == client) {
         run(machine, Program::Nft, &format!("delete table inet {TABLE}"))?;
     }
     Ok(())
@@ -635,10 +674,10 @@ fn remove_table(machine: &mut impl Machine, client: bool) -> Result<(), CommandE
 pub fn disable(machine: &mut impl Machine, client_mark: Option<u32>) -> Result<(), CommandError> {
     let Some(mark) = client_mark else {
         let table = remove_table(machine, false);
-        return table.and(remove_steering(machine));
+        return table.and(remove_steering(machine)).and(subnets::remove(machine));
     };
-    let v4 = remove_policy(machine, "-4", mark);
-    let v6 = remove_policy(machine, "-6", mark);
+    let v4 = client_policy::remove(machine, "-4", mark);
+    let v6 = client_policy::remove(machine, "-6", mark);
     let firewall = remove_table(machine, true);
     v4.and(v6).and(firewall)
 }
@@ -723,6 +762,7 @@ mod tests {
     #[derive(Default)]
     struct Routing {
         main: &'static str,
+        lan: &'static str,
         table: &'static str,
         rules: &'static str,
         missing: bool,
@@ -738,6 +778,7 @@ mod tests {
                     Err(CommandError::Failed { program, status: Some(1), detail: "Cannot find device \"up1\"".to_owned() })
                 }
                 (Program::Ip, "-j -4 route show table main dev up1") => Ok(or_empty(self.main)),
+                (Program::Ip, "-j -4 route show table main") => Ok(or_empty(self.lan)),
                 (Program::Ip, "-j -4 route show table 52911") if self.table.is_empty() => Err(CommandError::Failed {
                     program,
                     status: Some(2),
@@ -759,7 +800,8 @@ mod tests {
     impl Routing {
         fn steer(&mut self) -> Result<(), CommandError> {
             let uplinks = uplinks(self, "up1");
-            let steered = steer(self, "up1", "i3t0", uplinks.as_deref().unwrap_or_default());
+            let rules = listed(self, "-j -4 rule show")?;
+            let steered = steer(self, "up1", "i3t0", uplinks.as_deref().unwrap_or_default(), &rules);
             uplinks?;
             steered
         }
@@ -869,7 +911,7 @@ mod tests {
         for foreign in [
             r#"{"priority":15911,"src":"all","table":"main"}"#,
             r#"{"priority":100,"src":"all","table":"52911"}"#,
-            r#"{"priority":15911,"src":"all","iif":"i3t0","table":"52911","protocol":"213","fwmark":"0x1"}"#,
+            r#"{"priority":15911,"src":"all","iif":"i3t0","table":"52911","protocol":"static","fwmark":"0x1"}"#,
             r#"{"priority":15911,"src":"all","iif":"i3t0","table":"52911","protocol":"static"}"#,
         ] {
             // 别人的规则排在本程序的前面。
@@ -882,6 +924,104 @@ mod tests {
             disable(&mut leaving, None).unwrap();
             assert_eq!(leaving.commands, WITHDRAWN, "{rules}");
         }
+    }
+
+    #[test]
+    fn cleanup_refuses_ambiguous_removals_but_still_cleans_other_layers() {
+        let mut kernel = Routing {
+            table: STEERED,
+            rules: r#"[
+                {"priority":15911,"src":"all","iif":"i3t0","table":"52911","protocol":"213","fwmark":"0x1"},
+                {"priority":15911,"src":"all","iif":"i3t0","table":"52911","protocol":"213"},
+                {"priority":15910,"src":"all","dst":"192.168.1.10","iif":"i3t0","action":"unreachable","protocol":213,"fwmark":"0x1"},
+                {"priority":15910,"src":"all","dst":"192.168.1.10","iif":"i3t0","action":"unreachable","protocol":213}
+            ]"#,
+            ..Routing::default()
+        };
+        assert!(disable(&mut kernel, None).unwrap_err().to_string().contains("ambiguous"));
+        assert_eq!(kernel.commands, WITHDRAWN[1..]);
+    }
+
+    const LAN_ROUTES: &str = r#"[
+        {"dst":"default","dev":"up1"},{"dst":"0.0.0.0/0","dev":"up1"},
+        {"dst":"192.168.1.0/24","dev":"office"},{"dst":"192.168.2.0/24","dev":"lan1","flags":["linkdown"]},
+        {"dst":"192.168.3.0/24","dev":"i3t0"},{"dst":"192.168.4.2","dev":"office"},
+        {"dst":"192.168.5.0/24","dev":"lo"},{"dst":"192.168.6.0/24","dev":"office","type":"unreachable"}
+    ]"#;
+
+    #[test]
+    fn subnet_routes_and_wan_are_checked_independently() {
+        let plan = Plan { device: "i3t0".to_owned(), own: Ipv4Addr::new(10, 66, 0, 1), cidr: "10.66.0.0/16".parse().unwrap() };
+        let mut forwarding = Forwarding::new(&plan, "up1").unwrap();
+        for bad in ["10.0.0.0/8", "192.168.1.3/24", "127.0.0.1/32", "11.2.0.0/16", "169.254.169.254/32"] {
+            assert!(forwarding.set_subnets(&[bad.parse().unwrap()]).is_err(), "{bad}");
+        }
+        let subnet = "192.168.0.0/16".parse().unwrap();
+        forwarding.set_subnets(&[subnet, subnet]).unwrap();
+        let expected = vec!["192.168.1.0/24".parse().unwrap(), "192.168.4.2/32".parse().unwrap()];
+        let mut kernel = Routing { missing: true, lan: LAN_ROUTES, ..Routing::default() };
+        assert_eq!(forwarding.paths(&mut kernel).unwrap(), (false, expected.clone()));
+        assert!(kernel.commands.ends_with(&[
+            "-4 rule add pref 15910 iif i3t0 to 192.168.0.0/16 unreachable protocol 213".into(),
+            "-4 rule add pref 15909 iif i3t0 to 192.168.0.0/16 table main suppress_prefixlength 0 protocol 213".into(),
+        ]));
+        assert!(forwarding.script().contains("ct original ip daddr 192.168.1.0/24"));
+        assert!(forwarding.script().contains(r#"oifname "office" ip saddr 10.66.0.0/16 ip daddr 192.168.1.0/24"#));
+        assert!(forwarding.script().contains(r#"iifname "i3t0" ip saddr 10.66.0.0/16 masquerade"#));
+        // 外部规则引用空公网表：不写专用表，但内网仍走 main。
+        let mut occupied =
+            Routing { main: UP1, rules: r#"[{"priority":100,"src":"192.0.2.1","table":"52911"}]"#, lan: LAN_ROUTES, ..Routing::default() };
+        assert_eq!(forwarding.paths(&mut occupied).unwrap(), (false, expected));
+        assert!(occupied.commands.iter().all(|cmd| !cmd.contains("52911")));
+        let mut earlier = Routing {
+            main: UP1,
+            rules: r#"[{"priority":100,"src":"10.66.0.0","srclen":16,"table":"100"}]"#,
+            lan: LAN_ROUTES,
+            ..Routing::default()
+        };
+        assert_eq!(forwarding.paths(&mut earlier).unwrap().1, Vec::<Ipv4Net>::new());
+        assert!(!forwarding.script().contains(r#"oifname "office""#));
+        // 相同优先级的非本程序内网规则，既不接管也不妨碍公网。
+        let mut foreign = Routing {
+            main: UP1,
+            rules: r#"[{"priority":15909,"src":"all","table":"main","protocol":"static"}]"#,
+            lan: LAN_ROUTES,
+            ..Routing::default()
+        };
+        assert_eq!(forwarding.paths(&mut foreign).unwrap(), (true, Vec::new()));
+        assert!(foreign.commands.iter().all(|cmd| !cmd.contains("15909") && !cmd.contains("15910")));
+        forwarding.set_subnets(&[]).unwrap();
+        let mut blocked = Routing { main: UP1, rules: occupied.rules, ..Routing::default() };
+        assert!(forwarding.reconcile(&mut blocked).unwrap_err().to_string().contains("52911"));
+        assert!(blocked.commands.is_empty(), "一开始所有启用的路径都冲突，不能改动防火墙");
+    }
+
+    #[test]
+    fn company_rule_identity_survives_detach_and_only_owned_rules_are_removed() {
+        let rules = r#"[
+            {"priority":15909,"src":"all","dst":"192.168.41.0","dstlen":24,"iif":"i3t0","table":"main","suppress_prefixlen":0,"protocol":"213"},
+            {"priority":15910,"src":"all","dst":"192.168.41.0","dstlen":24,"iif":"i3t0","action":"unreachable","protocol":"213"}
+        ]"#;
+        let mut kernel = Routing { rules, ..Routing::default() };
+        let snapshot = listed(&mut kernel, "-j -4 rule show").unwrap();
+        subnets::reconcile(&mut kernel, &snapshot, "i3t0", &["192.168.41.0/24".parse().unwrap()]).unwrap();
+        assert!(kernel.commands.is_empty());
+        kernel.rules = r#"[
+            {"priority":15909,"src":"all","dst":"192.168.41.0","dstlen":24,"iif":"i3t0","table":"main","suppress_prefixlen":0,"protocol":"213","iif_detached":null},
+            {"priority":15910,"src":"all","dst":"192.168.41.0","dstlen":24,"iif":"i3t0","action":"unreachable","protocol":"213","iif_detached":null},
+            {"priority":15910,"src":"all","dst":"192.168.42.7","iif":"i3t0","action":"unreachable","protocol":213},
+            {"priority":15910,"src":"all","dst":"192.168.42.8","iif":"eth0","action":"unreachable","protocol":213},
+            {"priority":15910,"src":"all","dst":"192.168.42.9","iif":"i3t0","action":"unreachable","protocol":"static"}
+        ]"#;
+        disable(&mut kernel, None).unwrap();
+        assert_eq!(
+            kernel.commands,
+            [
+                "-4 rule del pref 15909 iif i3t0 to 192.168.41.0/24 table main suppress_prefixlength 0 protocol 213",
+                "-4 rule del pref 15910 iif i3t0 to 192.168.41.0/24 unreachable protocol 213",
+                "-4 rule del pref 15910 iif i3t0 to 192.168.42.7/32 unreachable protocol 213",
+            ]
+        );
     }
 
     /// 上游不通时规则照样装好、留着，只是不转发；规则被别的工具删了、改了，下一次对账就装回去，没变就不碰。
@@ -1060,6 +1200,131 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn residual_is_read_only_and_distinguishes_client_layers_from_foreign_and_gateway_rules() {
+        for mut sys in [
+            System { nft: our_table(), ..System::default() },
+            System { nft: our_table().replace("chain protect", "chain dns"), ..System::default() },
+            System {
+                rules: Some(r#"[{"priority":15912,"src":"all","iif":"lo","table":"main","protocol":213,"fwmark":"0x13800113"}]"#.into()),
+                ..System::default()
+            },
+            System {
+                rules: Some(r#"[{"priority":15913,"src":"all","iif":"lo","table":52913,"protocol":213}]"#.into()),
+                ..System::default()
+            },
+            System {
+                rules: Some(
+                    r#"[{"priority":1,"src":"all","iif":"lo","action":"prohibit","protocol":213,"dst":"192.168.1.0","dstlen":24}]"#.into(),
+                ),
+                ..System::default()
+            },
+            System {
+                routes: Some(r#"[{"type":"throw","dst":"192.168.1.0/24","metric":32000,"protocol":"213","table":"52913"}]"#.into()),
+                ..System::default()
+            },
+            System {
+                routes: Some(r#"[{"dst":"192.168.1.5","prefsrc":"10.66.0.1","protocol":213,"table":52913,"dev":"i3t0"}]"#.into()),
+                ..System::default()
+            },
+            System { fail_v4: true, ..System::default() }, // v4 查不到，但 v6 确有紧急阻断。
+        ] {
+            assert_eq!(residual(&mut sys), Ok(true));
+            assert!(sys.mutations.is_empty());
+        }
+        let mut sys = System {
+            nft: our_table().replace("chain protect", "chain forward"),
+            rules: Some(
+                r#"[
+                {"priority":15913,"src":"all","iif":"lo","table":52913,"protocol":213,"sport":"80"},
+                {"priority":15912,"src":"all","iif":"lo","table":"main","protocol":213,"fwmark":"0x13800113","fwmask":"0xff"},
+                {"priority":1,"src":"all","iif":"lo","action":"prohibit","protocol":213,"dst":"11.0.0.0","dstlen":8}
+            ]"#
+                .into(),
+            ),
+            routes: Some(
+                r#"[
+                {"type":"throw","dst":"192.168.1.0/24","metric":32000,"protocol":"static","table":"52913"},
+                {"dst":"default","prefsrc":"10.66.0.1","gateway":"10.0.0.1","protocol":213,"table":52913,"dev":"i3t0"},
+                {"dst":"default","prefsrc":"10.66.0.1","protocol":213,"table":52913,"dev":"eth0"}
+            ]"#
+                .into(),
+            ),
+            ..System::default()
+        };
+        assert_eq!(residual(&mut sys), Ok(false));
+        assert!(preflight(&mut sys, 1).is_err());
+        disable(&mut sys, Some(i3t_underlay::BYPASS_MARK)).unwrap();
+        assert!(sys.mutations.is_empty());
+        for missing in [Program::Nft, Program::Ip] {
+            let mut sys = System { missing: Some(missing), ..System::default() };
+            assert_eq!(residual(&mut sys), Err(CommandError::Missing(missing)));
+            sys.nft = our_table();
+            sys.routes = Some(r#"[{"type":"prohibit","dst":"default","table":"52913","metric":32000,"protocol":"213"}]"#.into());
+            assert_eq!(residual(&mut sys), Ok(true));
+            assert!(sys.mutations.is_empty());
+        }
+    }
+
+    #[test]
+    fn ambiguous_client_rule_cannot_be_removed_but_safe_tunnel_routes_can() {
+        let mut sys = System {
+            rules: Some(
+                r#"[
+                {"priority":15913,"src":"all","iif":"lo","table":52913,"protocol":213,"fwmark":"0x1"},
+                {"priority":15913,"src":"all","iif":"lo","table":"52913","protocol":213}
+            ]"#
+                .into(),
+            ),
+            routes: Some(
+                r#"[
+                {"dst":"default","prefsrc":"10.66.0.1","dev":"i3t0","protocol":213,"table":52913,"scope":"link"},
+                {"dst":"192.168.1.2","prefsrc":"10.66.0.1","dev":"i3t0","protocol":213,"table":52913}
+            ]"#
+                .into(),
+            ),
+            ..System::default()
+        };
+        assert!(disable(&mut sys, Some(1)).unwrap_err().to_string().contains("ambiguous"));
+        assert_eq!(
+            sys.mutations,
+            [
+                "-4 route del default dev i3t0 src 10.66.0.1 table 52913 protocol 213",
+                "-4 route del 192.168.1.2/32 dev i3t0 src 10.66.0.1 table 52913 protocol 213"
+            ]
+        );
+        sys.mutations.clear();
+        sys.rules = Some(
+            r#"[
+            {"priority":15913,"src":"all","iif":"lo","table":"main","protocol":213},
+            {"priority":15913,"src":"all","iif":"lo","table":"52913","protocol":213}
+        ]"#
+            .into(),
+        );
+        sys.routes = None;
+        disable(&mut sys, Some(1)).unwrap();
+        assert_eq!(sys.mutations, [format!("-4 rule del {RULE}")]);
+    }
+
+    #[test]
+    fn split_mode_only_protects_company_ranges_even_when_policy_table_is_taken() {
+        let mut client = ClientRules::new(1);
+        client.set_scope(&crate::ExitScope {
+            subnets_only: true,
+            subnets: vec!["192.168.41.0/24".parse().unwrap()],
+            ..crate::ExitScope::default()
+        });
+        let mut sys = System { rules: Some(r#"[{"priority":100,"src":"all","table":"52913"}]"#.into()), ..System::default() };
+        assert!(client_policy::secure(&mut sys, "-4", None, &client).is_err());
+        assert_eq!(sys.mutations, ["-4 rule add pref 1 iif lo to 192.168.41.0/24 prohibit protocol 213"]);
+        sys.mutations.clear();
+        sys.rules = None;
+        sys.routes = Some(r#"[{"type":"throw","dst":"192.168.41.0/24","metric":32000,"protocol":"213","table":"52913"}]"#.into());
+        client_policy::secure(&mut sys, "-4", None, &client).unwrap();
+        assert_eq!(sys.mutations[0], "-4 route replace prohibit 192.168.41.0/24 table 52913 metric 32000 protocol 213");
+        assert!(sys.mutations.iter().all(|cmd| !cmd.contains("default") && !cmd.contains("route del")));
     }
 
     #[test]

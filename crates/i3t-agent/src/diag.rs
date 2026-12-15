@@ -340,13 +340,23 @@ impl Drop for StreamSlot<'_> {
 
 /// 节点接受流的那一侧：出口，加上测量服务。
 pub(crate) struct NodeHandler {
+    pub(crate) dns: crate::vnet::dns::Gateway,
     pub(crate) exit: Arc<NodeExit>,
     pub(crate) diag: Arc<Diag>,
 }
 
 impl Handler for NodeHandler {
     fn screen(&self, peer: NodeId, in_progress: usize) -> Screening {
-        self.diag.screening(peer, in_progress, self.exit.screen(peer, in_progress))
+        let result = self.diag.screening(peer, in_progress, self.exit.screen(peer, in_progress));
+        if result == Screening::Reset(Reason::AccessRevoked) && in_progress < 16 && self.dns.admits(peer) {
+            Screening::DnsOnly
+        } else {
+            result
+        }
+    }
+
+    async fn handle_dns<S: SendStream, R: RecvStream>(&self, peer: NodeId, send: S, recv: R) {
+        self.dns.serve(peer, send, recv).await;
     }
 
     async fn handle<S: SendStream, R: RecvStream>(&self, request: Request<S, R>) {

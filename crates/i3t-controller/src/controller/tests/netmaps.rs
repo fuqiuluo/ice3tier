@@ -66,6 +66,91 @@ fn internet_grants_are_independent_of_access_rules_and_revoked_at_both_ends() {
 }
 
 #[test]
+fn managed_exit_reports_validates_distributes_and_revokes_the_entire_policy() {
+    use i3t_model::control::{GatewayInterface, INTERNET_REVISION};
+    let mut lab = Lab::new();
+    let network = lab.network("office").id;
+    drop_default_rule(&lab, network);
+    let group = lab.group(network, "travel");
+    let hello = Hello { protocol: PROTOCOL_REVISION, declared: Declared { internet_managed: true, ..CAN_DO_ALL }, ..gateway_hello() };
+    let mut gateway = lab.join_as(network, &hello);
+    let mut client = join_speaking(&mut lab, network, PROTOCOL_REVISION);
+    let mut other = join_speaking(&mut lab, network, PROTOCOL_REVISION);
+    let mut legacy = join_speaking(&mut lab, network, INTERNET_REVISION);
+    for id in [client.id, legacy.id] {
+        lab.controller.update_node(network, id, &UpdateNode { groups: Some(vec![group]), ..UpdateNode::default() }).unwrap();
+    }
+    let eth = GatewayInterface { name: "eth1".to_owned(), address: "10.42.0.1".parse().unwrap() };
+    let report = |interfaces| ToController::Report(Box::new(Report { internet_interfaces: interfaces, ..Report::default() }));
+    gateway.send(
+        &lab.controller,
+        report(vec![
+            GatewayInterface { name: "i3t0".to_owned(), ..eth.clone() },
+            GatewayInterface { address: "127.0.0.1".parse().unwrap(), ..eth.clone() },
+            eth.clone(),
+            eth.clone(),
+        ]),
+    );
+    assert_eq!(lab.controller.node(network, gateway.id).unwrap().internet_interfaces, [eth]);
+    let subnet = "10.42.0.0/16".parse().unwrap();
+    let dns = "10.42.0.53".parse().unwrap();
+    let role = ExitRole {
+        internet_groups: vec![group],
+        internet_interface: Some("eth1".to_owned()),
+        internet_dns: Some(dns),
+        internet_subnets: vec![subnet, subnet],
+        internet_domains: vec!["Corp.Example.".to_owned(), "corp.example".to_owned()],
+        ports: Some(vec![443]),
+        ..ExitRole::default()
+    };
+    for invalid in [
+        ExitRole { internet_interface: None, ..role.clone() },
+        ExitRole { internet_interface: Some("eth9".to_owned()), ..role.clone() },
+        ExitRole { internet_dns: Some("192.168.200.1".parse().unwrap()), ..role.clone() },
+        ExitRole { internet_domains: vec!["*.example".to_owned()], ..role.clone() },
+        ExitRole { internet_domains: vec!["office.i3t".to_owned()], ..role.clone() },
+    ] {
+        assert!(lab.controller.enable_exit(network, gateway.id, invalid).is_err());
+    }
+    for cidr in ["0.0.0.0/0", "172.16.0.0/11", "10.42.0.1/16", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16"] {
+        let invalid = ExitRole { internet_subnets: vec![cidr.parse().unwrap()], internet_dns: None, ..role.clone() };
+        assert!(lab.controller.enable_exit(network, gateway.id, invalid).is_err(), "{cidr}");
+    }
+    lab.controller.enable_exit(network, gateway.id, role.clone()).unwrap();
+    lab.settle(&mut [&mut client, &mut gateway, &mut legacy, &mut other]);
+    assert_eq!(gateway.netmap().me.exit.as_ref().unwrap().internet_interface.as_deref(), Some("eth1"));
+    assert!(client.netmap().exit_managed(gateway.id));
+    assert_eq!(client.netmap().exit_subnets(gateway.id), [subnet]);
+    assert_eq!(client.netmap().exit_domains(gateway.id), ["corp.example"]);
+    assert_eq!(client.netmap().exit_dns(gateway.id, None), Some(dns));
+    assert_eq!(legacy.netmap().internet, netmap::Internet::default());
+    assert_eq!(gateway.netmap().internet.clients, [client.id]);
+    lab.controller.disconnect(legacy.session);
+    assert_eq!(other.netmap().internet, netmap::Internet::default());
+    gateway.send(&lab.controller, report(vec![]));
+    let changed = ExitRole { internet_dns: None, internet_domains: vec![], internet_subnets: vec![], ..role.clone() };
+    lab.controller.enable_exit(network, gateway.id, changed).unwrap();
+    lab.settle(&mut [&mut client, &mut gateway]);
+    assert!(client.netmap().exit_managed(gateway.id));
+    assert!(client.netmap().exit_subnets(gateway.id).is_empty());
+    assert!(client.netmap().exit_domains(gateway.id).is_empty());
+    assert_eq!(client.netmap().exit_dns(gateway.id, Some(dns)), None);
+    assert_eq!(gateway.netmap().internet.clients, [client.id], "旧客户端离线后仍不能使用新授权");
+    gateway.send(&lab.controller, ToController::Hello(Hello { declared: CAN_DO_ALL, ..hello.clone() }));
+    lab.settle(&mut [&mut client, &mut gateway]);
+    assert_eq!(client.netmap().internet, netmap::Internet::default());
+    assert!(gateway.netmap().internet.clients.is_empty());
+    assert!(gateway.netmap().me.exit.as_ref().unwrap().internet_interface.is_none());
+    gateway.send(&lab.controller, ToController::Hello(hello));
+    lab.settle(&mut [&mut client, &mut gateway]);
+    assert!(client.netmap().exit_managed(gateway.id));
+    lab.controller.enable_exit(network, gateway.id, ExitRole { internet_groups: vec![], ..role }).unwrap();
+    lab.settle(&mut [&mut client, &mut gateway]);
+    assert_eq!(client.netmap().internet, netmap::Internet::default());
+    assert!(gateway.netmap().internet.clients.is_empty());
+}
+
+#[test]
 fn the_default_network_is_fully_connected() {
     let mut lab = Lab::new();
     let network = lab.network("home");

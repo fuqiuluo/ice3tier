@@ -199,6 +199,7 @@ impl Runtime {
         Report {
             endpoints: self.endpoint.endpoints(),
             local_addresses: Some(local_addresses),
+            internet_interfaces: Vec::new(),
             mapping_varies: self.endpoint.mapping_varies(),
             attached: self.endpoint.attached(),
             flows: u32::try_from(*self.flows.borrow()).unwrap_or(u32::MAX),

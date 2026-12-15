@@ -24,7 +24,11 @@ pub fn set_gateway_bypass(enabled: bool) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn mark_underlay<S: std::os::fd::AsFd>(socket: &S) -> std::io::Result<()> {
+/// 给维持底层连接和分域解析的专用 socket 打标记。
+///
+/// # Errors
+/// 内核拒绝打标记。
+pub fn mark_underlay<S: std::os::fd::AsFd>(socket: &S) -> std::io::Result<()> {
     if BYPASS.load(std::sync::atomic::Ordering::Relaxed) {
         socket2::SockRef::from(socket).set_mark(BYPASS_MARK)?;
     }

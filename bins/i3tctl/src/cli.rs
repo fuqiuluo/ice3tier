@@ -292,6 +292,12 @@ pub enum ExitCommand {
         internet_groups: Vec<String>,
         #[arg(long)]
         internet_dns: Option<std::net::Ipv4Addr>,
+        #[arg(long)]
+        internet_interface: Option<String>,
+        #[arg(long = "internet-subnet")]
+        internet_subnets: Vec<ipnet::Ipv4Net>,
+        #[arg(long = "internet-domain")]
+        internet_domains: Vec<String>,
         node: String,
         #[arg(long, default_value = "any")]
         ports: PortList,
@@ -908,7 +914,10 @@ fn describe(command: clap::Command, h: &Help, v: &Values) -> clap::Command {
             sub.about(h.exit_group)
                 .mut_subcommand("enable", |sub| {
                     sub.about(h.exit_enable)
-                        .mut_arg("internet_dns", |arg| group(arg.help(h.internet_dns)))
+                        .mut_arg("internet_interface", |arg| arg.help(h.internet_interface).value_name("IFACE"))
+                        .mut_arg("internet_subnets", |arg| arg.help(h.internet_subnets).value_name("CIDR"))
+                        .mut_arg("internet_domains", |arg| arg.help(h.internet_domains).value_name("DOMAIN"))
+                        .mut_arg("internet_dns", |arg| arg.help(h.internet_dns).value_name("IPv4"))
                         .mut_arg("internet_groups", |arg| group(arg.help(h.internet_groups)))
                         .mut_arg("node", node)
                         .mut_arg("ports", |arg| arg.help(h.exit_ports).value_name(v.ports))
@@ -1209,6 +1218,46 @@ mod tests {
             Command::Node(NodeCommand::Set { auto_update: Some(OnOff(false)), forward_target: None, .. })
         ));
         assert!(fails(&["node", "set", "nas", "--auto-update", "maybe"]));
+    }
+
+    #[test]
+    fn managed_exit_accepts_multiple_private_subnets_and_dns_suffixes() {
+        let cmd = parse(&[
+            "exit",
+            "enable",
+            "gw",
+            "--internet-interface",
+            "eth2",
+            "--internet-group",
+            "travel",
+            "--internet-dns",
+            "10.2.3.4",
+            "--internet-subnet",
+            "10.2.0.0/16",
+            "--internet-subnet",
+            "192.168.2.0/24",
+            "--internet-domain",
+            "corp.example",
+            "--internet-domain",
+            "intranet",
+        ]);
+        let Command::Exit(ExitCommand::Enable {
+            internet_interface,
+            internet_groups,
+            internet_dns,
+            internet_subnets,
+            internet_domains,
+            ..
+        }) = cmd.command
+        else {
+            panic!()
+        };
+        assert_eq!(internet_interface.as_deref(), Some("eth2"));
+        assert_eq!(internet_groups, ["travel"]);
+        assert_eq!(internet_subnets.len(), 2);
+        assert_eq!(internet_domains, ["corp.example", "intranet"]);
+        assert_eq!(internet_dns.unwrap().octets(), [10, 2, 3, 4]);
+        assert!(fails(&["exit", "enable", "gw", "--internet-subnet", "192.168.1.0/40"]));
     }
 
     #[test]

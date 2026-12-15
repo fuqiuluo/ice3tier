@@ -111,6 +111,30 @@ impl Names {
     }
 }
 
+/// 代查只接受单个标准 IN 查询。不允许通过附加的另一个问题跨过域名边界。
+#[must_use]
+pub fn query_name(query: &[u8]) -> Option<String> {
+    let header = query.get(..12)?;
+    if header[2] & 0xf8 != 0 || header[4..10] != [0, 1, 0, 0, 0, 0] {
+        return None;
+    }
+    let q = question(&query[12..])?;
+    if q.class != CLASS_IN || q.len > 259 || matches!(q.kind, 249..=254) {
+        return None;
+    }
+    // 代查只接收单问题。允许常见的 EDNS OPT，不能夹带其他资源记录或尾随数据。
+    let extra = query.get(12 + q.len..)?;
+    match header[10..12] {
+        [0, 0] if extra.is_empty() => {}
+        [0, 1]
+            if extra.len() >= 11
+                && extra[..3] == [0, 0, 41]
+                && extra.len() == 11 + usize::from(u16::from_be_bytes([extra[9], extra[10]])) => {}
+        _ => return None,
+    }
+    Some(q.name.to_ascii_lowercase())
+}
+
 fn name_is_domain(name: &str, domain: &str) -> bool {
     name.trim_end_matches('.').eq_ignore_ascii_case(domain)
 }
@@ -258,6 +282,23 @@ mod tests {
 
     fn answers(answer: &[u8]) -> u16 {
         u16::from_be_bytes([answer[6], answer[7]])
+    }
+
+    #[test]
+    fn forwarded_queries_accept_one_edns_record_and_nothing_else() {
+        let mut q = query("Nas.Corp.Example", 1);
+        assert_eq!(query_name(&q).as_deref(), Some("nas.corp.example"));
+        q.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 4, 0, 12, 0, 0]);
+        assert!(query_name(&q).is_none());
+        q[11] = 1;
+        assert!(query_name(&q).is_some());
+        q.pop();
+        assert!(query_name(&q).is_none());
+        q.push(0);
+        let kind = q.len() - 13;
+        q[kind] = 1;
+        assert!(query_name(&q).is_none());
+        assert!(query_name(&query("corp.example", 252)).is_none());
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub enum Elevated {
     /// `i3t local allow <当前账户> --operator`：服务是别的账户装的，这个账户被拒绝了。
     AllowMe,
     Uninstall,
+    Recover,
 }
 
 impl Elevated {
@@ -37,6 +38,7 @@ impl Elevated {
             Self::Start => &["service", "start"],
             Self::AllowMe => &["local", "allow", account, "--operator"],
             Self::Uninstall => &["service", "uninstall"],
+            Self::Recover => &["network", "recover", "--yes"],
         };
         words.iter().map(|&word| word.to_owned()).collect()
     }
@@ -48,6 +50,7 @@ impl Elevated {
             Self::Start => t!("menu-why-start"),
             Self::AllowMe => t!("menu-why-allow"),
             Self::Uninstall => t!("menu-why-uninstall"),
+            Self::Recover => t!("exit-recover-why"),
         }
     }
 }
@@ -98,7 +101,8 @@ pub fn probe() -> Service {
 
 /// 提权执行 `action`，等它做完。会弹出系统的授权对话框，别在界面线程上调。
 pub fn run(action: Elevated) -> Outcome {
-    let (seed, args) = match prepare(action, seed()) {
+    let executable = if action == Elevated::Recover { recovery_executable() } else { seed() };
+    let (seed, args) = match prepare(action, executable) {
         Ok(prepared) => prepared,
         Err(said) => return Outcome::Failed(said),
     };
@@ -124,6 +128,43 @@ fn elevated_failed(code: Option<i32>, said: &str) -> String {
     }
 }
 
+/// 独立恢复只使用系统安装目录里的程序，不允许通过环境、PATH 或 GUI 参数替换管理员命令。
+#[cfg(unix)]
+fn recovery_executable() -> io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let executable = PathBuf::from("/usr/local/libexec/i3t/i3t");
+    for path in executable.ancestors().take(2) {
+        let metadata = path.symlink_metadata()?;
+        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 || metadata.is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, path.display().to_string()));
+        }
+    }
+    Ok(executable)
+}
+
+#[cfg(windows)]
+fn recovery_executable() -> io::Result<PathBuf> {
+    use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
+    Ok(platform::folder(&FOLDERID_ProgramFiles)?.join(r"ice3tier\i3t.exe"))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn recovery_executable() -> io::Result<PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn recovery_dir() -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
+        Ok(platform::folder(&FOLDERID_ProgramData)?.join("i3t"))
+    }
+    #[cfg(not(windows))]
+    {
+        i3t_local::system_state_dir().ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+}
+
 /// 提权之前能看的都先看：种子在不在，安装时驱动在不在，当前是哪个账户。返回种子和要它执行的参数，或者按当前语言写好的
 /// 为什么不行。
 fn prepare(action: Elevated, seed: io::Result<PathBuf>) -> Result<(PathBuf, Vec<String>), String> {
@@ -136,6 +177,16 @@ fn prepare(action: Elevated, seed: io::Result<PathBuf>) -> Result<(PathBuf, Vec<
         && let Some(missing) = missing_beside(&seed, BESIDE_SEED)
     {
         return Err(t!("error-no-driver", path = missing.display().to_string()));
+    }
+    if action == Elevated::Recover {
+        // 明确指定系统服务状态目录，避免继承 I3T_STATE_DIR，也不因服务停下转用管理员个人目录。
+        if !seed.is_absolute() || seed.is_symlink() {
+            return Err(t!("error-no-seed", path = seed.display().to_string()));
+        }
+        let root = recovery_dir().map_err(|error| elevated_failed(None, &error.to_string()))?;
+        let mut args = vec!["--state-dir".into(), root.display().to_string()];
+        args.extend(action.args(""));
+        return Ok((seed, args));
     }
     let account = account().map_err(|error| t!("error-no-account", error = error.to_string()))?;
     let args = action.args(&account);
@@ -347,6 +398,28 @@ mod platform {
 
     use super::{Outcome, Service, elevated_failed};
 
+    pub(super) fn folder(id: &windows_sys::core::GUID) -> std::io::Result<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+        let mut path = ptr::null_mut();
+        // SAFETY: 成功时得到以 NUL 结尾、由 COM 分配的字符串，复制之后归还。
+        unsafe {
+            let status = SHGetKnownFolderPath(id, 0, ptr::null_mut(), &mut path);
+            if status < 0 || path.is_null() {
+                CoTaskMemFree(path.cast());
+                return Err(std::io::Error::from_raw_os_error(status));
+            }
+            let mut len = 0;
+            while *path.add(len) != 0 {
+                len += 1;
+            }
+            let value = std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len));
+            CoTaskMemFree(path.cast());
+            Ok(value.into())
+        }
+    }
+
     /// 服务的名字（`bins/i3t/src/service/windows.rs` 的 `NAME`）。
     const NAME: &str = "i3t";
 
@@ -414,13 +487,14 @@ mod platform {
             return failed(std::io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(i32::MAX)));
         }
         if info.hProcess.is_null() {
-            return Outcome::Done;
+            // 只在能确认提权命令成功退出时才报告成功。
+            return Outcome::Failed(elevated_failed(None, ""));
         }
         let mut code = 0u32;
         // SAFETY: hProcess 是有效的进程句柄，等它退出、读退出码，再关掉。
         let read = unsafe {
-            WaitForSingleObject(info.hProcess, INFINITE);
-            let read = GetExitCodeProcess(info.hProcess, &raw mut code) != 0;
+            let read = WaitForSingleObject(info.hProcess, INFINITE) == windows_sys::Win32::Foundation::WAIT_OBJECT_0
+                && GetExitCodeProcess(info.hProcess, &raw mut code) != 0;
             CloseHandle(info.hProcess);
             read
         };
@@ -518,11 +592,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_targets_the_service_and_ignores_the_installer_account_and_driver() {
+        let temp = tempfile::tempdir().unwrap();
+        let seed = temp.path().join("i3t");
+        std::fs::write(&seed, b"").unwrap();
+        let (program, args) = prepare(Elevated::Recover, Ok(seed.clone())).unwrap();
+        assert_eq!(program, seed);
+        assert_eq!(args[0], "--state-dir");
+        assert_eq!(args[1], recovery_dir().unwrap().display().to_string());
+        assert_eq!(args[2..], ["network", "recover", "--yes"]);
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(&seed, &link).unwrap();
+            assert!(prepare(Elevated::Recover, Ok(link)).is_err());
+        }
+    }
+
+    #[test]
     fn the_elevated_commands_are_the_ones_the_spec_names() {
         assert_eq!(Elevated::Install.args("ann"), ["service", "install", "--operator", "ann"]);
         assert_eq!(Elevated::AllowMe.args("ann"), ["local", "allow", "ann", "--operator"]);
         assert_eq!(Elevated::Start.args("ann"), ["service", "start"]);
         assert_eq!(Elevated::Uninstall.args("ann"), ["service", "uninstall"]);
+        assert_eq!(Elevated::Recover.args("ann"), ["network", "recover", "--yes"]);
     }
 
     #[test]

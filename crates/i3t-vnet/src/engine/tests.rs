@@ -34,6 +34,7 @@ struct FakeDevice {
     batches: std::sync::Mutex<Vec<usize>>,
     /// 这么长的包写不进去；0 是都写得进。
     unwritable: AtomicUsize,
+    blocked: AsyncMutex<()>,
 }
 
 impl FakeDevice {
@@ -67,6 +68,7 @@ impl Device for FakeDevice {
 
     async fn send_many(&self, packets: &[Bytes]) -> Result<(), Unwritten> {
         self.batches.lock().unwrap().push(packets.len());
+        let _permit = self.blocked.lock().await;
         send_singly(self, packets).await
     }
 }
@@ -210,6 +212,7 @@ fn world_internet(map: Netmap, connected: &[u32], dial_delay: Duration, underlay
         flushes_before_write: std::sync::Mutex::default(),
         batches: std::sync::Mutex::default(),
         unwritable: AtomicUsize::new(0),
+        blocked: AsyncMutex::new(()),
     });
     let (netmap, netmap_rx) = watch::channel(Arc::new(map));
     let counters = Arc::new(Counters::default());
@@ -258,6 +261,10 @@ fn whole(packet: &[u8]) -> Vec<u8> {
     PacketHeader::Whole.encode(&mut frame);
     frame.extend_from_slice(packet);
     frame
+}
+
+fn wan(local: impl IntoIterator<Item = Ipv4Addr>) -> Arc<GatewayPaths> {
+    Arc::new(GatewayPaths { wan: true, subnets: vec![], interface: "up1".into(), local: local.into_iter().collect() })
 }
 
 /// 经 `gateway` 上网、本端已经就绪的客户端。
@@ -318,7 +325,7 @@ async fn draining_the_gateway_separates_peers_and_charges_only_forwarded_packets
     map.me.exit = Some(i3t_model::netmap::ExitRole::default());
     map.internet.clients = vec![node(2), node(3)];
     let ready = Readiness::default();
-    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    ready.set(Some(wan([Ipv4Addr::from(ME)])));
     let charged = Arc::new(AtomicUsize::new(0));
     let bytes = Arc::clone(&charged);
     let charge = Arc::new(move |len| {
@@ -425,7 +432,7 @@ async fn gateway_rejects_spoofed_sources_lan_and_ungranted_or_revoked_peers() {
     map.me.exit = Some(i3t_model::netmap::ExitRole { ports: Some(vec![443]), ..Default::default() });
     map.internet.clients = vec![node(2)];
     let ready = super::Readiness::default();
-    ready.set(Some(Arc::new([Ipv4Addr::new(11, 0, 0, 10)].into())));
+    ready.set(Some(wan([Ipv4Addr::new(11, 0, 0, 10)])));
     let mode = InternetMode::Gateway { ready: ready.clone(), charge: Arc::new(|_| true), connect: Arc::new(|_, _| true) };
     let mut w = world_internet(map.clone(), &[2, 3], Duration::ZERO, Some(NODE_PORT), mode);
     let remote = [11, 22, 33, 44];
@@ -445,10 +452,10 @@ async fn gateway_rejects_spoofed_sources_lan_and_ungranted_or_revoked_peers() {
     ready.set(None);
     w.peer_sends(2, internet_frame(&query));
     w.nothing_to_kernel().await;
-    ready.set(Some(Arc::new([Ipv4Addr::new(11, 0, 0, 10), Ipv4Addr::from(remote)].into())));
+    ready.set(Some(wan([Ipv4Addr::new(11, 0, 0, 10), Ipv4Addr::from(remote)])));
     w.peer_sends(2, internet_frame(&query));
     w.nothing_to_kernel().await;
-    ready.set(Some(Arc::new([Ipv4Addr::new(11, 0, 0, 10)].into())));
+    ready.set(Some(wan([Ipv4Addr::new(11, 0, 0, 10)])));
     w.peer_sends(2, internet_frame(&query));
     assert_eq!(w.kernel_gets().await, query);
     map.internet.clients.clear();
@@ -464,7 +471,7 @@ async fn a_paused_gateway_holds_the_replies_too() {
     map.me.exit = Some(i3t_model::netmap::ExitRole::default());
     map.internet.clients = vec![node(2)];
     let ready = super::Readiness::default();
-    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    ready.set(Some(wan([Ipv4Addr::from(ME)])));
     let charged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let charge = {
         let charged = Arc::clone(&charged);
@@ -487,7 +494,7 @@ async fn a_paused_gateway_holds_the_replies_too() {
     w.app_sends(reply.clone());
     w.nothing_on_wire().await;
     assert_eq!(charged.load(std::sync::atomic::Ordering::Relaxed), before, "没发出去的回包不计费");
-    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    ready.set(Some(wan([Ipv4Addr::from(ME)])));
     w.app_sends(reply.clone());
     assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&reply))));
 }
@@ -501,7 +508,7 @@ async fn the_gateways_own_icmp_errors_reach_the_client() {
     map.me.exit = Some(i3t_model::netmap::ExitRole::default());
     map.internet.clients = vec![node(2)];
     let ready = super::Readiness::default();
-    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    ready.set(Some(wan([Ipv4Addr::from(ME)])));
     let mode = InternetMode::Gateway { ready, charge: Arc::new(|_| true), connect: Arc::new(|_, _| true) };
     let mut gateway = world_internet(map, &[2, 3], Duration::ZERO, Some(NODE_PORT), mode);
     let remote = [11, 22, 33, 44];
@@ -542,7 +549,7 @@ async fn a_paused_gateway_drops_the_replies_waiting_for_a_connection() {
     map.me.exit = Some(i3t_model::netmap::ExitRole::default());
     map.internet.clients = vec![node(2)];
     let ready = super::Readiness::default();
-    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    ready.set(Some(wan([Ipv4Addr::from(ME)])));
     let mode = InternetMode::Gateway { ready: ready.clone(), charge: Arc::new(|_| true), connect: Arc::new(|_, _| true) };
     let mut w = world_internet(map, &[], Duration::from_millis(200), Some(NODE_PORT), mode);
     let remote = [11, 22, 33, 44];
@@ -556,7 +563,7 @@ async fn a_paused_gateway_drops_the_replies_waiting_for_a_connection() {
     ready.set(None);
     tokio::time::sleep(Duration::from_millis(250)).await;
     w.nothing_on_wire().await;
-    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    ready.set(Some(wan([Ipv4Addr::from(ME)])));
     w.app_sends(reply.clone());
     assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&reply))));
 }
@@ -1336,7 +1343,7 @@ async fn a_node_whose_port_is_bound_to_one_address_has_no_underlay_rules() {
 
 fn metered_gateway(map: &Netmap, connected: &[u32], dial_delay: Duration) -> (World, Arc<AtomicUsize>) {
     let ready = Readiness::default();
-    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    ready.set(Some(wan([Ipv4Addr::from(ME)])));
     let charged = Arc::new(AtomicUsize::new(0));
     let bytes = Arc::clone(&charged);
     let charge = Arc::new(move |len| {
@@ -1353,6 +1360,160 @@ fn gateway_map(clients: &[u32]) -> Netmap {
     map.me.exit = Some(i3t_model::netmap::ExitRole::default());
     map.internet.clients = clients.iter().map(|id| node(*id)).collect();
     map
+}
+
+fn company_client(subnets: Vec<Ipv4Net>) -> Netmap {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false), peer(3, false, false)]), &[]);
+    map.internet.gateways = vec![node(2), node(3)];
+    map.internet.policies = vec![
+        i3t_model::netmap::GatewayPolicy { gateway: node(2), subnets, domains: vec![] },
+        i3t_model::netmap::GatewayPolicy { gateway: node(3), subnets: vec!["192.168.42.0/24".parse().unwrap()], domains: vec![] },
+    ];
+    map
+}
+
+#[tokio::test]
+async fn company_client_filters_requests_replies_and_icmp_using_only_the_selected_gateways_policy() {
+    let mut map = company_client(vec!["192.168.41.0/24".parse().unwrap()]);
+    let ready = Gate::new(true);
+    ready.set(true);
+    let mode = InternetMode::Client { gateway: node(2), ready };
+    let mut w = world_internet(map.clone(), &[2, 3], Duration::ZERO, None, mode);
+    let nas = [192, 168, 41, 7];
+    for ip in [[11, 1, 2, 3], [192, 168, 42, 7], [192, 168, 41, 255], [169, 254, 169, 254]] {
+        w.app_sends(udp(ME, ip, (55000, 443), b"blocked"));
+    }
+    let request = udp(ME, nas, (55000, 443), b"allowed");
+    w.app_sends(request.clone());
+    assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&request))));
+    let error = icmp_error(B, ME, 3, 4, &request[..28]);
+    let reply = udp(nas, ME, (443, 55000), b"answer");
+    w.peer_sends(3, internet_frame(&reply));
+    w.peer_sends(2, internet_frame(&error));
+    w.peer_sends(2, internet_frame(&reply));
+    assert_eq!(w.kernel_gets().await, error);
+    assert_eq!(w.kernel_gets().await, reply);
+    assert_eq!(w.flows.active(), 1);
+
+    map.internet.policies[0].subnets.clear();
+    w.netmap.send_replace(Arc::new(map));
+    w.app_sends(request);
+    w.peer_sends(2, internet_frame(&reply));
+    w.peer_sends(2, internet_frame(&error));
+    w.nothing_on_wire().await;
+    w.nothing_to_kernel().await;
+    assert_eq!(w.flows.recorded(), 0);
+}
+
+#[tokio::test]
+async fn queued_requests_do_not_survive_temporary_subnet_revocation() {
+    let map = company_client(vec!["192.168.41.0/24".parse().unwrap()]);
+    let mut w = world_internet(map.clone(), &[], Duration::from_millis(300), None, client_of(node(2)));
+    w.app_sends(udp(ME, [192, 168, 41, 7], (55000, 443), b"old"));
+    tokio::time::timeout(SOON, async {
+        while w.flows.recorded() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // 两次连续更新，中间版在 watch 中已不可见。
+    w.netmap.send_replace(Arc::new(Netmap { version: 2, ..company_client(vec![]) }));
+    w.netmap.send_replace(Arc::new(Netmap { version: 3, ..map }));
+    let current = udp(ME, [11, 1, 2, 3], (55000, 443), b"new");
+    w.app_sends(current.clone());
+    assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&current))));
+    assert_eq!(w.flows.recorded(), 1, "旧流也必须从表中移除");
+    w.peer_sends(2, internet_frame(&udp([192, 168, 41, 7], ME, (443, 55000), b"stale")));
+    w.nothing_to_kernel().await;
+}
+
+#[tokio::test]
+async fn blocked_tun_write_is_cancelled_on_pause_or_revocation() {
+    for revoke in [false, true] {
+        let ready = Readiness::default();
+        ready.set(Some(wan([Ipv4Addr::from(ME)])));
+        let mode = InternetMode::Gateway { ready: ready.clone(), connect: Arc::new(|_, _| true), charge: Arc::new(|_| true) };
+        let mut w = world_internet(gateway_map(&[2]), &[2], Duration::ZERO, None, mode);
+        let blocked = w.device.blocked.lock().await;
+        w.peer_sends(2, internet_frame(&udp(B, [11, 2, 3, 4], (55000, 443), b"old")));
+        tokio::time::timeout(SOON, async {
+            while w.device.batches.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if revoke {
+            w.netmap.send_replace(Arc::new(gateway_map(&[])));
+        } else {
+            ready.set(None);
+        }
+        drop(blocked);
+        w.nothing_to_kernel().await;
+    }
+}
+
+#[tokio::test]
+async fn gateway_checks_each_subnet_and_wan_in_both_directions() {
+    let mut map = gateway_map(&[2]);
+    let role = map.me.exit.as_mut().unwrap();
+    let subnet = "192.168.41.0/24".parse().unwrap();
+    role.internet_subnets = vec![subnet, "192.168.42.0/24".parse().unwrap()];
+    role.internet_interface = Some("up1".to_owned());
+    role.ports = Some(vec![443]);
+    let ready = Readiness::default();
+    let paths = |wan, subnets| {
+        Some(Arc::new(GatewayPaths {
+            wan,
+            subnets,
+            interface: "up1".to_owned(),
+            local: [Ipv4Addr::from(ME), Ipv4Addr::new(192, 168, 41, 1)].into(),
+        }))
+    };
+    ready.set(paths(false, vec![subnet]));
+    let mode = InternetMode::Gateway { ready: ready.clone(), connect: Arc::new(|_, _| true), charge: Arc::new(|_| true) };
+    let mut w = world_internet(map.clone(), &[2], Duration::ZERO, None, mode);
+    let nas = [192, 168, 41, 7];
+    let web = [11, 1, 2, 3];
+    let company = udp(B, nas, (55000, 443), b"company");
+    let reply = udp(nas, B, (443, 55000), b"reply");
+    let error = icmp_error(ME, B, 3, 4, &company[..28]);
+    let public = udp(B, web, (55000, 443), b"web");
+    for ip in [[192, 168, 41, 1], [192, 168, 42, 3], [192, 168, 43, 3], web] {
+        w.peer_sends(2, internet_frame(&udp(B, ip, (55000, 443), b"blocked")));
+    }
+    w.peer_sends(2, internet_frame(&udp(B, nas, (55000, 445), b"blocked")));
+    w.peer_sends(2, internet_frame(&company));
+    assert_eq!(w.kernel_gets().await, company);
+    w.app_sends(error.clone());
+    w.app_sends(reply.clone());
+    assert_eq!(w.on_wire().await.1, Bytes::from(internet_frame(&error)));
+    assert_eq!(w.on_wire().await.1, Bytes::from(internet_frame(&reply)));
+
+    ready.set(paths(true, vec![]));
+    w.peer_sends(2, internet_frame(&company));
+    w.peer_sends(2, internet_frame(&public));
+    assert_eq!(w.kernel_gets().await, public);
+    w.app_sends(reply.clone());
+    w.app_sends(error);
+    w.nothing_on_wire().await;
+
+    ready.set(paths(true, vec![subnet]));
+    let role = map.me.exit.as_mut().unwrap();
+    role.internet_subnets.clear();
+    role.internet_interface = Some("up2".to_owned());
+    w.netmap.send_replace(Arc::new(map));
+    w.peer_sends(2, internet_frame(&company));
+    w.peer_sends(2, internet_frame(&public));
+    w.app_sends(reply);
+    w.nothing_to_kernel().await;
+    w.nothing_on_wire().await;
+    assert_eq!(w.flows.active(), 0, "已撤权的内网连接不再算活跃");
+    ready.set(paths(false, vec![]));
+    assert!(ready.verified(), "没有可用业务路由也能单独检查 DNS");
+    ready.set(None);
+    assert!(!ready.verified());
 }
 
 /// 收紧端口白名单之后，已有的流的回包也不再转发、不再计费，等着建连的回包也一样。

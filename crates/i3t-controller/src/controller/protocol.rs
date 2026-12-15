@@ -285,6 +285,7 @@ impl Inner {
         let live = Live {
             conn,
             network: node.network,
+            internet_interfaces: Vec::new(),
             mapping_varies: None,
             flows: 0,
             tx_bytes: 0,
@@ -360,6 +361,8 @@ impl Inner {
         let cidr = self.require_network(node.network)?.cidr;
         let addresses_before = node_addresses::relay_addresses(node, cidr);
         node.declared = hello.declared;
+        node.protocol = hello.protocol;
+        node.declared.internet_managed &= node.declared.exit && hello.protocol >= i3t_model::control::MANAGED_EXIT_REVISION;
         // 别的节点会去连声明的地址，所以只收一个能连的单播地址。节点自己也查过，这里防的是乱报的节点。
         if let Some(address) = node.declared.relay_address.filter(|address| !node_addresses::declarable(*address, cidr)) {
             tracing::warn!(node = %node.id, %address, "节点声明的 relay 地址不可供其他节点连接，已忽略");
@@ -476,6 +479,12 @@ impl Inner {
         // 只依赖内存的部分先记下，存储读写失败时也不丢：上报没有确认，节点不会重发；路由表按增量上报，漏掉一份之后
         // 会一直和节点对不上，之后不带变化的上报还会把它显示成最新的。
         if let Some(live) = self.live.get_mut(&id) {
+            let mut interfaces = std::mem::take(&mut report.internet_interfaces);
+            interfaces.retain(i3t_model::control::GatewayInterface::valid);
+            interfaces.sort_unstable();
+            interfaces.dedup();
+            interfaces.truncate(MAX_LOCAL_ADDRESSES);
+            live.internet_interfaces = interfaces;
             live.mapping_varies = report.mapping_varies;
             live.flows = report.flows;
             live.tx_bytes = report.tx_bytes;
