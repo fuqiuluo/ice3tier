@@ -14,6 +14,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_initial.sql"),
     include_str!("migrations/0002_stats_by_step_at.sql"),
     include_str!("migrations/0003_mcp_tokens.sql"),
+    include_str!("migrations/0004_internet_revision.sql"),
 ];
 
 #[cfg(test)]

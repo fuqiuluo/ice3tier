@@ -40,9 +40,9 @@ pub fn local(state_dir: &Path, identity: &Identity, settings: Option<&Settings>)
             if !settings.exit_domains.is_empty() {
                 fields.add("exit-domains", settings.exit_domains.join(", "));
             }
-            if let Some(error) = &settings.exit_error {
-                fields.add("exit-error", error.clone());
-            }
+        }
+        if let Some(error) = &settings.exit_error {
+            fields.add("exit-error", error.clone());
         }
         if settings.exit_guard.is_some() || !matches!(settings.exit_phase.as_str(), "" | "off") {
             let guard = match settings.exit_guard {

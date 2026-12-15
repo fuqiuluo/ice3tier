@@ -12,7 +12,8 @@ use std::net::{IpAddr, SocketAddr};
 use i3t_model::Netmap;
 use i3t_model::admin::{GroupId, NetworkId, PairSetting, Rule};
 use i3t_model::netmap::{
-    Forward, ForwardTarget, LaneMode, LocalNode, Network, Peer, PeerExit, Proxy, Reach, Relay, RelayClient, RelayRole, is_cloud_metadata,
+    ExitRole, Forward, ForwardTarget, LaneMode, LocalNode, Network, Peer, PeerExit, Proxy, Reach, Relay, RelayClient, RelayRole,
+    is_cloud_metadata,
 };
 use i3t_proto::NodeId;
 use ipnet::Ipv4Net;
@@ -119,22 +120,30 @@ pub struct NetworkView {
 }
 
 impl NetworkView {
+    /// 仅管理员授予的关系。协议降级、退出转发模式等只会暂时使其不可用，不能重新计算授权的起点。
+    pub(crate) fn internet_grant(&self, access: &AccessMap<'_>, client: NodeId, gateway: NodeId) -> Option<&ExitRole> {
+        let role = self.nodes.get(&gateway)?.exit.as_ref()?;
+        (client != gateway && role.internet_groups.iter().any(|group| access.is_member(client, *group))).then_some(role)
+    }
+
+    /// 客户端还须能理解透明上网的帧。即使离线也按最后一次落盘的 Hello 编译。
+    pub(crate) fn can_use_gateway(&self, access: &AccessMap<'_>, client: NodeId, gateway: NodeId) -> bool {
+        self.nodes.get(&client).is_some_and(|node| node.protocol >= i3t_model::control::INTERNET_REVISION)
+            && self.allows_internet(access, client, gateway)
+    }
+
     /// `client` 可以经 `gateway` 透明上网：网关声明过能转发（存在数据库里），管理员给 `client` 所在的分组授了权。
     /// 只看配置和声明，不看谁在线：网关和 controller 断开时数据面照常工作，授权不能跟着变。
     pub(crate) fn allows_internet(&self, access: &AccessMap<'_>, client: NodeId, gateway: NodeId) -> bool {
-        client != gateway
-            && self.nodes.get(&gateway).is_some_and(|node| {
-                node.exit.as_ref().is_some_and(|role| {
-                    let capable = if role.internet_interface.is_some() {
-                        // 控制台选卡要求两端都理解新策略。旧客户端离线时也不能凭旧缓存使用新网关。
-                        node.declared.internet_managed
-                            && self.nodes.get(&client).is_some_and(|client| client.protocol >= i3t_model::control::MANAGED_EXIT_REVISION)
-                    } else {
-                        node.declared.internet_gateway
-                    };
-                    capable && role.internet_groups.iter().any(|group| access.is_member(client, *group))
-                })
-            })
+        let Some(role) = self.internet_grant(access, client, gateway) else { return false };
+        let node = &self.nodes[&gateway];
+        if role.internet_interface.is_some() {
+            // 控制台选卡要求两端都理解新策略。旧客户端离线时也不能凭旧缓存使用新网关。
+            node.declared.internet_managed
+                && self.nodes.get(&client).is_some_and(|client| client.protocol >= i3t_model::control::MANAGED_EXIT_REVISION)
+        } else {
+            node.declared.internet_gateway
+        }
     }
 
     /// 从存储里读出一个网络。网络不存在时返回 `None`。
@@ -176,7 +185,15 @@ impl NetworkView {
         let others = self.nodes.keys().copied().filter(|&other| other != node);
         others
             .map(|other| {
-                (other, Relation { inbound: access.allows(other, node), outbound: access.allows(node, other), ..Relation::default() })
+                let gateway = self.can_use_gateway(access, node, other);
+                let relation = Relation {
+                    inbound: access.allows(other, node),
+                    outbound: access.allows(node, other),
+                    gateway,
+                    gateway_offline: gateway,
+                    client: self.allows_internet(access, other, node),
+                };
+                (other, relation)
             })
             .filter(|(_, relation)| !relation.is_empty())
             .collect()
@@ -338,6 +355,10 @@ impl NetworkView {
             relay_clients,
             no_vnet,
             internet: i3t_model::netmap::Internet {
+                revision: 0,
+                gateway_since: BTreeMap::new(),
+                policy_since: BTreeMap::new(),
+                client_since: BTreeMap::new(),
                 clients: relations.iter().filter_map(|(&id, r)| r.client.then_some(id)).collect(),
                 dns: relations
                     .iter()

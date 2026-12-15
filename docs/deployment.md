@@ -283,6 +283,8 @@ Put the key in place before the controller starts: on a database that already be
 
 The admin token from the time of the backup keeps working. Nodes reconnect by themselves as long as the public address still leads to the controller. Nodes that joined after the backup was made have to join again with a new token.
 
+Review ordinary access rules changed since the backup. Nodes block stale company exit grants they detect and keep the local traffic guard in place. Check `i3t status` on both ends. If either reports an authorization version conflict, check the controller clock and make sure the controller and both nodes are up to date. Revoke the affected grant, wait for both nodes to acknowledge the change, then grant access again. If the conflict persists, review the gateway policy, disable the exit, wait for both nodes to confirm, and enable it with the reviewed policy.
+
 If you have issued [MCP tokens](#let-an-ai-agent-manage-the-network-mcp), the data directory also holds the key that signs them, `mcp.key`. To keep them working after a restore, back it up and put it back together with `controller.key`: repeat the `controller.key` line of the commands above for `mcp.key`. A restore works without it too: the controller generates a new key, the MCP tokens issued before stop working, and you issue new ones.
 
 ### Lost admin token

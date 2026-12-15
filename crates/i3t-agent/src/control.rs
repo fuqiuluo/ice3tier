@@ -454,7 +454,7 @@ impl Worker {
                     match message {
                         ToNode::Snapshot(netmap) => {
                             let version = netmap.version;
-                            self.apply(*netmap)?;
+                            self.apply(*netmap, !*was_online)?;
                             write_message(&mut writer, &ToController::Ack { version }).await?;
                             *was_online = true;
                             self.state.send_if_modified(|state| std::mem::replace(state, LinkState::Online) != LinkState::Online);
@@ -549,19 +549,18 @@ impl Worker {
         self.setup.state.revoke_snapshot();
     }
 
-    fn apply(&self, mut netmap: Netmap) -> anyhow::Result<()> {
+    fn apply(&self, mut netmap: Netmap, first: bool) -> anyhow::Result<()> {
         {
             let current = self.netmap.borrow();
-            ensure!(netmap.version > 0 && netmap.version >= current.version, "收到过期 netmap");
+            ensure!(first || netmap.version >= current.version, "收到过期 netmap");
             ensure!(current.version == 0 || netmap.me.id == current.me.id, "收到其他节点的 netmap");
         }
         let setup = &self.setup;
         let key = setup.key.public();
-        if let Err(err) = setup.state.check_snapshot(setup.controller.key, key, &netmap) {
+        let snapshot = setup.state.prepare_snapshot(&setup.controller, key, &mut netmap, first).inspect_err(|_| {
             self.netmap.send_modify(|map| crate::state::clear_authorization(Arc::make_mut(map)));
-            return Err(err);
-        }
-        if let Err(err) = setup.state.save_snapshot(&setup.controller, key, &netmap) {
+        })?;
+        if let Err(err) = snapshot.persist(&setup.state) {
             // 普通组网继续使用新配置。公司转发先全部停止，清掉可能残留的旧授权，不确认这版，重连后再试。
             crate::state::clear_authorization(&mut netmap);
             self.netmap.send_replace(Arc::new(netmap));
@@ -1084,6 +1083,83 @@ mod tests {
         assert_eq!(netmaps.borrow().version, 2);
         assert_eq!(state.netmap().unwrap().unwrap().version, 2);
         assert_eq!(*link.state().borrow(), LinkState::Online);
+    }
+
+    #[tokio::test]
+    async fn only_a_new_session_can_ack_a_restored_network_version() {
+        let controller = FakeController::start().await;
+        let (_dir, state) = temp_state();
+        let (setup, _hello) = setup(&controller, state.clone(), QUIET);
+        let link = ControlLink::spawn(setup);
+        let (mut stream, _) = controller.accept().await;
+        let _: ToController = expect(&mut stream).await;
+        let mut withdrawn = netmap(20);
+        withdrawn.internet.revision = 200;
+        write_message(&mut stream, &ToNode::Snapshot(Box::new(withdrawn))).await.unwrap();
+        assert_eq!(expect_other(&mut stream).await, ToController::Ack { version: 20 });
+
+        let mut restored = netmap(5);
+        restored.me.name = "restored".into();
+        restored.internet.revision = 100;
+        restored.internet.gateways.push(peer(2));
+        restored.internet.gateway_since.insert(peer(2), 100);
+        restored.internet.policy_since.insert(peer(2), 100);
+        let message = ToNode::Snapshot(Box::new(restored));
+        write_message(&mut stream, &message).await.unwrap();
+        while let Ok(Some(message)) = timeout(Duration::from_secs(5), read_message::<_, ToController>(&mut stream)).await.unwrap() {
+            assert!(!matches!(message, ToController::Ack { .. }));
+        }
+        assert_eq!(state.netmap().unwrap().unwrap().version, 20);
+
+        let (mut again, _) = timeout(Duration::from_secs(5), controller.accept()).await.unwrap();
+        let _: ToController = expect(&mut again).await;
+        write_message(&mut again, &message).await.unwrap();
+        assert_eq!(expect_other(&mut again).await, ToController::Ack { version: 5 });
+        let saved = state.netmap().unwrap().unwrap();
+        assert_eq!((saved.version, saved.me.name.as_str()), (5, "restored"));
+        assert!(saved.internet.gateways.is_empty());
+        assert_eq!(link.netmap().borrow().as_ref(), &saved);
+    }
+
+    #[tokio::test]
+    async fn a_rollback_after_both_registration_writes_failed_still_obeys_the_revocation() {
+        let controller = FakeController::start().await;
+        let (_dir, state) = temp_state();
+        let (setup, _hello) = setup(&controller, state.clone(), QUIET);
+        let link = ControlLink::spawn(setup);
+        let (mut stream, _) = controller.accept().await;
+        let _: ToController = expect(&mut stream).await;
+        let mut old = netmap(2);
+        old.internet.revision = 100;
+        old.internet.gateways.push(peer(2));
+        old.internet.gateway_since.insert(peer(2), 100);
+        old.internet.policy_since.insert(peer(2), 100);
+        let message = ToNode::Snapshot(Box::new(old));
+        write_message(&mut stream, &message).await.unwrap();
+        assert_eq!(expect_other(&mut stream).await, ToController::Ack { version: 2 });
+        let blockers = ["controller.json.tmp", "netmap.pending.tmp"].map(|name| state.path().join(name));
+        for path in &blockers {
+            std::fs::create_dir(path).unwrap();
+        }
+        let mut revoked = netmap(3);
+        revoked.internet.revision = 200;
+        write_message(&mut stream, &ToNode::Snapshot(Box::new(revoked))).await.unwrap();
+        while let Ok(Some(message)) = timeout(Duration::from_secs(5), read_message::<_, ToController>(&mut stream)).await.unwrap() {
+            assert!(!matches!(message, ToController::Ack { .. }));
+        }
+        for path in &blockers {
+            std::fs::remove_dir(path).unwrap();
+        }
+        // Core 的 down/up 会重建整个 Worker，状态目录仍由同一 Core 持有。
+        drop(link);
+        let (new_setup, _hello) = self::setup(&controller, state.clone(), QUIET);
+        let link = ControlLink::spawn(new_setup);
+        let (mut again, _) = timeout(Duration::from_secs(5), controller.accept()).await.unwrap();
+        let _: ToController = expect(&mut again).await;
+        write_message(&mut again, &message).await.unwrap();
+        assert_eq!(expect_other(&mut again).await, ToController::Ack { version: 2 });
+        assert!(link.netmap().borrow().internet.gateways.is_empty());
+        assert!(state.netmap().unwrap().unwrap().internet.gateways.is_empty());
     }
 
     #[tokio::test]

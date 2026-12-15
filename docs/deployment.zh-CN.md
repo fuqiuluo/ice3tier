@@ -283,6 +283,8 @@ curl -fsSL https://raw.githubusercontent.com/fuqiuluo/ice3tier/main/deploy/insta
 
 备份时的管理令牌照样能用。只要公网地址仍然指向 controller，节点会自己连回来。备份之后才加入的节点要用新的令牌重新加入。
 
+恢复后请复核备份之后改过的普通访问规则。使用公司出口时，节点会阻止检测到的过期授权并保留直出保护。若两端的 `i3t status` 提示授权版本冲突，先确认系统时间正确、控制器和两端已升级，再撤销受影响的授权，等两端在线确认后重新授权。若仍有冲突，请核对网关配置，停用该出口，等双方确认后重新启用。详见[公司出口恢复规则](design/company-exit-v1.md#控制器从备份恢复)。
+
 签过 [MCP 令牌](#让-ai-agent-管理网络mcp) 的话，数据目录里还有一把签它们的密钥 `mcp.key`。想让它们在恢复之后接着能用，把它和 `controller.key` 一起备份、一起放回去：上面的命令里 `controller.key` 的那一行照样再写一行 `mcp.key`。没有它也能恢复：controller 生成一把新的，原来签出去的 MCP 令牌全部作废，重新签发就行。
 
 ### 管理令牌丢了
