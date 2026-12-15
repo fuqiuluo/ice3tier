@@ -639,3 +639,50 @@ async fn an_offline_gateway_cannot_be_chosen() {
     drop(client);
     assert_eq!(core.shut_down().await, Outcome::Stopped);
 }
+
+/// 公司模式锁着（包括还在清理）时，Core 不关虚拟网卡、不关防火墙管理、不离开网络：解锁要用前两样，离开了也解不开锁。
+/// 拒绝发生在停下节点、改配置、删网络记录之前；锁解开之后照常。测试里节点不碰系统：标记在节点起来之后才写，
+/// 被拒绝的请求不会让节点重启，解开之后才让它离开。
+#[tokio::test]
+async fn a_locked_core_keeps_what_unlocking_needs_and_its_network() {
+    let controller = FakeController::start().await;
+    let core = {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), config(free_port())).unwrap();
+        let state = StateDir::open(dir.path()).unwrap();
+        state.key_or_generate().unwrap();
+        state.save_controller(&controller.info).unwrap();
+        state.save_netmap(&netmap(1)).unwrap();
+        Running::start(dir, Source::Controller, None)
+    };
+    let mut client = core.client().await;
+    running(&mut client).await;
+    let marker = core.dir.path().join("internet.active");
+    let config_before = std::fs::read_to_string(core.dir.path().join("config.toml")).unwrap();
+    let message = |result: Result<Value, CallError>| match result {
+        Err(CallError::Failed(failure)) => (failure.code, failure.message),
+        other => panic!("应该被拒绝：{other:?}"),
+    };
+    for phase in ["client", "releasing"] {
+        std::fs::write(&marker, phase).unwrap();
+        for (setting, value) in [("network", "off"), ("firewall", "off")] {
+            let (code, said) = message(call(&mut client, method::SET, set(setting, value)).await);
+            assert_eq!(code, ErrorCode::BadRequest, "{phase} {setting}");
+            assert!(said.contains("exit-node off"), "{said}");
+        }
+        // 关掉的那一项写在后面才算：先关再开不是关。
+        let both = json!({"changes": [{"setting": "network", "value": "off"}, {"setting": "firewall", "value": "off"}]});
+        assert_eq!(message(call(&mut client, method::SET, both).await).0, ErrorCode::BadRequest);
+        let (code, said) = message(call(&mut client, method::LEAVE, Value::Null).await);
+        assert_eq!(code, ErrorCode::BadRequest, "{phase} leave");
+        assert!(said.contains("exit-node off"), "{said}");
+        assert_eq!(wait_for(&mut client, |state| *state == CoreState::Running).await, CoreState::Running, "节点没停");
+        assert!(core.state().controller().unwrap().is_some(), "网络的记录还在");
+        assert_eq!(std::fs::read_to_string(core.dir.path().join("config.toml")).unwrap(), config_before, "配置没改");
+    }
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(ok(&mut client, method::LEAVE, Value::Null).await, json!({}));
+    assert_eq!(wait_for(&mut client, |state| *state == CoreState::Unjoined).await, CoreState::Unjoined);
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}

@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use i3t_agent::Version;
+use i3t_agent::vnet::exit_lock;
 use i3t_cli::texts::texts;
 use i3t_cli::{Target, commands, describe};
 use i3t_lang::table::Fields;
@@ -214,18 +215,21 @@ fn target() -> anyhow::Result<Target> {
 /// 不是 root 或管理员，这个系统上没有能用的服务管理器，机器上的哪一步做不成，或者 Core 拒绝了后面的请求。
 pub(crate) fn install(options: &Install) -> anyhow::Result<ExitCode> {
     require_admin()?;
+    allowed_while_locked(&state_dir()?, options)?;
     let target = target()?;
     let runtime = crate::current_thread()?;
     let seed = Seed::detect()?;
     // 已经在跑的 Core：自己更新过的不换回旧的；服务的定义跟着它的设置走（虚拟网卡开着没有）。
     let running = runtime.block_on(running(&target)).unwrap_or_default();
-    // 要关掉虚拟网卡、在跑的 Core 却开着：先请它关掉。Linux 上服务接着换成不拿能力的定义，不先关的话节点会带着
-    // "开虚拟网卡"的设置、没有能力地起来一次，报一次错。这一步不成也不要紧，装好之后还会再关。
-    if options.no_vnet
-        && running.network == Some(true)
-        && let Err(error) = runtime.block_on(commands::set(&target, "network", "off"))
-    {
-        eprintln!("i3t: {}", i3t_lang::current().chain(error.chain()));
+    // 要关掉虚拟网卡、在跑的 Core 却开着：先请它关掉，关不掉就不装。Linux 上服务接着换成不拿能力的定义：Core 拒绝关
+    // （公司模式锁着，上面的检查之后才锁上的）时还换，锁就再也解不开了；不先关的话节点也会带着"开虚拟网卡"的设置、
+    // 没有能力地起来一次，报一次错。刚启动的 Core 先等它定下来，不然会以"正在启动"拒绝。
+    if options.no_vnet && running.network == Some(true) {
+        // 退出码只说节点重启之后回没回到运行，设置已经写进去了：装好之后的那一步会再说节点的情况。
+        let _relaunched: ExitCode = runtime.block_on(async {
+            wait_for_core(&target).await?;
+            commands::set(&target, "network", "off").await
+        })?;
     }
     platform::install(&seed, options, &running)?;
     runtime.block_on(configure(&target, options))
@@ -321,9 +325,30 @@ async fn running(target: &Target) -> Option<Running> {
     Some(Running { version, network })
 }
 
-/// 公司出口的保护（或者没清理完的保护）还在时不能卸载：解锁要靠服务执行 `i3t set exit-node off`，状态目录里有它的记录。
+/// 公司出口的保护（或者没清理完的保护）还在时，`--no-vnet` 和 `--join-token-file` 都不装，在改任何东西之前拒绝。
+/// 前者让服务丢掉解锁要用的权限（[`NetworkOff`]），后者先离开原来的网络、再加入时又被拒绝（[`Leave`]、[`Join`]）。
+/// Core 那边也拒绝这几件事，这里先查，是为了一样都不改。
+///
+/// [`NetworkOff`]: i3t_agent::vnet::Locked::NetworkOff
+/// [`Leave`]: i3t_agent::vnet::Locked::Leave
+/// [`Join`]: i3t_agent::vnet::Locked::Join
+fn allowed_while_locked(state: &Path, options: &Install) -> anyhow::Result<()> {
+    if exit_lock(state).is_none() {
+        return Ok(());
+    }
+    let refused = [(options.no_vnet, "--no-vnet"), (options.join.is_some(), "--join-token-file")];
+    if let Some((_, option)) = refused.into_iter().find(|(asked, _)| *asked) {
+        bail!((texts().service.exit_locked_install)(option));
+    }
+    Ok(())
+}
+
+/// 公司出口的保护（或者没清理完的保护）还在时不能卸载（[`Uninstall`]）：解锁要靠服务执行 `i3t set exit-node off`，
+/// 状态目录里有它的记录。
+///
+/// [`Uninstall`]: i3t_agent::vnet::Locked::Uninstall
 fn ensure_unlocked(state: &Path) -> anyhow::Result<()> {
-    if i3t_agent::vnet::is_client(state) {
+    if exit_lock(state).is_some() {
         bail!(texts().service.exit_locked);
     }
     Ok(())
@@ -566,6 +591,30 @@ mod tests {
         }
         std::fs::write(&marker, "server").unwrap();
         ensure_unlocked(root.path()).unwrap();
+    }
+
+    /// 锁着（包括还在清理）时，`--no-vnet` 和 `--join-token-file` 在改任何东西之前就被拒绝，普通的重装照常。
+    #[test]
+    fn a_locked_machine_is_not_reinstalled_without_the_adapter_or_into_another_network() {
+        let root = tempfile::tempdir().unwrap();
+        let install = |no_vnet: bool, join: bool| Install {
+            operators: Vec::new(),
+            readers: Vec::new(),
+            no_vnet,
+            no_polkit: false,
+            join: join.then(|| Join { token: "token".to_owned(), can_relay: false, can_exit: false }),
+        };
+        for (no_vnet, join) in [(false, false), (true, false), (false, true), (true, true)] {
+            allowed_while_locked(root.path(), &install(no_vnet, join)).unwrap();
+        }
+        for value in ["client", "releasing", "damaged"] {
+            std::fs::write(root.path().join("internet.active"), value).unwrap();
+            allowed_while_locked(root.path(), &install(false, false)).unwrap();
+            for (no_vnet, join, option) in [(true, false, "--no-vnet"), (false, true, "--join-token-file"), (true, true, "--no-vnet")] {
+                let refused = allowed_while_locked(root.path(), &install(no_vnet, join)).unwrap_err().to_string();
+                assert!(refused.contains(option) && refused.contains("exit-node off"), "{refused}");
+            }
+        }
     }
 
     #[test]

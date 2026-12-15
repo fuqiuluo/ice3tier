@@ -492,6 +492,49 @@ async fn a_paused_gateway_holds_the_replies_too() {
     assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&reply))));
 }
 
+/// 网关的内核自己发给客户端的 ICMP 差错（转发时路径 MTU 不够）：源是网关的虚拟 IP，按它引用的包认作经出口的流，
+/// 发给客户端；客户端只收所选网关的虚拟 IP 发来的、关于一条活着的流的这种差错。以前两端都把它当组网的包，路径 MTU
+/// 探测断掉。
+#[tokio::test]
+async fn the_gateways_own_icmp_errors_reach_the_client() {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false), peer(3, false, false)]), &[]);
+    map.me.exit = Some(i3t_model::netmap::ExitRole::default());
+    map.internet.clients = vec![node(2)];
+    let ready = super::Readiness::default();
+    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    let mode = InternetMode::Gateway { ready, charge: Arc::new(|_| true), connect: Arc::new(|_, _| true) };
+    let mut gateway = world_internet(map, &[2, 3], Duration::ZERO, Some(NODE_PORT), mode);
+    let remote = [11, 22, 33, 44];
+    let request = udp(B, remote, (43000, 443), &[7; 1100]);
+    gateway.peer_sends(2, internet_frame(&request));
+    assert_eq!(gateway.kernel_gets().await, request);
+    let too_big = icmp_error(ME, B, 3, 4, &request[..28]);
+    gateway.app_sends(too_big.clone());
+    assert_eq!(gateway.on_wire().await, (node(2), Bytes::from(internet_frame(&too_big))));
+    // 引用的是客户端在覆盖网里发的包、或者别的节点发的包：不是经出口的流，不走这条路。
+    for quoted in [udp(B, C, (43000, 443), b"x"), udp(C, remote, (43000, 443), b"x")] {
+        gateway.app_sends(icmp_error(ME, B, 3, 4, &quoted[..28]));
+        gateway.nothing_on_wire().await;
+    }
+
+    let mut map = netmap(&serde_json::json!([peer(2, false, false), peer(3, false, false)]), &[]);
+    map.internet.gateways = vec![node(2)];
+    let mut client = world_internet(map, &[2, 3], Duration::ZERO, Some(NODE_PORT), client_of(node(2)));
+    let out = udp(ME, remote, (43000, 443), &[7; 1100]);
+    client.app_sends(out.clone());
+    assert_eq!(client.on_wire().await, (node(2), Bytes::from(internet_frame(&out))));
+    let from_gateway = icmp_error(B, ME, 3, 4, &out[..28]);
+    client.peer_sends(2, internet_frame(&from_gateway));
+    assert_eq!(client.kernel_gets().await, from_gateway);
+    let from_router = icmp_error([11, 0, 0, 9], ME, 11, 0, &out[..28]);
+    client.peer_sends(2, internet_frame(&from_router));
+    assert_eq!(client.kernel_gets().await, from_router, "公网上的路由器发的照收");
+    // 覆盖网里别的地址冒充、关于一条没有的流的：不收。
+    client.peer_sends(2, internet_frame(&icmp_error(C, ME, 3, 4, &out[..28])));
+    client.peer_sends(2, internet_frame(&icmp_error(B, ME, 3, 4, &udp(ME, remote, (43001, 443), b"x")[..28])));
+    client.nothing_to_kernel().await;
+}
+
 /// 网关暂停之前已经排着等建连的回包，建连之后也不发。
 #[tokio::test]
 async fn a_paused_gateway_drops_the_replies_waiting_for_a_connection() {

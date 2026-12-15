@@ -363,6 +363,8 @@ pub struct Service {
     pub removed: fn(&str) -> String,
     /// 公司出口的保护还没解除，不卸载。
     pub exit_locked: &'static str,
+    /// 公司出口的保护还没解除，不按这个选项（`--no-vnet`、`--join-token-file`）安装：什么都没改。
+    pub exit_locked_install: fn(&str) -> String,
     /// 停服务的命令返回了，服务却还在运行。
     pub not_stopped: &'static str,
     /// 卸载了，连状态目录：目录。
@@ -697,6 +699,12 @@ static ZH: Texts = Texts {
         stopping: "停下服务",
         removed: |dir| format!("已卸载服务、删掉程序。节点的密钥和设置留在 {dir}（加 --purge 一起删）"),
         exit_locked: "公司出口保护尚未完全解除。请先运行 i3t set exit-node off，确认成功后再卸载",
+        exit_locked_install: |option| {
+            format!(
+                "公司出口保护尚未完全解除，不能按 {option} 安装（解除它要用虚拟网卡的权限，换网络也要先解除）。什么都没有改。\
+                 请先运行 i3t set exit-node off，确认成功后再安装"
+            )
+        },
         not_stopped: "服务没有停下，没有卸载",
         purged: |dir| format!("已卸载服务、删掉程序和状态目录 {dir}"),
         started: "服务已启动。",
@@ -1052,6 +1060,13 @@ static EN: Texts = Texts {
         stopping: "Stopping the service",
         removed: |dir| format!("Removed the service and the program. The node's key and settings stay in {dir} (--purge deletes them)"),
         exit_locked: "Company exit protection is still active. Run i3t set exit-node off successfully before uninstalling",
+        exit_locked_install: |option| {
+            format!(
+                "Company exit protection is still active, so nothing was installed with {option} (lifting it needs the \
+                 virtual adapter's privileges, and switching networks needs it lifted first). Run i3t set exit-node off \
+                 successfully, then install again"
+            )
+        },
         not_stopped: "The service didn't stop; nothing was uninstalled",
         purged: |dir| format!("Removed the service, the program and the state directory {dir}"),
         started: "The service is started.",

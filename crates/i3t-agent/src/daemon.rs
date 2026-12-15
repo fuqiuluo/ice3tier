@@ -46,6 +46,7 @@ use crate::runtime::Runtime;
 use crate::state::StateDir;
 use crate::status::live_status;
 use crate::texts::Texts;
+use crate::vnet::{ExitLock, Locked};
 
 /// 节点没能起来时，第一次隔多久再试；之后每次翻倍。
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -580,8 +581,10 @@ impl Core {
     /// 用 `--join-token-file` 的令牌加入。连不上 controller 时返回 `Err`：隔这么久再试。
     async fn join_with_the_token<S: Future<Output = ()>>(&mut self, shutdown: Shutdown<'_, S>) -> Result<Flow, Duration> {
         let Some(token) = self.join_token.clone() else { return Ok(Flow::Keep) };
-        if crate::vnet::is_client(self.shared.state.path()) {
-            tracing::error!("公司模式的直出阻断还开着，先不用 --join-token-file 的令牌加入；执行 i3t set exit-node off 之后接着试");
+        if crate::vnet::exit_lock(self.shared.state.path()).is_some() {
+            tracing::error!(
+                "公司模式的直出阻断还开着（或者还在清理），先不用 --join-token-file 的令牌加入；执行 i3t set exit-node off 之后接着试"
+            );
             self.set_state(CoreState::Unjoined);
             let wait = self.delay;
             self.delay = (self.delay * 2).min(LONGEST_RETRY);
@@ -839,6 +842,11 @@ impl Core {
                 self.next_join = None;
                 self.restart(node, RestartReason::Requested).await
             }
+            // 锁着离开网络，机器只剩下断网，锁也解不开：在停下节点、删掉网络的记录之前拒绝。
+            method::LEAVE if crate::vnet::exit_lock(self.shared.state.path()).is_some() => {
+                answer(reply, Err((ErrorCode::BadRequest, (t.rpc.exit_locked)(Locked::Leave).to_owned())));
+                Flow::Keep
+            }
             method::DOWN | method::LEAVE => {
                 let leaving = asked.method == method::LEAVE;
                 let flow = self.restart(node, RestartReason::Requested).await;
@@ -905,8 +913,20 @@ impl Core {
             Change::ExitNode(id) => Some(*id),
             _ => None,
         });
+        let lock = crate::vnet::exit_lock(self.shared.state.path());
+        // 解锁要用虚拟网卡的权限和防火墙管理：锁着（包括还在清理）时不能关。看的是最后写进配置的值。
+        let last = |pick: fn(&Change) -> Option<bool>| changes.iter().rev().find_map(pick);
+        let off = [
+            (last(|change| if let Change::Network(on) = change { Some(*on) } else { None }), Locked::NetworkOff),
+            (last(|change| if let Change::Firewall(on) = change { Some(*on) } else { None }), Locked::FirewallOff),
+        ];
+        if lock.is_some()
+            && let Some((_, action)) = off.into_iter().find(|(on, _)| *on == Some(false))
+        {
+            return Err((ErrorCode::BadRequest, (t.rpc.exit_locked)(action).to_owned()));
+        }
         if let Some(Some(id)) = selection {
-            if crate::vnet::releasing(self.shared.state.path()) {
+            if lock == Some(ExitLock::Releasing) {
                 return Err((
                     ErrorCode::BadRequest,
                     "Finish removing the previous exit protection with i3t set exit-node off first".to_owned(),
@@ -927,7 +947,7 @@ impl Core {
         let state = &self.shared.state;
         let commit = async {
             let path = state.config_path();
-            if !matches!(selection, Some(Some(_))) || crate::vnet::is_client(state.path()) {
+            if !matches!(selection, Some(Some(_))) || crate::vnet::exit_lock(state.path()).is_some() {
                 return Config::apply(&path, &changes);
             }
             let updated = Config::edited(&path, &changes)?;
@@ -970,8 +990,8 @@ impl Core {
             }
         };
         // 阻断开着时连不上 controller（桌面端只放行运行中的节点的端口，系统 DNS 也被拦着），也不该为了加入网络放开它。
-        if crate::vnet::is_client(self.shared.state.path()) {
-            let _ = reply.send(Err((ErrorCode::EnrollFailed, t.rpc.exit_locked.to_owned())));
+        if crate::vnet::exit_lock(self.shared.state.path()).is_some() {
+            let _ = reply.send(Err((ErrorCode::EnrollFailed, (t.rpc.exit_locked)(Locked::Join).to_owned())));
             return Flow::Keep;
         }
         self.set_state(CoreState::Joining);

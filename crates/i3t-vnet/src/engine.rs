@@ -565,9 +565,9 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
                 return None;
             }
         };
-        // 网关读到内核回包时源是公网地址，目标是入口。普通组网仍要求源等于本机。
+        // 网关读到内核回包时源是公网地址，目标是入口；网关自己发的 ICMP 差错按它引用的包认。普通组网仍要求源等于本机。
         if !matches!(self.internet.mode, InternetMode::Off)
-            && (ip.source() != self.index.own || !self.index.cidr.contains(&ip.destination()))
+            && (ip.source() != self.index.own || !self.index.cidr.contains(&ip.destination()) || self.internet.own_error(&ip, &self.index))
         {
             if ip.is_fragment() || (ip.source() == self.index.own && !self.screen(&ip, frame)) {
                 return None;

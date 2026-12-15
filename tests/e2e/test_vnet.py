@@ -1687,6 +1687,8 @@ with socket.create_connection((sys.argv[1], 9001), timeout=20) as conn:
                 current_route(a, b).startswith("经 relay"), current_route(a, b) + err)
     b.stop()
     t.check("公司出口停止，不回落本地", not seen(web.ip, timeout=1))
+    t.check("网关停下后拆掉了自己的选路", "52911" not in b.host.run("ip", "-4", "rule").stdout and
+            not b.host.run("ip", "-4", "route", "show", "table", "52911", check=False).stdout.strip())
     # 断掉物理网络再恢复。此时本地已有可用默认路由，但公司出口仍然离线。
     gateway_ip = a.host.run("ip", "-4", "route", "show", "default").stdout.split()[2]
     a.host.run("ip", "link", "set", "up0", "down")
@@ -1717,8 +1719,78 @@ with socket.socket() as s:
             "i3t_internet" not in a.host.run("nft", "list", "tables").stdout)
 
 
+def internet_uplink(lab: Lab, work: Path, t: Checks) -> None:
+    """公司网关有两条上游，选的出口网卡不是主路由表首选的那条：转发只走它，严格的反向路径检查下回包照样收下。
+    出口网卡的 MTU 比虚拟网卡小：网关自己发的"需要分片"送到客户端，路径 MTU 探测接着工作。"""
+    a = Node(lab.host("traveler"), work, 1)
+    b = Node(lab.host("office"), work, 2, declare=("exit",))
+    r = Node(lab.host("r"), work, 9, declare=("relay",))
+    r.start_static(r.netmap(me={"relay": {}}, relays=[r.as_relay()], relay_clients=[a, b, r]))
+    web = lab.host("saas")
+    # 第二条上游：公司专线 up1，默认路由的 metric 比 up0 的大，主路由表首选的还是 up0。
+    leased = "12.0.0.2"
+    lablib.sh("ip", "link", "add", "up1", "netns", b.host.name, "type", "veth", "peer", "name", "c2-office", "netns", "core")
+    lablib.sh("ip", "-n", "core", "addr", "add", "12.0.0.1/30", "dev", "c2-office")
+    lablib.sh("ip", "-n", "core", "link", "set", "c2-office", "up")
+    b.host.run("ip", "addr", "add", f"{leased}/30", "dev", "up1")
+    b.host.run("ip", "link", "set", "up1", "up")
+    b.host.run("ip", "route", "add", "default", "via", "12.0.0.1", "dev", "up1", "metric", "50")
+    for conf in ("all", "up0", "up1"):
+        b.host.run("sysctl", "-qw", f"net.ipv4.conf.{conf}.rp_filter=1")
+    b.host.run("sysctl", "-qw", "net.ipv4.ip_forward=1")
+    start_whoami(web)
+    start_digest_server(web, 9000)
+    add_node_config(b, '[gateway]\ninterface = "up1"\n')
+    add_node_config(a, f'[network]\nexit_node = 2\nexit_dns = "{web.ip}"\n')
+    gateway = b.netmap(peers=[a.as_peer(inbound=False, outbound=False, attached=[(r, 5)])], me={"exit": {}}, relays=[r.as_relay()])
+    gateway["internet"] = {"clients": [a.id]}
+    client = a.netmap(peers=[b.as_peer(inbound=False, outbound=False, attached=[(r, 5)])], relays=[r.as_relay()])
+    client["internet"] = {"gateways": [b.id]}
+    b.start_static(gateway)
+    a.start_static(client)
+    if not installed(t, b, a):
+        return
+
+    def seen(timeout: int = 3) -> str:
+        return a.host.run("curl", "-sS", "--max-time", str(timeout), f"http://{web.ip}/", check=False).stdout
+
+    ip = eventually_value(lambda: seen(timeout=2), lambda value: value == leased, timeout=20)
+    if not t.check("SaaS 看到的是选的出口网卡 up1 的地址", ip == leased, ip):
+        warnings = [line for line in b.read_log().splitlines() if " WARN " in line or " ERROR " in line]
+        print(b.host.run("ip", "-4", "rule").stdout, b.host.run("ip", "-4", "route", "show", "table", "all").stdout,
+              "\n".join(warnings[-12:]))
+        return
+    t.check("网关本机的流量仍按主路由表走 up0", "dev up0" in b.host.run("ip", "-4", "route", "get", web.ip).stdout)
+    # DHCP 换了 up1 的网关：下一次对账跟着换。这里换成同一台路由器的另一个写法（onlink），看专用表跟着变。
+    b.host.run("ip", "route", "replace", "default", "via", "12.0.0.1", "dev", "up1", "metric", "50", "onlink")
+    wait_until(lambda: "onlink" in b.host.run("ip", "-4", "route", "show", "table", "52911").stdout, timeout=15,
+               what="专用表跟上出口网卡的默认路由")
+    t.check("跟上之后照样经 up1 出去", eventually_value(seen, lambda value: value == leased, timeout=10) == leased)
+    # up1 的默认路由没了：不改走 up0，暂停转发；回来之后自己恢复。
+    b.host.run("ip", "route", "del", "default", "dev", "up1")
+    time.sleep(7)  # 过了一次 5 秒的巡检
+    t.check("出口网卡没有默认路由时不改走别的网卡", not seen(timeout=1))
+    b.host.run("ip", "route", "add", "default", "via", "12.0.0.1", "dev", "up1", "metric", "50")
+    back = eventually_value(lambda: seen(timeout=1), lambda value: value == leased, timeout=20)
+    t.check("出口网卡的默认路由回来之后接着经它转发", back == leased, back + tail(b.read_log(), 8))
+    # 专线的 MTU 比虚拟网卡（1280）小：网关转发时发"需要分片"，源是它的虚拟 IP。
+    b.host.run("ip", "link", "set", "up1", "mtu", "1050")
+    lablib.sh("ip", "-n", "core", "link", "set", "c2-office", "mtu", "1050")
+    probe = a.host.run("ping", "-M", "do", "-s", "1100", "-c", "2", "-i", "0.5", "-W", "2", web.ip, check=False)
+    learned = a.host.run("ip", "-4", "route", "get", web.ip).stdout
+    t.check("客户端收到网关发的需要分片，记下路径 MTU", "mtu 1050" in learned or "mtu = 1050" in probe.stdout,
+            probe.stdout + probe.stderr + learned)
+    a.host.run("ip", "route", "flush", "cache")
+    digest = send_checked(a.host, web.ip, 9000, 2 * MB)
+    t.check("TCP 经小 MTU 的专线传 2 MB 内容一致（路径 MTU 探测有效）", digest.get("ok") is True, str(digest))
+    b.stop()
+    t.check("网关停下后拆掉了自己的选路", "52911" not in b.host.run("ip", "-4", "rule").stdout and
+            not b.host.run("ip", "-4", "route", "show", "table", "52911", check=False).stdout.strip())
+
+
 SCENARIOS = {
     "internet": internet, "internet_grant": internet_grant, "internet_restore": internet_restore,
+    "internet_uplink": internet_uplink,
     "basics": basics, "rules": rules, "relay": relay, "tcp_relay": tcp_relay, "tcp_relay_flood": tcp_relay_flood, "nat": nat, "bundling": bundling, "firewall": firewall, "privilege": privilege,
     "overlap": overlap, "overlap_lan": overlap_lan, "renumbered": renumbered, "appears": appears, "own_port": own_port,
     "leftover": leftover, "restart": restart, "mtu": mtu, "forward": forward,

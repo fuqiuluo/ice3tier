@@ -728,7 +728,7 @@ pub(crate) async fn cache_controller(state: &StateDir, host: &str) -> anyhow::Re
 
 async fn connect_runtime(setup: &LinkSetup) -> anyhow::Result<TlsStream<TcpStream>> {
     let host = &setup.controller.address;
-    if host.parse::<SocketAddr>().is_ok() || !crate::vnet::is_client(setup.state.path()) {
+    if host.parse::<SocketAddr>().is_ok() || crate::vnet::exit_lock(setup.state.path()).is_none() {
         return connect(&setup.controller, &setup.key, &CONNECT_ZH).await;
     }
     let cached = cached_controllers(&setup.state, host);
@@ -1405,7 +1405,7 @@ mod tests {
             assert_eq!(connected.unwrap().get_ref().0.peer_addr().unwrap(), address);
             assert_eq!(cached_controllers(&state, &host).first(), Some(&address));
             assert!(cached_controllers(&state, "other:443").is_empty());
-            assert!(crate::vnet::is_client(state.path()));
+            assert!(crate::vnet::exit_lock(state.path()).is_some());
         }
     }
 
