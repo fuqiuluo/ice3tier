@@ -312,7 +312,7 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     let exit = Arc::new(exit);
     use i3t_vnet::engine::InternetMode;
     let mode = if let Some(id) = config.network.exit_node {
-        InternetMode::Client(id)
+        InternetMode::Client { gateway: id, ready: i3t_vnet::engine::Gate::default() }
     } else if config.gateway.is_some() {
         let quota = Arc::clone(&exit);
         let budget = Arc::clone(&exit);

@@ -2,6 +2,7 @@
 //! 此处只承载透明上网，不接受从出口主动发起的连接。
 use std::collections::{BTreeSet, HashMap};
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,10 @@ use crate::ipv4::{Conversation, ICMP, Ipv4, TCP, UDP};
 pub enum InternetMode {
     #[default]
     Off,
-    Client(NodeId),
-    /// 只在 `ready` 说能转发时转发，两个方向都是：暂停时请求不进内核，回包也不发回入口。两个方向都扣除出口账期配额。
+    /// 经 `gateway` 上网。只在 `ready` 开着时收发，两个方向都是：系统里的放行收回失败、收回到一半时，业务也不经网关出去。
+    Client { gateway: NodeId, ready: Gate },
+    /// 只在 `ready` 说能转发时转发，两个方向都是：暂停时请求不进内核，回包也不发回入口（包括等着建连的队列里的）。
+    /// 两个方向都扣除出口账期配额。
     Gateway {
         ready: Readiness,
         charge: Arc<dyn Fn(usize) -> bool + Send + Sync>,
@@ -44,6 +47,23 @@ impl Readiness {
 
     fn ready(&self) -> bool {
         self.0.read().expect("readiness lock poisoned").is_some()
+    }
+}
+
+/// 客户端这一端此刻能不能经出口收发：直出阻断的巡检这一轮全部确认、系统里放行着才开。巡检写，引擎每个包读。
+/// 关着时流表留着，开了之后原来的连接接着用。
+#[derive(Clone, Default)]
+pub struct Gate(Arc<AtomicBool>);
+
+impl Gate {
+    /// 开或者关。返回是不是变了。
+    pub fn set(&self, open: bool) -> bool {
+        self.0.swap(open, Ordering::SeqCst) != open
+    }
+
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -202,21 +222,22 @@ impl Internet {
     /// 撤权（或者网关从 netmap 里没了）时清掉流表，之后的回包一律不收。网关暂时报告没装虚拟网卡不算撤权：
     /// 那时发不出也收不到，等它恢复，原来的连接还能接着用。
     pub(super) fn updated(&self, index: &Index) {
-        if let InternetMode::Client(id) = self.mode
-            && !index.by_id.get(&id).is_some_and(|peer| peer.gateway)
+        if let InternetMode::Client { gateway, .. } = &self.mode
+            && !index.by_id.get(gateway).is_some_and(|peer| peer.gateway)
         {
             self.flows.lock().expect("internet mutex poisoned").entries.clear();
         }
     }
 
+    /// 这时能不能和 `peer` 经出口收发：它有这个授权，本端也就绪了。收、发和建连之后发出排队的包都先问这里。
     pub(super) fn authorized(&self, peer: PeerInfo) -> bool {
         if peer.no_vnet {
             return false;
         }
-        match self.mode {
+        match &self.mode {
             InternetMode::Off => false,
-            InternetMode::Client(id) => id == peer.id && peer.gateway,
-            InternetMode::Gateway { .. } => peer.client,
+            InternetMode::Client { gateway, ready } => *gateway == peer.id && peer.gateway && ready.is_open(),
+            InternetMode::Gateway { ready, .. } => peer.client && ready.ready(),
         }
     }
 
@@ -225,22 +246,19 @@ impl Internet {
         let now = Instant::now();
         match &self.mode {
             InternetMode::Off => None,
-            InternetMode::Client(id) => {
-                let gateway = index.by_id.get(id)?;
-                if !gateway.gateway || gateway.no_vnet || ip.source() != index.own {
+            InternetMode::Client { gateway, .. } => {
+                let peer = index.by_id.get(gateway)?;
+                if !self.authorized(*peer) || ip.source() != index.own {
                     return None;
                 }
                 let flow = request(ip, index)?;
                 let flags = if flow.protocol == TCP { ip.payload()[13] } else { 0 };
-                self.flows.lock().expect("internet mutex poisoned").remember(flow, flags, now).then_some(*id)
+                self.flows.lock().expect("internet mutex poisoned").remember(flow, flags, now).then_some(*gateway)
             }
-            InternetMode::Gateway { charge, ready, .. } => {
+            InternetMode::Gateway { charge, .. } => {
                 // 暂停期间流表和内核的连接跟踪都留着，恢复后原来的连接接着用。
-                if !ready.ready() {
-                    return None;
-                }
                 let peer = index.by_ip.get(&ip.destination())?;
-                if !peer.client || peer.no_vnet {
+                if !self.authorized(*peer) {
                     return None;
                 }
                 response(ip, peer.ip, index)?;
@@ -271,7 +289,7 @@ impl Internet {
                 }
                 charge(ip.len())
             }
-            InternetMode::Client(_) => {
+            InternetMode::Client { .. } => {
                 let Some(flow) = response(ip, index.own, index) else { return false };
                 let reply = if ip.is_icmp_error() {
                     Reply::Error
