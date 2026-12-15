@@ -76,10 +76,10 @@ fn replace(machine: &mut impl Machine, rules: &str) -> Result<(), CommandError> 
     Ok(())
 }
 
-fn client_rules(mark: u32, tun: Option<&Plan>, dns: Option<Ipv4Addr>) -> String {
+fn client_rules(mark: u32, permit: Option<(&Plan, Option<Ipv4Addr>)>) -> String {
     let mut allow = String::new();
     let mut redirect = String::new();
-    if let Some(plan) = tun {
+    if let Some((plan, dns)) = permit {
         allow = format!("oifname \"{}\" ip saddr {} accept", plan.device, plan.own);
         if let Some(dns) = dns {
             // 包括系统解析器发往酒店 DNS 的 UDP 与 TCP 请求。保留本机 stub 和节点名解析。
@@ -180,7 +180,8 @@ fn policy(machine: &mut impl Machine, family: &str, plan: Option<&Plan>, mark: u
     Ok(out)
 }
 
-// 三层保护各自安装。策略冲突不能跳过防火墙，nft 失败不能撤掉已经生效的禁止路由。
+// 三层保护各自安装。策略冲突不能跳过防火墙，nft 失败不能撤掉已经生效的禁止路由。`plan` 只用来认出本程序装的那条
+// 经网卡的默认路由，这里不装它。
 fn routes(machine: &mut impl Machine, family: &str, plan: Option<&Plan>, mark: u32) -> Result<(), CommandError> {
     let existing = policy(machine, family, plan, mark, true)?;
     if !existing.block {
@@ -194,11 +195,6 @@ fn routes(machine: &mut impl Machine, family: &str, plan: Option<&Plan>, mark: u
     }
     if existing.legacy {
         run(machine, Program::Ip, &format!("{family} rule del {LEGACY}"))?;
-    }
-    if let Some(plan) = plan
-        && !existing.tunnel
-    {
-        run(machine, Program::Ip, &format!("-4 route add default dev {} src {} table {ROUTES} protocol 213", plan.device, plan.own))?;
     }
     if existing.emergency {
         run(machine, Program::Ip, &format!("{family} rule del {EMERGENCY}"))?;
@@ -214,35 +210,79 @@ fn secure_routes(machine: &mut impl Machine, family: &str, plan: Option<&Plan>, 
     result
 }
 
-fn lock(machine: &mut impl Machine, mark: u32, plan: Option<&Plan>, dns: Option<Ipv4Addr>, refresh: bool) -> Result<(), CommandError> {
-    let firewall =
-        if refresh || !matches!(protected(machine), Ok(true)) { replace(machine, &client_rules(mark, plan, dns)) } else { Ok(()) };
-    // 不要用 ? 提前返回，即使一层故障也必须继续尝试另两层。
-    let v4 = secure_routes(machine, "-4", plan, mark);
-    let v6 = secure_routes(machine, "-6", None, mark);
-    firewall.and(v4).and(v6)
+/// 客户端的阻断在本网络命名空间里的样子。巡检每一轮按顺序调用 [`Self::protect`]、[`Self::route`]、[`Self::permit`]：
+/// 基础阻断不看网卡和解析器，网卡的参数错了、路由装不上，都不妨碍它；经网卡的放行只在这一轮其余各步都确认之后才加上，
+/// 否则收回。
+pub struct ClientRules {
+    mark: u32,
+    /// 上次装好之后从 nft 读回来的规范写法。读到的不一样（被别的工具删了、改了）就按基础阻断重装，放行等这一轮确认之后再加。
+    table: Option<String>,
+    /// 表里现在放行的网卡和解析器。
+    permitted: Option<(Plan, Option<Ipv4Addr>)>,
 }
 
-/// 在建卡以前先阻断本机业务直出，包括未由虚拟网卡承载的 IPv6。
-pub fn protect(machine: &mut impl Machine, mark: u32) -> Result<(), CommandError> {
-    lock(machine, mark, None, None, true)
-}
-
-pub fn client(machine: &mut impl Machine, plan: &Plan, mark: u32, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
-    if !crate::is_device_name(&plan.device)
-        || dns.is_some_and(|ip| plan.cidr.contains(&ip) || i3t_model::internet::not_public(ip).is_some())
-    {
-        return Err(error("invalid tun or exit DNS"));
+impl ClientRules {
+    /// `mark` 是底层 socket 的标记：带着它的包绕开阻断。
+    #[must_use]
+    pub const fn new(mark: u32) -> Self {
+        Self { mark, table: None, permitted: None }
     }
-    lock(machine, mark, Some(plan), dns, true)
-}
 
-/// 网络管理器重载路由或防火墙时修复本程序的规则，不改出口选择。
-pub fn maintain(machine: &mut impl Machine, plan: Option<&Plan>, mark: u32, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
-    if plan.is_some_and(|plan| !crate::is_device_name(&plan.device)) {
-        return Err(error("invalid tun"));
+    /// 基础阻断：nft 的保护链，IPv4 和 IPv6 的策略规则和禁止路由。别人占了优先级或者专用表时装紧急规则。
+    /// `tunnel` 只用来认出本程序装的那条经网卡的默认路由，不装也不放行它。
+    ///
+    /// # Errors
+    ///
+    /// 任何一层没能确认。三层各自安装，一层失败不跳过另外两层。
+    pub fn protect(&mut self, machine: &mut impl Machine, tunnel: Option<&Plan>) -> Result<(), CommandError> {
+        let firewall = self.firewall(machine);
+        let v4 = secure_routes(machine, "-4", tunnel, self.mark);
+        let v6 = secure_routes(machine, "-6", None, self.mark);
+        firewall.and(v4).and(v6)
     }
-    lock(machine, mark, plan, dns, false)
+
+    fn firewall(&mut self, machine: &mut impl Machine) -> Result<(), CommandError> {
+        let table = current(machine)?;
+        if table.is_some() && table == self.table {
+            return Ok(());
+        }
+        self.install(machine, None)
+    }
+
+    fn install(&mut self, machine: &mut impl Machine, permit: Option<(&Plan, Option<Ipv4Addr>)>) -> Result<(), CommandError> {
+        (self.table, self.permitted) = (None, None);
+        replace(machine, &client_rules(self.mark, permit))?;
+        self.table = Some(current(machine)?.ok_or_else(|| error("client rules missing"))?);
+        self.permitted = permit.map(|(plan, dns)| (plan.clone(), dns));
+        Ok(())
+    }
+
+    /// 专用表里经网卡的默认路由，缺了就装。不放行：放行之前业务包进了网卡也出不去。
+    ///
+    /// # Errors
+    ///
+    /// 网卡的名字不对，或者专用表被别人占了、路由装不上。
+    pub fn route(&mut self, machine: &mut impl Machine, plan: &Plan) -> Result<(), CommandError> {
+        if !crate::is_device_name(&plan.device) {
+            return Err(error("invalid tun"));
+        }
+        if !policy(machine, "-4", Some(plan), self.mark, true)?.tunnel {
+            run(machine, Program::Ip, &format!("-4 route add default dev {} src {} table {ROUTES} protocol 213", plan.device, plan.own))?;
+        }
+        Ok(())
+    }
+
+    /// 放行经网卡的业务（`Some`，带着解析器时把本机发出的 DNS 请求改发给它），或者收回（`None`）。和表里现在的一样就不动。
+    ///
+    /// # Errors
+    ///
+    /// nft 装不上。这时内核里还是原来那张表；下一轮的 [`Self::protect`] 不再认它，按不放行重装。
+    pub fn permit(&mut self, machine: &mut impl Machine, tunnel: Option<(&Plan, Option<Ipv4Addr>)>) -> Result<(), CommandError> {
+        if self.table.is_some() && self.permitted.as_ref().map(|(plan, dns)| (plan, *dns)) == tunnel {
+            return Ok(());
+        }
+        self.install(machine, tunnel)
+    }
 }
 
 fn addresses() -> Result<BTreeSet<Ipv4Addr>, CommandError> {
@@ -450,6 +490,98 @@ mod tests {
         assert_eq!(kernel.installs, 2, "不替换客户端的阻断");
     }
 
+    /// 客户端那边的一个网络命名空间：nft 表是装进去的那一份，记下经网卡的默认路由和每一条命令。
+    /// 策略规则一条也不留（每次都当作缺了重装），`rules6` 是 `ip -6 rule` 答的样子。
+    #[derive(Default)]
+    struct Namespace {
+        table: Option<String>,
+        installs: usize,
+        tunnel_route: bool,
+        rules6: Option<&'static str>,
+        commands: Vec<String>,
+    }
+
+    impl Namespace {
+        fn table(&self) -> &str {
+            self.table.as_deref().unwrap_or_default()
+        }
+        fn permits(&self) -> bool {
+            self.table().contains(r#"oifname "i3t0" ip saddr 10.66.0.1 accept"#)
+        }
+    }
+
+    impl Machine for Namespace {
+        fn run(&mut self, program: Program, args: &[String], input: Option<&str>) -> Result<String, CommandError> {
+            let cmd = args.join(" ");
+            self.commands.push(cmd.clone());
+            match (program, cmd.as_str(), input) {
+                (Program::Nft, "list table inet i3t_internet", _) => self.table.clone().ok_or_else(|| CommandError::Failed {
+                    program,
+                    status: Some(1),
+                    detail: "Error: No such file or directory".to_owned(),
+                }),
+                (Program::Nft, "-f -", Some(script)) => {
+                    self.installs += 1;
+                    self.table = Some(script.lines().filter(|line| !line.starts_with("delete table")).collect::<Vec<_>>().join("\n"));
+                    Ok(String::new())
+                }
+                (Program::Ip, "-j -6 rule show", _) => Ok(self.rules6.unwrap_or("[]").to_owned()),
+                (Program::Ip, "-j -4 route show table all", _) if self.tunnel_route => {
+                    Ok(r#"[{"dst":"default","dev":"i3t0","table":"52913","protocol":"213","prefsrc":"10.66.0.1"}]"#.to_owned())
+                }
+                (Program::Ip, s, _) if s.starts_with("-j ") => Ok("[]".to_owned()),
+                (Program::Ip, s, _) if s.starts_with("-4 route add default dev i3t0") => {
+                    self.tunnel_route = true;
+                    Ok(String::new())
+                }
+                _ => Ok(String::new()),
+            }
+        }
+    }
+
+    fn client_plan() -> Plan {
+        Plan { device: "i3t0".to_owned(), own: Ipv4Addr::new(10, 66, 0, 1), cidr: "10.66.0.0/16".parse().unwrap() }
+    }
+
+    /// 基础阻断从不放行经网卡的业务，也不装经网卡的路由；放行只在 `permit` 里加上和收回。没变就不重装；
+    /// 表被别的工具改过，就按不放行重装，等这一轮确认之后再加回去。
+    #[test]
+    fn only_permit_opens_the_tunnel() {
+        let (plan, dns) = (client_plan(), Some(Ipv4Addr::new(1, 1, 1, 1)));
+        let (mut ns, mut rules) = (Namespace::default(), ClientRules::new(1));
+        rules.protect(&mut ns, Some(&plan)).unwrap();
+        assert!(ns.table().contains("chain protect") && !ns.permits() && !ns.tunnel_route);
+        rules.route(&mut ns, &plan).unwrap();
+        assert!(ns.tunnel_route && !ns.permits());
+        rules.permit(&mut ns, Some((&plan, dns))).unwrap();
+        assert!(ns.permits() && ns.table().contains("dnat ip to 1.1.1.1"));
+        let installs = ns.installs;
+        rules.protect(&mut ns, Some(&plan)).unwrap();
+        rules.route(&mut ns, &plan).unwrap();
+        rules.permit(&mut ns, Some((&plan, dns))).unwrap();
+        assert_eq!(ns.installs, installs, "没变就不重装");
+        assert_eq!(ns.commands.iter().filter(|cmd| cmd.starts_with("-4 route add default")).count(), 1, "路由在就不再装");
+
+        ns.table = Some(ns.table().replace(r#"oifname "i3t0" ip saddr 10.66.0.1 accept"#, "accept"));
+        rules.protect(&mut ns, Some(&plan)).unwrap();
+        assert!(!ns.permits() && !ns.table().contains("accept\n}") && ns.table().contains("policy drop"), "{}", ns.table());
+        rules.permit(&mut ns, Some((&plan, dns))).unwrap();
+        assert!(ns.permits());
+        rules.permit(&mut ns, None).unwrap();
+        assert!(!ns.permits() && !ns.table().contains("dnat"));
+        assert!(ns.table().contains("policy drop"));
+    }
+
+    /// 只有 IPv6 的优先级被别人占了：基础阻断报错并装上紧急规则，表里照样只有阻断，经网卡的路由不碰。
+    #[test]
+    fn a_conflict_in_either_family_fails_the_base_without_touching_the_tunnel() {
+        let plan = client_plan();
+        let mut ns = Namespace { rules6: Some(r#"[{"priority":15913,"table":"main"}]"#), ..Namespace::default() };
+        assert!(ClientRules::new(1).protect(&mut ns, Some(&plan)).is_err());
+        assert!(ns.commands.contains(&format!("-6 rule add {EMERGENCY}")), "{:?}", ns.commands);
+        assert!(ns.table().contains("policy drop") && !ns.permits() && !ns.tunnel_route);
+    }
+
     #[test]
     fn gateway_cleanup_never_releases_a_client_lock() {
         let mut sys = System { nft: our_table(), ..Default::default() };
@@ -465,7 +597,7 @@ mod tests {
             System { rules: Some(r#"[{"priority":100,"table":52913}]"#.into()), ..System::default() },
         ] {
             sys.nft = our_table();
-            assert!(protect(&mut sys, 1).is_err());
+            assert!(ClientRules::new(1).protect(&mut sys, None).is_err());
             disable(&mut sys, Some(1)).unwrap();
             assert_eq!(
                 sys.mutations,
@@ -488,7 +620,7 @@ mod tests {
             ..System::default()
         };
         assert!(protected(&mut sys).unwrap());
-        assert!(protect(&mut sys, 1).is_err());
+        assert!(ClientRules::new(1).protect(&mut sys, None).is_err());
         assert_eq!(
             sys.mutations,
             [

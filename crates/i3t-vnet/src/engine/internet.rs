@@ -16,7 +16,7 @@ pub enum InternetMode {
     #[default]
     Off,
     Client(NodeId),
-    /// 只在 `ready` 说能转发时转发。两个方向都扣除出口账期配额。
+    /// 只在 `ready` 说能转发时转发，两个方向都是：暂停时请求不进内核，回包也不发回入口。两个方向都扣除出口账期配额。
     Gateway {
         ready: Readiness,
         charge: Arc<dyn Fn(usize) -> bool + Send + Sync>,
@@ -40,6 +40,10 @@ impl Readiness {
 
     fn local(&self) -> Option<Arc<BTreeSet<Ipv4Addr>>> {
         self.0.read().expect("readiness lock poisoned").clone()
+    }
+
+    fn ready(&self) -> bool {
+        self.0.read().expect("readiness lock poisoned").is_some()
     }
 }
 
@@ -230,7 +234,11 @@ impl Internet {
                 let flags = if flow.protocol == TCP { ip.payload()[13] } else { 0 };
                 self.flows.lock().expect("internet mutex poisoned").remember(flow, flags, now).then_some(*id)
             }
-            InternetMode::Gateway { charge, .. } => {
+            InternetMode::Gateway { charge, ready, .. } => {
+                // 暂停期间流表和内核的连接跟踪都留着，恢复后原来的连接接着用。
+                if !ready.ready() {
+                    return None;
+                }
                 let peer = index.by_ip.get(&ip.destination())?;
                 if !peer.client || peer.no_vnet {
                     return None;

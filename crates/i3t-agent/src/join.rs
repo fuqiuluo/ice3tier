@@ -52,9 +52,9 @@ pub async fn join(state: &StateDir, token: &str, options: JoinOptions, program: 
     for (capability, _) in declared.into_iter().filter(|&(_, on)| on) {
         Config::set_declared(&config_path, capability, true)?;
     }
-    // 节点编号只在原 controller 中有意义。重新注册不能把上个网络的出口和解析器带过去。阻断开着时 Core 不会走到这里，
-    // 剩下的是手工改过配置文件的情况。
-    if config.network.exit_node.is_some() {
+    // 节点编号只在原 controller 中有意义，解析器是上个网络的公司给的。重新注册不能把它们带过去。出口开着时 Core 不会
+    // 走到这里，所以通常只剩解析器：`exit-node off` 留着它，下次在同一个网络里重新选出口时还用。
+    if config.network.exit_node.is_some() || config.network.exit_dns.is_some() {
         Config::apply(&config_path, &[Change::ExitNode(None), Change::ExitDns(None)])?;
     }
     state.save_controller(&controller)?;
@@ -126,6 +126,30 @@ mod tests {
         assert_eq!(state.controller().unwrap(), Some(expected_controller));
         assert_eq!(state.netmap().unwrap().unwrap().version, 1);
         assert!(Config::load(&state.config_path()).unwrap().declare.exit);
+    }
+
+    /// 正常的换网：先 `exit-node off`（它留着本机填的解析器），离开，再加入别的网络。上个公司的解析器不能带过去。
+    #[tokio::test]
+    async fn joining_another_network_drops_the_old_company_resolver() {
+        let controller = FakeController::start().await;
+        let token = token_for(&controller);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = controller.accept().await;
+            let ToController::Enroll { .. } = expect(&mut stream).await else { panic!("第一条消息不是 enroll") };
+            write_message(&mut stream, &ToNode::Snapshot(Box::new(netmap(1)))).await.unwrap();
+            let _: ToController = expect(&mut stream).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::open(dir.path()).unwrap();
+        std::fs::write(state.config_path(), "[network]\nexit_node = 2\nexit_dns = '11.22.33.44'\n").unwrap();
+        Config::apply(&state.config_path(), &[Change::ExitNode(None)]).unwrap();
+        assert!(Config::load(&state.config_path()).unwrap().network.exit_dns.is_some(), "exit-node off 留着解析器");
+        state.forget_network().unwrap();
+        join(&state, &token, JoinOptions::default(), &program()).await.unwrap();
+        server.await.unwrap();
+        let network = Config::load(&state.config_path()).unwrap().network;
+        assert_eq!((network.exit_node, network.exit_dns), (None, None));
     }
 
     #[test]

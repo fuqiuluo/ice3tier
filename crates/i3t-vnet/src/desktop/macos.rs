@@ -225,7 +225,7 @@ fn scutil(machine: &mut impl Machine, script: &str) -> Result<String, CommandErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop::{Client, sync, withdraw};
+    use crate::desktop::{Client, base, grant, withdraw};
 
     fn plan() -> Plan {
         Plan { device: "utun8".into(), own: Ipv4Addr::new(10, 66, 1, 2), cidr: "10.66.0.0/16".parse().unwrap() }
@@ -323,6 +323,21 @@ mod tests {
         }
     }
 
+    /// 巡检的一轮：基础阻断，经网卡的路由和解析器，都确认了才放行，否则收回。
+    fn check(state: &mut Client, machine: &mut Mock, tunnel: Option<(&Plan, Option<Ipv4Addr>)>) -> Result<(), CommandError> {
+        let ready = base(state, machine).and_then(|()| match tunnel {
+            Some((plan, dns)) => state.guard.routes(machine, plan, dns),
+            None => Ok(()),
+        });
+        match ready {
+            Ok(()) => grant(state, machine, tunnel.map(|(plan, _)| plan)),
+            Err(error) => {
+                let _withdrawn = grant(state, machine, None);
+                Err(error)
+            }
+        }
+    }
+
     #[test]
     fn partial_setup_or_link_loss_keeps_the_lock_until_explicit_off() {
         let root = std::env::temp_dir().join(format!("i3t-pf-test-{}", std::process::id()));
@@ -331,42 +346,48 @@ mod tests {
         state.guard.init(&root);
         let mut machine = Mock { missing_root: true, ..Mock::default() };
         let plan = plan();
-        let dns = Some(Ipv4Addr::new(1, 1, 1, 1));
-        assert!(sync(&mut state, &mut machine, Some(&plan), dns).is_err());
-        assert!(machine.routes.is_empty());
+        let tunnel = Some((&plan, Some(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(check(&mut state, &mut machine, tunnel).is_err());
+        assert!(machine.routes.is_empty(), "阻断没确认就不装经网卡的路由");
         assert!(!state.guard.check(&mut machine).unwrap());
         machine.missing_root = false;
         machine.fail_route = true;
-        assert!(sync(&mut state, &mut machine, Some(&plan), dns).is_err());
+        assert!(check(&mut state, &mut machine, tunnel).is_err());
         assert!(state.guard.check(&mut machine).unwrap());
         assert!(!machine.anchor.contains("utun8"));
         machine.fail_route = false;
         machine.fail_dns = true;
-        assert!(sync(&mut state, &mut machine, Some(&plan), dns).is_err());
-        assert!(!machine.anchor.contains("utun8"));
+        assert!(check(&mut state, &mut machine, tunnel).is_err());
+        assert!(!machine.anchor.contains("utun8"), "路由装上了、解析器没有：不放行");
         assert!(state.policy.tunnel.is_none());
         machine.fail_dns = false;
         state.policy.udp = Some(20330);
         state.policy.register(43210, "192.0.2.1:443".parse().unwrap());
-        sync(&mut state, &mut machine, Some(&plan), dns).unwrap();
+        check(&mut state, &mut machine, tunnel).unwrap();
         assert!(machine.anchor.contains("on utun8 inet"));
         assert_eq!(machine.routes, ["0.0.0.0/1", "128.0.0.0/1"]);
+        // 放行之后路由被删了：这一轮收回放行，路由补上之后的那一轮再放行。
+        machine.routes.clear();
+        machine.fail_route = true;
+        assert!(check(&mut state, &mut machine, tunnel).is_err());
+        assert!(!machine.anchor.contains("utun8") && machine.dns.is_empty());
+        machine.fail_route = false;
+        check(&mut state, &mut machine, tunnel).unwrap();
+        assert!(machine.anchor.contains("on utun8 inet") && !machine.dns.is_empty());
         machine.fail_revoke = true;
         assert!(withdraw(&mut state, &mut machine).is_err());
         assert!(!state.guard.check(&mut machine).unwrap());
         machine.fail_revoke = false;
-        sync(&mut state, &mut machine, None, None).unwrap();
+        check(&mut state, &mut machine, None).unwrap();
         assert!(!machine.anchor.contains("utun8"));
-        assert!(machine.dns.is_empty());
-        withdraw(&mut state, &mut machine).unwrap();
-        assert!(!machine.anchor.contains("utun8"));
+        assert!(machine.dns.is_empty(), "撤了一半的放行连同解析器一起撤干净");
         assert!(machine.anchor.contains("port 20330") && machine.anchor.contains("port 43210"));
         crate::desktop::lock_down(&mut state, &mut machine).unwrap();
         assert!(!machine.anchor.contains("port 20330") && !machine.anchor.contains("port 43210"));
         assert!(machine.anchor.ends_with("block drop out quick all\n"));
         machine.anchor = "pass out all".into();
         assert!(!state.guard.check(&mut machine).unwrap());
-        sync(&mut state, &mut machine, None, None).unwrap();
+        check(&mut state, &mut machine, None).unwrap();
         assert!(machine.anchor.ends_with("block drop out quick all\n"));
         assert!(!machine.unlocked);
         state.guard.remove(&mut machine).unwrap();

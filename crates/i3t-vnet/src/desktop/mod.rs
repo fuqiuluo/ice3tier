@@ -69,7 +69,7 @@ fn uplink(machine: &mut impl Machine) {
 }
 
 /// 先封锁，后建卡。尚未建卡或关闭网卡时不允许业务连接。
-pub fn protect(machine: &mut impl Machine, root: &Path) -> Result<(), CommandError> {
+pub fn engage(machine: &mut impl Machine, root: &Path) -> Result<(), CommandError> {
     let mut locked = CLIENT.lock().expect("exit mutex poisoned");
     let state = locked.get_or_insert_with(Client::default);
     state.guard.init(root);
@@ -96,38 +96,65 @@ pub fn protected(machine: &mut impl Machine) -> Result<bool, CommandError> {
     state.guard.check(machine)
 }
 
-pub fn configure(machine: &mut impl Machine, plan: &Plan, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
-    maintain(machine, Some(plan), dns)
+fn client(locked: &mut Option<Client>) -> Result<&mut Client, CommandError> {
+    locked.as_mut().ok_or_else(|| error(Program::Route, "exit guard not initialized"))
 }
 
-pub fn maintain(machine: &mut impl Machine, plan: Option<&Plan>, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
+/// 巡检的第一步，基础阻断：PF 锚点或 WFP 拒绝规则还是本程序装的那一份。不是就按不放行网卡重装，放行等这一轮其余各步
+/// 确认之后再加回去（[`permit`]）。顺便重新找一次物理出口。
+///
+/// # Errors
+///
+/// 阻断没能确认。
+pub fn protect(machine: &mut impl Machine) -> Result<(), CommandError> {
     let mut locked = CLIENT.lock().expect("exit mutex poisoned");
-    let Some(state) = locked.as_mut() else { return Err(error(Program::Route, "exit guard not initialized")) };
-    let result = sync(state, machine, plan, dns);
+    let result = base(client(&mut locked)?, machine);
     uplink(machine);
     result
 }
 
-fn sync(state: &mut Client, machine: &mut impl Machine, plan: Option<&Plan>, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
-    if !matches!(state.guard.check(machine), Ok(true)) {
-        state.guard.apply(machine, &state.policy)?;
-        if plan.is_none() {
-            state.guard.clear_dns(machine)?;
-        }
+fn base(state: &mut Client, machine: &mut impl Machine) -> Result<(), CommandError> {
+    if matches!(state.guard.check(machine), Ok(true)) {
+        return Ok(());
     }
-    if let Some(plan) = plan {
-        if dns.is_some_and(|ip| plan.cidr.contains(&ip) || i3t_model::internet::not_public(ip).is_some()) {
-            return Err(error(Program::Route, "invalid exit resolver"));
-        }
-        state.guard.routes(machine, plan, dns)?;
-        if state.policy.tunnel.as_ref() != Some(plan) {
+    // 上一次收回放行时可能只撤了一半（规则装不上），解析器也一起撤：这一轮确认之后 [`route`] 再设上。
+    state.policy.tunnel = None;
+    state.guard.apply(machine, &state.policy)?;
+    state.guard.clear_dns(machine)
+}
+
+/// 经网卡的路由和解析器，缺了就装。不放行：放行之前业务包进了网卡也出不去。
+///
+/// # Errors
+///
+/// 路由或解析器装不上，或者装上之后查不到。
+pub fn route(machine: &mut impl Machine, plan: &Plan, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
+    let mut locked = CLIENT.lock().expect("exit mutex poisoned");
+    client(&mut locked)?.guard.routes(machine, plan, dns)
+}
+
+/// 放行经网卡的业务（`Some`），或者收回（`None`，连同解析器）。和现在的一样就不动。
+///
+/// # Errors
+///
+/// 规则装不上。收回失败时下一轮的 [`protect`] 查得出来，按不放行重装。
+pub fn permit(machine: &mut impl Machine, tunnel: Option<&Plan>) -> Result<(), CommandError> {
+    let mut locked = CLIENT.lock().expect("exit mutex poisoned");
+    grant(client(&mut locked)?, machine, tunnel)
+}
+
+fn grant(state: &mut Client, machine: &mut impl Machine, tunnel: Option<&Plan>) -> Result<(), CommandError> {
+    match tunnel {
+        Some(plan) if state.policy.tunnel.as_ref() != Some(plan) => {
             let mut next = state.policy.clone();
             next.tunnel = Some(plan.clone());
             state.guard.apply(machine, &next)?;
             state.policy = next;
+            Ok(())
         }
+        None if state.policy.tunnel.is_some() => withdraw(state, machine),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// 节点已停，无需保留任何拨号或监听端口许可。阻断一直生效。
@@ -143,15 +170,6 @@ fn lock_down(state: &mut Client, machine: &mut impl Machine) -> Result<(), Comma
     state.policy = Policy::default();
     state.guard.apply(machine, &state.policy)?;
     state.guard.clear_dns(machine)
-}
-
-/// TUN 重建时保留底层通道，但收回旧网卡的许可。
-pub fn suspend(machine: &mut impl Machine) -> Result<(), CommandError> {
-    let mut locked = CLIENT.lock().expect("exit mutex poisoned");
-    if let Some(state) = locked.as_mut() {
-        withdraw(state, machine)?;
-    }
-    Ok(())
 }
 
 fn withdraw(state: &mut Client, machine: &mut impl Machine) -> Result<(), CommandError> {

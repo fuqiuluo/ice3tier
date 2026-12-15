@@ -176,7 +176,7 @@ fn parse_input(text: &str) -> Vec<AcceptRule> {
 
 /// 从 `iptables -t raw -S PREROUTING` 输出中筛选自有防伪造规则：以 `-A PREROUTING` 开头、注释为 [`COMMENT`]、动作为 `DROP`
 /// 且匹配 `! -i <虚拟网卡>`。不限定源网段，确保网段变更后遗留的旧规则仍可被识别清理。
-fn parse_raw_prerouting(text: &str) -> Vec<GuardRule> {
+pub(crate) fn parse_raw_prerouting(text: &str) -> Vec<GuardRule> {
     Listed::all(text, "PREROUTING")
         .filter(|rule| rule.is_ours("DROP"))
         .filter_map(|rule| {
