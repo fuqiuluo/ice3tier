@@ -18,6 +18,16 @@ const LEGACY: &str = "pref 15913 iif lo fwmark 0x0/0xffffffff table 52913 protoc
 // 只有专用表恢复或用户明确退出才拆除。这条规则也可能影响链路配置，所以不用于正常工作。
 const EMERGENCY: &str = "pref 1 iif lo prohibit protocol 213";
 
+/// 网关转发查的专用表和它的策略规则：从虚拟网卡进来的包查这张表，表里照抄出口网卡在 main 表里的默认路由，所以转发
+/// 只走指定的网卡，不管 main 表首选哪一块。转发的包做反向路径检查（rp_filter）时，内核按"从转发出去的那块网卡进来"
+/// 查，也走这条规则：经非首选网卡回来的包在严格模式下照样收下。和客户端的表、优先级分开：一个节点只做一种角色，
+/// 但上一次的角色可能还没清理完。
+const LINE_TABLE: &str = "52911";
+const LINE_PRIORITY: u64 = 15911;
+const FALLBACK_METRIC: u64 = 4_294_967_295;
+/// 出口网卡没有能用的默认路由时命中它：答"不可达"，不落到 main 表改走别的网卡。
+const LINE_FALLBACK: &str = "unreachable default table 52911 metric 4294967295 protocol 213";
+
 fn bypass(mark: u32) -> String {
     format!("pref 15912 iif lo fwmark {mark:#x}/0xffffffff table main protocol 213")
 }
@@ -313,19 +323,179 @@ fn addresses() -> Result<BTreeSet<Ipv4Addr>, CommandError> {
         .collect())
 }
 
-fn check_interface(machine: &mut impl Machine, interface: &str) -> Result<(), CommandError> {
+fn forwarding_enabled() -> Result<(), CommandError> {
     if std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward").map_err(|e| error(e.to_string()))?.trim() != "1" {
         return Err(error("Linux gateway requires net.ipv4.ip_forward=1"));
-    }
-    run(machine, Program::Ip, &format!("link show dev {interface}"))?;
-    let routes = run(machine, Program::Ip, &format!("-4 route show default dev {interface}"))?;
-    if !routes.lines().any(|s| s.starts_with("default") && !s.contains("linkdown")) {
-        return Err(error(format!("no active default route on {interface}")));
     }
     Ok(())
 }
 
-/// 网关的转发：本程序的 nft 规则、出口网卡的上游、本机地址。
+fn listed(machine: &mut impl Machine, args: &str) -> Result<Vec<serde_json::Value>, CommandError> {
+    serde_json::from_str(&run(machine, Program::Ip, args)?).map_err(|e| error(e.to_string()))
+}
+
+fn metric(entry: &serde_json::Value) -> u64 {
+    entry["metric"].as_u64().unwrap_or(0)
+}
+
+fn flagged(entry: &serde_json::Value, flag: &str) -> bool {
+    entry["flags"].as_array().is_some_and(|flags| flags.iter().any(|f| f == flag))
+}
+
+fn by_us(entry: &serde_json::Value) -> bool {
+    entry["protocol"] == "213" || entry["protocol"] == 213
+}
+
+fn line_table(entry: &serde_json::Value) -> bool {
+    entry["table"] == LINE_TABLE || entry["table"] == 52911
+}
+
+/// 出口网卡上的一条默认路由，照抄进专用表。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Uplink {
+    via: Option<Ipv4Addr>,
+    metric: u64,
+    onlink: bool,
+}
+
+impl Uplink {
+    /// `ip route` 输出里的一条。只认单一下一跳的 IPv4 单播默认路由，`dev` 是要求的网卡（main 表按网卡查时不写它）。
+    fn of(entry: &serde_json::Value, dev: Option<&str>) -> Option<Self> {
+        if entry["dst"] != "default"
+            || entry.get("type").is_some_and(|kind| kind != "unicast")
+            || entry.get("nexthops").is_some()
+            || entry.get("via").is_some()
+            || dev.is_some_and(|dev| entry["dev"] != dev)
+        {
+            return None;
+        }
+        let via = match entry.get("gateway") {
+            None => None,
+            Some(gateway) => Some(gateway.as_str()?.parse().ok()?),
+        };
+        Some(Self { via, metric: metric(entry), onlink: flagged(entry, "onlink") })
+    }
+
+    fn spec(&self, interface: &str) -> String {
+        let via = self.via.map(|ip| format!(" via {ip}")).unwrap_or_default();
+        let onlink = if self.onlink { " onlink" } else { "" };
+        format!("default{via} dev {interface}{onlink} metric {} table {LINE_TABLE} protocol 213", self.metric)
+    }
+}
+
+/// 出口网卡在 main 表里能用的默认路由：链路通着（没有 `linkdown`），同一个 metric 只取第一条（专用表里一个 metric
+/// 只能有一条）。多下一跳的、下一跳是 IPv6 地址的不支持。网卡不在时报错。
+fn uplinks(machine: &mut impl Machine, interface: &str) -> Result<Vec<Uplink>, CommandError> {
+    let mut found: Vec<Uplink> = Vec::new();
+    for entry in listed(machine, &format!("-j -4 route show table main dev {interface}"))? {
+        if flagged(&entry, "linkdown") || flagged(&entry, "dead") {
+            continue;
+        }
+        if let Some(uplink) = Uplink::of(&entry, None)
+            && found.iter().all(|other| other.metric != uplink.metric)
+        {
+            found.push(uplink);
+        }
+    }
+    Ok(found)
+}
+
+/// 专用表里的路由。一条路由也没有过的表，内核答"不存在"：当作空的。只列这一张表，主机上有完整路由表时也不慢。
+fn line_routes(machine: &mut impl Machine) -> Result<Vec<serde_json::Value>, CommandError> {
+    match listed(machine, &format!("-j -4 route show table {LINE_TABLE}")) {
+        Err(e) if e.says("table does not exist") => Ok(Vec::new()),
+        listed => listed,
+    }
+}
+
+/// 删掉专用表里本程序的一条路由的参数。
+fn route_removal(entry: &serde_json::Value) -> Option<String> {
+    let dst = entry["dst"].as_str()?;
+    let kind = entry["type"].as_str().map(|kind| format!("{kind} ")).unwrap_or_default();
+    let via = entry["gateway"].as_str().map(|ip| format!(" via {ip}")).unwrap_or_default();
+    let dev = entry["dev"].as_str().map(|dev| format!(" dev {dev}")).unwrap_or_default();
+    Some(format!("-4 route del {kind}{dst}{via}{dev} metric {} table {LINE_TABLE}", metric(entry)))
+}
+
+/// 让专用表正好是 `uplinks` 加上兜底的那一条。先装兜底，再换上要的，最后删多余的：表里任何时候都有兜底，从虚拟网卡
+/// 进来的包不会落到 main 表、改走别的网卡。表里有别人的路由（协议不是 213）就不碰，报错。
+fn steer_routes(machine: &mut impl Machine, interface: &str, uplinks: &[Uplink]) -> Result<(), CommandError> {
+    let existing = line_routes(machine)?;
+    if !existing.iter().all(by_us) {
+        return Err(error(format!("route table {LINE_TABLE} already in use")));
+    }
+    let fallback =
+        |entry: &serde_json::Value| entry["type"] == "unreachable" && entry["dst"] == "default" && metric(entry) == FALLBACK_METRIC;
+    if !existing.iter().any(fallback) {
+        run(machine, Program::Ip, &format!("-4 route replace {LINE_FALLBACK}"))?;
+    }
+    let present: Vec<Uplink> = existing.iter().filter_map(|entry| Uplink::of(entry, Some(interface))).collect();
+    for uplink in uplinks.iter().filter(|uplink| !present.contains(uplink)) {
+        run(machine, Program::Ip, &format!("-4 route replace {}", uplink.spec(interface)))?;
+    }
+    for entry in existing.iter().filter(|entry| !fallback(entry)) {
+        let wanted = Uplink::of(entry, Some(interface)).is_some_and(|uplink| uplinks.contains(&uplink));
+        // 同一个 metric 的已经被上面的 `replace` 换掉了。
+        let replaced = Uplink::of(entry, None).is_some_and(|old| uplinks.iter().any(|uplink| uplink.metric == old.metric));
+        if !wanted && !replaced {
+            let removal = route_removal(entry).ok_or_else(|| error(format!("unexpected route in table {LINE_TABLE}")))?;
+            run(machine, Program::Ip, &removal)?;
+        }
+    }
+    Ok(())
+}
+
+/// 策略规则：从虚拟网卡 `device` 进来的包查专用表。虚拟网卡换了名字留下的旧规则删掉；优先级或专用表被别人用着就不碰，报错。
+fn steer_rule(machine: &mut impl Machine, device: &str) -> Result<(), CommandError> {
+    let mut present = false;
+    for rule in listed(machine, "-j -4 rule show")?.iter().filter(|rule| rule["priority"] == LINE_PRIORITY || line_table(rule)) {
+        let ours = rule["priority"] == LINE_PRIORITY
+            && line_table(rule)
+            && by_us(rule)
+            && rule["src"] == "all"
+            && rule["iif"].is_string()
+            && ["not", "fwmark", "oif", "dst", "uidrange", "ipproto", "sport", "dport"].iter().all(|key| rule.get(key).is_none());
+        if !ours {
+            return Err(error(format!("rule priority {LINE_PRIORITY} or table {LINE_TABLE} already in use")));
+        }
+        if rule["iif"] == device && !present {
+            present = true;
+        } else {
+            let iif = rule["iif"].as_str().unwrap_or_default();
+            run(machine, Program::Ip, &format!("-4 rule del pref {LINE_PRIORITY} iif {iif} table {LINE_TABLE}"))?;
+        }
+    }
+    if !present {
+        run(machine, Program::Ip, &format!("-4 rule add pref {LINE_PRIORITY} iif {device} table {LINE_TABLE} protocol 213"))?;
+    }
+    Ok(())
+}
+
+/// 拆掉网关的选路：本程序的策略规则和专用表里本程序的路由。一层出错也接着拆另一层，返回第一个错误。
+fn remove_steering(machine: &mut impl Machine) -> Result<(), CommandError> {
+    let mut result = Ok(());
+    match listed(machine, "-j -4 rule show") {
+        Ok(rules) => {
+            for rule in rules.iter().filter(|rule| rule["priority"] == LINE_PRIORITY && line_table(rule) && by_us(rule)) {
+                let iif = rule["iif"].as_str().map(|iif| format!(" iif {iif}")).unwrap_or_default();
+                let removed = run(machine, Program::Ip, &format!("-4 rule del pref {LINE_PRIORITY}{iif} table {LINE_TABLE}"));
+                result = result.and(removed.map(|_| ()));
+            }
+        }
+        Err(e) => result = Err(e),
+    }
+    match line_routes(machine) {
+        Ok(routes) => {
+            for removal in routes.iter().filter(|entry| by_us(entry)).filter_map(route_removal) {
+                result = result.and(run(machine, Program::Ip, &removal).map(|_| ()));
+            }
+        }
+        Err(e) => result = result.and(Err(e)),
+    }
+    result
+}
+
+/// 网关的转发：本程序的 nft 规则、只走出口网卡的选路、出口网卡的上游、本机地址。
 ///
 /// 不跟着虚拟网卡一起装、一起拆：网卡装着时每次巡检对一次账（[`Self::reconcile`]），结果交给引擎决定转不转发。
 /// 上游断了（拔线、DHCP 续租失败、PPPoE 重拨时网卡整个消失）、开机时还没拿到默认路由、本机多了一个地址，
@@ -371,12 +541,13 @@ chain translate {{
         )
     }
 
-    /// 让规则是本程序装的那一份，再看上游和本机地址。能转发时返回网关此刻的本机 IPv4 地址（引擎拒绝发往它们的请求），
-    /// 不能时返回原因。上游不通时规则照样留着：它们只放行这块网卡和指定的出口之间的转发，留着没有坏处，上游一回来就能用。
+    /// 让规则是本程序装的那一份，让选路跟着出口网卡（专用表照抄它此刻的默认路由），再看上游和本机地址。能转发时返回
+    /// 网关此刻的本机 IPv4 地址（引擎拒绝发往它们的请求），不能时返回原因。上游不通时规则照样留着：它们只放行这块网卡
+    /// 和指定的出口之间的转发，留着没有坏处，上游一回来就能用。
     ///
     /// # Errors
     ///
-    /// 客户端的阻断还在、规则装不上、出口网卡不在或没有默认路由、没开转发、虚拟 IP 不在本机。
+    /// 客户端的阻断还在、规则装不上、专用表或优先级被别人占着、出口网卡不在或没有默认路由、没开转发、虚拟 IP 不在本机。
     pub fn reconcile(&mut self, machine: &mut impl Machine) -> Result<Arc<BTreeSet<Ipv4Addr>>, CommandError> {
         let table = current(machine)?;
         if table.as_ref().is_some_and(|table| table.contains("chain protect {")) {
@@ -387,7 +558,16 @@ chain translate {{
             replace(machine, &self.script())?;
             self.rules = Some(current(machine)?.ok_or_else(|| error("gateway rules missing"))?);
         }
-        check_interface(machine, &self.interface)?;
+        // 网卡不在、读不出它的路由时，专用表里只留兜底：照样装好规则，不让从虚拟网卡进来的包落到 main 表。
+        let uplinks = uplinks(machine, &self.interface);
+        let steered = steer_routes(machine, &self.interface, uplinks.as_deref().unwrap_or_default())
+            .and_then(|()| steer_rule(machine, &self.plan.device));
+        let uplinks = uplinks?;
+        steered?;
+        forwarding_enabled()?;
+        if uplinks.is_empty() {
+            return Err(error(format!("no active default route on {}", self.interface)));
+        }
         let local = addresses()?;
         if !local.contains(&self.plan.own) {
             return Err(error("missing gateway address"));
@@ -442,7 +622,10 @@ fn remove_table(machine: &mut impl Machine, client: bool) -> Result<(), CommandE
 ///
 /// 任意一层无法核实或删除。
 pub fn disable(machine: &mut impl Machine, client_mark: Option<u32>) -> Result<(), CommandError> {
-    let Some(mark) = client_mark else { return remove_table(machine, false) };
+    let Some(mark) = client_mark else {
+        let table = remove_table(machine, false);
+        return table.and(remove_steering(machine));
+    };
     let v4 = remove_policy(machine, "-4", mark);
     let v6 = remove_policy(machine, "-6", mark);
     let firewall = remove_table(machine, true);
@@ -479,6 +662,9 @@ mod tests {
                     Ok(r#"[{"priority":1,"action":"prohibit","iif":"lo","src":"all","protocol":213}]"#.into())
                 }
                 (Program::Ip, "-j -6 rule show" | "-j -6 route show table all") => Ok("[]".into()),
+                (Program::Ip, "-j -4 route show table 52911") => {
+                    Err(CommandError::Failed { program, status: Some(2), detail: "Error: ipv4: FIB table does not exist.".into() })
+                }
                 (Program::Nft, "list table inet i3t_internet") => Ok(self.nft.clone()),
                 (Program::Nft, "-f -") if input.is_some() => Err(error("failure while replacing nft rules")),
                 _ => {
@@ -495,7 +681,7 @@ mod tests {
         )
     }
 
-    /// 网关这边的 nft：记下装了几次，表的内容就是装进去的那一份。`ip` 命令什么都答空，也就是出口网卡没有默认路由。
+    /// 网关这边的 nft：记下装了几次，表的内容就是装进去的那一份。`ip` 命令列出来的都是空的，也就是出口网卡没有默认路由。
     #[derive(Default)]
     struct Kernel {
         table: Option<String>,
@@ -515,9 +701,159 @@ mod tests {
                     self.table = Some(script.lines().filter(|line| !line.starts_with("delete table")).collect::<Vec<_>>().join("\n"));
                     Ok(String::new())
                 }
+                (Program::Ip, args, _) if args.starts_with("-j ") => Ok("[]".to_owned()),
                 _ => Ok(String::new()),
             }
         }
+    }
+
+    /// 网关这边的选路：`main` 是 main 表里出口网卡 `up1` 上的路由，`table` 是专用表，`rules` 是策略规则，
+    /// 都是 `ip -j` 答的样子。改东西的命令只记下来。
+    #[derive(Default)]
+    struct Routing {
+        main: &'static str,
+        table: &'static str,
+        rules: &'static str,
+        missing: bool,
+        commands: Vec<String>,
+    }
+
+    impl Machine for Routing {
+        fn run(&mut self, program: Program, args: &[String], _: Option<&str>) -> Result<String, CommandError> {
+            let cmd = args.join(" ");
+            let or_empty = |listed: &str| if listed.is_empty() { "[]".to_owned() } else { listed.to_owned() };
+            match (program, cmd.as_str()) {
+                (Program::Ip, "-j -4 route show table main dev up1") if self.missing => {
+                    Err(CommandError::Failed { program, status: Some(1), detail: "Cannot find device \"up1\"".to_owned() })
+                }
+                (Program::Ip, "-j -4 route show table main dev up1") => Ok(or_empty(self.main)),
+                (Program::Ip, "-j -4 route show table 52911") if self.table.is_empty() => Err(CommandError::Failed {
+                    program,
+                    status: Some(2),
+                    detail: "Error: ipv4: FIB table does not exist.\nDump terminated".to_owned(),
+                }),
+                (Program::Ip, "-j -4 route show table 52911") => Ok(self.table.to_owned()),
+                (Program::Ip, "-j -4 rule show") => Ok(or_empty(self.rules)),
+                (Program::Nft, "list table inet i3t_internet") => {
+                    Err(CommandError::Failed { program, status: Some(1), detail: "Error: No such file or directory".to_owned() })
+                }
+                _ => {
+                    self.commands.push(cmd);
+                    Ok(String::new())
+                }
+            }
+        }
+    }
+
+    impl Routing {
+        fn steer(&mut self) -> Result<(), CommandError> {
+            let uplinks = uplinks(self, "up1");
+            let steered = steer_routes(self, "up1", uplinks.as_deref().unwrap_or_default()).and_then(|()| steer_rule(self, "i3t0"));
+            uplinks?;
+            steered
+        }
+    }
+
+    const UP1: &str = r#"[{"dst":"default","gateway":"12.0.0.1","protocol":"dhcp","prefsrc":"12.0.0.2","metric":50,"flags":[]},
+        {"dst":"default","gateway":"12.0.0.9","metric":60,"flags":["onlink"]},
+        {"dst":"default","gateway":"12.0.0.7","metric":65,"flags":["linkdown"]},
+        {"dst":"default","nexthops":[{"gateway":"12.0.0.3","dev":"up1"}],"metric":66,"flags":[]},
+        {"dst":"default","gateway":"12.0.0.8","metric":50,"flags":[]},
+        {"dst":"12.0.0.0/30","protocol":"kernel","scope":"link","prefsrc":"12.0.0.2","flags":[]}]"#;
+    const STEERED: &str = r#"[{"dst":"default","gateway":"12.0.0.1","dev":"up1","table":"52911","protocol":"213","metric":50,"flags":[]},
+        {"dst":"default","gateway":"12.0.0.9","dev":"up1","table":"52911","protocol":"213","metric":60,"flags":["onlink"]},
+        {"type":"unreachable","dst":"default","table":"52911","protocol":"213","metric":4294967295,"flags":[]}]"#;
+    const RULE_I3T0: &str = r#"[{"priority":0,"src":"all","table":"local"},
+        {"priority":15911,"src":"all","iif":"i3t0","table":"52911","protocol":"213"},
+        {"priority":32766,"src":"all","table":"main"}]"#;
+
+    /// 从虚拟网卡进来的包只走出口网卡：专用表照抄它在 main 表里能用的默认路由（链路断了的、多下一跳的不抄，同一个 metric
+    /// 只抄第一条），加上兜底；规则把从虚拟网卡进来的包送进这张表。对上了就不动，DHCP 换了网关就跟着换。
+    #[test]
+    fn forwarding_follows_the_chosen_interface_and_only_it() {
+        let mut fresh = Routing { main: UP1, ..Routing::default() };
+        fresh.steer().unwrap();
+        assert_eq!(
+            fresh.commands,
+            [
+                format!("-4 route replace {LINE_FALLBACK}"),
+                "-4 route replace default via 12.0.0.1 dev up1 metric 50 table 52911 protocol 213".to_owned(),
+                "-4 route replace default via 12.0.0.9 dev up1 onlink metric 60 table 52911 protocol 213".to_owned(),
+                "-4 rule add pref 15911 iif i3t0 table 52911 protocol 213".to_owned(),
+            ]
+        );
+        let mut steady = Routing { main: UP1, table: STEERED, rules: RULE_I3T0, ..Routing::default() };
+        steady.steer().unwrap();
+        assert!(steady.commands.is_empty(), "{:?}", steady.commands);
+
+        let renewed = r#"[{"dst":"default","gateway":"12.0.0.5","metric":50,"flags":[]}]"#;
+        let mut moved = Routing { main: renewed, table: STEERED, rules: RULE_I3T0, ..Routing::default() };
+        moved.steer().unwrap();
+        assert_eq!(
+            moved.commands,
+            [
+                "-4 route replace default via 12.0.0.5 dev up1 metric 50 table 52911 protocol 213",
+                "-4 route del default via 12.0.0.9 dev up1 metric 60 table 52911",
+            ]
+        );
+
+        // 虚拟网卡换了名字：旧的规则换成新的。
+        let renamed = r#"[{"priority":15911,"src":"all","iif":"i3t1","table":"52911","protocol":"213"}]"#;
+        let mut rule = Routing { main: UP1, table: STEERED, rules: renamed, ..Routing::default() };
+        rule.steer().unwrap();
+        assert_eq!(
+            rule.commands,
+            ["-4 rule del pref 15911 iif i3t1 table 52911", "-4 rule add pref 15911 iif i3t0 table 52911 protocol 213"]
+        );
+    }
+
+    /// 出口网卡不在（PPPoE 重拨）或者没有能用的默认路由：专用表里只剩兜底，规则照样装着，包不会落到 main 表；报告不能转发。
+    #[test]
+    fn without_an_uplink_only_the_fallback_is_left() {
+        let mut gone = Routing { missing: true, table: STEERED, rules: RULE_I3T0, ..Routing::default() };
+        assert!(gone.steer().unwrap_err().to_string().contains("Cannot find device"));
+        assert_eq!(
+            gone.commands,
+            [
+                "-4 route del default via 12.0.0.1 dev up1 metric 50 table 52911",
+                "-4 route del default via 12.0.0.9 dev up1 metric 60 table 52911"
+            ]
+        );
+        let mut down =
+            Routing { main: r#"[{"dst":"default","gateway":"12.0.0.1","metric":50,"flags":["linkdown"]}]"#, ..Routing::default() };
+        assert!(uplinks(&mut down, "up1").unwrap().is_empty());
+    }
+
+    /// 专用表、优先级被别人用着：不碰，报错；拆的时候也只拆本程序的。
+    #[test]
+    fn foreign_routes_and_rules_are_left_alone() {
+        let foreign_route =
+            r#"[{"dst":"default","gateway":"12.0.0.1","dev":"up1","table":"52911","protocol":"static","metric":50,"flags":[]}]"#;
+        let mut taken = Routing { main: UP1, table: foreign_route, ..Routing::default() };
+        assert!(taken.steer().unwrap_err().to_string().contains("52911"));
+        assert!(taken.commands.is_empty(), "{:?}", taken.commands);
+        for rules in [
+            r#"[{"priority":15911,"src":"all","table":"main"}]"#,
+            r#"[{"priority":100,"src":"all","table":"52911"}]"#,
+            r#"[{"priority":15911,"src":"all","iif":"i3t0","table":"52911","protocol":"213","fwmark":"0x1"}]"#,
+        ] {
+            let mut taken = Routing { main: UP1, table: STEERED, rules, ..Routing::default() };
+            assert!(taken.steer().unwrap_err().to_string().contains("15911"), "{rules}");
+            assert!(taken.commands.is_empty(), "{rules}: {:?}", taken.commands);
+        }
+        let mixed = r#"[{"priority":15911,"src":"all","iif":"i3t0","table":"52911","protocol":"213"},
+            {"priority":15911,"src":"all","table":"main"}]"#;
+        let mut leaving = Routing { table: STEERED, rules: mixed, ..Routing::default() };
+        disable(&mut leaving, None).unwrap();
+        assert_eq!(
+            leaving.commands,
+            [
+                "-4 rule del pref 15911 iif i3t0 table 52911",
+                "-4 route del default via 12.0.0.1 dev up1 metric 50 table 52911",
+                "-4 route del default via 12.0.0.9 dev up1 metric 60 table 52911",
+                "-4 route del unreachable default metric 4294967295 table 52911",
+            ]
+        );
     }
 
     /// 上游不通时规则照样装好、留着，只是不转发；规则被别的工具删了、改了，下一次对账就装回去，没变就不碰。

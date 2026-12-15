@@ -532,29 +532,55 @@ pub(crate) async fn watch_client() {
 
 /// 客户端正在保护或上次未能清理干净时，桌面端仍要显示明确的退出操作。
 pub(crate) fn client_guard(root: &std::path::Path, selected: bool) -> Option<bool> {
-    if !selected && !is_client(root) {
+    if !selected && exit_lock(root).is_none() {
         return None;
     }
     Some(client::protected(&mut Shell).unwrap_or(false))
 }
 
-/// 还有客户端保护或待清理的规则时，卸载程序必须保留 Core 和状态目录。
+/// 公司模式的直出阻断（客户端这一端的锁）在哪个阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitLock {
+    /// 阻断着：选了出口，或者标记读不出来、被换成了链接（不能当成可以自动放开的样子）。
+    Engaged,
+    /// 用户明确关闭了公司模式，阻断还在逐层清理。
+    Releasing,
+}
+
+/// 锁着（[`ExitLock`] 的哪个阶段都一样）时一律拒绝的操作。每一样要么拿走解锁要用的东西，要么换掉所在的网络：
+///
+/// - 关虚拟网卡：Linux 上服务的定义跟着去掉管理网络的权限（`service install --no-vnet`），阻断就再也拆不掉了。
+/// - 关防火墙管理：公司出口的两端都要它，清理也靠它。
+/// - 加入：锁着连不上新的 controller，也不该为了加入网络放开阻断。
+/// - 离开：离开了原来的网络也解不开锁，机器只剩下断网。换网络要先关公司模式。
+/// - 卸载：解锁要靠服务执行 `i3t set exit-node off`，状态目录里有它的记录。
+///
+/// 清理没完成之前，这些东西一样都不能少，所以两个阶段都拒绝。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locked {
+    NetworkOff,
+    FirewallOff,
+    Join,
+    Leave,
+    Uninstall,
+}
+
+/// 锁现在在哪个阶段，没锁是 `None`。只看状态目录里的 `internet.active`：配置里的出口只是用户的选择，装没装阻断、
+/// 清理完没有，都以这个标记为准（关闭公司模式之后配置里已经没有出口，清理可能还没完）。Core、命令行和安装程序都问这里。
 #[must_use]
-pub fn is_client(root: &std::path::Path) -> bool {
+pub fn exit_lock(root: &std::path::Path) -> Option<ExitLock> {
     let marker = root.join("internet.active");
     // 损坏或读不出来的标记不能被当成可以自动清理的服务端标记。
     if crate::state::ensure_not_reparse_or_symlink(&marker).is_err() {
-        return true;
+        return Some(ExitLock::Engaged);
     }
     match std::fs::read(marker) {
-        Ok(bytes) => bytes != b"server",
-        Err(error) => error.kind() != io::ErrorKind::NotFound,
+        Ok(bytes) if bytes == b"server" => None,
+        Ok(bytes) if bytes == b"releasing" => Some(ExitLock::Releasing),
+        Ok(_) => Some(ExitLock::Engaged),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(ExitLock::Engaged),
     }
-}
-
-pub(crate) fn releasing(root: &std::path::Path) -> bool {
-    let marker = root.join("internet.active");
-    crate::state::ensure_not_reparse_or_symlink(&marker).is_ok() && std::fs::read(marker).is_ok_and(|bytes| bytes == b"releasing")
 }
 
 /// 首次显式选择时先确认 Linux 清理工具可用，不影响已有保护的恢复。
@@ -570,14 +596,16 @@ pub(crate) fn select_client(root: &std::path::Path, network: Network) -> anyhow:
 ///
 /// 内核拒绝安装规则，或公司模式的状态无法写入。
 pub fn restore_client(state: &crate::state::StateDir) -> anyhow::Result<()> {
-    if releasing(state.path()) {
-        client_lock().resume_release(&mut System, state.path())?;
-    } else if is_client(state.path()) {
-        client_lock().engage(&mut System, state.path())?;
-    } else if let Ok(config) = crate::config::Config::load(&state.config_path())
-        && config.network.exit_node.is_some()
-    {
-        prepare_internet(state.path(), config.network, false)?;
+    match exit_lock(state.path()) {
+        Some(ExitLock::Releasing) => client_lock().resume_release(&mut System, state.path())?,
+        Some(ExitLock::Engaged) => client_lock().engage(&mut System, state.path())?,
+        None => {
+            if let Ok(config) = crate::config::Config::load(&state.config_path())
+                && config.network.exit_node.is_some()
+            {
+                prepare_internet(state.path(), config.network, false)?;
+            }
+        }
     }
     Ok(())
 }
@@ -593,7 +621,7 @@ pub(crate) fn prepare_internet(root: &std::path::Path, network: Network, serving
     let mut lock = client_lock();
     let client = network.exit_node.is_some();
     let existing = marker.try_exists()?;
-    if !client && existing && releasing(root) {
+    if !client && existing && exit_lock(root) == Some(ExitLock::Releasing) {
         lock.resume_release(&mut System, root)?;
     } else if !client && existing {
         if std::fs::read(&marker)? != b"server" {
@@ -606,6 +634,10 @@ pub(crate) fn prepare_internet(root: &std::path::Path, network: Network, serving
         #[cfg(target_os = "linux")]
         i3t_vnet::gateway::disable(&mut Shell, None)?;
         std::fs::remove_file(&marker)?;
+    } else if client && existing && std::fs::read(&marker).is_ok_and(|bytes| bytes == b"server") {
+        // 上一次是网关（进程被杀、没来得及拆的也是），这一次选了出口：先拆网关的转发规则和选路，再上锁。
+        #[cfg(target_os = "linux")]
+        i3t_vnet::gateway::disable(&mut Shell, None)?;
     }
     if client || serving {
         crate::state::replace_config_file(&marker, if client { b"client" } else { b"server" })?;
@@ -1282,10 +1314,10 @@ mod tests {
         system.failing = vec!["disable"];
         let root = tempfile::tempdir().unwrap();
         assert!(lock.release(&mut system, root.path(), Platform::CURRENT).is_err());
-        assert!(!system.bypass && releasing(root.path()));
+        assert!(!system.bypass && exit_lock(root.path()) == Some(ExitLock::Releasing));
         system.failing.clear();
         lock.maintain(&mut system).unwrap();
-        assert!(!is_client(root.path()));
+        assert_eq!(exit_lock(root.path()), None);
         assert!(!system.bypass && !lock.on());
         assert_eq!(system.taken(), ["engage", "node 20330", "node stopped", "disable", "disable"]);
     }
@@ -1303,7 +1335,36 @@ mod tests {
         system.failing.clear();
         lock.release(&mut system, root.path(), Platform::Windows).unwrap();
         assert_eq!(system.taken(), ["disable", "disable"]);
-        assert!(!is_client(root.path()));
+        assert_eq!(exit_lock(root.path()), None);
+    }
+
+    /// 锁在哪个阶段只看标记：网关的标记不算锁，读不出来、被换成链接的当成锁着。
+    #[test]
+    fn the_lock_phase_comes_from_the_marker_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("internet.active");
+        assert_eq!(exit_lock(root.path()), None);
+        for (content, phase) in [
+            (&b"server"[..], None),
+            (b"client", Some(ExitLock::Engaged)),
+            (b"releasing", Some(ExitLock::Releasing)),
+            (b"", Some(ExitLock::Engaged)),
+            (b"garbage", Some(ExitLock::Engaged)),
+        ] {
+            std::fs::write(&marker, content).unwrap();
+            assert_eq!(exit_lock(root.path()), phase, "{content:?}");
+        }
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        assert_eq!(exit_lock(root.path()), Some(ExitLock::Engaged), "读不出来");
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&marker).unwrap();
+            let elsewhere = root.path().join("elsewhere");
+            std::fs::write(&elsewhere, b"server").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &marker).unwrap();
+            assert_eq!(exit_lock(root.path()), Some(ExitLock::Engaged), "链接");
+        }
     }
 
     #[test]
@@ -1312,14 +1373,14 @@ mod tests {
         let (mut lock, mut system) = engaged();
         system.failing = vec!["disable"];
         assert!(lock.release(&mut system, root.path(), Platform::CURRENT).is_err());
-        assert!(is_client(root.path()) && releasing(root.path()));
+        assert_eq!(exit_lock(root.path()), Some(ExitLock::Releasing));
         assert!(lock.maintain(&mut system).is_err());
         lock.node_stopped(&mut system).unwrap();
         let mut restarted = ClientLock::new();
         system.failing.clear();
         restarted.resume_release(&mut system, root.path()).unwrap();
         restarted.maintain(&mut system).unwrap();
-        assert!(!is_client(root.path()));
+        assert_eq!(exit_lock(root.path()), None);
         assert_eq!(system.taken(), ["disable", "disable", "disable"]);
     }
 

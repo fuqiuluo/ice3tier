@@ -296,15 +296,25 @@ fn request(ip: &Ipv4<'_>, index: &Index, peer: NodeId) -> Option<Flow> {
     Some(flow)
 }
 
-fn response(ip: &Ipv4<'_>, own: Ipv4Addr, index: &Index, peer: NodeId) -> Option<Flow> {
-    if ip.destination() != own || ip.is_fragment() || ip.header_len() != 20 || index.cidr.contains(&ip.source()) {
+/// 发给客户端 `own` 的回包和它所属的流。`router` 是网关的虚拟 IP：ICMP 差错可以来自公网上的路由器，也可以来自网关
+/// 自己（它转发时路径 MTU 不够、TTL 用完，Linux 用虚拟网卡上的这个地址发），覆盖网里别的地址不行。差错引用的
+/// 原始报文要是这个客户端发往覆盖网以外公网地址的包。
+fn response(ip: &Ipv4<'_>, own: Ipv4Addr, router: Ipv4Addr, index: &Index, peer: NodeId) -> Option<Flow> {
+    if ip.destination() != own || ip.is_fragment() || ip.header_len() != 20 {
         return None;
     }
     if ip.is_icmp_error() {
+        if index.cidr.contains(&ip.source()) && ip.source() != router {
+            return None;
+        }
         let quote = ip.quoted()?;
-        return (quote.source() == own).then(|| Flow::of(&quote, false, peer)).flatten();
+        let flow = Flow::of(&quote, false, peer)?;
+        return (quote.source() == own && not_public(flow.remote).is_none() && !index.cidr.contains(&flow.remote)).then_some(flow);
     }
-    if matches!(ip.conversation(), Conversation::TcpOpen | Conversation::Other) || not_public(ip.source()).is_some() {
+    if index.cidr.contains(&ip.source())
+        || matches!(ip.conversation(), Conversation::TcpOpen | Conversation::Other)
+        || not_public(ip.source()).is_some()
+    {
         return None;
     }
     Flow::of(ip, true, peer)
@@ -354,6 +364,17 @@ impl Internet {
         }
     }
 
+    /// 网关的内核自己发给客户端的 ICMP 差错（转发时路径 MTU 不够、TTL 用完）：源是网关的虚拟 IP，目标是客户端，光看地址
+    /// 和组网里的包一样。按它引用的原始报文认：引用的是这个客户端发往覆盖网以外的包，就是经出口的流的差错，走出口这条路
+    /// （[`Self::route`] 再核对授权和流）。不这样认的话它被当成组网的包发出去，客户端不收，路径 MTU 探测就断了。
+    pub(super) fn own_error(&self, ip: &Ipv4<'_>, index: &Index) -> bool {
+        matches!(self.mode, InternetMode::Gateway { .. })
+            && ip.source() == index.own
+            && index.cidr.contains(&ip.destination())
+            && ip.is_icmp_error()
+            && ip.quoted().is_some_and(|quote| quote.source() == ip.destination() && !index.cidr.contains(&quote.destination()))
+    }
+
     /// 这个从 TUN 读到的包要发给谁，只是看看，什么也不记、不扣。引擎先用它查对端是不是在建连失败的冷却期里，
     /// 发不出去的包不能登记流，也不能计费。
     pub(super) fn target(&self, ip: &Ipv4<'_>, index: &Index) -> Option<NodeId> {
@@ -370,9 +391,10 @@ impl Internet {
             return false;
         }
         match &self.mode {
-            InternetMode::Gateway { .. } => {
-                Ipv4::parse(packet).ok().and_then(|ip| response(&ip, peer.ip, index, peer.id)).is_some_and(|flow| allows(index, &flow))
-            }
+            InternetMode::Gateway { .. } => Ipv4::parse(packet)
+                .ok()
+                .and_then(|ip| response(&ip, peer.ip, index.own, index, peer.id))
+                .is_some_and(|flow| allows(index, &flow)),
             _ => true,
         }
     }
@@ -397,7 +419,7 @@ impl Internet {
                 if !self.authorized(*peer) {
                     return None;
                 }
-                let flow = response(ip, peer.ip, index, peer.id)?;
+                let flow = response(ip, peer.ip, index.own, index, peer.id)?;
                 // 回程由内核连接跟踪决定，授权以这一刻为准：收紧端口或撤权之后，已有的流的回包也不再转发、不再计费。
                 if !allows(index, &flow) || !charge(ip.len()) {
                     return None;
@@ -433,7 +455,7 @@ impl Internet {
                 })
             }
             InternetMode::Client { .. } => {
-                let Some(flow) = response(ip, index.own, index, peer.id) else { return false };
+                let Some(flow) = response(ip, index.own, peer.ip, index, peer.id) else { return false };
                 self.flows.lock().accept(&flow, reply_kind(ip), Instant::now())
             }
         }
