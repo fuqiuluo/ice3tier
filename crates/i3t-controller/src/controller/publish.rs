@@ -5,10 +5,12 @@
 //! [`Inner::flush_due`] 继续推进。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use i3t_model::Netmap;
 use i3t_model::admin::NetworkId;
 use i3t_model::control::ToNode;
+use i3t_model::netmap::{ExitRole, Internet};
 use i3t_proto::NodeId;
 use tokio::sync::mpsc;
 
@@ -18,12 +20,87 @@ use crate::access::AccessMap;
 use crate::error::Error;
 use crate::netmap::{NetworkView, Relation};
 use crate::secret;
+use crate::store::{DIGEST_LEN, NetmapState};
 use crate::sync::NodeSync;
 
 /// 延迟重算失败后的重试间隔。
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// 由其他节点上报触发的重算：当目标节点近期未触发此类重算时，等待该时长后执行，以便合并同一时刻到达的多份上报。
 const REPORT_LEAD: Duration = Duration::from_millis(50);
+
+impl NetmapState {
+    /// 关系按管理员的分组授权和网关策略计算，临时不可用也保留。协议和声明只影响当下能否转发。
+    fn revise_internet(&mut self, view: &NetworkView, access: &AccessMap<'_>, map: &Netmap, restoring: bool) -> Result<(), Error> {
+        let me = map.me.id;
+        let mut clients = Vec::new();
+        let mut policies = BTreeMap::new();
+        // 成员关系和转发策略分别记起点。修改 DNS 等参数不能顺便重新授权旧备份里的成员。
+        // 虚拟地址仍由 internet_digest 核验，普通改址不能给旧转发范围签发新版本。
+        let policy = |id: NodeId, role: &ExitRole| -> Result<[u8; DIGEST_LEN], Error> {
+            let node = &view.nodes[&id];
+            Ok(secret::sha256(&serde_json::to_vec(&(
+                node.key,
+                &role.internet_interface,
+                &role.internet_subnets,
+                &role.internet_domains,
+                role.internet_dns,
+                &role.ports,
+            ))?))
+        };
+        if let Some(role) = view.nodes[&me].exit.as_ref().filter(|role| role.has_internet_policy()) {
+            policies.insert(me, policy(me, role)?);
+        }
+        for &peer in view.nodes.keys() {
+            if let Some(role) = view.internet_grant(access, me, peer) {
+                policies.insert(peer, policy(peer, role)?);
+            }
+            if view.internet_grant(access, peer, me).is_some() {
+                clients.push(peer);
+            }
+        }
+        let digest = map.internet_digest();
+        if self.internet_digest == digest
+            && self.gateway_policies.iter().map(|(id, (hash, _))| (id, hash)).eq(&policies)
+            && self.client_since.keys().eq(&clients)
+            && self.gateway_since.keys().eq(policies.keys().filter(|&&id| id != me))
+        {
+            return Ok(());
+        }
+        let revision = if restoring {
+            // 转储可能恰好在分组提交后、下发前。缺少起点时只能用旧版本补齐，不能在重启时签发新授权。
+            self.internet_revision.max(1)
+        } else {
+            let micros = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_micros());
+            (self.internet_revision + 1).max(u64::try_from(micros).unwrap_or(u64::MAX))
+        };
+        self.gateway_since =
+            policies.keys().filter(|&&id| id != me).map(|&id| (id, self.gateway_since.get(&id).copied().unwrap_or(revision))).collect();
+        self.client_since = clients.into_iter().map(|id| (id, self.client_since.get(&id).copied().unwrap_or(revision))).collect();
+        self.gateway_policies = policies
+            .into_iter()
+            .map(|(id, hash)| {
+                let since = match self.gateway_policies.get(&id) {
+                    Some((old, since)) if *old == hash => *since,
+                    // 备份时管理配置已提交、发布却未完成。不能拿旧起点替新内容背书。
+                    // 0 会让两端暂停使用此策略，等管理员重新配置网关。
+                    Some(_) if restoring => 0,
+                    _ => revision,
+                };
+                (id, (hash, since))
+            })
+            .collect();
+        self.internet_revision = revision;
+        self.internet_digest = digest;
+        Ok(())
+    }
+
+    pub(super) fn stamp_internet(&self, policy: &mut Internet) {
+        policy.revision = self.internet_revision;
+        policy.gateway_since.clone_from(&self.gateway_since);
+        policy.client_since.clone_from(&self.client_since);
+        policy.policy_since = self.gateway_policies.iter().map(|(&id, &(_, since))| (id, since)).collect();
+    }
+}
 
 /// 一次重算从哪些节点开始。和它们的访问关系有变化的对端会被自动带上。
 pub(crate) enum Seeds {
@@ -53,8 +130,16 @@ impl Inner {
         for network in self.store.networks()? {
             let Some(view) = NetworkView::load(&self.store, network.id)? else { continue };
             let access = view.access();
+            let grants = view.nodes.values().any(|node| node.exit.as_ref().is_some_and(|role| !role.internet_groups.is_empty()));
             for (id, node) in &view.nodes {
-                self.sync.insert(*id, NodeSync::with_state(node.netmap, view.target_relations(&access, *id)));
+                let relations = view.target_relations(&access, *id);
+                let mut state = node.netmap.clone();
+                if (grants || node.exit.is_some() || state.internet_revision != 0)
+                    && let Some(map) = view.compile(&access, *id, &relations, &*self)
+                {
+                    state.revise_internet(&view, &access, &map, true)?;
+                }
+                self.sync.insert(*id, NodeSync::with_state(state, relations));
             }
             self.load_no_udp(view.nodes.values(), Instant::now());
         }
@@ -63,7 +148,7 @@ impl Inner {
 
     /// 哪些节点的 netmap 里有 `node`。它的名字、端点之类变了的时候，要重算的就是它们。
     pub(crate) fn holders_of(&self, node: NodeId) -> BTreeSet<NodeId> {
-        self.sync.iter().filter(|(_, sync)| sync.knows(node)).map(|(id, _)| *id).collect()
+        self.sync.iter().filter(|(_, sync)| sync.knows(node) || sync.state.gateway_since.contains_key(&node)).map(|(id, _)| *id).collect()
     }
 
     /// 重算 `seeds` 和被它们牵连的节点的 netmap，内容变了的下发。
@@ -294,18 +379,19 @@ impl Inner {
     ///
     /// 授权只看配置和数据库里的声明（[`NetworkView::allows_internet`]），不看 `peer` 在不在线：controller 重启、网关和
     /// controller 之间断开时，客户端和网关之间的数据面照常工作，不能因为谁先重连上来就把对方从 netmap 里拿掉。
-    /// 唯一看连接的是 `id` 自己说不说得懂透明上网的帧：netmap 只在它在线时下发，这一项不受别的节点影响。
-    /// `gateway_offline` 只用于显示。
+    /// 只有用于显示的 `gateway_offline` 看当前连接。
     fn internet_relation(&self, view: &NetworkView, access: &AccessMap<'_>, id: NodeId, peer: NodeId) -> (bool, bool, bool) {
-        let speaks = self.live.get(&id).is_some_and(|live| live.protocol >= i3t_model::control::INTERNET_REVISION);
-        let gateway = speaks && view.allows_internet(access, id, peer);
+        let gateway = view.can_use_gateway(access, id, peer);
         (gateway, gateway && !self.live.contains_key(&peer), view.allows_internet(access, peer, id))
     }
 
     /// `id` 的 netmap 里写着的和 `peer` 的透明上网关系跟现在该写的不一样。
     fn internet_changed(&self, view: &NetworkView, access: &AccessMap<'_>, id: NodeId, peer: NodeId) -> bool {
         let written = self.sync.get(&id).and_then(|sync| sync.relations.get(&peer)).copied().unwrap_or_default();
+        let granted = view.internet_grant(access, id, peer).is_some();
         self.internet_relation(view, access, id, peer) != (written.gateway, written.gateway_offline, written.client)
+            || granted != self.sync.get(&id).is_some_and(|s| s.state.gateway_since.contains_key(&peer))
+            || granted != self.sync.get(&peer).is_some_and(|s| s.state.client_since.contains_key(&id))
     }
 
     /// `id` 的 netmap 里现在该写的访问关系：规则算出来的，减去还在等对端确认的。
@@ -330,20 +416,23 @@ impl Inner {
     fn publish(&mut self, view: &NetworkView, access: &AccessMap<'_>, id: NodeId, force: bool) -> Result<(), Error> {
         let relations = self.effective_relations(view, access, id);
         let Some(mut netmap) = view.compile(access, id, &relations, &*self) else { return Ok(()) };
-        // 摘要是对不带版本号的内容算的，所以"内容没变"和"版本号不加"是一回事。
-        let digest = secret::sha256(&serde_json::to_vec(&netmap)?);
-
         let sync = self.sync.entry(id).or_default();
+        let mut next = sync.state.clone();
+        next.revise_internet(view, access, &netmap, false)?;
+        next.stamp_internet(&mut netmap.internet);
+        // 发送和确认仍按每个节点完整内容的序号。完整摘要包括公司出口版本，排除 netmap 本身的序号。
+        let digest = secret::sha256(&serde_json::to_vec(&netmap)?);
         let changed = sync.state.digest != Some(digest);
-        let version = sync.state.version + u64::from(changed);
         if changed {
             // 新版本号须先持久化至存储才视为生效。写入失败时内存状态不变，后续重试时仍能检测到内容变更；
             // 若先修改内存状态，重试时会因摘要一致而跳过写入与下发。
-            self.store.set_node_netmap(id, version, &digest)?;
-            sync.state.version = version;
-            sync.state.digest = Some(digest);
+            next.version += 1;
+            next.digest = Some(digest);
+            self.store.set_node_netmap(id, &next)?;
+            sync.state = next;
             sync.version_issued(Instant::now());
         }
+        let version = sync.state.version;
         let released = sync.settle(relations);
         self.defer(view.network.id, released, Duration::ZERO);
 

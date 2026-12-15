@@ -343,7 +343,13 @@ impl Shared {
             exit_allow_lan: config.network.exit_allow_lan,
             exit_routed: authorization == "granted" && exit.routed,
             exit_phase: exit.phase,
-            exit_error: exit.failure,
+            exit_error: exit.failure.or_else(|| {
+                if !self.fixed() && (authorization == "revoked" || config.declare.exit) {
+                    self.state.exit_restore_error(config.network.exit_node)
+                } else {
+                    None
+                }
+            }),
             exit_subnets: exit.scope.subnets.iter().map(ToString::to_string).collect(),
             exit_domains: exit.scope.domains,
             exit_authorization: authorization.to_owned(),

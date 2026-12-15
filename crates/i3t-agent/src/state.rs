@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use i3t_crypto::NodeKey;
@@ -88,6 +89,8 @@ impl std::fmt::Debug for LocalEndpoint {
 #[derive(Debug, Clone)]
 pub struct StateDir {
     root: PathBuf,
+    /// 主记录和备用记录都写失败时，仍让同一 Core 重建的节点看到最新决定。
+    unsaved: Arc<Mutex<Option<netmap::Stamp>>>,
 }
 
 impl StateDir {
@@ -101,7 +104,7 @@ impl StateDir {
         let root = without_trailing_separator(&root).with_context(|| (texts().create_state_dir)(&root))?;
         ensure_not_reparse_or_symlink(&root).with_context(|| (texts().create_state_dir)(&root))?;
         make_private_dir(&root)?;
-        Ok(Self { root })
+        Ok(Self { root, unsaved: Arc::default() })
     }
 
     #[must_use]
@@ -174,7 +177,9 @@ impl StateDir {
     ///
     /// 写入失败。
     pub fn save_controller(&self, controller: &ControllerInfo) -> anyhow::Result<()> {
-        self.write_json(CONTROLLER_FILE, controller)
+        self.write_json(CONTROLLER_FILE, controller)?;
+        *self.unsaved.lock().expect("netmap stamp") = None;
+        Ok(())
     }
 
     /// 配置文件默认放在状态目录里。
@@ -240,6 +245,7 @@ impl StateDir {
     /// 有文件删不掉。这时 controller 的记录已经先删了：节点算作没有加入。
     pub fn forget_network(&self) -> anyhow::Result<()> {
         [CONTROLLER_FILE, NETMAP_FILE, netmap::PENDING].into_iter().try_for_each(|name| self.remove(name))?;
+        *self.unsaved.lock().expect("netmap stamp") = None;
         self.forget_records()
     }
 

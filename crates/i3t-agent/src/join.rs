@@ -48,7 +48,7 @@ pub async fn join(state: &StateDir, token: &str, options: JoinOptions, program: 
     config.declare.relay |= options.can_relay;
 
     let controller = ControllerInfo { address: token.controller.clone(), key: token.key };
-    let netmap = control::enroll(&controller, &key, &token.secret, hello(&config, program)).await?;
+    let mut netmap = control::enroll(&controller, &key, &token.secret, hello(&config, program)).await?;
     for (capability, _) in declared.into_iter().filter(|&(_, on)| on) {
         Config::set_declared(&config_path, capability, true)?;
     }
@@ -69,7 +69,7 @@ pub async fn join(state: &StateDir, token: &str, options: JoinOptions, program: 
             ],
         )?;
     }
-    state.save_snapshot(&controller, key.public(), &netmap)?;
+    state.save_snapshot(&controller, key.public(), &mut netmap)?;
     Ok(netmap)
 }
 

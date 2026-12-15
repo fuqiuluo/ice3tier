@@ -1,6 +1,6 @@
 //! 节点。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use i3t_model::admin::{GroupId, NetworkId, NodeRef, RelaySettings, Timestamp, UpdateFailure};
@@ -91,12 +91,19 @@ pub struct ReachRecord {
 }
 
 /// 一个节点的 netmap 下发到了哪一步。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NetmapState {
     /// 当前内容的版本号。内容变了才加一。
     pub version: u64,
     /// 当前内容（不含版本号）的摘要，用来判断内容变没变。
     pub digest: Option<[u8; DIGEST_LEN]>,
+    /// 公司出口授权单独演进，撤回最后一项时仍保留版本。
+    pub internet_revision: u64,
+    pub internet_digest: Option<[u8; DIGEST_LEN]>,
+    pub gateway_since: BTreeMap<NodeId, u64>,
+    pub client_since: BTreeMap<NodeId, u64>,
+    /// 按网关记录管理员授予的转发范围。含本机自己的出口，不下发给对端。
+    pub gateway_policies: BTreeMap<NodeId, ([u8; DIGEST_LEN], u64)>,
     /// 最近一次发给节点的版本。
     pub sent: u64,
     /// 节点确认已经应用的版本。
@@ -145,6 +152,11 @@ impl NodeRecord {
             netmap: NetmapState {
                 version: row.try_get::<_, Unsigned>("netmap_version")?.0,
                 digest: row.try_get::<_, Option<Blob<DIGEST_LEN>>>("netmap_digest")?.map(|digest| digest.0),
+                internet_revision: row.try_get::<_, Unsigned>("internet_revision")?.0,
+                internet_digest: row.try_get::<_, Option<Blob<DIGEST_LEN>>>("internet_digest")?.map(|digest| digest.0),
+                gateway_since: row.try_get::<_, Json<BTreeMap<NodeId, u64>>>("gateway_since")?.0,
+                client_since: row.try_get::<_, Json<BTreeMap<NodeId, u64>>>("client_since")?.0,
+                gateway_policies: row.try_get::<_, Json<BTreeMap<NodeId, ([u8; DIGEST_LEN], u64)>>>("gateway_policies")?.0,
                 sent: row.try_get::<_, Unsigned>("sent_version")?.0,
                 acked: row.try_get::<_, Unsigned>("acked_version")?.0,
             },
@@ -414,14 +426,27 @@ impl Store {
         Ok(())
     }
 
-    /// 节点的 netmap 内容变了：记下新的版本号和摘要。
+    /// 同一次写入保存普通组网和公司出口的版本、摘要。发送和确认进度另记。
     ///
     /// # Errors
     ///
     /// 写数据库失败。
-    pub fn set_node_netmap(&self, id: NodeId, version: u64, digest: &[u8; DIGEST_LEN]) -> Result<(), StoreError> {
-        let sql = "UPDATE nodes SET netmap_version = $2, netmap_digest = $3 WHERE id = $1";
-        self.execute(sql, &[&SqlNode(id), &Unsigned(version), &Blob(*digest)])?;
+    pub fn set_node_netmap(&self, id: NodeId, state: &NetmapState) -> Result<(), StoreError> {
+        let sql = "UPDATE nodes SET netmap_version = $2, netmap_digest = $3, internet_revision = $4, internet_digest = $5,
+                                    gateway_since = $6, client_since = $7, gateway_policies = $8 WHERE id = $1";
+        self.execute(
+            sql,
+            &[
+                &SqlNode(id),
+                &Unsigned(state.version),
+                &state.digest.map(Blob),
+                &Unsigned(state.internet_revision),
+                &state.internet_digest.map(Blob),
+                &Json(&state.gateway_since),
+                &Json(&state.client_since),
+                &Json(&state.gateway_policies),
+            ],
+        )?;
         Ok(())
     }
 
@@ -560,7 +585,18 @@ mod tests {
         ];
         store.set_node_relay_reach(id, &reach).unwrap();
         store.set_node_last_seen(id, 2_000).unwrap();
-        store.set_node_netmap(id, 5, &[7; DIGEST_LEN]).unwrap();
+        node.netmap = NetmapState {
+            version: 5,
+            digest: Some([7; DIGEST_LEN]),
+            internet_revision: 1_800_000_000_000_000,
+            internet_digest: Some([9; DIGEST_LEN]),
+            gateway_since: [(NodeId::new(7).unwrap(), 13)].into(),
+            client_since: [(NodeId::new(3).unwrap(), 14)].into(),
+            gateway_policies: [(NodeId::new(7).unwrap(), ([11; DIGEST_LEN], 18))].into(),
+            sent: 5,
+            acked: 4,
+        };
+        store.set_node_netmap(id, &node.netmap).unwrap();
         store.set_node_sent(id, 5).unwrap();
         store.set_node_acked(id, 4).unwrap();
         let failure = UpdateFailure {
@@ -579,7 +615,6 @@ mod tests {
         node.local_addresses = Some(local);
         node.relay_reach = reach;
         node.last_seen_at = Some(2_000);
-        node.netmap = NetmapState { version: 5, digest: Some([7; DIGEST_LEN]), sent: 5, acked: 4 };
         assert_eq!(store.node(id).unwrap(), Some(node.clone()));
         assert_eq!(store.node_by_key(&key(1)).unwrap(), Some(node.clone()));
         assert_eq!(store.nodes(network).unwrap(), vec![node]);

@@ -519,7 +519,11 @@ impl Controller {
         let Some(view) = NetworkView::load(&inner.store, record.network)? else { return Ok(None) };
         let Some(sync) = inner.sync.get(&node) else { return Ok(None) };
         let netmap = view.compile(&view.access(), node, &sync.relations, &*inner);
-        Ok(netmap.map(|netmap| Netmap { version: sync.state.version, ..netmap }))
+        Ok(netmap.map(|mut netmap| {
+            netmap.version = sync.state.version;
+            sync.state.stamp_internet(&mut netmap.internet);
+            netmap
+        }))
     }
 
     /// 做到期的后台工作：延后的下发、不再等迟迟不确认的节点、清理过期的令牌和冷却记录。
@@ -675,7 +679,7 @@ impl Inner {
         let online = self.is_online(record.id);
         // 只是注册时连上过（`i3t join`）不算在线过：节点真的跑起来连上了才有"最近在线"。
         let running = self.live.get(&record.id).is_some_and(|live| !live.enrolling);
-        let state = self.sync.get(&record.id).map_or(record.netmap, |sync| sync.state);
+        let state = self.sync.get(&record.id).map_or(&record.netmap, |sync| &sync.state);
         let egress = relay_reach::egress_ip(record);
         Node {
             id: record.id,
