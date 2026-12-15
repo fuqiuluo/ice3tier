@@ -941,9 +941,15 @@ namespace Ice3tier.Installer
         throw 'Administrator rights are required: open PowerShell with "Run as administrator" and run this again.'
     }
 
+    # The company exit protection (or its unfinished removal) is still on. Only the service can release it, with the
+    # state it keeps, so neither may go then.
+    function Test-ExitLocked {
+        Test-Path -LiteralPath (Join-Path $state 'internet.active') -ErrorAction Stop
+    }
+    $exitLocked = 'Company exit protection is still active. Run i3t set exit-node off successfully before uninstalling.'
     function Assert-ExitUnlocked {
-        if (Test-Path -LiteralPath (Join-Path $state 'internet.active') -ErrorAction Stop) {
-            throw 'Company exit protection is still active. Run i3t set exit-node off successfully before uninstalling.'
+        if (Test-ExitLocked) {
+            throw $exitLocked
         }
     }
 
@@ -966,9 +972,16 @@ namespace Ice3tier.Installer
             & $exe network cleanup | Out-Null
         }
         if (-not $removed -and (Get-Service -Name $service -ErrorAction SilentlyContinue)) {
-            # The program is gone, too old, or failed, and its service is still registered.
+            # The program is gone, too old, or failed, and its service is still registered. Only final once it is stopped:
+            # nothing can turn the protection on then. Start it again if not, so that exit-node off can run.
+            $wasRunning = (Get-Service -Name $service).Status -ne 'Stopped'
             Stop-Service -Name $service -Force -ErrorAction SilentlyContinue
-            Assert-ExitUnlocked
+            if (Test-ExitLocked) {
+                if ($wasRunning) {
+                    Start-Service -Name $service -ErrorAction SilentlyContinue
+                }
+                throw $exitLocked
+            }
             & sc.exe delete $service | Out-Null
         }
         Assert-ExitUnlocked

@@ -251,9 +251,15 @@ fn is_active() -> bool {
 /// 停下、注销服务，删掉它的定义。
 pub(super) fn uninstall() -> anyhow::Result<()> {
     say(texts().service.stopping);
-    // 没有装过时它失败，不要紧。停下时单元的 ExecStopPost 以服务账户清理过一次残留的规则。
-    succeeds("systemctl", &["disable", "--now", UNIT]);
-    super::ensure_unlocked(&super::state_dir()?)?;
+    let running = is_active();
+    // 先只停下，开机自启留着：停下之后确认公司出口的保护已经解除，才取消自启。开机阻断靠服务拉起，先取消的话，
+    // 卸载被拒绝后重启就没有阻断了。没有装过时 stop 失败，不要紧。停下时单元的 ExecStopPost 以服务账户清理过一次残留的规则。
+    succeeds("systemctl", &["stop", UNIT]);
+    if is_active() {
+        anyhow::bail!(texts().service.not_stopped);
+    }
+    super::unlocked_once_stopped(&super::state_dir()?, running, start)?;
+    succeeds("systemctl", &["disable", UNIT]);
     if let Some(units) = place::existing(Path::new(UNITS))? {
         units.remove(UNIT)?;
         units.remove(GUARD)?;

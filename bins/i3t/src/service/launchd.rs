@@ -145,8 +145,10 @@ fn bootout() -> anyhow::Result<()> {
 /// 停下、卸下守护进程，删掉它的定义。
 pub(super) fn uninstall() -> anyhow::Result<()> {
     say(texts().service.stopping);
+    let running = loaded();
     bootout()?;
-    super::ensure_unlocked(&super::state_dir()?)?;
+    // plist 还在，开机照样装载。停下之后才确认保护已经解除；没解除就装载回去，用户解锁还要用它。
+    super::unlocked_once_stopped(&super::state_dir()?, running, bootstrap)?;
     if let Some(dir) = place::existing(Path::new(PLISTS))? {
         dir.remove(PLIST)?;
     }

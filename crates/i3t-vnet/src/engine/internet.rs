@@ -81,12 +81,20 @@ impl InternetFlows {
         self.lock().draining = draining;
     }
 
-    /// 自动更新等它归零。即使没有后续报文也要回收过期记录。
+    /// 自动更新等它归零。只算对方答复过、还没过期的流：没有发出去的包（建连失败、冷却期）、没人应答的请求都不算，
+    /// 免得一直重试的应用让空闲更新永远等下去。即使没有后续报文，过期的也不算。
     #[must_use]
     pub fn active(&self) -> usize {
+        let now = Instant::now();
         let mut flows = self.lock();
-        flows.sweep(Instant::now());
-        flows.entries.len()
+        flows.sweep(now);
+        flows.entries.values().filter(|life| life.answered && life.deadline > now).count()
+    }
+
+    /// 表里有多少条记录，包括还没人应答的。
+    #[cfg(test)]
+    pub(super) fn recorded(&self) -> usize {
+        self.lock().entries.len()
     }
 }
 
@@ -116,6 +124,8 @@ const RST: u8 = 4;
 struct Lifetime {
     deadline: Instant,
     closing: bool,
+    /// 收到过对方的答复（ICMP 差错不算）。只有这样的流才让更新等它。
+    answered: bool,
 }
 
 impl Lifetime {
@@ -167,13 +177,37 @@ impl Flows {
         if !allow() {
             return false;
         }
-        let life = self.entries.entry(flow).or_insert(Lifetime { deadline: now, closing: false });
+        let life = self.entries.entry(flow).or_insert(Lifetime { deadline: now, closing: false, answered: false });
         if protocol == TCP {
             life.tcp(flags, now);
         } else {
             life.deadline = now + idle(protocol);
         }
         true
+    }
+
+    /// 网关转发的回包。内核的连接跟踪已经认过这条流，所以本表不认识的（网关重启之前建立的）也记下来，让更新等它结束。
+    /// 回包不受排空限制：排空时网关不放进新的请求，内核里也就不会有新的流。
+    fn replied(&mut self, flow: Flow, reply: Reply, now: Instant) {
+        self.sweep(now);
+        let limit = if flow.protocol == TCP { MAX_FLOWS - 1024 } else { MAX_FLOWS };
+        match reply {
+            Reply::Tcp(flags) if flags & RST != 0 => {
+                self.entries.remove(&flow);
+            }
+            Reply::Error => {}
+            _ if self.entries.len() >= limit && !self.entries.contains_key(&flow) => {}
+            Reply::Tcp(flags) => {
+                let life = self.entries.entry(flow).or_insert(Lifetime { deadline: now, closing: false, answered: true });
+                life.tcp(flags, now);
+                life.answered = true;
+            }
+            Reply::Other => {
+                let life = self.entries.entry(flow).or_insert(Lifetime { deadline: now, closing: false, answered: true });
+                life.deadline = now + idle(flow.protocol);
+                life.answered = true;
+            }
+        }
     }
 
     fn accept(&mut self, flow: &Flow, reply: Reply, now: Instant) -> bool {
@@ -185,9 +219,15 @@ impl Flows {
             Reply::Tcp(flags) if flags & RST != 0 => {
                 self.entries.remove(flow);
             }
-            Reply::Tcp(flags) => life.tcp(flags, now),
+            Reply::Tcp(flags) => {
+                life.tcp(flags, now);
+                life.answered = true;
+            }
             // 只收不发的 UDP 流（推送、下行的媒体）靠回包续期，和 Linux 的连接跟踪一样。
-            Reply::Other => life.deadline = now + idle(flow.protocol),
+            Reply::Other => {
+                life.deadline = now + idle(flow.protocol);
+                life.answered = true;
+            }
             Reply::Error => {}
         }
         true
@@ -280,6 +320,13 @@ fn reply_kind(ip: &Ipv4<'_>) -> Reply {
     }
 }
 
+/// 网关这一刻还允不允许这条流：发起它的客户端还有授权、虚拟地址没变，目标端口在白名单里（有白名单时 ICMP 回显不放行）。
+/// 请求、回包、建连之后发出排队的回包、撤权时清理流表都用这一个判断，收紧授权对已有的流和新流一样生效。
+fn allows(index: &Index, flow: &Flow) -> bool {
+    index.by_id.get(&flow.peer).is_some_and(|peer| peer.client && peer.ip == flow.local)
+        && index.ports.as_ref().is_none_or(|ports| flow.protocol != ICMP && ports.contains(&flow.remote_port))
+}
+
 impl Internet {
     /// 撤权（或者网关从 netmap 里没了）时清掉流表，之后的回包一律不收。网关暂时报告没装虚拟网卡不算撤权：
     /// 那时发不出也收不到，等它恢复，原来的连接还能接着用。
@@ -289,10 +336,7 @@ impl Internet {
                 self.flows.lock().entries.clear();
             }
             InternetMode::Gateway { .. } => {
-                self.flows.lock().entries.retain(|flow, _| {
-                    index.by_id.get(&flow.peer).is_some_and(|peer| peer.client && peer.ip == flow.local)
-                        && index.ports.as_ref().is_none_or(|ports| flow.protocol != ICMP && ports.contains(&flow.remote_port))
-                });
+                self.flows.lock().entries.retain(|flow, _| allows(index, flow));
             }
             _ => {}
         }
@@ -310,7 +354,30 @@ impl Internet {
         }
     }
 
-    /// 从 TUN 读到本机发往公网的请求，或经内核反向 NAT 后发往入口的回包。
+    /// 这个从 TUN 读到的包要发给谁，只是看看，什么也不记、不扣。引擎先用它查对端是不是在建连失败的冷却期里，
+    /// 发不出去的包不能登记流，也不能计费。
+    pub(super) fn target(&self, ip: &Ipv4<'_>, index: &Index) -> Option<NodeId> {
+        match &self.mode {
+            InternetMode::Off => None,
+            InternetMode::Client { gateway, .. } => Some(*gateway),
+            InternetMode::Gateway { .. } => index.by_ip.get(&ip.destination()).map(|peer| peer.id),
+        }
+    }
+
+    /// 等着建连的包在连接建好之后还能不能发给 `peer`：授权和就绪会在这期间变。网关的回包还要重新核对它所属的流。
+    pub(super) fn still_allowed(&self, packet: &[u8], peer: PeerInfo, index: &Index) -> bool {
+        if !self.authorized(peer) {
+            return false;
+        }
+        match &self.mode {
+            InternetMode::Gateway { .. } => {
+                Ipv4::parse(packet).ok().and_then(|ip| response(&ip, peer.ip, index, peer.id)).is_some_and(|flow| allows(index, &flow))
+            }
+            _ => true,
+        }
+    }
+
+    /// 从 TUN 读到本机发往公网的请求，或经内核反向 NAT 后发往入口的回包。调用之前已经确认对端不在冷却期里。
     pub(super) fn route(&self, ip: &Ipv4<'_>, index: &Index) -> Option<NodeId> {
         let now = Instant::now();
         match &self.mode {
@@ -331,15 +398,12 @@ impl Internet {
                     return None;
                 }
                 let flow = response(ip, peer.ip, index, peer.id)?;
-                // 回程由内核连接跟踪决定。这里同步寿命，尤其是只收不发的 UDP 和对端发来的 TCP RST。
-                let mut flows = self.flows.lock();
-                if flows.draining && flows.entries.get(&flow).is_none_or(|life| life.deadline <= now) {
+                // 回程由内核连接跟踪决定，授权以这一刻为准：收紧端口或撤权之后，已有的流的回包也不再转发、不再计费。
+                if !allows(index, &flow) || !charge(ip.len()) {
                     return None;
                 }
-                if !charge(ip.len()) {
-                    return None;
-                }
-                flows.accept(&flow, reply_kind(ip), now);
+                // 同步寿命，尤其是只收不发的 UDP 和对端发来的 TCP RST。
+                self.flows.lock().replied(flow, reply_kind(ip), now);
                 Some(peer.id)
             }
         }
@@ -357,9 +421,7 @@ impl Internet {
                     return false;
                 }
                 let Some(flow) = request(ip, index, peer.id) else { return false };
-                if let Some(ports) = &index.ports
-                    && (flow.protocol == ICMP || !ports.contains(&flow.remote_port))
-                {
+                if !allows(index, &flow) {
                     return false;
                 }
                 let flags = if flow.protocol == TCP { ip.payload()[13] } else { 0 };

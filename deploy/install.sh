@@ -1225,13 +1225,23 @@ EOF
     fi
 }
 
-# Keep the service and state available for an explicit exit-node off, even during legacy fallback cleanup.
-require_exit_unlocked() {
+EXIT_LOCKED="Company exit protection is still active. Run i3t set exit-node off successfully before uninstalling."
+
+# Whether the company exit protection (or its unfinished removal) is still on. Only the service can release it, with the
+# state it keeps, so neither may go then, even during legacy fallback cleanup.
+exit_locked() {
     marker="$STATE_DIR/internet.active"
     if $SUDO test -L "$marker" || $SUDO test -e "$marker"; then
         if $SUDO test -L "$marker" || ! $SUDO test -f "$marker" || ! printf server | $SUDO cmp -s - "$marker"; then
-            die "Company exit protection is still active. Run i3t set exit-node off successfully before uninstalling."
+            return 0
         fi
+    fi
+    return 1
+}
+
+require_exit_unlocked() {
+    if exit_locked; then
+        die "$EXIT_LOCKED"
     fi
 }
 
@@ -1251,21 +1261,40 @@ uninstall_node() {
     fi
     if [ "$OS" = "macos" ]; then
         log "Stopping and removing the launchd daemon"
+        was_loaded=0
+        $SUDO launchctl print "system/${LAUNCHD_LABEL}" >/dev/null 2>&1 && was_loaded=1
         $SUDO launchctl bootout "system/${LAUNCHD_LABEL}" 2>/dev/null || true
         launchd_wait_stopped
-        require_exit_unlocked
+        # Only final once the node is stopped: nothing can turn the protection on then. The plist is still in place;
+        # load it again so that exit-node off can run.
+        if exit_locked; then
+            if [ "$was_loaded" -eq 1 ]; then
+                $SUDO launchctl bootstrap system "$LAUNCHD_PLIST" 2>/dev/null || true
+            fi
+            die "$EXIT_LOCKED"
+        fi
         $SUDO rm -f "$LAUNCHD_PLIST" "$NEWSYSLOG_CONF"
     elif has_systemd; then
         log "Stopping and disabling i3t.service"
-        $SUDO systemctl disable --now i3t 2>/dev/null || true
-        require_exit_unlocked
+        was_active=0
+        $SUDO systemctl is-active -q i3t 2>/dev/null && was_active=1
+        # Stop it but keep it enabled until the protection is known to be off, which is only certain once it is stopped:
+        # the boot-time block comes with i3t.service. Start it again if not, so that exit-node off can run.
+        $SUDO systemctl stop i3t 2>/dev/null || true
+        if exit_locked; then
+            if [ "$was_active" -eq 1 ]; then
+                $SUDO systemctl start i3t 2>/dev/null || true
+            fi
+            die "$EXIT_LOCKED"
+        fi
+        $SUDO systemctl disable i3t 2>/dev/null || true
         $SUDO rm -f /etc/systemd/system/i3t.service /etc/systemd/system/i3t-exit-guard.service
         $SUDO rm -rf /etc/systemd/system/i3t.service.d
         $SUDO rm -f /etc/polkit-1/rules.d/50-i3t-resolved.rules
         $SUDO systemctl daemon-reload
     fi
     if [ "$OS" = "linux" ] && has_systemd; then
-        # On systemd installs, `systemctl disable --now i3t` above already ran ExecStopPost as user i3t.
+        # On systemd installs, `systemctl stop i3t` above already ran ExecStopPost as user i3t.
         # Only run the root-owned immutable binary for fallback cleanup — never the i3t-writable binary.
         if ! $SUDO test -L "$ROOT_BIN_DIR" && ! $SUDO test -L "$ROOT_BIN" && $SUDO test -f "$ROOT_BIN" && $SUDO test -x "$ROOT_BIN"; then
             $SUDO "$ROOT_BIN" network cleanup >/dev/null 2>&1 || true

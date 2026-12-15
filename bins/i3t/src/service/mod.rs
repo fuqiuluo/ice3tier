@@ -321,11 +321,22 @@ async fn running(target: &Target) -> Option<Running> {
     Some(Running { version, network })
 }
 
+/// 公司出口的保护（或者没清理完的保护）还在时不能卸载：解锁要靠服务执行 `i3t set exit-node off`，状态目录里有它的记录。
 fn ensure_unlocked(state: &Path) -> anyhow::Result<()> {
     if i3t_agent::vnet::is_client(state) {
         bail!(texts().service.exit_locked);
     }
     Ok(())
+}
+
+/// 服务停下之后再确认一次保护已经解除：Core 停了，就没有谁能在这期间启用公司出口。平台的卸载先只停服务、不取消开机自启，
+/// 这里通过了才取消。没解除时把停下的服务启动回去，用户解锁还要用它；开机自启没动过，重启之后照样先恢复阻断。
+fn unlocked_once_stopped(state: &Path, was_running: bool, start: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let Err(refused) = ensure_unlocked(state) else { return Ok(()) };
+    if was_running {
+        start().context(texts().service.exit_locked)?;
+    }
+    Err(refused)
 }
 
 /// `i3t service uninstall`。
@@ -336,7 +347,7 @@ fn ensure_unlocked(state: &Path) -> anyhow::Result<()> {
 pub(crate) fn uninstall(purge: bool) -> anyhow::Result<ExitCode> {
     require_admin()?;
     let state = state_dir()?;
-    // 先检查，避免停掉用户用来解锁的服务。停下后再查一次，覆盖同时发生的首次启用。
+    // 先检查，免得停掉用户解锁要用的服务。平台的卸载停下服务之后还要再查一次（见 `unlocked_once_stopped`）。
     ensure_unlocked(&state)?;
     platform::uninstall()?;
     // 停下的 Core 自己收拾了网卡和防火墙规则；被杀掉的留下的，在这里兜底。
@@ -519,6 +530,30 @@ fn parse_version(said: &str) -> Option<Version> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 停下之后才发现还锁着：本来在运行的服务启动回去，本来停着的不动。
+    #[test]
+    fn a_refused_uninstall_starts_again_the_service_it_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let mut started = 0;
+        unlocked_once_stopped(root.path(), true, || {
+            started += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(started, 0, "没有保护：照常卸载");
+        std::fs::write(root.path().join("internet.active"), "client").unwrap();
+        for running in [true, false] {
+            let refused = unlocked_once_stopped(root.path(), running, || {
+                started += 1;
+                Ok(())
+            });
+            assert!(refused.unwrap_err().to_string().contains("exit-node off"));
+        }
+        assert_eq!(started, 1);
+        let failed = unlocked_once_stopped(root.path(), true, || anyhow::bail!("start failed"));
+        assert!(format!("{:#}", failed.unwrap_err()).contains("start failed"), "启动回去失败也要告诉用户");
+    }
 
     #[test]
     fn uninstall_preserves_the_only_way_to_release_client_protection() {

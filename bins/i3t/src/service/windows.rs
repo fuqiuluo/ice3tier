@@ -196,8 +196,10 @@ fn unregister() -> anyhow::Result<()> {
     let Some(service) = open(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE).context(needs_admin)? else {
         return Ok(());
     };
+    let running = service.query_status().context(needs_admin)?.current_state != ServiceState::Stopped;
     stop_and_wait(&service)?;
-    super::ensure_unlocked(&super::state_dir()?)?;
+    // 服务还登记着、开机自启。停下之后才确认保护已经解除；没解除就启动回去，用户解锁还要用它。
+    super::unlocked_once_stopped(&super::state_dir()?, running, start)?;
     service.delete().context(needs_admin)
 }
 
