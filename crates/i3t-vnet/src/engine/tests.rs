@@ -284,6 +284,10 @@ async fn draining_the_client_keeps_existing_flows_and_rejects_new_ones_until_can
     let query = udp(ME, remote, (43001, 53), b"dns");
     w.app_sends(syn.clone());
     w.on_wire().await;
+    assert_eq!(w.flows.active(), 0, "还没有人应答的请求不让更新等");
+    let accepted = tcp(remote, ME, (443, 43000), 0x12);
+    w.peer_sends(2, internet_frame(&accepted));
+    assert_eq!(w.kernel_gets().await, accepted);
     assert_eq!(w.flows.active(), 1);
     w.flows.set_draining(true);
     w.app_sends(syn);
@@ -299,6 +303,9 @@ async fn draining_the_client_keeps_existing_flows_and_rejects_new_ones_until_can
     w.flows.set_draining(false);
     w.app_sends(query.clone());
     assert_eq!(w.on_wire().await.1, Bytes::from(internet_frame(&query)));
+    let answer = udp(remote, ME, (53, 43001), b"answer");
+    w.peer_sends(2, internet_frame(&answer));
+    assert_eq!(w.kernel_gets().await, answer);
     assert_eq!(w.flows.active(), 1);
     w.engine.abort();
     assert!(w.engine.await.unwrap_err().is_cancelled());
@@ -327,13 +334,23 @@ async fn draining_the_gateway_separates_peers_and_charges_only_forwarded_packets
     w.peer_sends(2, internet_frame(&syn));
     assert_eq!(w.kernel_gets().await, query);
     assert_eq!(w.kernel_gets().await, syn);
+    assert_eq!(w.flows.active(), 0, "还没有回包的请求不让更新等");
+    let answer = udp(remote, B, (443, 43000), b"answer");
+    let accepted = tcp(remote, B, (443, 43000), 0x12);
+    for reply in [&answer, &accepted] {
+        w.app_sends(reply.clone());
+        assert_eq!(w.on_wire().await.1, Bytes::from(internet_frame(reply)));
+    }
     assert_eq!(w.flows.active(), 2);
     w.flows.set_draining(true);
     w.peer_sends(3, internet_frame(&udp(C, remote, (43000, 443), b"other")));
     w.peer_sends(2, internet_frame(&tcp(B, remote, (43001, 443), 0x02)));
     w.peer_sends(2, internet_frame(&query));
     assert_eq!(w.kernel_gets().await, query);
-    assert_eq!(charged.load(Ordering::Relaxed), query.len() * 2 + syn.len());
+    // 排空时已有的流照常收发：回包也照转。
+    w.app_sends(answer.clone());
+    assert_eq!(w.on_wire().await.1, Bytes::from(internet_frame(&answer)));
+    assert_eq!(charged.load(Ordering::Relaxed), query.len() * 2 + syn.len() + answer.len() * 2 + accepted.len());
     let rst = tcp(remote, B, (443, 43000), 0x04);
     w.app_sends(rst.clone());
     assert_eq!(w.on_wire().await.1, Bytes::from(internet_frame(&rst)));
@@ -1272,4 +1289,115 @@ async fn a_node_whose_port_is_bound_to_one_address_has_no_underlay_rules() {
     world.peer_sends(2, whole(&incoming));
     assert_eq!(world.kernel_gets().await, incoming);
     assert_eq!(world.snapshot().dropped, VnetDrops::default());
+}
+
+fn metered_gateway(map: &Netmap, connected: &[u32], dial_delay: Duration) -> (World, Arc<AtomicUsize>) {
+    let ready = Readiness::default();
+    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    let charged = Arc::new(AtomicUsize::new(0));
+    let bytes = Arc::clone(&charged);
+    let charge = Arc::new(move |len| {
+        bytes.fetch_add(len, Ordering::Relaxed);
+        true
+    });
+    let mode = InternetMode::Gateway { ready, charge, connect: Arc::new(|_, _| true) };
+    (world_internet(map.clone(), connected, dial_delay, None, mode), charged)
+}
+
+fn gateway_map(clients: &[u32]) -> Netmap {
+    let peers: Vec<_> = clients.iter().map(|id| peer(*id, false, false)).collect();
+    let mut map = netmap(&serde_json::Value::Array(peers), &[]);
+    map.me.exit = Some(i3t_model::netmap::ExitRole::default());
+    map.internet.clients = clients.iter().map(|id| node(*id)).collect();
+    map
+}
+
+/// 收紧端口白名单之后，已有的流的回包也不再转发、不再计费，等着建连的回包也一样。
+#[tokio::test]
+async fn narrowing_the_ports_stops_replies_of_existing_flows() {
+    let mut map = gateway_map(&[2]);
+    let (mut w, charged) = metered_gateway(&map, &[2], Duration::ZERO);
+    let remote = [11, 22, 33, 44];
+    let start = udp(B, remote, (43000, 8443), b"start");
+    let push = udp(remote, B, (8443, 43000), b"push");
+    w.peer_sends(2, internet_frame(&start));
+    assert_eq!(w.kernel_gets().await, start);
+    w.app_sends(push.clone());
+    assert_eq!(w.on_wire().await.0, node(2));
+    assert_eq!(w.flows.active(), 1);
+    let before = charged.load(Ordering::Relaxed);
+    map.me.exit.as_mut().unwrap().ports = Some(vec![443]);
+    w.netmap.send_replace(Arc::new(map));
+    tokio::time::timeout(SOON, async {
+        while w.flows.active() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("收紧的端口上的流不再算活跃");
+    w.app_sends(push);
+    w.nothing_on_wire().await;
+    assert_eq!(charged.load(Ordering::Relaxed), before, "不转发的回包不计费");
+}
+
+#[tokio::test]
+async fn replies_waiting_for_a_connection_follow_the_ports_at_the_time_they_leave() {
+    let mut map = gateway_map(&[2]);
+    let (mut w, _) = metered_gateway(&map, &[], Duration::from_millis(200));
+    let remote = [11, 22, 33, 44];
+    let push = udp(remote, B, (8443, 43000), b"push");
+    w.app_sends(push);
+    // 等引擎把回包放进等待队列，再收紧端口。
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    map.me.exit.as_mut().unwrap().ports = Some(vec![443]);
+    w.netmap.send_replace(Arc::new(map));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    w.nothing_on_wire().await;
+    let allowed = udp(remote, B, (443, 43001), b"allowed");
+    w.app_sends(allowed.clone());
+    assert_eq!(w.on_wire().await, (node(2), Bytes::from(internet_frame(&allowed))));
+}
+
+/// 网关重启之后流表是空的，内核的连接跟踪还认得原来的连接：回包照转，也记下来让更新等它；排空时同样照转。
+#[tokio::test]
+async fn the_gateway_counts_a_connection_it_only_sees_replies_of() {
+    let map = gateway_map(&[2]);
+    let (mut w, _) = metered_gateway(&map, &[2], Duration::ZERO);
+    let remote = [11, 22, 33, 44];
+    w.flows.set_draining(true);
+    let data = tcp(remote, B, (443, 43000), 0x18);
+    w.app_sends(data.clone());
+    assert_eq!(w.on_wire().await.1, Bytes::from(internet_frame(&data)));
+    assert_eq!(w.flows.active(), 1);
+    let ack = tcp(B, remote, (43000, 443), 0x10);
+    w.peer_sends(2, internet_frame(&ack));
+    assert_eq!(w.kernel_gets().await, ack, "排空时已有的连接照常收发");
+}
+
+/// 建连失败后的冷却期里丢掉的包：客户端不登记流、不让更新等；网关不计费。
+#[tokio::test]
+async fn packets_dropped_while_the_peer_is_refused_leave_no_trace() {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false)]), &[]);
+    map.internet.gateways = vec![node(2)];
+    let mut w = world_internet(map, &[], Duration::ZERO, None, client_of(node(2)));
+    w.net.0.refuse.lock().unwrap().insert(node(2));
+    let remote = [11, 22, 33, 44];
+    w.app_sends(udp(ME, remote, (43000, 443), b"init"));
+    w.nothing_on_wire().await;
+    w.app_sends(udp(ME, remote, (43001, 443), b"cooldown"));
+    w.nothing_on_wire().await;
+    assert_eq!(w.snapshot().sent_packets, 0);
+    assert_eq!(w.flows.active(), 0, "没发出去的包不让更新等");
+    assert_eq!(w.flows.recorded(), 1, "冷却期里的包不登记流");
+
+    let map = gateway_map(&[2]);
+    let (mut w, charged) = metered_gateway(&map, &[], Duration::ZERO);
+    w.net.0.refuse.lock().unwrap().insert(node(2));
+    let reply = udp(remote, B, (443, 43000), b"reply");
+    w.app_sends(reply.clone());
+    w.nothing_on_wire().await;
+    let first = charged.load(Ordering::Relaxed);
+    w.app_sends(reply);
+    w.nothing_on_wire().await;
+    assert_eq!(charged.load(Ordering::Relaxed), first, "冷却期里丢掉的回包不计费");
 }

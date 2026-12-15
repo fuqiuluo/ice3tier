@@ -572,13 +572,14 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
             if ip.is_fragment() || (ip.source() == self.index.own && !self.screen(&ip, frame)) {
                 return None;
             }
+            // 冷却期里发不出去的包先丢：不登记流，也不计费。
+            if self.internet.target(&ip, &self.index).is_some_and(|id| self.refused.get(&id).is_some_and(|until| Instant::now() < *until)) {
+                return None;
+            }
             let Some(id) = self.internet.route(&ip, &self.index) else {
                 self.log.note(&self.counters, Loss::NotAllowed, &ip.destination());
                 return None;
             };
-            if self.refused.get(&id).is_some_and(|until| Instant::now() < *until) {
-                return None;
-            }
             return Some((id, true));
         }
         if ip.source() != self.index.own {
@@ -724,6 +725,12 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
         self.counters.sent(packet.len());
     }
 
+    /// 排队等建连的透明上网的包，连接建好时还能不能发。
+    fn still_allowed(&self, peer: NodeId, frame: &[u8]) -> bool {
+        let Some(info) = self.index.by_id.get(&peer) else { return false };
+        matches!(PacketHeader::decode_internet(frame), Ok((PacketHeader::Whole, packet)) if self.internet.still_allowed(packet, *info, &self.index))
+    }
+
     /// 处理到 `peer` 的异步建连结果：成功则发送等待队列中的所有数据包，失败则回复“主机不可达”。
     fn dialed(&mut self, peer: NodeId, result: Result<(), OpenError>) {
         let Some(waiting) = self.waiting.remove(&peer) else { return };
@@ -733,8 +740,7 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
                 tracing::debug!(%peer, queued = waiting.frames.len(), "到对端的连接已建立，开始发送等待队列中的数据包");
                 self.index.follow(&mut self.netmap, &self.internet);
                 for frame in waiting.frames {
-                    if PacketHeader::is_internet(&frame) && !self.index.by_id.get(&peer).is_some_and(|info| self.internet.authorized(*info))
-                    {
+                    if PacketHeader::is_internet(&frame) && !self.still_allowed(peer, &frame) {
                         continue;
                     }
                     let len = frame.len() - 1;
