@@ -1773,6 +1773,25 @@ def internet_uplink(lab: Lab, work: Path, t: Checks) -> None:
     b.host.run("ip", "route", "add", "default", "via", "12.0.0.1", "dev", "up1", "metric", "50")
     back = eventually_value(lambda: seen(timeout=1), lambda value: value == leased, timeout=20)
     t.check("出口网卡的默认路由回来之后接着经它转发", back == leased, back + tail(b.read_log(), 8))
+    # 别的程序的规则查专用表 52911：网关撤掉表里自己的路由（不然本机流量会跟着走 up1），暂停转发；规则拿掉之后恢复。
+    b.host.run("ip", "rule", "add", "pref", "100", "lookup", "52911")
+    wait_until(lambda: not b.host.run("ip", "-4", "route", "show", "table", "52911", check=False).stdout.strip(),
+               timeout=15, what="有冲突时撤掉专用表里自己的路由")
+    t.check("专用表被别的规则引用时，网关本机流量仍走 up0，也不转发",
+            "dev up0" in b.host.run("ip", "-4", "route", "get", web.ip).stdout and not seen(timeout=1))
+    b.host.run("ip", "rule", "del", "pref", "100", "lookup", "52911")
+    back = eventually_value(lambda: seen(timeout=1), lambda value: value == leased, timeout=20)
+    t.check("冲突解除后接着经 up1 转发", back == leased, back + tail(b.read_log(), 8))
+    # 出口网卡的默认路由上设了 MTU（上级链路比网卡小）：专用表照抄，网关按它发"需要分片"，源是它的虚拟 IP。
+    b.host.run("ip", "route", "replace", "default", "via", "12.0.0.1", "dev", "up1", "metric", "50", "mtu", "1050")
+    wait_until(lambda: "mtu 1050" in b.host.run("ip", "-4", "route", "show", "table", "52911").stdout, timeout=15,
+               what="专用表抄上路由的 MTU")
+    probe = a.host.run("ping", "-M", "do", "-s", "1100", "-c", "2", "-i", "0.5", "-W", "2", web.ip, check=False)
+    learned = a.host.run("ip", "-4", "route", "get", web.ip).stdout
+    t.check("客户端按出口路由上的 MTU 收到需要分片", "mtu 1050" in learned or "mtu = 1050" in probe.stdout,
+            probe.stdout + probe.stderr + learned)
+    a.host.run("ip", "route", "flush", "cache")
+    b.host.run("ip", "route", "replace", "default", "via", "12.0.0.1", "dev", "up1", "metric", "50")
     # 专线的 MTU 比虚拟网卡（1280）小：网关转发时发"需要分片"，源是它的虚拟 IP。
     b.host.run("ip", "link", "set", "up1", "mtu", "1050")
     lablib.sh("ip", "-n", "core", "link", "set", "c2-office", "mtu", "1050")
