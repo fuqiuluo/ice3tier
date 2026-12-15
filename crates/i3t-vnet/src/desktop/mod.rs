@@ -196,12 +196,13 @@ fn clear_resolver(state: &mut Client, machine: &mut impl Machine) -> Result<(), 
 }
 
 /// 节点已经停下，只有用户确认后才会到这里。
-pub fn disable(machine: &mut impl Machine) -> Result<(), CommandError> {
+pub fn disable(machine: &mut impl Machine, root: &Path) -> Result<(), CommandError> {
     let mut locked = CLIENT.lock().expect("exit mutex poisoned");
-    if let Some(state) = locked.as_mut() {
-        state.guard.clear_dns(machine)?;
-        state.guard.remove(machine)?;
-    }
+    // 服务可能在上次清理过程中退出，持久规则和 PF 令牌仍在，进程内的许可已不存在。
+    let state = locked.get_or_insert_with(Client::default);
+    state.guard.init(root);
+    state.guard.clear_dns(machine)?;
+    state.guard.remove(machine)?;
     *locked = None;
     Ok(())
 }

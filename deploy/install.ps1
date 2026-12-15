@@ -941,7 +941,14 @@ namespace Ice3tier.Installer
         throw 'Administrator rights are required: open PowerShell with "Run as administrator" and run this again.'
     }
 
+    function Assert-ExitUnlocked {
+        if (Test-Path -LiteralPath (Join-Path $state 'internet.active') -ErrorAction Stop) {
+            throw 'Company exit protection is still active. Run i3t set exit-node off successfully before uninstalling.'
+        }
+    }
+
     if ($removing) {
+        Assert-ExitUnlocked
         $removed = $false
         if (Test-Path -LiteralPath $exe) {
             # Stops and removes the service, and what a node that was killed may have left behind (firewall rules, the
@@ -951,6 +958,7 @@ namespace Ice3tier.Installer
             if ($LASTEXITCODE -eq 0) {
                 $removed = $true
             } else {
+                Assert-ExitUnlocked
                 Write-Warning 'i3t service uninstall did not finish; removing the service by hand'
             }
             # Releases before `i3t service uninstall` cleaned up did not remove the firewall rules a killed node left
@@ -960,8 +968,10 @@ namespace Ice3tier.Installer
         if (-not $removed -and (Get-Service -Name $service -ErrorAction SilentlyContinue)) {
             # The program is gone, too old, or failed, and its service is still registered.
             Stop-Service -Name $service -Force -ErrorAction SilentlyContinue
+            Assert-ExitUnlocked
             & sc.exe delete $service | Out-Null
         }
+        Assert-ExitUnlocked
         Set-MachinePath $false
         if (Test-Path -LiteralPath $dir) {
             Say "Removing $dir"

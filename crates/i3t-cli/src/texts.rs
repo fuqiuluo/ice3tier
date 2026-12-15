@@ -362,6 +362,7 @@ pub struct Service {
     /// 卸载了，状态目录留着：目录。
     pub removed: fn(&str) -> String,
     /// 卸载了，连状态目录：目录。
+    pub exit_locked: &'static str,
     pub purged: fn(&str) -> String,
     pub started: &'static str,
     pub stopped: &'static str,
@@ -692,6 +693,7 @@ static ZH: Texts = Texts {
         },
         stopping: "停下服务",
         removed: |dir| format!("已卸载服务、删掉程序。节点的密钥和设置留在 {dir}（加 --purge 一起删）"),
+        exit_locked: "公司出口保护尚未完全解除。请先运行 i3t set exit-node off，确认成功后再卸载",
         purged: |dir| format!("已卸载服务、删掉程序和状态目录 {dir}"),
         started: "服务已启动。",
         stopped: "服务已停下。",
@@ -1045,6 +1047,7 @@ static EN: Texts = Texts {
         },
         stopping: "Stopping the service",
         removed: |dir| format!("Removed the service and the program. The node's key and settings stay in {dir} (--purge deletes them)"),
+        exit_locked: "Company exit protection is still active. Run i3t set exit-node off successfully before uninstalling",
         purged: |dir| format!("Removed the service, the program and the state directory {dir}"),
         started: "The service is started.",
         stopped: "The service is stopped.",

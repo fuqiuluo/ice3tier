@@ -116,7 +116,13 @@ impl Runtime {
         let lanes = usize::try_from(self.lanes.status().total.in_use).unwrap_or(usize::MAX);
         let forwarding =
             self.relay_activity.lock().expect("relay activity mutex poisoned").observe(&self.endpoint.relay_counters(), Instant::now());
-        Sample { ingress, exit, lanes, sole_relay_forwarding: forwarding && flows::is_only_relay(&self.netmap.borrow()) }
+        Sample {
+            ingress,
+            exit,
+            lanes,
+            internet: self.vnet.internet.active(),
+            sole_relay_forwarding: forwarding && flows::is_only_relay(&self.netmap.borrow()),
+        }
     }
 
     /// 报给 controller 的内容。`routes` 是完整的路由表，长连接自己挑要发的条目。

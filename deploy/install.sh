@@ -1225,7 +1225,18 @@ EOF
     fi
 }
 
+# Keep the service and state available for an explicit exit-node off, even during legacy fallback cleanup.
+require_exit_unlocked() {
+    marker="$STATE_DIR/internet.active"
+    if $SUDO test -L "$marker" || $SUDO test -e "$marker"; then
+        if $SUDO test -L "$marker" || ! $SUDO test -f "$marker" || ! printf server | $SUDO cmp -s - "$marker"; then
+            die "Company exit protection is still active. Run i3t set exit-node off successfully before uninstalling."
+        fi
+    fi
+}
+
 uninstall_node() {
+    require_exit_unlocked
     # The program removes what `i3t service install` put there: the service and its definition, the programs, what a
     # killed node left behind (firewall rules, the hosts block), and with --purge the state directory. The steps below
     # are for an install whose program is gone, or too old to know `i3t service`.
@@ -1235,17 +1246,20 @@ uninstall_node() {
         if $SUDO "$ROOT_BIN" "$@"; then
             return
         fi
+        require_exit_unlocked
         warn "i3t service uninstall did not finish; removing the rest by hand"
     fi
     if [ "$OS" = "macos" ]; then
         log "Stopping and removing the launchd daemon"
         $SUDO launchctl bootout "system/${LAUNCHD_LABEL}" 2>/dev/null || true
         launchd_wait_stopped
+        require_exit_unlocked
         $SUDO rm -f "$LAUNCHD_PLIST" "$NEWSYSLOG_CONF"
     elif has_systemd; then
         log "Stopping and disabling i3t.service"
         $SUDO systemctl disable --now i3t 2>/dev/null || true
-        $SUDO rm -f /etc/systemd/system/i3t.service
+        require_exit_unlocked
+        $SUDO rm -f /etc/systemd/system/i3t.service /etc/systemd/system/i3t-exit-guard.service
         $SUDO rm -rf /etc/systemd/system/i3t.service.d
         $SUDO rm -f /etc/polkit-1/rules.d/50-i3t-resolved.rules
         $SUDO systemctl daemon-reload
@@ -1259,6 +1273,7 @@ uninstall_node() {
     elif [ -x /usr/local/bin/i3t ]; then
         $SUDO /usr/local/bin/i3t network cleanup >/dev/null 2>&1 || true
     fi
+    require_exit_unlocked
     $SUDO rm -f /usr/local/bin/i3t
     $SUDO rm -rf "$ROOT_BIN_DIR" "$NODE_BIN_DIR" /opt/i3t/bin
     if [ "$PURGE" -eq 1 ]; then
