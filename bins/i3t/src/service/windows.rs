@@ -197,6 +197,7 @@ fn unregister() -> anyhow::Result<()> {
         return Ok(());
     };
     stop_and_wait(&service)?;
+    super::ensure_unlocked(&super::state_dir()?)?;
     service.delete().context(needs_admin)
 }
 

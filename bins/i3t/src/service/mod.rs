@@ -321,6 +321,13 @@ async fn running(target: &Target) -> Option<Running> {
     Some(Running { version, network })
 }
 
+fn ensure_unlocked(state: &Path) -> anyhow::Result<()> {
+    if i3t_agent::vnet::is_client(state) {
+        bail!(texts().service.exit_locked);
+    }
+    Ok(())
+}
+
 /// `i3t service uninstall`。
 ///
 /// # Errors
@@ -329,6 +336,8 @@ async fn running(target: &Target) -> Option<Running> {
 pub(crate) fn uninstall(purge: bool) -> anyhow::Result<ExitCode> {
     require_admin()?;
     let state = state_dir()?;
+    // 先检查，避免停掉用户用来解锁的服务。停下后再查一次，覆盖同时发生的首次启用。
+    ensure_unlocked(&state)?;
     platform::uninstall()?;
     // 停下的 Core 自己收拾了网卡和防火墙规则；被杀掉的留下的，在这里兜底。
     if let Err(error) = crate::network::cleanup() {
@@ -510,6 +519,19 @@ fn parse_version(said: &str) -> Option<Version> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uninstall_preserves_the_only_way_to_release_client_protection() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("internet.active");
+        ensure_unlocked(root.path()).unwrap();
+        for value in ["client", "releasing", "", "damaged"] {
+            std::fs::write(&marker, value).unwrap();
+            assert!(ensure_unlocked(root.path()).unwrap_err().to_string().contains("exit-node off"));
+        }
+        std::fs::write(&marker, "server").unwrap();
+        ensure_unlocked(root.path()).unwrap();
+    }
 
     #[test]
     fn the_version_is_read_off_what_version_prints() {

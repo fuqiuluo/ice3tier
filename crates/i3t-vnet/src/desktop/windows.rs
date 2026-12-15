@@ -91,7 +91,10 @@ impl Engine {
                 && (*f.filterCondition).conditionValue.r#type == FWP_UINT32
                 && (*f.filterCondition).conditionValue.Anonymous.uint32 == FWP_CONDITION_FLAG_IS_LOOPBACK;
             FwpmFreeMemory0((&raw mut filter).cast());
-            Ok(ok)
+            if !ok {
+                return Err(error(Program::Wfp, "unexpected filter at company exit key"));
+            }
+            Ok(true)
         }
     }
 
@@ -125,6 +128,26 @@ impl Engine {
 
     fn lock(&self) -> Result<(), CommandError> {
         self.transaction(|| self.stage_lock())
+    }
+
+    /// 显式关闭也能从旧版卸载留下的孤立阻断恢复。事务内逐项核实过滤器，键被别的规则占用就整笔回滚。
+    fn stage_unlock(&self) -> Result<(), CommandError> {
+        let mut found = false;
+        for i in 0..LAYERS.len() {
+            if self.blocked(i)? {
+                // SAFETY: 同一事务中已核实固定键、子层、方向、动作、持久性和条件。
+                result(unsafe { FwpmFilterDeleteByKey0(self.0, &GUID::from_u128(BASE + i as u128)) })?;
+                found = true;
+            }
+        }
+        if found {
+            // SAFETY: 子层属于刚才核实的过滤器，句柄有效。
+            let code = unsafe { FwpmSubLayerDeleteByKey0(self.0, &SUBLAYER) };
+            if code != FWP_E_SUBLAYER_NOT_FOUND as u32 {
+                result(code)?;
+            }
+        }
+        Ok(())
     }
 
     fn stage_lock(&self) -> Result<(), CommandError> {
@@ -311,21 +334,7 @@ impl Guard {
         self.permits = None;
         self.ids.clear();
         let engine = Engine::open(false)?;
-        engine.transaction(|| {
-            for i in 0..LAYERS.len() {
-                // SAFETY: 仅删除本程序的固定键，操作在 BFE 事务内完成。
-                let code = unsafe { FwpmFilterDeleteByKey0(engine.0, &GUID::from_u128(BASE + i as u128)) };
-                if code != FWP_E_FILTER_NOT_FOUND as u32 {
-                    result(code)?;
-                }
-            }
-            // SAFETY: 子层 GUID 固定且句柄有效。
-            let code = unsafe { FwpmSubLayerDeleteByKey0(engine.0, &SUBLAYER) };
-            if code != FWP_E_SUBLAYER_NOT_FOUND as u32 {
-                result(code)?;
-            }
-            Ok(())
-        })
+        engine.transaction(|| engine.stage_unlock())
     }
 
     pub(super) fn clear_dns(&self, _: &mut impl Machine) -> Result<(), CommandError> {

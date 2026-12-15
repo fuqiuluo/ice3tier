@@ -244,3 +244,23 @@ async fn transparent_packets_follow_new_limits_at_once() {
     assert!(!world.gw.exit.admit_ip_connect(node(LAPTOP), target), "每分钟只能建一次");
     assert!(!world.gw.exit.admit_ip_packet(1024), "超过了 1000 字节的配额");
 }
+
+#[tokio::test]
+async fn draining_refuses_transparent_connections_without_spending_the_budget() {
+    let world = World::new().await;
+    world
+        .gw
+        .update(|map| {
+            map.me.exit = Some(ExitRole { connects_per_minute: Some(1), ..ExitRole::default() });
+            map.internet.clients.push(node(LAPTOP));
+        })
+        .await;
+    let exit = &world.gw.exit;
+    let target = "11.0.0.21:443".parse().unwrap();
+    exit.set_draining(Some("upgrade".into()));
+    assert!(!exit.admit_ip_connect(node(LAPTOP), target));
+    assert!(exit.admit_ip_packet(128), "原有连接照常计费");
+    exit.set_draining(None);
+    assert!(exit.admit_ip_connect(node(LAPTOP), target));
+    assert!(!exit.admit_ip_connect(node(LAPTOP), target));
+}

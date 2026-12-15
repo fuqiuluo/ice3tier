@@ -155,6 +155,7 @@ struct World {
     netmap: watch::Sender<Arc<Netmap>>,
     counters: Arc<Counters>,
     engine: tokio::task::JoinHandle<Stopped>,
+    flows: InternetFlows,
 }
 
 fn netmap(peers: &serde_json::Value, no_vnet: &[u32]) -> Netmap {
@@ -212,9 +213,14 @@ fn world_internet(map: Netmap, connected: &[u32], dial_delay: Duration, underlay
     });
     let (netmap, netmap_rx) = watch::channel(Arc::new(map));
     let counters = Arc::new(Counters::default());
-    let engine =
-        tokio::spawn(Engine::new(Arc::clone(&device), Arc::new(net.clone()), netmap_rx, Arc::clone(&counters)).with_internet(mode).run());
-    World { app, kernel, wire, peers, net, device, netmap, counters, engine }
+    let flows = InternetFlows::default();
+    let engine = tokio::spawn(
+        Engine::new(Arc::clone(&device), Arc::new(net.clone()), netmap_rx, Arc::clone(&counters))
+            .with_internet(mode)
+            .with_internet_flows(flows.clone())
+            .run(),
+    );
+    World { app, kernel, wire, peers, net, device, netmap, counters, engine, flows }
 }
 
 impl World {
@@ -265,6 +271,82 @@ fn internet_frame(packet: &[u8]) -> Vec<u8> {
     let mut frame = whole(packet);
     PacketHeader::on_internet(&mut frame);
     frame
+}
+
+#[tokio::test]
+async fn draining_the_client_keeps_existing_flows_and_rejects_new_ones_until_cancelled() {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false)]), &[]);
+    map.internet.gateways = vec![node(2)];
+    let mut w = world_internet(map, &[2], Duration::ZERO, None, client_of(node(2)));
+    let remote = [11, 22, 33, 44];
+    let syn = tcp(ME, remote, (43000, 443), 0x02);
+    let ack = tcp(ME, remote, (43000, 443), 0x10);
+    let query = udp(ME, remote, (43001, 53), b"dns");
+    w.app_sends(syn.clone());
+    w.on_wire().await;
+    assert_eq!(w.flows.active(), 1);
+    w.flows.set_draining(true);
+    w.app_sends(syn);
+    w.app_sends(tcp(ME, remote, (43002, 443), 0x02));
+    w.app_sends(query.clone());
+    w.app_sends(ack.clone());
+    assert_eq!(w.on_wire().await.1, Bytes::from(internet_frame(&ack)));
+    assert_eq!(w.flows.active(), 1);
+    let rst = tcp(remote, ME, (443, 43000), 0x04);
+    w.peer_sends(2, internet_frame(&rst));
+    assert_eq!(w.kernel_gets().await, rst);
+    assert_eq!(w.flows.active(), 0);
+    w.flows.set_draining(false);
+    w.app_sends(query.clone());
+    assert_eq!(w.on_wire().await.1, Bytes::from(internet_frame(&query)));
+    assert_eq!(w.flows.active(), 1);
+    w.engine.abort();
+    assert!(w.engine.await.unwrap_err().is_cancelled());
+    assert_eq!(w.flows.active(), 0, "网卡关闭不会让更新继续等旧流");
+}
+
+#[tokio::test]
+async fn draining_the_gateway_separates_peers_and_charges_only_forwarded_packets() {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false), peer(3, false, false)]), &[]);
+    map.me.exit = Some(i3t_model::netmap::ExitRole::default());
+    map.internet.clients = vec![node(2), node(3)];
+    let ready = Readiness::default();
+    ready.set(Some(Arc::new([Ipv4Addr::from(ME)].into())));
+    let charged = Arc::new(AtomicUsize::new(0));
+    let bytes = Arc::clone(&charged);
+    let charge = Arc::new(move |len| {
+        bytes.fetch_add(len, Ordering::Relaxed);
+        true
+    });
+    let mode = InternetMode::Gateway { ready, charge, connect: Arc::new(|_, _| true) };
+    let mut w = world_internet(map.clone(), &[2, 3], Duration::ZERO, None, mode);
+    let remote = [11, 22, 33, 44];
+    let query = udp(B, remote, (43000, 443), b"hello");
+    let syn = tcp(B, remote, (43000, 443), 0x02);
+    w.peer_sends(2, internet_frame(&query));
+    w.peer_sends(2, internet_frame(&syn));
+    assert_eq!(w.kernel_gets().await, query);
+    assert_eq!(w.kernel_gets().await, syn);
+    assert_eq!(w.flows.active(), 2);
+    w.flows.set_draining(true);
+    w.peer_sends(3, internet_frame(&udp(C, remote, (43000, 443), b"other")));
+    w.peer_sends(2, internet_frame(&tcp(B, remote, (43001, 443), 0x02)));
+    w.peer_sends(2, internet_frame(&query));
+    assert_eq!(w.kernel_gets().await, query);
+    assert_eq!(charged.load(Ordering::Relaxed), query.len() * 2 + syn.len());
+    let rst = tcp(remote, B, (443, 43000), 0x04);
+    w.app_sends(rst.clone());
+    assert_eq!(w.on_wire().await.1, Bytes::from(internet_frame(&rst)));
+    assert_eq!(w.flows.active(), 1);
+    map.internet.clients.clear();
+    w.netmap.send_replace(Arc::new(map));
+    tokio::time::timeout(SOON, async {
+        while w.flows.active() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("即使没有后续报文，撤权的流也不再阻碍更新");
 }
 
 #[tokio::test]

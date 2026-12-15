@@ -41,7 +41,7 @@
 
 mod internet;
 use internet::Internet;
-pub use internet::{Gate, InternetMode, Readiness};
+pub use internet::{Gate, InternetFlows, InternetMode, Readiness};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::Ipv4Addr;
@@ -270,6 +270,7 @@ impl Index {
 /// 虚拟网卡数据包转发引擎。构造后调用 [`run`](Self::run) 启动。
 pub struct Engine<D, P> {
     mode: InternetMode,
+    flows: InternetFlows,
     device: Arc<D>,
     packets: Arc<P>,
     netmap: watch::Receiver<Arc<Netmap>>,
@@ -290,7 +291,7 @@ pub enum Stopped {
 impl<D: Device, P: Packets> Engine<D, P> {
     #[must_use]
     pub fn new(device: Arc<D>, packets: Arc<P>, netmap: watch::Receiver<Arc<Netmap>>, counters: Arc<Counters>) -> Self {
-        Self { device, packets, netmap, counters, mode: InternetMode::Off }
+        Self { device, packets, netmap, counters, mode: InternetMode::Off, flows: InternetFlows::default() }
     }
 
     #[must_use]
@@ -299,13 +300,20 @@ impl<D: Device, P: Packets> Engine<D, P> {
         self
     }
 
+    /// 让更新任务统计和排空透明流。网卡重建时复用同一份，旧引擎必须已经停止。
+    #[must_use]
+    pub fn with_internet_flows(mut self, flows: InternetFlows) -> Self {
+        self.flows = flows;
+        self
+    }
+
     /// 并发运行出站与入站转发循环，直至虚拟网卡读取失败或连接层关闭。丢弃该 future 即可停止。
     pub async fn run(self) -> Stopped {
         let replies = Arc::new(Mutex::new(Replies::default()));
         let underlay_port = self.packets.underlay_port();
-        let internet = Internet::new(self.mode);
+        let internet = Arc::new(Internet { mode: self.mode, flows: self.flows });
         let mut outbound = Outbound {
-            internet: internet.clone(),
+            internet: Arc::clone(&internet),
             device: Arc::clone(&self.device),
             sender: self.packets.packet_sender(),
             netmap: self.netmap.clone(),
@@ -374,7 +382,7 @@ struct Waiting {
 }
 
 struct Outbound<D, S> {
-    internet: Internet,
+    internet: Arc<Internet>,
     device: Arc<D>,
     sender: S,
     netmap: watch::Receiver<Arc<Netmap>>,
@@ -429,6 +437,12 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
                 read = self.device.recv(&mut buf[1..]) => Event::Read(read),
                 Some((peer, result)) = dialed.recv() => Event::Dialed(peer, result),
                 () = until(deadline) => Event::BundlesDue,
+                // 撤权后可能再也没有报文。主动清掉相关透明流，不能让空闲更新等到 TCP 超时。
+                Ok(()) = self.netmap.changed(), if !matches!(self.internet.mode, InternetMode::Off) => {
+                    self.index = Index::of(&self.netmap.borrow_and_update());
+                    self.internet.updated(&self.index);
+                    continue;
+                }
             };
             let mut broken = None;
             match event {
@@ -750,7 +764,7 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
 }
 
 struct Inbound<D, P> {
-    internet: Internet,
+    internet: Arc<Internet>,
     line_pieces: Reassembly,
     device: Arc<D>,
     packets: Arc<P>,

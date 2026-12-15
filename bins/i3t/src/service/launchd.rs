@@ -146,6 +146,7 @@ fn bootout() -> anyhow::Result<()> {
 pub(super) fn uninstall() -> anyhow::Result<()> {
     say(texts().service.stopping);
     bootout()?;
+    super::ensure_unlocked(&super::state_dir()?)?;
     if let Some(dir) = place::existing(Path::new(PLISTS))? {
         dir.remove(PLIST)?;
     }

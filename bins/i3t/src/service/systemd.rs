@@ -253,6 +253,7 @@ pub(super) fn uninstall() -> anyhow::Result<()> {
     say(texts().service.stopping);
     // 没有装过时它失败，不要紧。停下时单元的 ExecStopPost 以服务账户清理过一次残留的规则。
     succeeds("systemctl", &["disable", "--now", UNIT]);
+    super::ensure_unlocked(&super::state_dir()?)?;
     if let Some(units) = place::existing(Path::new(UNITS))? {
         units.remove(UNIT)?;
         units.remove(GUARD)?;

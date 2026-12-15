@@ -438,6 +438,7 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
                 local: &local_tx,
                 config: &config,
                 drain: &mut drain,
+                vnet: &vnet,
                 updater: updater.as_deref(),
                 awaiting_confirmation,
                 performance: Tuned { current: performance, threads, report: &performance_tx },
@@ -510,6 +511,7 @@ struct Managed<'a> {
     local: &'a watch::Sender<Arc<Netmap>>,
     config: &'a Config,
     drain: &'a mut Drain,
+    vnet: &'a Vnet,
     updater: Option<&'a Updater>,
     /// 当前运行的是刚替换上线、尚未确认的新版本。
     awaiting_confirmation: bool,
@@ -571,6 +573,7 @@ impl Managed<'_> {
             local,
             config,
             drain,
+            vnet,
             updater,
             mut awaiting_confirmation,
             mut performance,
@@ -619,6 +622,7 @@ impl Managed<'_> {
                         tracing::info!("更新已取消或中止，恢复接受新流");
                     }
                     let detail = drain.detail();
+                    vnet.internet.set_draining(draining);
                     exit.set_draining(detail.clone());
                     access.set_draining(detail);
                     // 对端不再在和本节点之间的 lane 上开新的流；已经开过来的照样被出口和入口按排空拒绝。

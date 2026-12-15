@@ -17,7 +17,8 @@ impl Scope {
             // SAFETY: 会话有效。完整阻断只暂存，测试中绝不提交这笔事务。
             unsafe {
                 result(FwpmTransactionBegin0(dry.0, 0)).unwrap();
-                let staged = dry.stage_lock().and_then(|()| dry.stage_lock());
+                let staged =
+                    dry.stage_lock().and_then(|()| dry.stage_lock()).and_then(|()| dry.stage_unlock()).and_then(|()| dry.stage_unlock());
                 result(FwpmTransactionAbort0(dry.0)).unwrap();
                 staged.unwrap();
             }

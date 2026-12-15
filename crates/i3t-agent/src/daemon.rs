@@ -906,6 +906,12 @@ impl Core {
             _ => None,
         });
         if let Some(Some(id)) = selection {
+            if crate::vnet::releasing(self.shared.state.path()) {
+                return Err((
+                    ErrorCode::BadRequest,
+                    "Finish removing the previous exit protection with i3t set exit-node off first".to_owned(),
+                ));
+            }
             let map = self.shared.netmap().map_err(|error| internal(t, &format!("{error:#}")))?;
             let Some(map) = map.filter(|map| map.exit_candidates().any(|candidate| candidate == id)) else {
                 return Err((ErrorCode::BadRequest, format!("exit-node {id} is not an available authorized gateway")));
@@ -932,7 +938,7 @@ impl Core {
             }
             // 首次切换先保护直出。后续切换沿用原来的保护，直到新 TUN 就绪。
             let root = state.path().to_owned();
-            tokio::task::spawn_blocking(move || crate::vnet::prepare_internet(&root, config.network, false)).await??;
+            tokio::task::spawn_blocking(move || crate::vnet::select_client(&root, config.network)).await??;
             // 保护已经生效。持久化失败时保留标记和阻断，不能自动恢复直连。
             crate::state::replace_config_file(&path, updated.as_bytes())?;
             Ok(())

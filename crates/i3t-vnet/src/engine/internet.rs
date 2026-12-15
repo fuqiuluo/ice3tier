@@ -67,14 +67,43 @@ impl Gate {
     }
 }
 
+/// 节点和引擎共享的透明流表。排空标志跟随节点，流表只在本次引擎运行期间有效。
 #[derive(Clone, Default)]
+pub struct InternetFlows(Arc<Mutex<Flows>>);
+
+impl InternetFlows {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Flows> {
+        self.0.lock().expect("internet mutex poisoned")
+    }
+
+    /// 进入排空后只继续已有的会话。拒绝新流和登记流在同一把锁下完成。
+    pub fn set_draining(&self, draining: bool) {
+        self.lock().draining = draining;
+    }
+
+    /// 自动更新等它归零。即使没有后续报文也要回收过期记录。
+    #[must_use]
+    pub fn active(&self) -> usize {
+        let mut flows = self.lock();
+        flows.sweep(Instant::now());
+        flows.entries.len()
+    }
+}
+
 pub(super) struct Internet {
     pub mode: InternetMode,
-    flows: Arc<Mutex<Flows>>,
+    pub flows: InternetFlows,
+}
+
+impl Drop for Internet {
+    fn drop(&mut self) {
+        self.flows.lock().entries.clear();
+    }
 }
 
 #[derive(Default)]
 struct Flows {
+    draining: bool,
     entries: HashMap<Flow, Lifetime>,
     swept: Option<Instant>,
 }
@@ -105,19 +134,37 @@ impl Lifetime {
 }
 
 impl Flows {
-    fn remember(&mut self, flow: Flow, flags: u8, now: Instant) -> bool {
-        if flow.protocol == TCP && flags & RST != 0 {
-            self.entries.remove(&flow);
-            return true;
-        }
+    fn sweep(&mut self, now: Instant) {
         if self.swept.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5)) {
             self.entries.retain(|_, life| life.deadline > now);
             self.swept = Some(now);
+        }
+    }
+
+    fn remember(&mut self, flow: Flow, flags: u8, now: Instant) -> bool {
+        self.admit(flow, flags, now, || true)
+    }
+
+    fn admit(&mut self, flow: Flow, flags: u8, now: Instant, allow: impl FnOnce() -> bool) -> bool {
+        self.sweep(now);
+        if self.draining && (flags & SYN != 0 || self.entries.get(&flow).is_none_or(|life| life.deadline <= now)) {
+            return false;
+        }
+        if flow.protocol == TCP && flags & RST != 0 {
+            if !allow() {
+                return false;
+            }
+            self.entries.remove(&flow);
+            return true;
         }
         // 留出 DNS 等非 TCP 流量的容量。满时不能挤掉仍有回包的连接。
         let protocol = flow.protocol;
         let limit = if protocol == TCP { MAX_FLOWS - 1024 } else { MAX_FLOWS };
         if self.entries.len() >= limit && !self.entries.contains_key(&flow) {
+            return false;
+        }
+        // 只有通过预算和配额检查的包才能创建或续期，排空丢弃的包也不计费。
+        if !allow() {
             return false;
         }
         let life = self.entries.entry(flow).or_insert(Lifetime { deadline: now, closing: false });
@@ -162,8 +209,10 @@ fn idle(protocol: u8) -> Duration {
     Duration::from_secs(if protocol == UDP { 180 } else { 30 })
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Flow {
+    peer: NodeId,
+    local: Ipv4Addr,
     remote: Ipv4Addr,
     protocol: u8,
     local_port: u16,
@@ -172,7 +221,7 @@ struct Flow {
 
 impl Flow {
     // ICMP 差错里可能只引用了 8 字节 TCP 头，仍然足够取端口。
-    fn of(ip: &Ipv4<'_>, reply: bool) -> Option<Self> {
+    fn of(ip: &Ipv4<'_>, reply: bool, peer: NodeId) -> Option<Self> {
         let bytes = ip.payload();
         if ip.is_fragment() || ip.header_len() != 20 || bytes.len() < 8 {
             return None;
@@ -188,44 +237,64 @@ impl Flow {
             }
             _ => return None,
         };
-        Some(Self { remote: if reply { ip.source() } else { ip.destination() }, protocol: ip.protocol(), local_port, remote_port })
+        Some(Self {
+            peer,
+            local: if reply { ip.destination() } else { ip.source() },
+            remote: if reply { ip.source() } else { ip.destination() },
+            protocol: ip.protocol(),
+            local_port,
+            remote_port,
+        })
     }
 }
 
-fn request(ip: &Ipv4<'_>, index: &Index) -> Option<Flow> {
-    let flow = Flow::of(ip, false)?;
+fn request(ip: &Ipv4<'_>, index: &Index, peer: NodeId) -> Option<Flow> {
+    let flow = Flow::of(ip, false, peer)?;
     if not_public(flow.remote).is_some() || index.cidr.contains(&flow.remote) || matches!(ip.conversation(), Conversation::Other) {
         return None;
     }
     Some(flow)
 }
 
-fn response(ip: &Ipv4<'_>, own: Ipv4Addr, index: &Index) -> Option<Flow> {
+fn response(ip: &Ipv4<'_>, own: Ipv4Addr, index: &Index, peer: NodeId) -> Option<Flow> {
     if ip.destination() != own || ip.is_fragment() || ip.header_len() != 20 || index.cidr.contains(&ip.source()) {
         return None;
     }
     if ip.is_icmp_error() {
         let quote = ip.quoted()?;
-        return (quote.source() == own).then(|| Flow::of(&quote, false)).flatten();
+        return (quote.source() == own).then(|| Flow::of(&quote, false, peer)).flatten();
     }
     if matches!(ip.conversation(), Conversation::TcpOpen | Conversation::Other) || not_public(ip.source()).is_some() {
         return None;
     }
-    Flow::of(ip, true)
+    Flow::of(ip, true, peer)
+}
+
+fn reply_kind(ip: &Ipv4<'_>) -> Reply {
+    if ip.is_icmp_error() {
+        Reply::Error
+    } else if ip.protocol() == TCP {
+        Reply::Tcp(ip.payload()[13])
+    } else {
+        Reply::Other
+    }
 }
 
 impl Internet {
-    pub(super) fn new(mode: InternetMode) -> Self {
-        Self { mode, ..Self::default() }
-    }
-
     /// 撤权（或者网关从 netmap 里没了）时清掉流表，之后的回包一律不收。网关暂时报告没装虚拟网卡不算撤权：
     /// 那时发不出也收不到，等它恢复，原来的连接还能接着用。
     pub(super) fn updated(&self, index: &Index) {
-        if let InternetMode::Client { gateway, .. } = &self.mode
-            && !index.by_id.get(gateway).is_some_and(|peer| peer.gateway)
-        {
-            self.flows.lock().expect("internet mutex poisoned").entries.clear();
+        match &self.mode {
+            InternetMode::Client { gateway, .. } if !index.by_id.get(gateway).is_some_and(|peer| peer.gateway) => {
+                self.flows.lock().entries.clear();
+            }
+            InternetMode::Gateway { .. } => {
+                self.flows.lock().entries.retain(|flow, _| {
+                    index.by_id.get(&flow.peer).is_some_and(|peer| peer.client && peer.ip == flow.local)
+                        && index.ports.as_ref().is_none_or(|ports| flow.protocol != ICMP && ports.contains(&flow.remote_port))
+                });
+            }
+            _ => {}
         }
     }
 
@@ -251,9 +320,9 @@ impl Internet {
                 if !self.authorized(*peer) || ip.source() != index.own {
                     return None;
                 }
-                let flow = request(ip, index)?;
+                let flow = request(ip, index, peer.id)?;
                 let flags = if flow.protocol == TCP { ip.payload()[13] } else { 0 };
-                self.flows.lock().expect("internet mutex poisoned").remember(flow, flags, now).then_some(*gateway)
+                self.flows.lock().remember(flow, flags, now).then_some(*gateway)
             }
             InternetMode::Gateway { charge, .. } => {
                 // 暂停期间流表和内核的连接跟踪都留着，恢复后原来的连接接着用。
@@ -261,8 +330,17 @@ impl Internet {
                 if !self.authorized(*peer) {
                     return None;
                 }
-                response(ip, peer.ip, index)?;
-                charge(ip.len()).then_some(peer.id)
+                let flow = response(ip, peer.ip, index, peer.id)?;
+                // 回程由内核连接跟踪决定。这里同步寿命，尤其是只收不发的 UDP 和对端发来的 TCP RST。
+                let mut flows = self.flows.lock();
+                if flows.draining && flows.entries.get(&flow).is_none_or(|life| life.deadline <= now) {
+                    return None;
+                }
+                if !charge(ip.len()) {
+                    return None;
+                }
+                flows.accept(&flow, reply_kind(ip), now);
+                Some(peer.id)
             }
         }
     }
@@ -278,27 +356,23 @@ impl Internet {
                 if ip.source() != peer.ip || local.contains(&ip.destination()) {
                     return false;
                 }
-                let Some(flow) = request(ip, index) else { return false };
+                let Some(flow) = request(ip, index, peer.id) else { return false };
                 if let Some(ports) = &index.ports
                     && (flow.protocol == ICMP || !ports.contains(&flow.remote_port))
                 {
                     return false;
                 }
-                if matches!(ip.conversation(), Conversation::TcpOpen) && !connect(peer.id, (flow.remote, flow.remote_port).into()) {
-                    return false;
-                }
-                charge(ip.len())
+                let flags = if flow.protocol == TCP { ip.payload()[13] } else { 0 };
+                self.flows.lock().admit(flow, flags, Instant::now(), || {
+                    if matches!(ip.conversation(), Conversation::TcpOpen) && !connect(peer.id, (flow.remote, flow.remote_port).into()) {
+                        return false;
+                    }
+                    charge(ip.len())
+                })
             }
             InternetMode::Client { .. } => {
-                let Some(flow) = response(ip, index.own, index) else { return false };
-                let reply = if ip.is_icmp_error() {
-                    Reply::Error
-                } else if ip.protocol() == TCP {
-                    Reply::Tcp(ip.payload()[13])
-                } else {
-                    Reply::Other
-                };
-                self.flows.lock().expect("internet mutex poisoned").accept(&flow, reply, Instant::now())
+                let Some(flow) = response(ip, index.own, index, peer.id) else { return false };
+                self.flows.lock().accept(&flow, reply_kind(ip), Instant::now())
             }
         }
     }
@@ -309,7 +383,29 @@ mod tests {
     use super::*;
 
     fn key(port: u16) -> Flow {
-        Flow { remote: Ipv4Addr::new(11, 0, 0, 1), protocol: TCP, local_port: port, remote_port: 443 }
+        Flow {
+            peer: NodeId::new(2).expect("nonzero"),
+            local: Ipv4Addr::new(10, 66, 0, 2),
+            remote: Ipv4Addr::new(11, 0, 0, 1),
+            protocol: TCP,
+            local_port: port,
+            remote_port: 443,
+        }
+    }
+
+    #[test]
+    fn idle_sampling_expires_flows_without_a_further_packet() {
+        let table = InternetFlows::default();
+        let now = Instant::now();
+        let past = now - Duration::from_secs(181);
+        let stream = Flow { protocol: UDP, ..key(42) };
+        assert!(table.lock().remember(stream, 0, past));
+        table.set_draining(true);
+        assert_eq!(table.active(), 0);
+        assert!(!table.lock().remember(stream, 0, now));
+        table.set_draining(false);
+        assert!(!table.lock().admit(stream, 0, now, || false));
+        assert_eq!(table.active(), 0, "配额拒绝的会话不算活跃");
     }
 
     #[test]

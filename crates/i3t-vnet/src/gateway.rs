@@ -134,6 +134,12 @@ fn emergency(rule: &serde_json::Value) -> bool {
 
 fn policy(machine: &mut impl Machine, family: &str, plan: Option<&Plan>, mark: u32, installing: bool) -> Result<Policy, CommandError> {
     let mut out = Policy::default();
+    inspect_rules(machine, family, mark, installing, &mut out)?;
+    inspect_routes(machine, family, plan, installing, &mut out)?;
+    Ok(out)
+}
+
+fn inspect_rules(machine: &mut impl Machine, family: &str, mark: u32, installing: bool, out: &mut Policy) -> Result<(), CommandError> {
     for rule in rules(machine, family)? {
         if emergency(&rule) {
             out.emergency = true;
@@ -161,6 +167,16 @@ fn policy(machine: &mut impl Machine, family: &str, plan: Option<&Plan>, mark: u
             }
         }
     }
+    Ok(())
+}
+
+fn inspect_routes(
+    machine: &mut impl Machine,
+    family: &str,
+    plan: Option<&Plan>,
+    installing: bool,
+    out: &mut Policy,
+) -> Result<(), CommandError> {
     let raw = run(machine, Program::Ip, &format!("-j {family} route show table all"))?;
     let routes: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(|e| error(e.to_string()))?;
     for route in routes.iter().filter(|r| in_table(r)) {
@@ -177,7 +193,7 @@ fn policy(machine: &mut impl Machine, family: &str, plan: Option<&Plan>, mark: u
             return Err(error(format!("{family} route table 52913 already in use")));
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 // 三层保护各自安装。策略冲突不能跳过防火墙，nft 失败不能撤掉已经生效的禁止路由。`plan` 只用来认出本程序装的那条
@@ -380,35 +396,57 @@ chain translate {{
     }
 }
 
-/// TUN 的默认路由随网卡一起释放。卸载时先去掉策略规则，最后解开直出限制。
-pub fn disable(machine: &mut impl Machine, client_mark: Option<u32>) -> Result<(), CommandError> {
-    // 即使安装被同名外部资源拒绝，也要允许用户明确撤销已生效的部分。
-    // 清理网关时尤其不能拆任何仍在生效的客户端阻断。
-    let remove = read_table(machine)?.is_some_and(|table| ours(&table) && table.contains("chain protect {") == client_mark.is_some());
-    if let Some(mark) = client_mark {
-        for family in ["-4", "-6"] {
-            let existing = policy(machine, family, None, mark, false)?;
-            if existing.legacy {
-                run(machine, Program::Ip, &format!("{family} rule del {LEGACY}"))?;
-            }
-            if existing.bypass {
-                run(machine, Program::Ip, &format!("{family} rule del {}", bypass(mark)))?;
-            }
-            if existing.emergency {
-                run(machine, Program::Ip, &format!("{family} rule del {EMERGENCY}"))?;
-            }
-            if existing.lookup {
-                run(machine, Program::Ip, &format!("{family} rule del {RULE}"))?;
-            }
-            if existing.block {
-                run(machine, Program::Ip, &format!("{family} route del {BLOCK}"))?;
-            }
+/// 首次选择前只读探测清理所需的工具和内核接口。已有保护的恢复不经过这里，缺一项也要装其余各层。
+///
+/// # Errors
+///
+/// 无法查询 nft 表或任一地址族的策略规则和路由。
+pub fn preflight(machine: &mut impl Machine, mark: u32) -> Result<(), CommandError> {
+    read_table(machine)?;
+    for family in ["-4", "-6"] {
+        policy(machine, family, None, mark, false)?;
+    }
+    Ok(())
+}
+
+fn remove_policy(machine: &mut impl Machine, family: &str, mark: u32) -> Result<(), CommandError> {
+    // 一张表读不出来也要撤掉能核实的规则，尤其是装专用路由失败时留下的紧急阻断。
+    let mut existing = Policy::default();
+    let rules = inspect_rules(machine, family, mark, false, &mut existing);
+    let routes = inspect_routes(machine, family, None, false, &mut existing);
+    let mut result = rules.and(routes);
+    for (present, item, rule) in [
+        (existing.legacy, "rule", LEGACY),
+        (existing.bypass, "rule", bypass(mark).as_str()),
+        (existing.emergency, "rule", EMERGENCY),
+        (existing.lookup, "rule", RULE),
+        (existing.block, "route", BLOCK),
+    ] {
+        if present {
+            result = result.and(run(machine, Program::Ip, &format!("{family} {item} del {rule}")).map(|_| ()));
         }
     }
-    if remove {
+    result
+}
+
+fn remove_table(machine: &mut impl Machine, client: bool) -> Result<(), CommandError> {
+    if read_table(machine)?.is_some_and(|table| ours(&table) && table.contains("chain protect {") == client) {
         run(machine, Program::Nft, &format!("delete table inet {TABLE}"))?;
     }
     Ok(())
+}
+
+/// 显式关闭逐层尝试清理，保留第一个错误供调用者重试。网关清理绝不拆客户端阻断。
+///
+/// # Errors
+///
+/// 任意一层无法核实或删除。
+pub fn disable(machine: &mut impl Machine, client_mark: Option<u32>) -> Result<(), CommandError> {
+    let Some(mark) = client_mark else { return remove_table(machine, false) };
+    let v4 = remove_policy(machine, "-4", mark);
+    let v6 = remove_policy(machine, "-6", mark);
+    let firewall = remove_table(machine, true);
+    v4.and(v6).and(firewall)
 }
 
 #[cfg(test)]
@@ -421,14 +459,25 @@ mod tests {
         rules: Option<String>,
         routes: Option<String>,
         mutations: Vec<String>,
+        missing: Option<Program>,
+        fail_v4: bool,
     }
 
     impl Machine for System {
         fn run(&mut self, program: Program, args: &[String], input: Option<&str>) -> Result<String, CommandError> {
             let cmd = args.join(" ");
+            if self.missing == Some(program) {
+                return Err(CommandError::Missing(program));
+            }
+            if self.fail_v4 && cmd == "-j -4 rule show" {
+                return Err(error("IPv4 unavailable"));
+            }
             match (program, cmd.as_str()) {
                 (Program::Ip, "-j -4 rule show") => Ok(self.rules.clone().unwrap_or_else(|| "[]".into())),
                 (Program::Ip, "-j -4 route show table all") => Ok(self.routes.clone().unwrap_or_else(|| "[]".into())),
+                (Program::Ip, "-j -6 rule show") if self.fail_v4 => {
+                    Ok(r#"[{"priority":1,"action":"prohibit","iif":"lo","src":"all","protocol":213}]"#.into())
+                }
                 (Program::Ip, "-j -6 rule show" | "-j -6 route show table all") => Ok("[]".into()),
                 (Program::Nft, "list table inet i3t_internet") => Ok(self.nft.clone()),
                 (Program::Nft, "-f -") if input.is_some() => Err(error("failure while replacing nft rules")),
@@ -581,6 +630,42 @@ mod tests {
         assert!(ClientRules::new(1).protect(&mut ns, Some(&plan)).is_err());
         assert!(ns.commands.contains(&format!("-6 rule add {EMERGENCY}")), "{:?}", ns.commands);
         assert!(ns.table().contains("policy drop") && !ns.permits() && !ns.tunnel_route);
+    }
+
+    #[test]
+    fn missing_tools_fail_before_first_activation_but_do_not_prevent_other_cleanup() {
+        for missing in [Program::Nft, Program::Ip] {
+            let mut sys = System {
+                nft: our_table(),
+                routes: Some(r#"[{"type":"prohibit","dst":"default","table":"52913","metric":32000,"protocol":"213"}]"#.into()),
+                missing: Some(missing),
+                ..System::default()
+            };
+            assert_eq!(preflight(&mut sys, 1), Err(CommandError::Missing(missing)));
+            assert!(sys.mutations.is_empty());
+            assert_eq!(disable(&mut sys, Some(1)), Err(CommandError::Missing(missing)));
+            let expected = if missing == Program::Nft { format!("-4 route del {BLOCK}") } else { format!("delete table inet {TABLE}") };
+            assert_eq!(sys.mutations, [expected]);
+        }
+    }
+
+    #[test]
+    fn cannot_read_routes_but_can_still_withdraw_emergency_block() {
+        let mut sys = System {
+            rules: Some(r#"[{"priority":1,"action":"prohibit","iif":"lo","src":"all","protocol":213}]"#.into()),
+            routes: Some("unreadable".into()),
+            nft: our_table(),
+            ..System::default()
+        };
+        assert!(disable(&mut sys, Some(1)).is_err());
+        assert_eq!(sys.mutations, [format!("-4 rule del {EMERGENCY}"), format!("delete table inet {TABLE}")]);
+    }
+
+    #[test]
+    fn ipv4_failure_does_not_strand_ipv6_or_the_firewall() {
+        let mut sys = System { nft: our_table(), fail_v4: true, ..System::default() };
+        assert!(disable(&mut sys, Some(1)).is_err());
+        assert_eq!(sys.mutations, [format!("-6 rule del {EMERGENCY}"), format!("delete table inet {TABLE}")]);
     }
 
     #[test]

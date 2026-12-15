@@ -27,7 +27,7 @@ use i3t_model::Netmap;
 use i3t_model::control::{Firewall, NameService, RuleState, VnetCause, VnetReport, VnetState};
 use i3t_model::netmap::ForwardProtocol;
 use i3t_vnet::device::{DeviceError, DeviceSpec, Platform, Tun};
-use i3t_vnet::engine::{Counters, Engine, Gate, InternetMode, Readiness, Stopped};
+use i3t_vnet::engine::{Counters, Engine, Gate, InternetFlows, InternetMode, Readiness, Stopped};
 use i3t_vnet::machine::{Shell, missing_privilege};
 use i3t_vnet::names::Names;
 use i3t_vnet::plan::Plan;
@@ -88,7 +88,7 @@ mod client {
     pub(super) fn permit(shell: &mut Shell, tunnel: Option<(&Plan, Option<Ipv4Addr>)>) -> Result<(), CommandError> {
         rules().permit(shell, tunnel)
     }
-    pub(super) fn disable(shell: &mut Shell) -> Result<(), CommandError> {
+    pub(super) fn disable(shell: &mut Shell, _: &std::path::Path) -> Result<(), CommandError> {
         gateway::disable(shell, Some(BYPASS_MARK))?;
         *rules() = ClientRules::new(BYPASS_MARK);
         Ok(())
@@ -121,6 +121,7 @@ impl Status {
 
 /// 虚拟网卡这一部分。丢弃它不拆系统里的东西，要调用 [`Vnet::stop`]（上报的一方和停的一方都拿着它，所以停只要共享的引用）。
 pub(crate) struct Vnet {
+    pub(crate) internet: InternetFlows,
     status: watch::Receiver<Status>,
     counters: Arc<Counters>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
@@ -141,6 +142,7 @@ impl Vnet {
         own_listeners: OwnListeners,
     ) -> Self {
         let counters = Arc::new(Counters::default());
+        let internet = InternetFlows::default();
         let (stop_tx, stop) = oneshot::channel();
         let (status_tx, status) = watch::channel(Status::of(VnetState::Off));
         let task = if !network.enabled {
@@ -156,6 +158,7 @@ impl Vnet {
                 endpoint,
                 own_listeners,
                 counters: Arc::clone(&counters),
+                internet: internet.clone(),
                 gateway,
                 mode,
                 dns: network.exit_dns,
@@ -165,7 +168,7 @@ impl Vnet {
             };
             Some(tokio::spawn(supervise(parts, status_tx, stop)))
         };
-        Self { status, counters, stop: Mutex::new(Some(stop_tx)), task: Mutex::new(task) }
+        Self { status, counters, internet, stop: Mutex::new(Some(stop_tx)), task: Mutex::new(task) }
     }
 
     /// 现在的状态和这次运行以来的计数。
@@ -223,7 +226,7 @@ trait Backend {
     fn route(&mut self, plan: &Plan, dns: Option<Ipv4Addr>) -> Result<(), CommandError>;
     /// 放行经网卡的业务（`Some`），或者收回（`None`）。
     fn permit(&mut self, tunnel: Option<(&Plan, Option<Ipv4Addr>)>) -> Result<(), CommandError>;
-    fn disable(&mut self) -> Result<(), CommandError>;
+    fn disable(&mut self, root: &std::path::Path) -> Result<(), CommandError>;
     fn node_started(&mut self, port: u16) -> Result<(), CommandError>;
     fn node_stopped(&mut self) -> Result<(), CommandError>;
 }
@@ -250,8 +253,8 @@ impl Backend for System {
     fn permit(&mut self, tunnel: Option<(&Plan, Option<Ipv4Addr>)>) -> Result<(), CommandError> {
         client::permit(&mut Shell, tunnel)
     }
-    fn disable(&mut self) -> Result<(), CommandError> {
-        client::disable(&mut Shell)
+    fn disable(&mut self, root: &std::path::Path) -> Result<(), CommandError> {
+        client::disable(&mut Shell, root)
     }
     fn node_started(&mut self, port: u16) -> Result<(), CommandError> {
         client::start_node(port)
@@ -292,11 +295,15 @@ impl Antispoof {
     }
 }
 
-/// 阻断此刻该是什么样子。
+/// 和 internet.active 的内容对应。只有明确关闭才进入 Releasing，巡检和冷启动都只能接着清理。
+enum Protection {
+    Off,
+    On,
+    Releasing(PathBuf),
+}
+
 struct ClientLock {
-    /// 阻断应当生效：写下 `internet.active` 的 client 标记之后置位，规则撤销之后才清除。规则装不上时也是置位的，
-    /// 巡检一直重试。
-    on: bool,
+    state: Protection,
     /// 现在的网卡和它的出口设置。网卡建好就登记，不管第一次配置成没成；巡检据此补齐路由和放行，网卡关闭时注销。
     tunnel: Option<Tunnel>,
 }
@@ -319,28 +326,64 @@ impl Drop for Tunnel {
 
 impl ClientLock {
     const fn new() -> Self {
-        Self { on: false, tunnel: None }
+        Self { state: Protection::Off, tunnel: None }
+    }
+
+    fn on(&self) -> bool {
+        matches!(self.state, Protection::On)
     }
 
     fn routed(&self) -> bool {
-        self.on && self.tunnel.as_ref().is_some_and(|tunnel| tunnel.ready.is_open())
+        self.on() && self.tunnel.as_ref().is_some_and(|tunnel| tunnel.ready.is_open())
     }
 
     /// 上锁：先让底层 socket 绕开，再装阻断。只有经网卡之外的放行（节点自己的 UDP、控制器和中继的连接）。
     fn engage(&mut self, backend: &mut impl Backend, root: &std::path::Path) -> Result<(), CommandError> {
-        self.on = true;
+        self.state = Protection::On;
         self.tunnel = None;
         // 先打开：之后新建的底层 socket 都带着标记（Linux）或者走物理网卡（桌面端），不会被刚装的阻断拦住。
         backend.bypass(true);
         backend.engage(root)
     }
 
-    /// 用户明确退出公司模式。规则撤干净了才算解锁，撤不掉时仍然锁着。
-    fn release(&mut self, backend: &mut impl Backend) -> Result<(), CommandError> {
-        backend.disable()?;
-        self.on = false;
+    /// 先持久化用户的关闭决定，再撤规则。任何一层失败都不能使下一轮巡检重新安装已经撤掉的层。
+    fn release(&mut self, backend: &mut impl Backend, root: &std::path::Path, platform: Platform) -> anyhow::Result<()> {
+        let marker = root.join("internet.active");
+        crate::state::ensure_not_reparse_or_symlink(&marker)?;
+        match std::fs::read(&marker) {
+            Ok(bytes) if bytes == b"server" => return Ok(()),
+            Ok(bytes) if bytes == b"releasing" => return self.resume_release(backend, root),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            Err(_) if !self.on() => {
+                // 旧版卸载可能已经删除状态目录。只有 Windows 可凭固定键核实并清理孤立的持久阻断。
+                if platform == Platform::Windows {
+                    backend.disable(root)?;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        crate::state::replace_config_file(&marker, b"releasing")?;
+        self.resume_release(backend, root)
+    }
+
+    fn resume_release(&mut self, backend: &mut impl Backend, root: &std::path::Path) -> anyhow::Result<()> {
         self.tunnel = None;
+        self.state = Protection::Releasing(root.to_owned());
         backend.bypass(false);
+        self.maintain(backend)
+    }
+
+    fn maintain(&mut self, backend: &mut impl Backend) -> anyhow::Result<()> {
+        if let Protection::Releasing(root) = &self.state {
+            backend.disable(root)?;
+            match std::fs::remove_file(root.join("internet.active")) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => self.state = Protection::Off,
+            }
+        } else {
+            self.reconcile(backend)?;
+        }
         Ok(())
     }
 
@@ -353,7 +396,7 @@ impl ClientLock {
         antispoof: Antispoof,
         ready: Gate,
     ) -> Result<(), CommandError> {
-        if !self.on {
+        if !self.on() {
             return Err(CommandError::Io { program: Program::Route, detail: "company exit lock is not engaged".to_owned() });
         }
         ready.set(false);
@@ -364,16 +407,16 @@ impl ClientLock {
     /// 网卡关了：收回经网卡的放行，阻断留着。已经解锁时什么也不做：不能把用户刚撤掉的阻断装回去。
     fn detach(&mut self, backend: &mut impl Backend) -> Result<(), CommandError> {
         self.tunnel = None;
-        if self.on { backend.permit(None) } else { Ok(()) }
+        if self.on() { backend.permit(None) } else { Ok(()) }
     }
 
     fn node_started(&mut self, backend: &mut impl Backend, port: u16) -> Result<(), CommandError> {
-        if self.on { backend.node_started(port) } else { Ok(()) }
+        if self.on() { backend.node_started(port) } else { Ok(()) }
     }
 
     fn node_stopped(&mut self, backend: &mut impl Backend) -> Result<(), CommandError> {
         self.tunnel = None;
-        if self.on { backend.node_stopped() } else { Ok(()) }
+        if self.on() { backend.node_stopped() } else { Ok(()) }
     }
 
     /// 巡检一轮。各项各自维护，一项出错不跳过别的项：
@@ -387,7 +430,7 @@ impl ClientLock {
     ///
     /// 返回这一轮第一个没确认的那一项的错误。
     fn reconcile(&mut self, backend: &mut impl Backend) -> Result<(), CommandError> {
-        if !self.on {
+        if !self.on() {
             return Ok(());
         }
         let base = backend.protect(self.tunnel.as_ref().map(|tunnel| &tunnel.plan));
@@ -426,7 +469,7 @@ fn valid_dns(plan: &Plan, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
 
 /// 公司模式的阻断现在开着（这个进程里上过锁、还没解）。要等锁：巡检可能正拿着它等一个慢的系统命令，别在异步任务里直接调。
 pub(crate) fn client_locked() -> bool {
-    client_lock().on
+    client_lock().on()
 }
 
 /// 经出口的路由和放行这一刻是好的：最近一轮巡检全部确认、放行着，引擎经网关收发。要等锁，在阻塞线程里调。
@@ -454,20 +497,30 @@ pub(crate) async fn watch_client() {
         tokio::time::sleep(RECHECK).await;
         failure = blocking(move |_| {
             let mut lock = client_lock();
-            let result = lock.reconcile(&mut System);
+            let result = lock.maintain(&mut System);
+            let releasing = matches!(lock.state, Protection::Releasing(_));
+            let locked = lock.on();
             let routed = lock.routed();
             drop(lock);
             match result {
                 Ok(()) => {
                     if failure.is_some() {
-                        tracing::info!(routed, "公司出口的阻断和放行恢复正常");
+                        if locked {
+                            tracing::info!(routed, "公司出口的阻断和放行恢复正常");
+                        } else {
+                            tracing::info!("公司出口保护已清理");
+                        }
                     }
                     None
                 }
                 Err(error) => {
                     let detail = error.to_string();
                     if failure.as_deref() != Some(detail.as_str()) {
-                        tracing::error!(%error, "公司出口的阻断或经网卡的放行没能确认：直出保持阻断，经网卡的业务暂停，每 5 秒重试");
+                        if releasing {
+                            tracing::error!(%error, "公司出口的保护尚未完全撤销，每 5 秒重试清理");
+                        } else {
+                            tracing::error!(%error, "公司出口的阻断或经网卡的放行没能确认，业务暂停，每 5 秒重试");
+                        }
                     }
                     Some(detail)
                 }
@@ -485,7 +538,9 @@ pub(crate) fn client_guard(root: &std::path::Path, selected: bool) -> Option<boo
     Some(client::protected(&mut Shell).unwrap_or(false))
 }
 
-pub(crate) fn is_client(root: &std::path::Path) -> bool {
+/// 还有客户端保护或待清理的规则时，卸载程序必须保留 Core 和状态目录。
+#[must_use]
+pub fn is_client(root: &std::path::Path) -> bool {
     let marker = root.join("internet.active");
     // 损坏或读不出来的标记不能被当成可以自动清理的服务端标记。
     if crate::state::ensure_not_reparse_or_symlink(&marker).is_err() {
@@ -497,13 +552,27 @@ pub(crate) fn is_client(root: &std::path::Path) -> bool {
     }
 }
 
-/// systemd 的网络启动前任务和 Core 都使用此入口。只恢复阻断，绝不在这里放行。
+pub(crate) fn releasing(root: &std::path::Path) -> bool {
+    let marker = root.join("internet.active");
+    crate::state::ensure_not_reparse_or_symlink(&marker).is_ok() && std::fs::read(marker).is_ok_and(|bytes| bytes == b"releasing")
+}
+
+/// 首次显式选择时先确认 Linux 清理工具可用，不影响已有保护的恢复。
+pub(crate) fn select_client(root: &std::path::Path, network: Network) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    i3t_vnet::gateway::preflight(&mut Shell, i3t_underlay::BYPASS_MARK)?;
+    prepare_internet(root, network, false)
+}
+
+/// systemd 的网络启动前任务和 Core 都使用此入口。恢复阻断或继续上次显式关闭时未完成的清理。
 ///
 /// # Errors
 ///
 /// 内核拒绝安装规则，或公司模式的状态无法写入。
 pub fn restore_client(state: &crate::state::StateDir) -> anyhow::Result<()> {
-    if is_client(state.path()) {
+    if releasing(state.path()) {
+        client_lock().resume_release(&mut System, state.path())?;
+    } else if is_client(state.path()) {
         client_lock().engage(&mut System, state.path())?;
     } else if let Ok(config) = crate::config::Config::load(&state.config_path())
         && config.network.exit_node.is_some()
@@ -513,18 +582,8 @@ pub fn restore_client(state: &crate::state::StateDir) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) async fn release_client(root: std::path::PathBuf) -> anyhow::Result<()> {
-    tokio::task::spawn_blocking(move || {
-        let mut lock = client_lock();
-        let marker = root.join("internet.active");
-        crate::state::ensure_not_reparse_or_symlink(&marker)?;
-        if marker.try_exists()? && std::fs::read(&marker)? != b"server" {
-            lock.release(&mut System)?;
-            std::fs::remove_file(marker)?;
-        }
-        Ok(())
-    })
-    .await?
+pub(crate) async fn release_client(root: PathBuf) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || client_lock().release(&mut System, &root, Platform::CURRENT)).await?
 }
 
 /// 保留一份本实例的清理凭据。节点/TUN 意外退出时，客户端继续阻止业务直出。
@@ -534,7 +593,9 @@ pub(crate) fn prepare_internet(root: &std::path::Path, network: Network, serving
     let mut lock = client_lock();
     let client = network.exit_node.is_some();
     let existing = marker.try_exists()?;
-    if !client && existing {
+    if !client && existing && releasing(root) {
+        lock.resume_release(&mut System, root)?;
+    } else if !client && existing {
         if std::fs::read(&marker)? != b"server" {
             // 例如手工改了配置文件，去掉了出口。没有出口不等于用户同意恢复直连。
             if serving {
@@ -603,6 +664,7 @@ async fn remove_legacy() {
 
 /// 虚拟网卡用到的节点的部分。
 struct Parts {
+    internet: InternetFlows,
     gateway: Option<String>,
     mode: InternetMode,
     dns: Option<Ipv4Addr>,
@@ -924,7 +986,8 @@ impl Session {
         }
         let (names, responder) = start_names(parts, own, &device_name, &netmap.network.domain).await;
         let engine = Engine::new(Arc::new(tun), Arc::clone(&parts.endpoint), parts.netmap.clone(), Arc::clone(&parts.counters))
-            .with_internet(parts.mode.clone());
+            .with_internet(parts.mode.clone())
+            .with_internet_flows(parts.internet.clone());
         // 开关交给搬包的任务：网卡在它手里，它停了开关才关。两样东西先后丢弃，谁先谁后无所谓（只差在同一次丢弃里）。
         let engine = tokio::spawn(async move {
             let _installed = installed;
@@ -1180,7 +1243,7 @@ mod tests {
         fn permit(&mut self, tunnel: Option<(&Plan, Option<Ipv4Addr>)>) -> Result<(), CommandError> {
             self.step("permit", format!("permit {}", tunnel.map_or("-", |(plan, _)| plan.device.as_str())))
         }
-        fn disable(&mut self) -> Result<(), CommandError> {
+        fn disable(&mut self, _: &std::path::Path) -> Result<(), CommandError> {
             self.step("disable", "disable".to_owned())
         }
         fn node_started(&mut self, port: u16) -> Result<(), CommandError> {
@@ -1212,17 +1275,52 @@ mod tests {
     fn the_underlay_bypass_follows_the_lock_and_nothing_else() {
         let (mut lock, mut system) = (ClientLock::new(), Fake::default());
         lock.engage(&mut system, std::path::Path::new("/state")).unwrap();
-        assert!(system.bypass && lock.on);
+        assert!(system.bypass && lock.on());
         lock.node_started(&mut system, 20330).unwrap();
         lock.node_stopped(&mut system).unwrap();
         assert!(system.bypass, "节点停了，阻断还在，开关也还开着");
         system.failing = vec!["disable"];
-        assert!(lock.release(&mut system).is_err());
-        assert!(system.bypass && lock.on, "规则没撤掉就还锁着");
+        let root = tempfile::tempdir().unwrap();
+        assert!(lock.release(&mut system, root.path(), Platform::CURRENT).is_err());
+        assert!(!system.bypass && releasing(root.path()));
         system.failing.clear();
-        lock.release(&mut system).unwrap();
-        assert!(!system.bypass && !lock.on);
+        lock.maintain(&mut system).unwrap();
+        assert!(!is_client(root.path()));
+        assert!(!system.bypass && !lock.on());
         assert_eq!(system.taken(), ["engage", "node 20330", "node stopped", "disable", "disable"]);
+    }
+
+    #[test]
+    fn only_explicit_off_on_windows_attempts_orphan_cleanup_without_a_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut lock, mut system) = (ClientLock::new(), Fake::default());
+        lock.maintain(&mut system).unwrap();
+        lock.release(&mut system, root.path(), Platform::Linux).unwrap();
+        lock.release(&mut system, root.path(), Platform::MacOs).unwrap();
+        assert!(system.taken().is_empty());
+        system.failing = vec!["disable"];
+        assert!(lock.release(&mut system, root.path(), Platform::Windows).is_err());
+        system.failing.clear();
+        lock.release(&mut system, root.path(), Platform::Windows).unwrap();
+        assert_eq!(system.taken(), ["disable", "disable"]);
+        assert!(!is_client(root.path()));
+    }
+
+    #[test]
+    fn a_partial_release_survives_restart_and_only_retries_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut lock, mut system) = engaged();
+        system.failing = vec!["disable"];
+        assert!(lock.release(&mut system, root.path(), Platform::CURRENT).is_err());
+        assert!(is_client(root.path()) && releasing(root.path()));
+        assert!(lock.maintain(&mut system).is_err());
+        lock.node_stopped(&mut system).unwrap();
+        let mut restarted = ClientLock::new();
+        system.failing.clear();
+        restarted.resume_release(&mut system, root.path()).unwrap();
+        restarted.maintain(&mut system).unwrap();
+        assert!(!is_client(root.path()));
+        assert_eq!(system.taken(), ["disable", "disable", "disable"]);
     }
 
     /// 解锁之后到的网卡关闭、节点停止、巡检都不能把阻断装回去。
@@ -1230,7 +1328,7 @@ mod tests {
     fn nothing_late_locks_again_after_an_explicit_release() {
         let (mut lock, mut system) = engaged();
         lock.attach(&mut system, tunnel(), None, Antispoof::Exempt, Gate::default()).unwrap();
-        lock.release(&mut system).unwrap();
+        lock.release(&mut system, tempfile::tempdir().unwrap().path(), Platform::CURRENT).unwrap();
         system.taken();
         lock.detach(&mut system).unwrap();
         lock.node_stopped(&mut system).unwrap();
@@ -1329,7 +1427,7 @@ mod tests {
     fn a_lock_that_failed_to_install_keeps_being_retried() {
         let (mut lock, mut system) = (ClientLock::new(), Fake { failing: vec!["engage"], ..Fake::default() });
         assert!(lock.engage(&mut system, std::path::Path::new("/state")).is_err());
-        assert!(lock.on && system.bypass);
+        assert!(lock.on() && system.bypass);
         lock.reconcile(&mut system).unwrap();
         assert_eq!(system.taken(), ["engage", "protect -", "permit -"]);
     }

@@ -179,6 +179,9 @@ impl<S: System, C: Connector + Datagrams> Exit<S, C> {
     /// 与代理出口共用每个节点、每个目标地址的建连预算。透明转发以初始 SYN 计数。
     #[must_use]
     pub fn admit_ip_connect(&self, peer: NodeId, target: SocketAddr) -> bool {
+        if self.is_draining() {
+            return false;
+        }
         self.follow_limits();
         self.limits.admit_connect(peer, &target.to_string())
     }
