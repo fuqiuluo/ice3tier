@@ -724,6 +724,9 @@ pub struct ResumeUpdate {
 pub struct NodeDetail {
     #[serde(flatten)]
     pub node: Node,
+    /// 当前连接上报的可选出口网卡。离线时留空，已选择的网卡名仍在出口设置里。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internet_interfaces: Vec<crate::control::GatewayInterface>,
     /// 节点上报的 UDP 候选端点。
     pub endpoints: Vec<SocketAddr>,
     /// controller 看到的来源 IP 加上节点自报的 UDP 端口。
@@ -2179,6 +2182,7 @@ mod tests {
         }))
         .unwrap();
         let detail = NodeDetail {
+            internet_interfaces: Vec::new(),
             node,
             endpoints: Vec::new(),
             observed_endpoint: None,

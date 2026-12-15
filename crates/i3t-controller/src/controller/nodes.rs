@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use i3t_model::admin::{LogRef, NetworkId, Node, NodeDetail, RelaySettings, Timestamp, UpdateNode, action};
+use i3t_model::control::GatewayInterface;
 use i3t_model::netmap::ExitRole;
 use i3t_proto::NodeId;
 use serde_json::{Map, Value, json};
@@ -46,6 +47,10 @@ impl Controller {
         let reached_by = record.relay.as_ref().map(|_| relay_reach::reached_by(&records, id, |id| inner.is_online(id)));
         Ok(NodeDetail {
             node: inner.node_view(&network, &inner.store.groups(network.id)?, &record, inner.clock.now(), &reach),
+            internet_interfaces: live
+                .filter(|_| record.declared.internet_managed)
+                .map(|live| live.internet_interfaces.clone())
+                .unwrap_or_default(),
             endpoints: record.endpoints,
             observed_endpoint: record.observed,
             mapping_varies: live.and_then(|live| live.mapping_varies),
@@ -153,7 +158,7 @@ impl Controller {
     /// 节点没有声明可以作为 relay；带宽上限写了 0。
     pub fn enable_relay(&self, network: NetworkId, id: NodeId, settings: RelaySettings) -> Result<Node, Error> {
         let settings = check_relay_settings(settings)?;
-        self.set_capability(network, id, Affects::WholeNetwork, action::NODE_RELAY_ENABLE, move |node| {
+        self.set_capability(network, id, Affects::WholeNetwork, action::NODE_RELAY_ENABLE, move |node, _, _| {
             if !node.declared.relay {
                 return Err(Error::NotDeclared { node: node.name.clone(), capability: Capability::Relay });
             }
@@ -166,7 +171,7 @@ impl Controller {
     ///
     /// 这个网络里没有这个节点。
     pub fn disable_relay(&self, network: NetworkId, id: NodeId) -> Result<Node, Error> {
-        self.set_capability(network, id, Affects::WholeNetwork, action::NODE_RELAY_DISABLE, |node| {
+        self.set_capability(network, id, Affects::WholeNetwork, action::NODE_RELAY_DISABLE, |node, _, _| {
             node.relay = None;
             Ok(())
         })
@@ -179,10 +184,11 @@ impl Controller {
     /// 节点没有声明可以作为出口；端口或上游代理的地址不合法。
     pub fn enable_exit(&self, network: NetworkId, id: NodeId, settings: ExitRole) -> Result<Node, Error> {
         let settings = check_exit_settings(settings)?;
-        self.set_capability(network, id, Affects::Holders, action::NODE_EXIT_ENABLE, move |node| {
+        self.set_capability(network, id, Affects::Holders, action::NODE_EXIT_ENABLE, move |node, network, interfaces| {
             if !node.declared.exit {
                 return Err(Error::NotDeclared { node: node.name.clone(), capability: Capability::Exit });
             }
+            check_company_exit(&settings, node, network, interfaces)?;
             node.exit = Some(settings);
             Ok(())
         })
@@ -192,7 +198,7 @@ impl Controller {
     ///
     /// 这个网络里没有这个节点。
     pub fn disable_exit(&self, network: NetworkId, id: NodeId) -> Result<Node, Error> {
-        self.set_capability(network, id, Affects::Holders, action::NODE_EXIT_DISABLE, |node| {
+        self.set_capability(network, id, Affects::Holders, action::NODE_EXIT_DISABLE, |node, _, _| {
             node.exit = None;
             Ok(())
         })
@@ -204,21 +210,17 @@ impl Controller {
         id: NodeId,
         affects: Affects,
         action: &str,
-        change: impl FnOnce(&mut NodeRecord) -> Result<(), Error>,
+        change: impl FnOnce(&mut NodeRecord, &NetworkRecord, &[GatewayInterface]) -> Result<(), Error>,
     ) -> Result<Node, Error> {
         let mut inner = self.lock();
         let network = inner.require_network(network)?;
         let now = inner.clock.now();
-        let node = inner.store.atomically(|store| {
+        let Inner { live, store, .. } = &mut *inner;
+        let interfaces = live.get(&id).map_or(&[][..], |live| live.internet_interfaces.as_slice());
+        let node = store.atomically(|store| {
             let mut node = require_node(store, network.id, id)?;
-            change(&mut node)?;
+            change(&mut node, &network, interfaces)?;
             if let Some(exit) = &node.exit {
-                if exit.internet_dns.is_some_and(|ip| network.cidr.contains(&ip) || i3t_model::internet::not_public(ip).is_some()) {
-                    return Err(Error::invalid_field("internet_dns", "not_public", "公司出口 DNS 必须是组网外的公网 IPv4 地址"));
-                }
-                if exit.internet_dns.is_some() && exit.ports.as_ref().is_some_and(|ports| !ports.contains(&53)) {
-                    return Err(Error::invalid_field("internet_dns", "port_blocked", "使用公司出口 DNS 需要允许端口 53"));
-                }
                 for group in &exit.internet_groups {
                     super::groups::require_group(store, network.id, *group)?;
                 }
@@ -457,6 +459,22 @@ fn check_relay_settings(settings: RelaySettings) -> Result<RelaySettings, Error>
 }
 
 fn check_exit_settings(mut settings: ExitRole) -> Result<ExitRole, Error> {
+    settings.internet_subnets.sort_unstable();
+    settings.internet_subnets.dedup();
+    for suffix in &mut settings.internet_domains {
+        let name = suffix.trim();
+        *suffix = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        let valid = suffix.len() <= 253
+            && suffix != "i3t"
+            && !suffix.ends_with(".i3t")
+            && suffix.bytes().any(|b| b.is_ascii_alphabetic())
+            && suffix.split('.').all(naming::valid_label);
+        if !valid {
+            return Err(Error::invalid_field("internet_domains", "malformed", "公司域名后缀须为有效域名，不能使用通配符或 i3t 组网域名"));
+        }
+    }
+    settings.internet_domains.sort_unstable();
+    settings.internet_domains.dedup();
     settings.internet_groups.sort_unstable();
     settings.internet_groups.dedup();
     if !settings.internet_groups.is_empty() && (settings.upstream_socks5.is_some() || settings.family == i3t_model::netmap::IpFamily::Ipv6)
@@ -474,6 +492,34 @@ fn check_exit_settings(mut settings: ExitRole) -> Result<ExitRole, Error> {
         return Err(Error::invalid_field("upstream_socks5", "not_connectable", "上游代理地址不是有效的可连接地址"));
     }
     Ok(settings)
+}
+
+/// 选卡只在改动时要求与当次上报相符。离线、掉卡都不改变已保存的选择，也不妨碍撤权。
+fn check_company_exit(role: &ExitRole, node: &NodeRecord, network: &NetworkRecord, interfaces: &[GatewayInterface]) -> Result<(), Error> {
+    if let Some(name) = &role.internet_interface {
+        let unchanged = node.exit.as_ref().and_then(|old| old.internet_interface.as_ref()) == Some(name);
+        if !unchanged && (!node.declared.internet_managed || !interfaces.iter().any(|item| item.name == *name)) {
+            return Err(Error::invalid_field("internet_interface", "unavailable", "请选择该 Linux 节点已上报的出口网卡"));
+        }
+    } else if !role.internet_subnets.is_empty()
+        || !role.internet_domains.is_empty()
+        || (!role.internet_groups.is_empty() && !node.declared.internet_gateway)
+    {
+        return Err(Error::invalid_field("internet_interface", "missing", "启用公司出口前请先选择公网出口网卡"));
+    }
+    if role.internet_subnets.iter().any(|&subnet| !i3t_model::netmap::valid_company_subnet(subnet, network.cidr)) {
+        return Err(Error::invalid_field("internet_subnets", "invalid", "请输入不含主机位、与组网不重叠的 RFC 1918 私有 IPv4 网段"));
+    }
+    if let Some(ip) = role.internet_dns {
+        let private = role.internet_subnets.iter().any(|subnet| subnet.contains(&ip));
+        if network.cidr.contains(&ip) || (!private && i3t_model::internet::not_public(ip).is_some()) {
+            return Err(Error::invalid_field("internet_dns", "not_public", "DNS 必须是组网外的公网 IPv4 或已配置的公司内网地址"));
+        }
+        if role.internet_interface.is_none() && role.ports.as_ref().is_some_and(|ports| !ports.contains(&53)) {
+            return Err(Error::invalid_field("internet_dns", "port_blocked", "旧版网关直接转发 DNS 需要允许端口 53"));
+        }
+    }
+    Ok(())
 }
 
 /// 一个地址能不能当连接的目的地：不是全零地址，端口不是 0。

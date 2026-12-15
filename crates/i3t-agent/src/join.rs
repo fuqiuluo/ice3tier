@@ -52,13 +52,24 @@ pub async fn join(state: &StateDir, token: &str, options: JoinOptions, program: 
     for (capability, _) in declared.into_iter().filter(|&(_, on)| on) {
         Config::set_declared(&config_path, capability, true)?;
     }
-    // 节点编号只在原 controller 中有意义，解析器是上个网络的公司给的。重新注册不能把它们带过去。出口开着时 Core 不会
-    // 走到这里，所以通常只剩解析器：`exit-node off` 留着它，下次在同一个网络里重新选出口时还用。
-    if config.network.exit_node.is_some() || config.network.exit_dns.is_some() {
-        Config::apply(&config_path, &[Change::ExitNode(None), Change::ExitDns(None)])?;
+    // 同一网络关闭后保留的解析器和访问偏好不能带入新网络，节点编号也仅在原 controller 内有效。
+    let defaults = crate::config::Network::default();
+    if config.network.exit_node.is_some()
+        || config.network.exit_dns.is_some()
+        || config.network.exit_mode != defaults.exit_mode
+        || config.network.exit_allow_lan != defaults.exit_allow_lan
+    {
+        Config::apply(
+            &config_path,
+            &[
+                Change::ExitNode(None),
+                Change::ExitDns(None),
+                Change::ExitMode(defaults.exit_mode),
+                Change::ExitAllowLan(defaults.exit_allow_lan),
+            ],
+        )?;
     }
-    state.save_controller(&controller)?;
-    state.save_netmap(&netmap)?;
+    state.save_snapshot(&controller, key.public(), &netmap)?;
     Ok(netmap)
 }
 
@@ -68,7 +79,15 @@ pub fn hello(config: &Config, program: &Program) -> Hello {
     Hello {
         version: program.version.to_string(),
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-        declared: Declared { internet_gateway: config.gateway.is_some(), ..config.declare.into() },
+        declared: Declared {
+            internet_gateway: config.gateway.is_some(),
+            internet_managed: cfg!(target_os = "linux")
+                && config.declare.exit
+                && config.network.exit_node.is_none()
+                && config.network.enabled
+                && config.network.firewall,
+            ..config.declare.into()
+        },
         port: config.port,
         hostname: hostname(),
         protocol: PROTOCOL_REVISION,
@@ -121,6 +140,8 @@ mod tests {
         assert_eq!(received.version, 1);
         assert_eq!(secret, "s3cret");
         assert!(hello.declared.exit && !hello.declared.relay);
+        assert_eq!(hello.declared.internet_managed, cfg!(target_os = "linux"));
+        assert!(!hello.declared.internet_gateway);
         assert_eq!(hello.port, 20330);
         assert_eq!((hello.version.as_str(), hello.protocol, hello.self_update), ("0.4.2", PROTOCOL_REVISION, Some(SelfUpdate::ABLE)));
         assert_eq!(state.controller().unwrap(), Some(expected_controller));
@@ -142,14 +163,18 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let state = StateDir::open(dir.path()).unwrap();
-        std::fs::write(state.config_path(), "[network]\nexit_node = 2\nexit_dns = '11.22.33.44'\n").unwrap();
+        std::fs::write(
+            state.config_path(),
+            "[network]\nexit_node = 2\nexit_dns = '11.22.33.44'\nexit_mode = 'subnets'\nexit_allow_lan = false\n",
+        )
+        .unwrap();
         Config::apply(&state.config_path(), &[Change::ExitNode(None)]).unwrap();
         assert!(Config::load(&state.config_path()).unwrap().network.exit_dns.is_some(), "exit-node off 留着解析器");
         state.forget_network().unwrap();
         join(&state, &token, JoinOptions::default(), &program()).await.unwrap();
         server.await.unwrap();
         let network = Config::load(&state.config_path()).unwrap().network;
-        assert_eq!((network.exit_node, network.exit_dns), (None, None));
+        assert_eq!(network, crate::config::Network::default());
     }
 
     #[test]

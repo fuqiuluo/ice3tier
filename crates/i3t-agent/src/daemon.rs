@@ -83,6 +83,7 @@ pub struct Setup {
 /// 同一个状态目录已经有另一个 Core 在运行。别的问题（没加入、配置有误、端口被占）都不算错：Core 停在对应的阶段。
 pub async fn run(setup: Setup, shutdown: impl Future<Output = ()>) -> anyhow::Result<Outcome> {
     let Setup { state, source, program, supervisor, join_token, runtime, on_config, logs } = setup;
+    let _network_lease = state.network_lease()?;
     // 密钥在 Core 第一次启动时生成：没加入时也有公钥可看，加入时用的就是它。
     if let Err(error) = state.key_or_generate() {
         tracing::error!("无法读取或生成节点密钥：{error:#}");
@@ -100,8 +101,13 @@ pub async fn run(setup: Setup, shutdown: impl Future<Output = ()>) -> anyhow::Re
         }
     };
     // 使用公司出口时，Core 重启不能等到节点上线才保护。down、吊销、退避时也可能一直没有 TUN。
-    let restore = shared.state.clone();
-    if let Err(error) = tokio::task::spawn_blocking(move || crate::vnet::restore_client(&restore)).await? {
+    let restore = shared.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        crate::vnet::restore_client(&restore.state)?;
+        crate::vnet::resume_switch(&restore.state, || restore.netmap())
+    })
+    .await?
+    {
         tracing::error!(%error, "无法完整恢复公司出口的直出阻断，将持续重试");
     }
     let guard = tokio::spawn(crate::vnet::watch_client());
@@ -309,11 +315,17 @@ impl Shared {
 
     fn settings(&self) -> anyhow::Result<Settings> {
         let path = self.state.config_path();
-        let config = Config::load(&path)?;
+        let (config, exit) = crate::vnet::client_status(&self.state)?;
         let map = self.netmap().ok().flatten();
         let exit_dns = match (map.as_ref(), config.network.exit_node) {
             (Some(map), Some(id)) => map.exit_dns(id, config.network.exit_dns),
             _ => config.network.exit_dns,
+        };
+        let gateway = crate::vnet::gateway_status();
+        let authorization = match (map.as_ref(), config.network.exit_node) {
+            (Some(m), Some(id)) if m.internet.gateways.contains(&id) => "granted",
+            (Some(m), Some(_)) if m.version != 0 || self.fixed() => "revoked",
+            _ => "unknown",
         };
         Ok(Settings {
             port: config.port,
@@ -326,14 +338,27 @@ impl Shared {
             exit_node: config.network.exit_node.map(i3t_proto::NodeId::get),
             exit_dns,
             exit_supported: crate::vnet::EXIT_SUPPORTED,
-            exit_guard: crate::vnet::client_guard(self.state.path(), config.network.exit_node.is_some()),
-            exit_routed: crate::vnet::client_routed(),
+            exit_guard: exit.guard,
+            exit_mode: config.network.exit_mode.as_str().to_owned(),
+            exit_allow_lan: config.network.exit_allow_lan,
+            exit_routed: authorization == "granted" && exit.routed,
+            exit_phase: exit.phase,
+            exit_error: exit.failure,
+            exit_subnets: exit.scope.subnets.iter().map(ToString::to_string).collect(),
+            exit_domains: exit.scope.domains,
+            exit_authorization: authorization.to_owned(),
+            gateway_phase: gateway.phase.to_owned(),
+            gateway_wan: gateway.wan,
+            gateway_subnets: gateway.subnets.iter().map(ToString::to_string).collect(),
             exit_candidates: map.as_ref().map(|map| map.exit_candidates().map(i3t_proto::NodeId::get).collect()).unwrap_or_default(),
             exit_offline: map
                 .as_ref()
                 .map(|map| map.exit_candidates().filter(|id| map.exit_offline(*id)).map(i3t_proto::NodeId::get).collect())
                 .unwrap_or_default(),
-            gateway_interface: config.gateway.map(|gateway| gateway.interface),
+            gateway_interface: map
+                .as_ref()
+                .and_then(|m| m.me.exit.as_ref()?.internet_interface.clone())
+                .or_else(|| config.gateway.map(|g| g.interface)),
             firewall: config.network.firewall,
             mtu: config.network.mtu,
             offload: config.network.offload,
@@ -464,6 +489,15 @@ impl Core {
         }
     }
 
+    // 只由 Core 事件循环重试提交。节点仍能连接控制器以取得新授权，旧的转发开关一直关闭。
+    async fn retry_switch(&self) -> bool {
+        if !crate::vnet::switch_pending() {
+            return false;
+        }
+        let shared = self.shared.clone();
+        tokio::task::spawn_blocking(move || crate::vnet::resume_switch(&shared.state, || shared.netmap())).await.is_ok_and(|r| r.is_ok())
+    }
+
     /// 看状态目录里现在的样子，定这一轮做什么。
     fn plan(&mut self) -> Plan {
         if let Some(message) = self.failure.take() {
@@ -553,6 +587,9 @@ impl Core {
         loop {
             tokio::select! {
                 () = shutdown.as_mut() => return Step::Exit(Outcome::Stopped),
+                () = tokio::time::sleep(Duration::from_secs(5)) => {
+                    if self.retry_switch().await { return Step::Again; }
+                }
                 Some(command) = self.asked.recv() => match self.command(command, None, shutdown.as_mut()).await {
                     Flow::Keep => {}
                     Flow::Again => return Step::Again,
@@ -701,6 +738,14 @@ impl Core {
                         self.delay = FIRST_RETRY;
                     }
                     return self.ended(result.unwrap_or_else(|_| Err(anyhow::anyhow!("节点的线程没有交代结果就结束了"))));
+                }
+                () = tokio::time::sleep(Duration::from_secs(5)) => {
+                    if self.retry_switch().await {
+                        return match self.restart(Some(&mut node), RestartReason::Settings).await {
+                            Flow::Exit(outcome) => Step::Exit(outcome),
+                            _ => Step::Again,
+                        };
+                    }
                 }
                 Some(command) = self.asked.recv() => match self.command(command, Some(&mut node), shutdown.as_mut()).await {
                     Flow::Keep => {}
@@ -947,20 +992,25 @@ impl Core {
         let state = &self.shared.state;
         let commit = async {
             let path = state.config_path();
-            if !matches!(selection, Some(Some(_))) || crate::vnet::exit_lock(state.path()).is_some() {
+            let scope_change = changes.iter().any(|c| matches!(c, Change::ExitNode(_) | Change::ExitMode(_) | Change::ExitAllowLan(_)));
+            if !scope_change {
                 return Config::apply(&path, &changes);
             }
             let updated = Config::edited(&path, &changes)?;
+            let shared = self.shared.clone();
+            if exit_off {
+                return tokio::task::spawn_blocking(move || crate::vnet::begin_release(&shared.state, &updated)).await?;
+            }
             let config = Config::parse(&updated)?;
-            if matches!(self.shared.source, Source::Controller) {
+            if config.network.exit_node.is_none() {
+                return Config::apply(&path, &changes);
+            }
+            if lock.is_none() && matches!(self.shared.source, Source::Controller) {
                 let info = state.controller()?.context("missing controller")?;
                 crate::control::cache_controller(state, &info.address).await?;
             }
-            // 首次切换先保护直出。后续切换沿用原来的保护，直到新 TUN 就绪。
-            let root = state.path().to_owned();
-            tokio::task::spawn_blocking(move || crate::vnet::select_client(&root, config.network)).await??;
-            // 保护已经生效。持久化失败时保留标记和阻断，不能自动恢复直连。
-            crate::state::replace_config_file(&path, updated.as_bytes())?;
+            tokio::task::spawn_blocking(move || crate::vnet::select_client(&shared.state, config.network, &updated, || shared.netmap()))
+                .await??;
             Ok(())
         };
         commit.await.map_err(|error| {

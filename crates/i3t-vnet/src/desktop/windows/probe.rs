@@ -17,8 +17,11 @@ impl Scope {
             // SAFETY: 会话有效。完整阻断只暂存，测试中绝不提交这笔事务。
             unsafe {
                 result(FwpmTransactionBegin0(dry.0, 0)).unwrap();
-                let staged =
-                    dry.stage_lock().and_then(|()| dry.stage_lock()).and_then(|()| dry.stage_unlock()).and_then(|()| dry.stage_unlock());
+                let staged = dry
+                    .stage_lock(&blocks(&Policy::default()))
+                    .and_then(|()| dry.stage_lock(&blocks(&Policy::default())))
+                    .and_then(|()| dry.stage_unlock())
+                    .and_then(|()| dry.stage_unlock());
                 result(FwpmTransactionAbort0(dry.0)).unwrap();
                 staged.unwrap();
             }
@@ -70,7 +73,7 @@ impl Scope {
         assert_eq!(plan.device, format!("i3t-test-{}-30", std::process::id()));
         let mut prod = plan.clone();
         prod.device = crate::device::WINDOWS_NAME.into();
-        let script = route_script(&prod, None)
+        let script = route_script(&prod, None, &Policy::default())
             .unwrap()
             .replace("'i3t0'", &format!("'{}'", plan.device))
             .replace("'0.0.0.0/1','128.0.0.0/1'", &format!("'{TARGET}/32'"));

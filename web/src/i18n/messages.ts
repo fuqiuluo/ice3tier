@@ -629,8 +629,21 @@ export interface Messages {
       exitFormPortsHint: string
       exitDns: string
       exitDnsHint: string
+      exitDnsLegacy: string
       exitInternet: string
       exitInternetHint: string
+      exitInterface: string
+      exitInterfaceHint: string
+      exitNoInterfaces: string
+      exitMissingInterface: string
+      exitLocalInterface: string
+      exitNoInterface: string
+      exitSubnets: string
+      exitSubnetsHint: string
+      exitSubnetsInvalid: string
+      exitDomains: string
+      exitDomainsHint: string
+      exitDomainsInvalid: string
       exitFormLan: string
       exitFormLanHint: string
       exitFormQuota: string

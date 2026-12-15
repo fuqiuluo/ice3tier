@@ -3,16 +3,17 @@
 #[cfg(test)]
 pub(super) mod probe;
 
-use super::windows_plan::{Permit, permits, route_script};
+use super::windows_plan::{Permit, clear_dns_script, dns_script, permits, route_script};
 use super::{CommandError, Ipv4Addr, Machine, Path, Plan, Policy, Program, error};
+use ipnet::Ipv4Net;
 use std::net::IpAddr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, HANDLE};
+use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_SUBLAYER_NOT_FOUND, HANDLE};
 #[allow(clippy::wildcard_imports, reason = "WFP 条件、动作和结构均使用 SDK 前缀")]
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows_sys::Win32::NetworkManagement::{
-    IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex},
+    IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToIndex},
     Ndis::NET_LUID_LH,
 };
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
@@ -33,6 +34,80 @@ fn same(a: GUID, b: GUID) -> bool {
 
 fn result(code: u32) -> Result<(), CommandError> {
     if code == 0 { Ok(()) } else { Err(error(Program::Wfp, format!("WFP error {code:#x}"))) }
+}
+
+// 0..4 是原有全局阻断键。之后每对键分别对应一条 IPv4 网段的 ALE 和传输层。
+type Blocks = std::collections::BTreeMap<usize, Option<Ipv4Net>>;
+
+fn blocks(policy: &Policy) -> Blocks {
+    if !policy.scope.subnets_only {
+        return (0..LAYERS.len()).map(|index| (index, None)).collect();
+    }
+    let mut nets = policy.blocked_nets();
+    if nets.is_empty() {
+        // 只有域名、还没有网卡的阶段也保留可识别的持久子层。
+        nets.push(Ipv4Net::from(super::scope::DNS_SINK));
+    }
+    nets.into_iter().flat_map(|net| [net, net]).enumerate().map(|(i, net)| (i + LAYERS.len(), Some(net))).collect()
+}
+
+fn layer_for(index: usize) -> GUID {
+    LAYERS[if index < LAYERS.len() { index } else { (index % 2) * 2 }].0
+}
+
+fn prefix(net: Ipv4Net) -> FWP_V4_ADDR_AND_MASK {
+    FWP_V4_ADDR_AND_MASK { addr: net.network().into(), mask: net.netmask().into() }
+}
+
+fn remote(mask: &mut FWP_V4_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
+    condition(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_V4_ADDR_MASK, FWP_CONDITION_VALUE0_0 { v4AddrMask: mask })
+}
+
+/// 从 BFE 返回的条目只转存固定键、子层、方向和匹配条件都属于本程序的规则。
+unsafe fn collect_filter(f: &FWPM_FILTER0, entries: &mut Blocks) -> Result<(), CommandError> {
+    let key = f.filterKey;
+    let index = usize::from(u16::from_be_bytes([key.data4[6], key.data4[7]]));
+    if !same(key, GUID::from_u128(BASE + index as u128)) {
+        return Ok(());
+    }
+    let invalid = || error(Program::Wfp, "unexpected filter at company exit key");
+    if f.action.r#type != FWP_ACTION_BLOCK
+        || !same(f.layerKey, layer_for(index))
+        || !same(f.subLayerKey, SUBLAYER)
+        || f.numFilterConditions != 1 + u32::from(index >= LAYERS.len())
+        || f.flags & FWPM_FILTER_FLAG_PERSISTENT == 0
+        || f.flags & FWPM_FILTER_FLAG_DISABLED != 0
+        || f.filterCondition.is_null()
+    {
+        return Err(invalid());
+    }
+    // SAFETY: 只在调用方持有 BFE 枚举缓冲区时读取。按条件类型选择对应的 union 分支。
+    let conditions = unsafe { std::slice::from_raw_parts(f.filterCondition, f.numFilterConditions as usize) };
+    if !conditions.iter().any(|c| {
+        same(c.fieldKey, FWPM_CONDITION_FLAGS) && c.matchType == FWP_MATCH_FLAGS_NONE_SET
+        && c.conditionValue.r#type == FWP_UINT32
+        // SAFETY: 已核对类型为 FWP_UINT32。
+        && unsafe { c.conditionValue.Anonymous.uint32 } == FWP_CONDITION_FLAG_IS_LOOPBACK
+    }) {
+        return Err(invalid());
+    }
+    let net = if index >= LAYERS.len() {
+        let cond = conditions
+            .iter()
+            .find(|c| {
+                same(c.fieldKey, FWPM_CONDITION_IP_REMOTE_ADDRESS)
+                    && c.matchType == FWP_MATCH_EQUAL
+                    && c.conditionValue.r#type == FWP_V4_ADDR_MASK
+            })
+            .ok_or_else(invalid)?;
+        // SAFETY: 已核实类型，指针在枚举缓冲区释放前有效。
+        let mask = unsafe { cond.conditionValue.Anonymous.v4AddrMask.as_ref() }.ok_or_else(invalid)?;
+        Some(Ipv4Net::with_netmask(mask.addr.into(), mask.mask.into()).map_err(|_| invalid())?)
+    } else {
+        None
+    };
+    entries.insert(index, net);
+    Ok(())
 }
 
 struct Engine(HANDLE);
@@ -68,34 +143,31 @@ impl Engine {
         }
     }
 
-    fn blocked(&self, index: usize) -> Result<bool, CommandError> {
-        let mut filter = null_mut();
-        let key = GUID::from_u128(BASE + index as u128);
-        // SAFETY: GetByKey 成功才读取，分配的对象用同一 API 释放。
+    /// 按键枚举，不能在第一个缺口停下。重启后也能发现外部删除部分规则留下的尾部网段。
+    fn installed(&self) -> Result<Blocks, CommandError> {
+        let mut handle = null_mut();
+        let mut entries = Blocks::new();
+        // SAFETY: 同步调用持有有效会话。每页在迭代后释放，所有退出路径都销毁枚举句柄。
         unsafe {
-            let code = FwpmFilterGetByKey0(self.0, &key, &mut filter);
-            if code == FWP_E_FILTER_NOT_FOUND as u32 {
-                return Ok(false);
-            }
-            result(code)?;
-            let f = &*filter;
-            let ok = f.action.r#type == FWP_ACTION_BLOCK
-                && same(f.layerKey, LAYERS[index].0)
-                && same(f.subLayerKey, SUBLAYER)
-                && f.numFilterConditions == 1
-                && f.flags & FWPM_FILTER_FLAG_PERSISTENT != 0
-                && f.flags & FWPM_FILTER_FLAG_DISABLED == 0
-                && !f.filterCondition.is_null()
-                && same((*f.filterCondition).fieldKey, FWPM_CONDITION_FLAGS)
-                && (*f.filterCondition).matchType == FWP_MATCH_FLAGS_NONE_SET
-                && (*f.filterCondition).conditionValue.r#type == FWP_UINT32
-                && (*f.filterCondition).conditionValue.Anonymous.uint32 == FWP_CONDITION_FLAG_IS_LOOPBACK;
-            FwpmFreeMemory0((&raw mut filter).cast());
-            if !ok {
-                return Err(error(Program::Wfp, "unexpected filter at company exit key"));
-            }
-            Ok(true)
+            result(FwpmFilterCreateEnumHandle0(self.0, null(), &mut handle))?;
+            let outcome = loop {
+                let mut filters = null_mut();
+                let mut count = 0;
+                if let Err(cause) = result(FwpmFilterEnum0(self.0, handle, 256, &mut filters, &mut count)) {
+                    break Err(cause);
+                }
+                let page = (0..count).try_for_each(|i| collect_filter(&**filters.add(i as usize), &mut entries));
+                if !filters.is_null() {
+                    FwpmFreeMemory0((&raw mut filters).cast());
+                }
+                if page.is_err() || count < 256 {
+                    break page;
+                }
+            };
+            result(FwpmFilterDestroyEnumHandle0(self.0, handle))?;
+            outcome?;
         }
+        Ok(entries)
     }
 
     fn add(
@@ -126,21 +198,17 @@ impl Engine {
         Ok(id)
     }
 
-    fn lock(&self) -> Result<(), CommandError> {
-        self.transaction(|| self.stage_lock())
+    fn delete(&self, index: usize) -> Result<(), CommandError> {
+        // SAFETY: 在本事务中已从 installed 读回并核实此键的归属。
+        result(unsafe { FwpmFilterDeleteByKey0(self.0, &GUID::from_u128(BASE + index as u128)) })
     }
 
-    /// 显式关闭也能从旧版卸载留下的孤立阻断恢复。事务内逐项核实过滤器，键被别的规则占用就整笔回滚。
     fn stage_unlock(&self) -> Result<(), CommandError> {
-        let mut found = false;
-        for i in 0..LAYERS.len() {
-            if self.blocked(i)? {
-                // SAFETY: 同一事务中已核实固定键、子层、方向、动作、持久性和条件。
-                result(unsafe { FwpmFilterDeleteByKey0(self.0, &GUID::from_u128(BASE + i as u128)) })?;
-                found = true;
-            }
+        let installed = self.installed()?;
+        for &index in installed.keys() {
+            self.delete(index)?;
         }
-        if found {
+        if !installed.is_empty() {
             // SAFETY: 子层属于刚才核实的过滤器，句柄有效。
             let code = unsafe { FwpmSubLayerDeleteByKey0(self.0, &SUBLAYER) };
             if code != FWP_E_SUBLAYER_NOT_FOUND as u32 {
@@ -150,7 +218,14 @@ impl Engine {
         Ok(())
     }
 
-    fn stage_lock(&self) -> Result<(), CommandError> {
+    fn stage_lock(&self, expected: &Blocks) -> Result<(), CommandError> {
+        if expected.last_key_value().is_some_and(|(&i, _)| i > usize::from(u16::MAX)) {
+            return Err(error(Program::Wfp, "too many company subnets"));
+        }
+        let installed = self.installed()?;
+        if installed == *expected {
+            return Ok(());
+        }
         let mut name = wide("ice3tier company exit");
         let layer = FWPM_SUBLAYER0 {
             subLayerKey: SUBLAYER,
@@ -164,14 +239,25 @@ impl Engine {
         if code != FWP_E_ALREADY_EXISTS as u32 {
             result(code)?;
         }
-        for (i, &(layer, _, _)) in LAYERS.iter().enumerate() {
-            if !self.blocked(i)? {
-                // 回环是本机 RPC 的恢复通道。即使服务异常退出也不能把本机管理锁在外面。
-                let mut external =
-                    condition(FWPM_CONDITION_FLAGS, FWP_UINT32, FWP_CONDITION_VALUE0_0 { uint32: FWP_CONDITION_FLAG_IS_LOOPBACK });
-                external.matchType = FWP_MATCH_FLAGS_NONE_SET;
-                self.add(layer, SUBLAYER, FWP_ACTION_BLOCK, Some(i), &mut [external])?;
+        for (&i, net) in &installed {
+            if expected.get(&i) != Some(net) {
+                self.delete(i)?;
             }
+        }
+        for (&i, net) in expected {
+            if installed.get(&i) == Some(net) {
+                continue;
+            }
+            let mut external =
+                condition(FWPM_CONDITION_FLAGS, FWP_UINT32, FWP_CONDITION_VALUE0_0 { uint32: FWP_CONDITION_FLAG_IS_LOOPBACK });
+            external.matchType = FWP_MATCH_FLAGS_NONE_SET;
+            let mut conditions = vec![external];
+            let mut mask;
+            if let Some(net) = net {
+                mask = prefix(*net);
+                conditions.push(remote(&mut mask));
+            }
+            self.add(layer_for(i), SUBLAYER, FWP_ACTION_BLOCK, Some(i), &mut conditions)?;
         }
         Ok(())
     }
@@ -233,6 +319,31 @@ impl Engine {
                 ids.push(self.add(layer, sublayer, FWP_ACTION_PERMIT, None, &mut conditions)?);
                 Ok(())
             };
+            if v4 {
+                for lan in policy.lan_permits() {
+                    let mut luid = NET_LUID_LH::default();
+                    let mut mask = prefix(lan.net);
+                    let mut not_dns = peer(53);
+                    not_dns.matchType = FWP_MATCH_NOT_EQUAL;
+                    // SAFETY: FilterAdd 同步复制所用的 LUID 和地址掩码。
+                    unsafe {
+                        result(ConvertInterfaceIndexToLuid(lan.index, &mut luid))?;
+                        let mut conditions = vec![
+                            remote(&mut mask),
+                            not_dns,
+                            condition(FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_UINT64, FWP_CONDITION_VALUE0_0 { uint64: &mut luid.Value }),
+                        ];
+                        if !ale {
+                            conditions.push(condition(
+                                FWPM_CONDITION_INTERFACE_INDEX,
+                                FWP_UINT32,
+                                FWP_CONDITION_VALUE0_0 { uint32: lan.index },
+                            ));
+                        }
+                        allow(conditions, false)?;
+                    }
+                }
+            }
             for permit in permits(policy, v4) {
                 match permit {
                     Permit::Dhcp => allow(vec![protocol(17), local(68), peer(67)], false)?,
@@ -288,6 +399,7 @@ impl Engine {
 pub(super) struct Guard {
     permits: Option<Engine>,
     ids: Vec<u64>,
+    expected: Blocks,
     has_tunnel: bool,
 }
 
@@ -296,10 +408,8 @@ impl Guard {
 
     pub(super) fn check(&self, _: &mut impl Machine) -> Result<bool, CommandError> {
         let engine = Engine::open(false)?;
-        for i in 0..LAYERS.len() {
-            if !engine.blocked(i)? {
-                return Ok(false);
-            }
+        if self.expected.is_empty() || engine.installed()? != self.expected {
+            return Ok(false);
         }
         // BFE 重启后持久规则仍在，原动态会话已经失效。
         let Some(permits) = &self.permits else { return Ok(false) };
@@ -320,7 +430,16 @@ impl Guard {
             self.permits = None;
             self.has_tunnel = false;
         }
-        Engine::open(false)?.lock()?;
+        let expected = blocks(policy);
+        if self.expected != expected {
+            self.permits = None;
+        }
+        let firewall = Engine::open(false)?;
+        firewall.transaction(|| firewall.stage_lock(&expected))?;
+        if firewall.installed()? != expected {
+            return Err(error(Program::Wfp, "company exit filters not installed"));
+        }
+        self.expected = expected;
         // 用新会话一次提交全部许可。旧会话关闭时仅回收其自有许可，永久拒绝始终存在。
         let engine = Engine::open(true)?;
         let ids = engine.transaction(|| engine.stage_permits(SUBLAYER, policy))?;
@@ -334,22 +453,54 @@ impl Guard {
         self.permits = None;
         self.ids.clear();
         let engine = Engine::open(false)?;
-        engine.transaction(|| engine.stage_unlock())
-    }
-
-    pub(super) fn clear_dns(&self, _: &mut impl Machine) -> Result<(), CommandError> {
-        // DNS 只设置在非持久 Wintun 网卡上，关闭最后一个句柄时随它移除。
+        engine.transaction(|| engine.stage_unlock())?;
+        if !engine.installed()?.is_empty() {
+            return Err(error(Program::Wfp, "company exit filters remain"));
+        }
+        self.expected.clear();
         Ok(())
     }
 
-    pub(super) fn routes(&self, machine: &mut impl Machine, plan: &Plan, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
-        powershell(machine, &route_script(plan, dns)?)?;
+    pub(super) fn clear_dns(&self, machine: &mut impl Machine) -> Result<(), CommandError> {
+        powershell(machine, &clear_dns_script())?;
+        Ok(())
+    }
+
+    pub(super) fn split_dns(&self, machine: &mut impl Machine, domains: &[String], ip: Ipv4Addr) -> Result<(), CommandError> {
+        powershell(machine, &dns_script(domains, ip, true)?)?;
+        Ok(())
+    }
+
+    pub(super) fn dns_matches(&self, machine: &mut impl Machine, domains: &[String], ip: Ipv4Addr) -> Result<bool, CommandError> {
+        powershell(machine, &dns_script(domains, ip, false)?)?;
+        Ok(true)
+    }
+
+    pub(super) fn routes(
+        &self,
+        machine: &mut impl Machine,
+        plan: &Plan,
+        dns: Option<Ipv4Addr>,
+        policy: &Policy,
+    ) -> Result<(), CommandError> {
+        powershell(machine, &route_script(plan, dns, policy)?)?;
         Ok(())
     }
 }
 
 fn powershell(machine: &mut impl Machine, script: &str) -> Result<String, CommandError> {
     machine.run(Program::PowerShell, &crate::plan::windows::invocation(script), None)
+}
+
+pub(super) fn residual(machine: &mut impl Machine) -> Result<bool, CommandError> {
+    if !Engine::open(false)?.installed()?.is_empty() {
+        return Ok(true);
+    }
+    match powershell(machine, &super::windows_plan::has_dns_script())?.trim() {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(error(Program::PowerShell, "unknown company DNS state")),
+    }
 }
 
 pub(super) fn uplink(machine: &mut impl Machine) -> Result<u32, CommandError> {

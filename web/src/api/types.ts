@@ -257,6 +257,8 @@ export interface Declared {
   relay: boolean
   /** 配了公司出口的转发接口，可以承担透明上网。旧版本的节点和 controller 没有这个字段。 */
   internet_gateway?: boolean
+  /** Linux 网关接受控制台选卡。 */
+  internet_managed?: boolean
   /** 0.1.11 起没有了：端口转发的目标改由管理员在界面上打开（`Node.forward_target`），不用节点声明。 */
   forward?: boolean
 }
@@ -301,9 +303,16 @@ export interface Reachability {
   error: string | null
 }
 
-export interface ExitSettings {
+interface CompanyExit {
   internet_groups?: GroupId[]
   internet_dns?: string
+  internet_interface?: string
+  internet_subnets?: string[]
+  internet_domains?: string[]
+}
+
+export interface ExitSettings extends CompanyExit {
+  optimistic?: boolean | null
   /** `null` 表示不限制端口。 */
   ports: number[] | null
   lan: boolean
@@ -319,9 +328,8 @@ export interface ExitSettings {
   class: ServiceClass | null
 }
 
-export interface ExitInput {
-  internet_groups?: GroupId[]
-  internet_dns?: string
+export interface ExitInput extends CompanyExit {
+  optimistic?: boolean | null
   /** `null` 表示不限制（省略时也是，0.1.9 起；更早的 controller 省略时是 `[80, 443]`，所以界面总是写上）。 */
   ports?: number[] | null
   lan?: boolean
@@ -395,6 +403,7 @@ export interface RelayEnabled extends Node {
 }
 
 export interface NodeDetail extends Node {
+  internet_interfaces?: { name: string; address: string }[]
   endpoints: string[]
   observed_endpoint: string | null
   mapping_varies: boolean | null

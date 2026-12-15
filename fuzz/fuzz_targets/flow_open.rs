@@ -39,6 +39,7 @@ fn encode_opening(opening: &Opening, buf: &mut Vec<u8>) {
         Opening::Stream(open) => open.encode(buf),
         Opening::Datagrams(open) => open.encode(buf),
         Opening::Measure(open) => open.encode(buf),
+        Opening::Dns(open) => open.encode(buf),
         Opening::Ping(open) => open.encode(buf),
     }
 }

@@ -62,6 +62,7 @@ pub(crate) fn record(seed: u8) -> NodeRecord {
         virtual_ip: [10, 66, 0, seed].into(),
         groups: Default::default(),
         declared: Declared::default(),
+        protocol: 0,
         forward_target: false,
         relay: None,
         exit: None,

@@ -791,6 +791,7 @@ dependencies = [
  "if-addrs",
  "ipnet",
  "libc",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

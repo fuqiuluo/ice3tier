@@ -31,3 +31,13 @@ const BLOCKED_V4: [(Ipv4Net, &str); 16] = [
 pub fn not_public(ip: Ipv4Addr) -> Option<&'static str> {
     BLOCKED_V4.iter().find(|(net, _)| net.contains(&ip)).map(|&(_, what)| what)
 }
+
+/// Linux 出口网卡名。只允许单个参数，排除回环及本程序的虚拟网卡。
+#[must_use]
+pub fn valid_interface(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !matches!(name, "lo" | "." | "..")
+        && !name.strip_prefix("i3t").is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}

@@ -3,13 +3,16 @@
 //! | 文件 | 内容 |
 //! |---|---|
 //! | `node.key` | 节点私钥，PKCS#8 的 PEM，只有属主可读 |
-//! | `controller.json` | controller 的地址和公钥，注册时从令牌里得到 |
+//! | `controller.json` | controller 的地址和公钥、用于核验上次快照的身份、版本及摘要、重连所需的本机信息 |
 //! | `config.toml` | 使用者手改的配置，见 [`crate::config`] |
+//! | `netmap.pending` | controller 记录不可写时用于阻止恢复旧授权的版本下限，写入成功后删除 |
 //! | `netmap.json` | 最后一份成功应用的 netmap。controller 离线时节点按该配置继续运行 |
 //! | `local.json` | 正在运行的节点的本机状态接口在哪里、凭什么问它。节点启动时写，退出时删 |
 //! | `ports.json` | 配置端口为 0 的端口转发所分配的监听端口，按转发编号记录，重启后继续使用 |
 //! | `quota.json` | 本节点作为出口时本账期的流量用量，重启后继续累计 |
 //! | `down` | 有它就是有人用 `i3t down` 让节点停下了：Core 开着，节点不启动，直到 `i3t up`。它是开关，不是配置 |
+//! | `internet.active` | 公司出口的选择、保护范围及恢复方向，或网关、解除、待核查标记 |
+//! | `internet.lock` | Core、启动保护任务和离线恢复互斥持有的文件锁 |
 //! | `core.lock` | Unix 上 Core 运行期间锁着它（`flock`）：同一个状态目录只许一个 Core。内容是空的 |
 //! | `update/` | 归 `i3t-update` 管：取了一半的更新包、待确认的版本、失败过的版本 |
 //!
@@ -26,13 +29,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use i3t_crypto::NodeKey;
-use i3t_model::Netmap;
 use i3t_proto::PublicKey;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::texts::texts;
 
+mod netmap;
+pub(crate) use netmap::clear_authorization;
 #[cfg(windows)]
 pub(crate) mod windows;
 
@@ -105,6 +109,31 @@ impl StateDir {
         &self.root
     }
 
+    /// Core、启动保护任务和离线恢复三者共用，独立于 RPC 是否成功监听。
+    ///
+    /// # Errors
+    /// 另一个进程持有写入权，或无法排除这种情况。
+    pub fn network_lease(&self) -> anyhow::Result<fs::File> {
+        let path = self.root.join("internet.lock");
+        ensure_not_reparse_or_symlink(&path)?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(&path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Err(crate::local::AlreadyServed(path.display().to_string()).into()),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        #[cfg(unix)]
+        restore_owner(&file, &self.root)?;
+        Ok(file)
+    }
+
     /// 读取节点私钥；尚不存在时返回 `None`。
     ///
     /// # Errors
@@ -152,20 +181,6 @@ impl StateDir {
     #[must_use]
     pub fn config_path(&self) -> PathBuf {
         self.root.join(CONFIG_FILE)
-    }
-
-    /// # Errors
-    ///
-    /// 文件读取或解析失败。
-    pub fn netmap(&self) -> anyhow::Result<Option<Netmap>> {
-        self.read_json(NETMAP_FILE)
-    }
-
-    /// # Errors
-    ///
-    /// 写入失败。
-    pub fn save_netmap(&self, netmap: &Netmap) -> anyhow::Result<()> {
-        self.write_json(NETMAP_FILE, netmap)
     }
 
     /// 正在运行的节点留下的本机状态接口；无节点运行（或启动状态接口失败）时返回 `None`。
@@ -224,7 +239,7 @@ impl StateDir {
     ///
     /// 有文件删不掉。这时 controller 的记录已经先删了：节点算作没有加入。
     pub fn forget_network(&self) -> anyhow::Result<()> {
-        [CONTROLLER_FILE, NETMAP_FILE].into_iter().try_for_each(|name| self.remove(name))?;
+        [CONTROLLER_FILE, NETMAP_FILE, netmap::PENDING].into_iter().try_for_each(|name| self.remove(name))?;
         self.forget_records()
     }
 
@@ -242,6 +257,8 @@ impl StateDir {
         let path = self.root.join(name);
         ensure_not_reparse_or_symlink(&path).with_context(|| format!("删除 {}", path.display()))?;
         match fs::remove_file(&path) {
+            #[cfg(unix)]
+            Ok(()) => Ok(fs::File::open(&self.root)?.sync_all()?),
             Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err).with_context(|| format!("删除 {}", path.display())),
             _ => Ok(()),
         }
@@ -311,10 +328,28 @@ impl StateDir {
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temporary, &path)
+            fs::rename(&temporary, &path)?;
+            #[cfg(unix)]
+            fs::File::open(&self.root)?.sync_all()?;
+            Ok(())
         })();
         result.with_context(|| format!("写 {}", path.display()))
     }
+}
+
+// 管理员离线恢复时，不能把服务账号的配置和锁文件替换成只有 root 能访问的文件。
+#[cfg(unix)]
+fn restore_owner(file: &fs::File, original: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(original)?;
+    let me = file.metadata()?;
+    if !me.is_file() || me.nlink() != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "状态文件不是独立的普通文件"));
+    }
+    if me.uid() == 0 && metadata.uid() != 0 {
+        std::os::unix::fs::fchown(file, Some(metadata.uid()), Some(metadata.gid()))?;
+    }
+    Ok(())
 }
 
 /// 换掉配置文件 `path` 的内容：在同一个目录里先写一个临时文件、落盘，再改名盖过去。别的线程这时在读（节点起来时
@@ -337,6 +372,7 @@ pub(crate) fn replace_config_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let written = (|| {
         #[cfg(unix)]
         if let Ok(meta) = fs::symlink_metadata(path) {
+            restore_owner(&file, path)?;
             file.set_permissions(meta.permissions())?;
         }
         file.write_all(bytes)?;
@@ -346,6 +382,10 @@ pub(crate) fn replace_config_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Err(error) = written.and_then(|()| fs::rename(&temporary, path)) {
         let _ = fs::remove_file(&temporary);
         return Err(error);
+    }
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -698,6 +738,17 @@ mod tests {
         }
         assert!(!access_of(&elsewhere).0, "联接所指的目录未被收紧");
         assert!(fs::read_dir(&elsewhere).unwrap().next().is_none(), "联接所指的目录中未写入任何文件");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_cannot_take_ownership_of_another_file_through_a_link() {
+        let (_dir, state) = state();
+        let original = state.path().join("unrelated");
+        fs::write(&original, "untouched").unwrap();
+        fs::hard_link(&original, state.path().join("internet.lock")).unwrap();
+        assert!(state.network_lease().is_err());
+        assert_eq!(fs::read_to_string(original).unwrap(), "untouched");
     }
 
     #[cfg(unix)]

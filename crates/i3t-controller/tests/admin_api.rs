@@ -160,7 +160,7 @@ fn hello(declared: Declared) -> Hello {
     Hello { version: "0.1.0".to_owned(), platform: "linux-x86_64".to_owned(), declared, port: 20330, ..Hello::default() }
 }
 
-const CAN_DO_ALL: Declared = Declared { exit: true, relay: true, relay_address: None, internet_gateway: false };
+const CAN_DO_ALL: Declared = Declared { exit: true, relay: true, relay_address: None, internet_gateway: false, internet_managed: false };
 
 #[tokio::test]
 async fn requests_without_the_admin_token_are_refused() {

@@ -41,7 +41,7 @@
 
 mod internet;
 use internet::Internet;
-pub use internet::{Gate, InternetFlows, InternetMode, Readiness};
+pub use internet::{Gate, GatewayPaths, InternetFlows, InternetMode, Readiness};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::Ipv4Addr;
@@ -210,11 +210,16 @@ impl DropLog {
 /// 转发引擎所需的 netmap 索引视图，仅在 netmap 变更时重建。
 #[derive(Debug, Clone)]
 struct Index {
+    version: u64,
     own: Ipv4Addr,
     cidr: Ipv4Net,
     /// 网络级开关：是否启用小包聚合发送（[`crate::bundle`]）。
     bundle: bool,
     ports: Option<Vec<u16>>,
+    /// 本机提供的公司出口和本机获准使用的各个网关要分开。授权撤销后不能按上一次的范围继续转发。
+    interface: Option<String>,
+    subnets: Vec<Ipv4Net>,
+    gateway_subnets: HashMap<NodeId, Vec<Ipv4Net>>,
     by_ip: HashMap<Ipv4Addr, PeerInfo>,
     by_id: HashMap<NodeId, PeerInfo>,
 }
@@ -248,9 +253,17 @@ impl Index {
                 client: netmap.me.exit.is_some() && netmap.internet.clients.contains(&peer.id),
             })
             .collect();
+        let subnets = |nets: &[Ipv4Net]| {
+            nets.iter().copied().filter(|net| i3t_model::netmap::valid_company_subnet(*net, netmap.network.cidr)).collect()
+        };
+        let role = netmap.me.exit.as_ref();
         Self {
+            version: netmap.version,
+            interface: role.and_then(|role| role.internet_interface.clone()),
+            subnets: role.map(|role| subnets(&role.internet_subnets)).unwrap_or_default(),
+            gateway_subnets: netmap.internet.gateways.iter().map(|id| (*id, subnets(netmap.exit_subnets(*id)))).collect(),
             own: netmap.me.virtual_ip,
-            ports: netmap.me.exit.as_ref().and_then(|role| role.ports.clone()),
+            ports: role.and_then(|role| role.ports.clone()),
             cidr: netmap.network.cidr,
             bundle: netmap.network.bundle_small_packets,
             by_ip: peers.iter().map(|peer| (peer.ip, *peer)).collect(),
@@ -331,6 +344,7 @@ impl<D: Device, P: Packets> Engine<D, P> {
             own_fragments: Fragmented::default(),
             released: Vec::new(),
         };
+        internet.updated(&outbound.index);
         let mut inbound = Inbound {
             internet,
             line_pieces: Reassembly::default(),
@@ -426,6 +440,19 @@ async fn until(deadline: Option<tokio::time::Instant>) {
 }
 
 impl<D: Device, S: PacketSender> Outbound<D, S> {
+    /// 更新时就丢弃已经撤权的等待帧。建连期间即使用户重新获权，也不会补发上一次的业务。
+    fn update(&mut self) {
+        let previous = self.index.version;
+        self.index = Index::of(&self.netmap.borrow_and_update());
+        self.internet.updated(&self.index);
+        let skipped = self.index.version > previous.saturating_add(1);
+        for (&peer, waiting) in &mut self.waiting {
+            waiting.frames.retain(|frame| {
+                !PacketHeader::is_internet(frame) || (!skipped && Self::still_allowed(&self.internet, &self.index, peer, frame))
+            });
+        }
+    }
+
     async fn run(&mut self) -> Stopped {
         let (dialed_tx, mut dialed) = mpsc::unbounded_channel::<(NodeId, Result<(), OpenError>)>();
         // 首字节预留帧头，读取完成后可直接构成完整数据帧，避免二次拷贝。
@@ -439,8 +466,7 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
                 () = until(deadline) => Event::BundlesDue,
                 // 撤权后可能再也没有报文。主动清掉相关透明流，不能让空闲更新等到 TCP 超时。
                 Ok(()) = self.netmap.changed(), if !matches!(self.internet.mode, InternetMode::Off) => {
-                    self.index = Index::of(&self.netmap.borrow_and_update());
-                    self.internet.updated(&self.index);
+                    self.update();
                     continue;
                 }
             };
@@ -554,7 +580,9 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
 
     /// 解析本机出站数据包并确定目标对端；不符合转发条件的包在此丢弃或排队回复 ICMP 不可达，返回 `None`。
     fn route(&mut self, frame: &Bytes) -> Option<(NodeId, bool)> {
-        self.index.follow(&mut self.netmap, &self.internet);
+        if self.netmap.has_changed().unwrap_or(false) {
+            self.update();
+        }
         let packet = &frame[1..];
         let ip = match Ipv4::parse(packet) {
             Ok(ip) => ip,
@@ -565,7 +593,7 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
                 return None;
             }
         };
-        // 网关读到内核回包时源是公网地址，目标是入口；网关自己发的 ICMP 差错按它引用的包认。普通组网仍要求源等于本机。
+        // 网关读到内核回包时源是公司内网或公网地址，目标是入口；网关自己发的 ICMP 差错按它引用的包认。普通组网仍要求源等于本机。
         if !matches!(self.internet.mode, InternetMode::Off)
             && (ip.source() != self.index.own || !self.index.cidr.contains(&ip.destination()) || self.internet.own_error(&ip, &self.index))
         {
@@ -726,21 +754,23 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
     }
 
     /// 排队等建连的透明上网的包，连接建好时还能不能发。
-    fn still_allowed(&self, peer: NodeId, frame: &[u8]) -> bool {
-        let Some(info) = self.index.by_id.get(&peer) else { return false };
-        matches!(PacketHeader::decode_internet(frame), Ok((PacketHeader::Whole, packet)) if self.internet.still_allowed(packet, *info, &self.index))
+    fn still_allowed(internet: &Internet, index: &Index, peer: NodeId, frame: &[u8]) -> bool {
+        let Some(info) = index.by_id.get(&peer) else { return false };
+        matches!(PacketHeader::decode_internet(frame), Ok((PacketHeader::Whole, packet)) if internet.still_allowed(packet, *info, index))
     }
 
     /// 处理到 `peer` 的异步建连结果：成功则发送等待队列中的所有数据包，失败则回复“主机不可达”。
     fn dialed(&mut self, peer: NodeId, result: Result<(), OpenError>) {
+        if self.netmap.has_changed().unwrap_or(false) {
+            self.update();
+        }
         let Some(waiting) = self.waiting.remove(&peer) else { return };
         match result {
             Ok(()) => {
                 self.refused.remove(&peer);
                 tracing::debug!(%peer, queued = waiting.frames.len(), "到对端的连接已建立，开始发送等待队列中的数据包");
-                self.index.follow(&mut self.netmap, &self.internet);
                 for frame in waiting.frames {
-                    if PacketHeader::is_internet(&frame) && !self.still_allowed(peer, &frame) {
+                    if PacketHeader::is_internet(&frame) && !Self::still_allowed(&self.internet, &self.index, peer, &frame) {
                         continue;
                     }
                     let len = frame.len() - 1;
@@ -789,16 +819,39 @@ impl<D: Device, P: Packets> Inbound<D, P> {
     async fn run(&mut self) -> Stopped {
         let mut batch: Vec<Datagram> = Vec::with_capacity(INBOUND_BATCH);
         let mut admitted: Vec<Bytes> = Vec::new();
+        let mut company = Vec::new();
+        let mut snapshots = self.netmap.clone();
+        let mut changes = self.internet.changes();
         loop {
             if self.packets.recv_packets(&mut batch, INBOUND_BATCH).await == 0 {
                 return Stopped::Closed;
             }
+            if let Some(signals) = changes.as_mut() {
+                let new_rules = snapshots.borrow_and_update().has_changed();
+                let new_paths = signals.borrow_and_update().has_changed();
+                if new_rules || new_paths {
+                    self.line_pieces = Reassembly::default();
+                }
+            }
             self.index.follow(&mut self.netmap, &self.internet);
             for datagram in batch.drain(..) {
-                self.admit(datagram, &mut admitted);
+                let target = if PacketHeader::is_internet(&datagram.payload) { &mut company } else { &mut admitted };
+                self.admit(datagram, target);
             }
             self.deliver(&admitted).await;
             admitted.clear();
+            if !company.is_empty()
+                && let Some(signals) = changes.as_mut()
+            {
+                // TUN 可能暂时写不进去。撤权和路径暂停不能等它恢复才生效，也不应取消普通组网的包。
+                tokio::select! {
+                    biased;
+                    Ok(()) = snapshots.changed() => self.line_pieces = Reassembly::default(),
+                    Ok(()) = signals.changed() => self.line_pieces = Reassembly::default(),
+                    () = self.deliver(&company) => {}
+                }
+                company.clear();
+            }
         }
     }
 

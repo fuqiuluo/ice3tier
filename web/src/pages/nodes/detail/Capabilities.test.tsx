@@ -4,10 +4,11 @@ import { describe, expect, it } from 'vitest'
 
 import { type NodeDetail, type RelayEnabled } from '@/api/types'
 import { t } from '@/i18n'
-import { makeNode } from '@/test/fixtures'
+import { makeExitSettings, makeNode } from '@/test/fixtures'
 import { fakeApi, NETWORK, renderWithApp } from '@/test/harness'
 
 import { ForwardTab, RelayTab } from './Capabilities'
+import { ExitEnabledLayout } from './ExitCards'
 
 const d = t.nodes.detail
 
@@ -23,6 +24,63 @@ function detail(extra: Partial<NodeDetail> = {}): NodeDetail {
     ...extra,
   }
 }
+
+describe('公司出口', () => {
+  const put = 'PUT /networks/1/nodes/1/exit'
+
+  it('先选上报的网卡才可授权分组，同一网卡的多个地址一并显示', async () => {
+    const user = userEvent.setup()
+    const exit = makeExitSettings()
+    const node = detail({
+      exit,
+      declared: { relay: false, exit: true, internet_managed: true },
+      internet_interfaces: [
+        { name: 'eth1', address: '192.168.1.20' },
+        { name: 'eth1', address: '192.168.1.21' },
+      ],
+    })
+    const api = fakeApi({
+      'GET /networks/1/exits': [],
+      'GET /networks/1/groups': [{ id: 7, name: 'travel' }],
+      [put]: node,
+    })
+    renderWithApp(<ExitEnabledLayout network={NETWORK} node={node} exit={exit} renderCard={(rows) => rows} />)
+    const group = await screen.findByRole('checkbox', { name: 'travel' })
+    expect(group).toBeDisabled()
+    const select = screen.getByRole('combobox', { name: d.exitInterface })
+    expect(within(select).getByRole('option', { name: /eth1.*192.168.1.20.*192.168.1.21/ })).toBeVisible()
+    await user.selectOptions(select, 'eth1')
+    await waitFor(() => expect(api.callsTo(put)[0]?.body).toMatchObject({ internet_interface: 'eth1' }))
+    await waitFor(() => expect(group).toBeEnabled())
+    await user.click(group)
+    await waitFor(() =>
+      expect(api.callsTo(put)[1]?.body).toMatchObject({ internet_interface: 'eth1', internet_groups: [7] }),
+    )
+  })
+
+  it('网卡消失后显示原选择，撤权时保留网卡、内网、分域和 DNS 设置', async () => {
+    const user = userEvent.setup()
+    const policy = {
+      internet_interface: 'eth2',
+      internet_subnets: ['10.42.0.0/16'],
+      internet_domains: ['office.example'],
+      internet_dns: '10.42.0.53',
+    }
+    const exit = makeExitSettings({ ...policy, internet_groups: [7] })
+    const node = detail({ exit, declared: { relay: false, exit: true, internet_managed: true } })
+    const api = fakeApi({
+      'GET /networks/1/exits': [],
+      'GET /networks/1/groups': [{ id: 7, name: 'travel' }],
+      [put]: node,
+    })
+    renderWithApp(<ExitEnabledLayout network={NETWORK} node={node} exit={exit} renderCard={(rows) => rows} />)
+    expect(screen.getByRole('combobox', { name: d.exitInterface })).toHaveValue('eth2')
+    expect(screen.getByRole('textbox', { name: d.exitSubnets })).toHaveValue('10.42.0.0/16')
+    expect(screen.getByRole('textbox', { name: d.exitDomains })).toHaveValue('office.example')
+    await user.click(await screen.findByRole('checkbox', { name: 'travel' }))
+    await waitFor(() => expect(api.callsTo(put)[0]?.body).toEqual({ ...makeExitSettings(), ...policy }))
+  })
+})
 
 const RELAY = { udp: ['203.0.113.7:20330'], tcp: ['203.0.113.7:20330'], region: '', bandwidth_mbps: null }
 

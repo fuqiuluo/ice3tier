@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use i3t_model::local::CoreState;
 
-use crate::core::{Action, Exit, ExitState, Kind, Link, Node, Path};
+use crate::core::{Action, Exit, ExitOptions, ExitState, Kind, Link, Node, Path};
 use crate::desk::{Desk, Joined, Notice, Tone, headline, node_headline};
 use crate::service::{Elevated, Service};
 use crate::texts::{self, Choice, t};
@@ -84,7 +84,8 @@ fn snapshots(handle: AnyWindowHandle, cx: &mut App) {
 pub struct Panel {
     desk: Entity<Desk>,
     token: Entity<InputState>,
-    choosing_exit: bool,
+    exit_draft: Option<ExitOptions>,
+    troubleshooting: bool,
     /// 画的时候用的语言：换了语言时输入框的提示跟着换。
     language: &'static str,
     /// 节点在退避时，按时重画倒计时：后台只在 Core 的回答变了时才交来更新，退避时它每次都一样。
@@ -114,7 +115,15 @@ impl Panel {
                 }
             }),
         ];
-        Self { desk, token, choosing_exit: false, language: texts::code(), countdown: None, _subscriptions: subscriptions }
+        Self {
+            desk,
+            token,
+            exit_draft: None,
+            troubleshooting: false,
+            language: texts::code(),
+            countdown: None,
+            _subscriptions: subscriptions,
+        }
     }
 
     fn act(&self, action: Action, cx: &mut Context<Self>) {
@@ -123,7 +132,7 @@ impl Panel {
 
     /// 加入按钮和输入框里的回车都走这里：按钮置灰时（只能看的账户）回车也不发。
     fn join(&self, cx: &mut Context<Self>) {
-        let allowed = matches!(&self.desk.read(cx).link, Link::Connected(node) if node.can_operate());
+        let allowed = matches!(&self.desk.read(cx).link, Link::Connected(node) if node.can_operate() && !node.exit.as_ref().is_some_and(Exit::locked));
         let token = self.token.read(cx).value().trim().to_owned();
         if allowed && !token.is_empty() {
             self.act(Action::Join(token), cx);
@@ -318,7 +327,7 @@ impl Panel {
             .primary()
             .label(t!("page-join"))
             .loading(busy == Some(Kind::Join))
-            .disabled(!node.can_operate() || busy.is_some())
+            .disabled(!node.can_operate() || busy.is_some() || node.exit.as_ref().is_some_and(Exit::locked))
             .on_click(cx.listener(|this, _, _, cx| this.join(cx)));
         v_flex()
             .gap_3()
@@ -334,27 +343,22 @@ impl Panel {
     fn company_exit(&self, node: &Node, exit: &Exit, busy: Option<Kind>, cx: &mut Context<Self>) -> AnyElement {
         let can_change = busy.is_none() && node.can_operate();
         let can_pick = can_change && node.state == CoreState::Running && exit.can_select;
-        let settled = matches!(
-            node.state,
-            CoreState::Running
-                | CoreState::Down
-                | CoreState::Revoked
-                | CoreState::Rejected
-                | CoreState::Unjoined
-                | CoreState::Backoff { .. }
-        );
+
         let (hint, tone) = match exit.state {
             ExitState::Unsupported => (t!("exit-unsupported"), Tone::Quiet),
             ExitState::NeedsNetwork => (t!("exit-needs-network"), Tone::Quiet),
+            ExitState::GuardUnknown if exit.phase == "releasing" => (t!("exit-releasing"), Tone::Busy),
+            ExitState::GuardUnknown if exit.guard == Some(false) => (t!("exit-guard-partial"), Tone::Bad),
             ExitState::GuardUnknown => (t!("exit-guard-unknown"), Tone::Bad),
             ExitState::Blocked => (t!("exit-blocked"), Tone::Bad),
             ExitState::Waiting => (t!("exit-waiting"), Tone::Busy),
             ExitState::Routed => (t!("exit-routed"), Tone::Good),
             ExitState::Local => (t!("exit-hint"), Tone::Quiet),
         };
-        let title = exit.label().unwrap_or_else(|| if exit.can_disable() { t!("exit-locked") } else { t!("exit-local") });
+        let title = exit.label().unwrap_or_else(|| if exit.locked() { t!("exit-locked") } else { t!("exit-local") });
         let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
-        let choosing = self.choosing_exit && can_pick;
+        let choosing = self.exit_draft.is_some() && can_pick;
+        let current = exit.options;
         let mut card = v_flex()
             .id("company-exit")
             .px_4()
@@ -370,7 +374,7 @@ impl Panel {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_xs().text_color(muted).child(t!("exit-title")))
+                            .child(div().text_xs().text_color(muted).child(format!("{} · {}", t!("exit-title"), exit.phase_label())))
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(title)),
                     )
                     .when(!exit.candidates.is_empty() && !matches!(exit.state, ExitState::Unsupported | ExitState::NeedsNetwork), |row| {
@@ -380,42 +384,155 @@ impl Panel {
                                 .label(if choosing { t!("menu-cancel") } else { t!("exit-choose") })
                                 .disabled(!can_pick)
                                 .loading(busy == Some(Kind::ExitNode))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.choosing_exit = !this.choosing_exit;
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.exit_draft = (!choosing).then_some(current);
                                     cx.notify();
                                 })),
                         )
                     }),
             )
             .child(div().text_xs().text_color(if tone == Tone::Bad { tone_color(tone, cx) } else { muted }).child(hint));
-        if choosing {
-            for gateway in &exit.candidates {
-                let id = gateway.id;
-                let chosen = Some(id) == exit.selected;
-                let label = if gateway.offline { format!("{} · {}", gateway.label, t!("exit-offline")) } else { gateway.label.clone() };
-                let label = if chosen { format!("✓ {label}") } else { label };
-                card = card.child(
-                    Button::new(SharedString::from(format!("exit-node-{id}")))
-                        .small()
-                        .w_full()
-                        .label(label)
-                        .disabled(chosen || gateway.offline)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choosing_exit = false;
-                            this.act(Action::ExitNode(Some(id)), cx);
-                        })),
-                );
-            }
+        if exit.locked() && exit.selected.is_some() {
+            card = card.child(Self::exit_details(exit, cx));
+        }
+        if let Some(error) = &exit.error {
+            card = card.child(div().text_xs().text_color(tone_color(Tone::Bad, cx)).child(error.clone()));
+        }
+        if let Some(draft) = self.exit_draft.filter(|_| choosing) {
+            card = card.child(self.exit_picker(exit, draft, cx));
         }
         if exit.can_disable() {
-            card = card.child(h_flex().justify_end().child(
-                Button::new("exit-off").ghost().xsmall().label(t!("exit-off")).disabled(!can_change || !settled).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.choosing_exit = false;
-                        this.confirm(&t!("exit-question"), &t!("exit-detail"), &t!("exit-confirm"), Action::ExitNode(None), window, cx);
-                    },
-                )),
-            ));
+            card = card.child(
+                h_flex().justify_end().child(
+                    Button::new("exit-off")
+                        .ghost()
+                        .xsmall()
+                        .label(if exit.phase == "releasing" { t!("page-retry") } else { t!("exit-off") })
+                        .disabled(!can_change)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.exit_draft = None;
+                            this.confirm(&t!("exit-question"), &t!("exit-detail"), &t!("exit-confirm"), Action::ExitNode(None), window, cx);
+                        })),
+                ),
+            );
+        }
+        card.into_any_element()
+    }
+
+    fn exit_details(exit: &Exit, cx: &Context<Self>) -> AnyElement {
+        let current = exit.options;
+        let mode = if current.subnets_only { t!("exit-subnets") } else { t!("exit-full") };
+        let lan = if current.subnets_only || current.allow_lan { t!("exit-lan-on") } else { t!("exit-lan-off") };
+        let mut auth = match exit.authorization.as_str() {
+            "granted" => t!("exit-granted"),
+            "revoked" => t!("exit-revoked"),
+            _ => t!("exit-unverified"),
+        };
+        if exit.cached {
+            auth = format!("{auth} · {}", t!("exit-cached"));
+        }
+        let mut details = v_flex().gap_1().text_xs().text_color(cx.theme().muted_foreground).child(format!("{mode} · {lan}")).child(auth);
+        let state = exit.path_label();
+        if !current.subnets_only {
+            let ipv6 = if exit.guard == Some(true) && exit.phase == "protected" { t!("exit-ipv6-block") } else { t!("exit-unchecked") };
+            details = details.child(format!("IPv4 · {state}    IPv6 · {ipv6}"));
+        }
+        if !exit.subnets.is_empty() {
+            details = details.child(format!("{} · {state}", exit.subnets.join(", ")));
+        }
+        if !current.subnets_only || !exit.domains.is_empty() {
+            let domains = if current.subnets_only { exit.domains.join(", ") } else { t!("exit-all-domains") };
+            let dns = if exit.dns_failed && exit.state != ExitState::Blocked { t!("exit-dns-failed") } else { state };
+            details = details.child(format!("DNS · {domains} · {dns}"));
+        }
+        details.into_any_element()
+    }
+
+    fn exit_picker(&self, exit: &Exit, draft: ExitOptions, cx: &mut Context<Self>) -> AnyElement {
+        let current = exit.options;
+        let muted = cx.theme().muted_foreground;
+        let mut card = v_flex().gap_2();
+        let mut modes = h_flex().gap_1();
+        for (name, label, subnets_only) in [("exit-full", t!("exit-full"), false), ("exit-subnets", t!("exit-subnets"), true)] {
+            modes = modes.child(
+                Button::new(name).small().label(label).when(draft.subnets_only == subnets_only, |button| button.primary()).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.exit_draft = Some(ExitOptions { subnets_only, ..draft });
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        card = card.child(modes);
+        if !draft.subnets_only {
+            card = card.child(
+                Button::new("exit-lan").small().label(if draft.allow_lan { t!("exit-lan-on") } else { t!("exit-lan-off") }).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.exit_draft = Some(ExitOptions { allow_lan: !draft.allow_lan, ..draft });
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        card = card.child(div().text_xs().text_color(muted).child(t!("exit-apply-hint")));
+        for gateway in &exit.candidates {
+            let id = gateway.id;
+            let chosen = Some(id) == exit.selected;
+            let warn = exit.selected.is_some()
+                && (!chosen
+                    || (draft.subnets_only && !current.subnets_only)
+                    || (!draft.subnets_only && draft.allow_lan && !current.allow_lan));
+            let label = if gateway.offline { format!("{} · {}", gateway.label, t!("exit-offline")) } else { gateway.label.clone() };
+            let label = if chosen { format!("✓ {label}") } else { label };
+            card = card.child(
+                Button::new(SharedString::from(format!("exit-node-{id}")))
+                    .small()
+                    .w_full()
+                    .label(label)
+                    .disabled(if chosen { current == draft } else { gateway.offline })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.exit_draft = None;
+                        let action = Action::ExitNode(Some((id, draft)));
+                        if warn {
+                            this.confirm(
+                                &t!("exit-change-question"),
+                                &t!("exit-change-detail"),
+                                &t!("exit-change-confirm"),
+                                action,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.act(action, cx);
+                        }
+                    })),
+            );
+        }
+
+        card.into_any_element()
+    }
+
+    fn gateway(report: &crate::core::GatewayReport, cx: &Context<Self>) -> AnyElement {
+        let phase = match report.phase.as_str() {
+            "ready" => t!("exit-ready"),
+            "partial" => t!("exit-partial"),
+            "paused" => t!("exit-paused"),
+            "cleaning" => t!("exit-cleaning"),
+            _ => t!("exit-wait"),
+        };
+        let mut card = v_flex()
+            .px_4()
+            .py_3()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {phase}", t!("exit-gateway"))));
+        if let Some(interface) = &report.interface {
+            let wan = if report.wan { t!("exit-ready") } else { t!("exit-paused") };
+            card = card.child(div().text_xs().child(format!("IPv4 · {interface} · {wan}")));
+        }
+        if !report.subnets.is_empty() {
+            card = card.child(div().text_xs().child(format!("{} · {}", report.subnets.join(", "), t!("exit-ready"))));
         }
         card.into_any_element()
     }
@@ -505,8 +622,10 @@ impl Panel {
         };
         let leave = matches!(link, Link::Connected(node) if node.can_leave());
         // 服务装着（连得上，或者服务管理器说它在）时才谈得上卸载。
-        let installed =
-            system && matches!(link, Link::Connected(_) | Link::Unauthorized(_) | Link::Absent(Service::Stopped | Service::Running));
+        let locked = matches!(link, Link::Connected(node) if node.exit.as_ref().is_some_and(Exit::locked));
+        let installed = system
+            && !locked
+            && matches!(link, Link::Connected(_) | Link::Unauthorized(_) | Link::Absent(Service::Stopped | Service::Running));
         let theme = cx.theme();
         h_flex()
             .px_4()
@@ -532,7 +651,46 @@ impl Panel {
                     }),
                 ))
             })
+            .when(system && matches!(link, Link::Connected(_)), |row| {
+                row.child(Button::new("network-settings").ghost().xsmall().label(t!("exit-settings")).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.troubleshooting = !this.troubleshooting;
+                        cx.notify();
+                    },
+                )))
+            })
             .child(self.language_menu(cx))
+            .into_any_element()
+    }
+
+    fn troubleshooting(&self, link: &Link, busy: Option<Kind>, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let mut panel = v_flex().px_4().py_2().gap_1().child(div().text_sm().child(t!("exit-troubleshoot")));
+        if !matches!(link, Link::Connected(_))
+            && let Some((at, exit)) = &self.desk.read(cx).last_exit
+        {
+            let state = format!("{} · {}", exit.label().unwrap_or_else(|| t!("exit-title")), exit.phase_label());
+            panel = panel.child(div().text_xs().text_color(muted).child(t!("exit-last", at = at.as_str(), state = state)));
+        }
+        panel
+            .child(div().text_xs().text_color(muted).child(t!("exit-recover-hint")))
+            .child(
+                Button::new("exit-recover")
+                    .small()
+                    .label(t!("exit-recover"))
+                    .disabled(busy.is_some())
+                    .loading(busy == Some(Kind::Elevated(Elevated::Recover)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.confirm(
+                            &t!("exit-recover-question"),
+                            &t!("exit-recover-detail"),
+                            &t!("exit-recover"),
+                            Action::Elevated(Elevated::Recover),
+                            window,
+                            cx,
+                        );
+                    })),
+            )
             .into_any_element()
     }
 
@@ -570,8 +728,14 @@ impl Render for Panel {
             Link::Connected(node) => node.exit.as_ref().map(|exit| self.company_exit(node, exit, busy, cx)),
             _ => None,
         };
+        let gateway = match &link {
+            Link::Connected(node) => node.gateway.as_ref().map(|report| Self::gateway(report, cx)),
+            _ => None,
+        };
         let body = self.body(&link, busy, system, cx);
         let footer = self.footer(&link, busy, system, cx);
+        let recovery = (system && (self.troubleshooting || !matches!(link, Link::Connected(_) | Link::Connecting)))
+            .then(|| self.troubleshooting(&link, busy, cx));
         let theme = cx.theme();
         v_flex()
             .size_full()
@@ -580,7 +744,7 @@ impl Render for Panel {
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
             .child(header)
             .children(notice)
-            .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().children(exit).child(body))
+            .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().children(gateway).children(exit).children(recovery).child(body))
             .child(footer)
     }
 }
@@ -637,7 +801,7 @@ mod tests {
             virtual_ip: joined.then(|| std::net::Ipv4Addr::new(10, 66, 0, 1)),
             ..Identity::default()
         };
-        Node { version: "0.1.34".into(), role, state, identity, peers: Vec::new(), exit: None }
+        Node { version: "0.1.34".into(), role, state, identity, peers: Vec::new(), exit: None, gateway: None }
     }
 
     /// 开一个窗口，界面看到的是 `link`。返回窗口、窗口里的界面，和界面发给后台的请求。
@@ -843,6 +1007,15 @@ mod tests {
             candidates: vec![crate::core::Gateway { id: 7, label: "Office · #7".to_owned(), offline: false }],
             state: if selected.is_some() { ExitState::Routed } else { ExitState::Local },
             can_select: true,
+            phase: if selected.is_some() { "protected" } else { "off" }.into(),
+            authorization: "granted".into(),
+            cached: false,
+            options: ExitOptions { subnets_only: false, allow_lan: true },
+            subnets: vec![],
+            domains: vec![],
+            error: None,
+            guard: selected.map(|_| true),
+            dns_failed: false,
         });
         Link::Connected(Box::new(node))
     }
@@ -853,11 +1026,12 @@ mod tests {
         click(window, "exit-picker");
         assert!(acted(&mut sent).is_none());
         click(window, "exit-node-7");
-        assert_eq!(acted(&mut sent), Some(Action::ExitNode(Some(7))));
+        assert_eq!(acted(&mut sent), Some(Action::ExitNode(Some((7, ExitOptions { subnets_only: false, allow_lan: true })))));
         updates.try_send(Update::Done(Kind::ExitNode, Ok(()))).unwrap();
         updates.try_send(Update::Link(with_exit(Role::Operator, Some(7)))).unwrap();
         let mut stopped = node(CoreState::Down, Role::Operator);
-        stopped.exit = Some(Exit { selected: Some(7), candidates: vec![], state: ExitState::Blocked, can_select: false });
+        let Link::Connected(active) = with_exit(Role::Operator, Some(7)) else { unreachable!() };
+        stopped.exit = Some(Exit { candidates: vec![], state: ExitState::Blocked, can_select: false, ..active.exit.unwrap() });
         updates.try_send(Update::Link(Link::Connected(Box::new(stopped)))).unwrap();
         window.run_until_parked();
         assert!(acted(&mut sent).is_none());
@@ -872,6 +1046,55 @@ mod tests {
         window.simulate_prompt_answer(&t!("exit-confirm"));
         window.run_until_parked();
         assert_eq!(acted(&mut sent), Some(Action::ExitNode(None)));
+    }
+
+    #[gpui_kit::test]
+    fn narrowing_scope_requires_confirmation_and_sends_one_change(cx: &mut TestAppContext) {
+        let (_, window, mut sent) = open(cx, with_exit(Role::Operator, Some(7)));
+        window.update(|window, _| {
+            assert!(window.try_find("leave").is_none());
+            assert!(window.try_find("uninstall").is_none());
+        });
+        click(window, "exit-picker");
+        click(window, "exit-subnets");
+        assert!(acted(&mut sent).is_none());
+        click(window, "exit-node-7");
+        assert!(window.has_pending_prompt());
+        assert!(acted(&mut sent).is_none());
+        window.simulate_prompt_answer(&t!("exit-change-confirm"));
+        window.run_until_parked();
+        assert_eq!(acted(&mut sent), Some(Action::ExitNode(Some((7, ExitOptions { subnets_only: true, allow_lan: true })))));
+        assert!(acted(&mut sent).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn first_choice_includes_lan_toggle(cx: &mut TestAppContext) {
+        let (_, window, mut sent) = open(cx, with_exit(Role::Operator, None));
+        click(window, "exit-picker");
+        click(window, "exit-lan");
+        assert!(acted(&mut sent).is_none());
+        click(window, "exit-node-7");
+        assert_eq!(acted(&mut sent), Some(Action::ExitNode(Some((7, ExitOptions { subnets_only: false, allow_lan: false })))));
+    }
+
+    #[gpui_kit::test]
+    fn recovery_is_explicit_and_available_without_a_live_core(cx: &mut TestAppContext) {
+        let (panel, window, mut sent, updates) = open_live(cx, with_exit(Role::Operator, Some(7)));
+        click(window, "network-settings");
+        click(window, "exit-recover");
+        window.simulate_prompt_answer(&t!("menu-cancel"));
+        window.run_until_parked();
+        assert!(acted(&mut sent).is_none());
+        click(window, "network-settings");
+        updates.try_send(Update::Link(Link::Failed("timeout".into()))).unwrap();
+        window.run_until_parked();
+        assert!(window.read(|cx| panel.read(cx).desk.read(cx).last_exit.is_some()));
+        assert!(acted(&mut sent).is_none());
+        click(window, "exit-recover");
+        assert!(window.has_pending_prompt());
+        window.simulate_prompt_answer(&t!("exit-recover"));
+        window.run_until_parked();
+        assert_eq!(acted(&mut sent), Some(Action::Elevated(Elevated::Recover)));
     }
 
     /// controller 说离线的网关列出来但不能新选：选了本机马上断网。已经选中的照常显示。

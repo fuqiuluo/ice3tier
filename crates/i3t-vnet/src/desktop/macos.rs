@@ -2,7 +2,8 @@
 #[cfg(test)]
 pub(super) mod probe;
 
-use super::{CommandError, Ipv4Addr, Machine, Path, Plan, Policy, Program, error};
+use super::{CommandError, Ipv4Addr, Machine, Path, Plan, Policy, Program, error, scope::validate_domains};
+use ipnet::Ipv4Net;
 use std::fmt::Write;
 use std::path::PathBuf;
 
@@ -19,6 +20,10 @@ fn pf(machine: &mut impl Machine, args: &[&str]) -> Result<String, CommandError>
 
 fn interface(output: &str) -> Option<&str> {
     output.lines().find_map(|line| line.trim().strip_prefix("interface:").map(str::trim))
+}
+
+pub(super) fn residual(machine: &mut impl Machine) -> Result<bool, CommandError> {
+    Ok(!pf(machine, &["-a", ANCHOR, "-sr"])?.trim().is_empty() || scutil(machine, &format!("show {DNS}\n"))?.contains("ServerAddresses"))
 }
 
 pub(super) fn uplink(machine: &mut impl Machine) -> Result<u32, CommandError> {
@@ -64,17 +69,49 @@ fn rules(policy: &Policy) -> Result<String, CommandError> {
     }
     out.push_str(
         "pass out quick inet proto udp from any port 68 to any port 67 no state\n\
-                  pass out quick inet6 proto icmp6 icmp6-type { routersol neighbrsol neighbradv } no state\n\
-                  block drop out quick all\n",
+         pass out quick inet6 proto icmp6 icmp6-type { routersol neighbrsol neighbradv } no state\n",
     );
+    if policy.scope.subnets_only {
+        for net in policy.blocked_nets() {
+            writeln!(out, "block drop out quick inet from any to {net}").expect("writing to String");
+        }
+    } else {
+        let lan = policy.lan_permits();
+        if !lan.is_empty() {
+            out.push_str("block drop out quick inet proto { tcp udp } from any to any port 53\n");
+        }
+        for nic in lan {
+            if nic.name.is_empty() || !nic.name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(error(Program::Pfctl, "invalid LAN interface"));
+            }
+            writeln!(out, "pass out quick on {} inet from any to {} no state", nic.name, nic.net).expect("writing to String");
+        }
+        out.push_str("block drop out quick all\n");
+    }
     Ok(out)
+}
+
+/// 子网的更具体路由不能证明整个父网段都已接管。选一处没有被子网覆盖的地址；
+/// 如果所有地址已经由子网覆盖，就无需再装一条父路由。
+fn route_probe(network: Ipv4Net, prefixes: &[Ipv4Net]) -> Option<Ipv4Addr> {
+    if network.prefix_len() == 1 {
+        return Some(if network.network().is_unspecified() { Ipv4Addr::new(1, 0, 0, 1) } else { Ipv4Addr::new(192, 0, 2, 1) });
+    }
+    let mut ip = network.network();
+    while let Some(child) = prefixes.iter().find(|child| child.prefix_len() > network.prefix_len() && child.contains(&ip)) {
+        ip = Ipv4Addr::from(u32::from(child.broadcast()).checked_add(1)?);
+        if !network.contains(&ip) {
+            return None;
+        }
+    }
+    Some(ip)
 }
 
 #[derive(Default)]
 pub(super) struct Guard {
     token: PathBuf,
     snapshot: Option<String>,
-    cleared: bool,
+    cleared: Option<crate::ExitScope>,
 }
 
 impl Guard {
@@ -120,7 +157,7 @@ impl Guard {
     pub(super) fn apply(&mut self, machine: &mut impl Machine, policy: &Policy) -> Result<(), CommandError> {
         let input = rules(policy)?;
         if self.snapshot.is_some() && !matches!(self.check(machine), Ok(true)) {
-            self.cleared = false;
+            self.cleared = None;
         }
         self.snapshot = None;
         run(machine, Program::Pfctl, &["-a", ANCHOR, "-f", "-"], Some(&input))?;
@@ -129,11 +166,12 @@ impl Guard {
             return Err(error(Program::Pfctl, "active com.apple/* PF anchor required"));
         }
         let snapshot = pf(machine, &["-a", ANCHOR, "-sr"])?;
-        if !snapshot.contains("block drop out quick") {
+        let required = if policy.scope.subnets_only { policy.blocked_nets().len() } else { 1 };
+        if snapshot.lines().filter(|line| line.starts_with("block drop out quick")).count() < required {
             return Err(error(Program::Pfctl, "missing outbound block"));
         }
         // PF 已建立的 state 可以越过新规则。只清理本机非回环地址发起的旧连接。
-        if !self.cleared {
+        if self.cleared.as_ref() != Some(&policy.scope) {
             let mut addresses = std::collections::BTreeSet::new();
             for addr in if_addrs::get_if_addrs().map_err(|e| error(Program::Pfctl, e.to_string()))? {
                 if !addr.ip().is_loopback() && !addr.ip().is_unspecified() {
@@ -141,9 +179,15 @@ impl Guard {
                 }
             }
             for ip in addresses {
-                pf(machine, &["-k", &ip.to_string()])?;
+                if !policy.scope.subnets_only {
+                    pf(machine, &["-k", &ip.to_string()])?;
+                } else if ip.is_ipv4() {
+                    for net in &policy.scope.subnets {
+                        pf(machine, &["-k", &ip.to_string(), "-k", &net.to_string()])?;
+                    }
+                }
             }
-            self.cleared = true;
+            self.cleared = Some(policy.scope.clone());
         }
         self.snapshot = Some(snapshot);
         Ok(())
@@ -153,12 +197,23 @@ impl Guard {
         Ok(self.snapshot.is_some() && enabled(machine)? && Some(pf(machine, &["-a", ANCHOR, "-sr"])?) == self.snapshot)
     }
 
-    pub(super) fn routes(&self, machine: &mut impl Machine, plan: &Plan, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
+    pub(super) fn routes(
+        &self,
+        machine: &mut impl Machine,
+        plan: &Plan,
+        dns: Option<Ipv4Addr>,
+        policy: &Policy,
+    ) -> Result<(), CommandError> {
         validate(plan)?;
-        for (network, probe) in [("0.0.0.0/1", "1.0.0.1"), ("128.0.0.0/1", "192.0.2.1")] {
-            let get = ["-n", "get", "-inet", probe];
+        // 先检查公司路由，再装覆盖公网的 /1，避免已有 /1 掩盖 LAN 冲突。
+        let mut prefixes = policy.prefixes();
+        prefixes.sort_by_key(|net| std::cmp::Reverse(net.prefix_len()));
+        for &network in &prefixes {
+            let Some(ip) = route_probe(network, &prefixes) else { continue };
+            let probe = ip.to_string();
+            let get = ["-n", "get", "-inet", &probe];
             if run(machine, Program::Route, &get, None).ok().as_deref().and_then(interface) != Some(&plan.device) {
-                run(machine, Program::Route, &["-n", "add", "-net", network, "-interface", &plan.device], None)?;
+                run(machine, Program::Route, &["-n", "add", "-net", &network.to_string(), "-interface", &plan.device], None)?;
                 if interface(&run(machine, Program::Route, &get, None)?) != Some(&plan.device) {
                     return Err(error(Program::Route, "utun route inactive"));
                 }
@@ -180,13 +235,50 @@ impl Guard {
         Ok(())
     }
 
+    pub(super) fn dns_matches(&self, machine: &mut impl Machine, domains: &[String], ip: Ipv4Addr) -> Result<bool, CommandError> {
+        let value = scutil(machine, &format!("show {DNS}\n"))?;
+        let array = |key: &str| {
+            let Some((_, tail)) = value.split_once(key) else { return Vec::new() };
+            tail.lines()
+                .take_while(|line| line.trim() != "}")
+                .filter_map(|line| {
+                    let (index, value) = line.trim().split_once(" : ")?;
+                    index.parse::<usize>().ok().map(|_| value.trim())
+                })
+                .collect::<Vec<_>>()
+        };
+        Ok(array("ServerAddresses") == [ip.to_string()] && array("SupplementalMatchDomains") == domains)
+    }
+
+    pub(super) fn split_dns(&self, machine: &mut impl Machine, domains: &[String], ip: Ipv4Addr) -> Result<(), CommandError> {
+        validate_domains(domains)?;
+        if self.dns_matches(machine, domains, ip)? {
+            return Ok(());
+        }
+        // 不绑定易失的 utun，防止接口消失后系统解析器忽略后缀规则。
+        let names = domains.join(" ");
+        let script =
+            format!("d.init\nd.add ServerAddresses * {ip}\nd.add SupplementalMatchDomains * {names}\nd.add SearchOrder # 1\nset {DNS}\n");
+        scutil(machine, &script)?;
+        if !self.dns_matches(machine, domains, ip)? {
+            return Err(error(Program::Scutil, "company DNS suffixes not installed"));
+        }
+        Ok(())
+    }
+
     pub(super) fn clear_dns(&self, machine: &mut impl Machine) -> Result<(), CommandError> {
         scutil(machine, &format!("remove {DNS}\n"))?;
+        if scutil(machine, &format!("show {DNS}\n"))?.contains("ServerAddresses") {
+            return Err(error(Program::Scutil, "company DNS still active"));
+        }
         Ok(())
     }
 
     pub(super) fn remove(&mut self, machine: &mut impl Machine) -> Result<(), CommandError> {
         pf(machine, &["-a", ANCHOR, "-F", "rules"])?;
+        if !pf(machine, &["-a", ANCHOR, "-sr"])?.trim().is_empty() {
+            return Err(error(Program::Pfctl, "company exit anchor still active"));
+        }
         if let Some(token) = self.token(machine)? {
             pf(machine, &["-X", &token])?;
         }
@@ -255,6 +347,26 @@ mod tests {
         assert!(rules(&policy).is_err());
     }
 
+    #[test]
+    fn pf_lan_exception_is_bound_to_the_interface_and_excludes_dns_and_company_network() {
+        use crate::desktop::scope::Lan;
+        let mut policy = Policy::default();
+        policy.scope.allow_lan = true;
+        policy.scope.subnets.push("192.168.1.0/25".parse().unwrap());
+        policy.connected.push(Lan { name: "en0".into(), index: 2, net: "192.168.1.0/24".parse().unwrap() });
+        let full = rules(&policy).unwrap();
+        assert!(full.contains("on en0 inet from any to 192.168.1.128/25 no state"));
+        assert!(!full.contains("192.168.1.0/24"));
+        assert!(full.find("port 53").unwrap() < full.find("on en0").unwrap());
+        policy.scope.subnets_only = true;
+        let split = rules(&policy).unwrap();
+        assert!(split.contains("block drop out quick inet from any to 192.168.1.0/25"));
+        assert!(!split.contains("block drop out quick all") && !split.contains("on en0"));
+        for script in [full, split] {
+            run(&mut crate::machine::Shell, Program::Pfctl, &["-n", "-a", ANCHOR, "-f", "-"], Some(&script)).unwrap();
+        }
+    }
+
     #[derive(Default)]
     struct Mock {
         anchor: String,
@@ -282,7 +394,7 @@ mod tests {
                         return Err(error(program, "failed to update anchor"));
                     }
                     let rules = input.unwrap();
-                    assert!(rules.ends_with("block drop out quick all\n"));
+                    assert!(rules.contains("block drop out quick"));
                     self.anchor = rules.into();
                     String::new()
                 }
@@ -297,8 +409,12 @@ mod tests {
                     String::new()
                 }
                 Program::Route if cmd.starts_with("-n get -inet ") => {
-                    let idx = usize::from(cmd.ends_with("192.0.2.1"));
-                    if self.routes.len() > idx { "interface: utun8".into() } else { "interface: en0".into() }
+                    let ip = args[3].parse::<Ipv4Addr>().unwrap();
+                    if self.routes.iter().any(|net| net.parse::<Ipv4Net>().unwrap().contains(&ip)) {
+                        "interface: utun8".into()
+                    } else {
+                        "interface: en0".into()
+                    }
                 }
                 Program::Route if cmd.starts_with("-n add -net ") => {
                     assert!(cmd.ends_with(" -interface utun8"));
@@ -311,8 +427,22 @@ mod tests {
                 Program::Scutil => {
                     let script = input.unwrap();
                     if script.contains(&format!("set {DNS}\n")) && !self.fail_dns {
-                        assert!(script.contains("d.add ServerAddresses * 1.1.1.1\n"));
-                        self.dns = "0 : 1.1.1.1\nInterfaceName : utun8\n".into();
+                        let value = |key: &str| script.lines().find_map(|line| line.strip_prefix(key)).unwrap();
+                        let ip = value("d.add ServerAddresses * ");
+                        if ip == crate::desktop::scope::DNS_SINK.to_string() {
+                            assert!(self.anchor.contains(&format!("to {ip}/32")) || self.anchor.contains("block drop out quick all"));
+                        }
+                        if script.contains("d.add InterfaceName ") {
+                            self.dns = format!("0 : {ip}\nInterfaceName : utun8\n");
+                        } else {
+                            let domains = value("d.add SupplementalMatchDomains * ");
+                            let mut dns = format!("ServerAddresses : <array> {{\n  0 : {ip}\n}}\nSupplementalMatchDomains : <array> {{\n");
+                            for (index, name) in domains.split_whitespace().enumerate() {
+                                writeln!(dns, "  {index} : {name}").unwrap();
+                            }
+                            dns.push_str("}\n");
+                            self.dns = dns;
+                        }
                     } else if script == format!("remove {DNS}\n") {
                         if self.fail_clear {
                             return Err(error(program, "SCDynamicStore busy"));
@@ -325,6 +455,61 @@ mod tests {
             };
             Ok(answer)
         }
+    }
+
+    #[test]
+    fn a_route_for_the_first_local_subnet_does_not_cover_the_whole_company_network() {
+        use crate::desktop::scope::Lan;
+        let mut policy = Policy::default();
+        policy.scope.subnets_only = true;
+        policy.scope.subnets.push("192.168.0.0/16".parse().unwrap());
+        policy.connected.push(Lan { name: "en0".into(), index: 3, net: "192.168.0.0/24".parse().unwrap() });
+        let mut machine = Mock::default();
+        let guard = Guard::default();
+        guard.routes(&mut machine, &plan(), None, &policy).unwrap();
+        assert_eq!(machine.routes, ["192.168.0.0/25", "192.168.0.128/25", "192.168.0.0/16"]);
+        machine.routes.pop();
+        guard.routes(&mut machine, &plan(), None, &policy).unwrap();
+        assert_eq!(machine.routes.last().unwrap(), "192.168.0.0/16");
+    }
+
+    #[test]
+    fn split_dns_uses_the_tunnel_or_a_blocked_address_until_explicit_cleanup() {
+        use crate::desktop::{lock_down, scope::DNS_SINK};
+        let root = std::env::temp_dir().join(format!("i3t-pf-dns-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut state = Client::default();
+        state.guard.init(&root);
+        state.desired.subnets_only = true;
+        state.desired.domains = vec!["corp.example".into(), "office.example".into()];
+        state.desired.subnets = vec!["10.215.8.0/24".parse().unwrap()];
+        let mut machine = Mock::default();
+        lock_down(&mut state, &mut machine).unwrap();
+        let names = state.desired.domains.clone();
+        assert!(state.guard.dns_matches(&mut machine, &names, DNS_SINK).unwrap());
+        assert!(machine.anchor.contains("10.215.8.0/24"));
+        assert!(!machine.anchor.contains("block drop out quick all"));
+        let plan = plan();
+        routes(&mut state, &mut machine, &plan, Some("1.1.1.1".parse().unwrap())).unwrap();
+        assert!(state.guard.dns_matches(&mut machine, &names, plan.own).unwrap());
+        assert!(machine.anchor.contains("10.66.1.2/32"));
+        assert!(machine.routes.iter().all(|net| !net.ends_with("/1")));
+        routes(&mut state, &mut machine, &plan, None).unwrap();
+        assert!(state.guard.dns_matches(&mut machine, &names, DNS_SINK).unwrap());
+        routes(&mut state, &mut machine, &plan, Some(plan.own)).unwrap();
+        grant(&mut state, &mut machine, Some(&plan)).unwrap();
+        machine.dns.clear();
+        machine.fail_dns = true;
+        assert!(base(&mut state, &mut machine).is_err());
+        machine.fail_dns = false;
+        withdraw(&mut state, &mut machine).unwrap();
+        assert!(state.guard.dns_matches(&mut machine, &names, DNS_SINK).unwrap());
+        assert!(residual(&mut machine).unwrap());
+        state.guard.remove(&mut machine).unwrap();
+        assert!(residual(&mut machine).unwrap());
+        state.guard.clear_dns(&mut machine).unwrap();
+        assert!(!residual(&mut machine).unwrap());
+        std::fs::remove_dir(root).unwrap();
     }
 
     /// 巡检的一轮：基础阻断、经网卡的路由和解析器各自确认，都确认了才放行，否则收回。

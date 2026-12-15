@@ -292,6 +292,26 @@ pub struct Settings {
     pub network: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_node: Option<u32>,
+    #[serde(default)]
+    pub exit_mode: String,
+    #[serde(default)]
+    pub exit_allow_lan: bool,
+    #[serde(default)]
+    pub exit_phase: String,
+    #[serde(default)]
+    pub exit_subnets: Vec<String>,
+    #[serde(default)]
+    pub exit_domains: Vec<String>,
+    #[serde(default)]
+    pub exit_error: Option<String>,
+    #[serde(default)]
+    pub exit_authorization: String,
+    #[serde(default)]
+    pub gateway_phase: String,
+    #[serde(default)]
+    pub gateway_wan: bool,
+    #[serde(default)]
+    pub gateway_subnets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_dns: Option<std::net::Ipv4Addr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

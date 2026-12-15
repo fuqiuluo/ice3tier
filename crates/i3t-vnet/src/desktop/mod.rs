@@ -4,7 +4,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::{CommandError, Machine, Plan, Program, machine::Shell};
+use crate::{CommandError, ExitScope, Machine, Plan, Program, machine::Shell};
+mod scope;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -21,6 +22,9 @@ use windows as native;
 
 #[derive(Default, Clone, PartialEq, Eq)]
 struct Policy {
+    scope: ExitScope,
+    connected: Vec<scope::Lan>,
+    dns: Option<Ipv4Addr>,
     tunnel: Option<Plan>,
     udp: Option<u16>,
     tcp: Vec<(u16, SocketAddr)>,
@@ -38,6 +42,7 @@ impl Policy {
 
 #[derive(Default)]
 struct Client {
+    desired: ExitScope,
     policy: Policy,
     guard: native::Guard,
     /// 系统里可能还设着公司的解析器：[`route`] 设过（或者设到一半），还没确认撤掉。收回放行时照着它撤，撤成了才清掉，
@@ -46,6 +51,12 @@ struct Client {
 }
 
 static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
+
+/// 由 Core 在持久化选择之后设置。下一次建立保护或巡检时一起应用，避免覆盖仍生效的旧规则。
+pub fn set_scope(scope: &ExitScope) {
+    let mut locked = CLIENT.lock().expect("exit mutex poisoned");
+    locked.get_or_insert_with(Client::default).desired.clone_from(scope);
+}
 
 fn error(program: Program, detail: impl Into<String>) -> CommandError {
     CommandError::Io { program, detail: detail.into() }
@@ -71,12 +82,26 @@ fn uplink(machine: &mut impl Machine) {
     i3t_underlay::desktop::configure(index, permit_tcp);
 }
 
+/// 独立于进程内状态检查系统残留。不将读不到的规则当作已清空。
+///
+/// # Errors
+/// 无法读取系统防火墙或解析器状态。
+pub fn residual(machine: &mut impl Machine) -> Result<bool, CommandError> {
+    native::residual(machine)
+}
+
 /// 先封锁，后建卡。尚未建卡或关闭网卡时不允许业务连接。
 pub fn engage(machine: &mut impl Machine, root: &Path) -> Result<(), CommandError> {
     let mut locked = CLIENT.lock().expect("exit mutex poisoned");
     let state = locked.get_or_insert_with(Client::default);
     state.guard.init(root);
-    lock_down(state, machine)?;
+    // 巡检、策略刷新会重建 TUN，但节点可能仍在运行，不能收回它维持组网的许可。
+    if state.policy.udp.is_some() {
+        base(state, machine)?;
+        withdraw(state, machine)?;
+    } else {
+        lock_down(state, machine)?;
+    }
     uplink(machine);
     Ok(())
 }
@@ -84,7 +109,7 @@ pub fn engage(machine: &mut impl Machine, root: &Path) -> Result<(), CommandErro
 pub fn start_node(port: u16) -> Result<(), CommandError> {
     let mut locked = CLIENT.lock().expect("exit mutex poisoned");
     let Some(state) = locked.as_mut() else { return Err(error(Program::Route, "exit guard not initialized")) };
-    let next = Policy { udp: Some(port), ..Policy::default() };
+    let next = Policy { udp: Some(port), tunnel: None, tcp: Vec::new(), ..state.policy.clone() };
     if port == 0 {
         return Err(error(Program::Route, "missing node port"));
     }
@@ -96,7 +121,17 @@ pub fn start_node(port: u16) -> Result<(), CommandError> {
 pub fn protected(machine: &mut impl Machine) -> Result<bool, CommandError> {
     let mut locked = CLIENT.lock().expect("exit mutex poisoned");
     let Some(state) = locked.as_mut() else { return Ok(false) };
-    state.guard.check(machine)
+    if state.desired != state.policy.scope || !state.guard.check(machine)? {
+        return Ok(false);
+    }
+    if split_dns(&state.policy) {
+        return state.guard.dns_matches(machine, &state.policy.scope.domains, state.policy.dns.unwrap_or(scope::DNS_SINK));
+    }
+    Ok(true)
+}
+
+fn split_dns(policy: &Policy) -> bool {
+    policy.scope.subnets_only && !policy.scope.domains.is_empty()
 }
 
 fn client(locked: &mut Option<Client>) -> Result<&mut Client, CommandError> {
@@ -117,12 +152,14 @@ pub fn protect(machine: &mut impl Machine) -> Result<(), CommandError> {
 }
 
 fn base(state: &mut Client, machine: &mut impl Machine) -> Result<(), CommandError> {
-    if matches!(state.guard.check(machine), Ok(true)) {
-        return Ok(());
+    let connected = scope::connected()?;
+    if state.policy.scope != state.desired || state.policy.connected != connected || !matches!(state.guard.check(machine), Ok(true)) {
+        let next = Policy { scope: state.desired.clone(), connected, tunnel: None, ..state.policy.clone() };
+        install(state, machine, next)?;
+    } else if split_dns(&state.policy) {
+        state.guard.split_dns(machine, &state.policy.scope.domains, state.policy.dns.unwrap_or(scope::DNS_SINK))?;
     }
-    // 解析器不在这里撤：这一轮没能放行时由 [`permit`] 收回，它照着 `resolver` 撤。
-    state.policy.tunnel = None;
-    state.guard.apply(machine, &state.policy)
+    Ok(())
 }
 
 /// 经网卡的路由和解析器，缺了就装。不放行：放行之前业务包进了网卡也出不去（引擎那边也不转）。
@@ -136,8 +173,27 @@ pub fn route(machine: &mut impl Machine, plan: &Plan, dns: Option<Ipv4Addr>) -> 
 }
 
 fn routes(state: &mut Client, machine: &mut impl Machine, plan: &Plan, dns: Option<Ipv4Addr>) -> Result<(), CommandError> {
-    state.resolver |= dns.is_some();
-    state.guard.routes(machine, plan, dns)
+    if state.policy.scope.subnets_only {
+        if split_dns(&state.policy) {
+            // 公司 DNS 只能由本机 TUN 解析器代查，不能把上游地址写成系统分域服务器。
+            if dns.is_none() {
+                clear_resolver(state, machine)?;
+            } else {
+                let ip = plan.own;
+                if state.policy.dns != Some(ip) {
+                    let next = Policy { dns: Some(ip), ..state.policy.clone() };
+                    state.guard.apply(machine, &next)?;
+                    state.policy = next;
+                }
+                state.resolver = true;
+                state.guard.split_dns(machine, &state.policy.scope.domains, ip)?;
+            }
+        }
+        return state.guard.routes(machine, plan, None, &state.policy);
+    }
+    // 解析器绑定失败时不能把系统查询交给占用 53 端口的程序，已知 IP 的路由仍可使用。
+    state.resolver = true;
+    state.guard.routes(machine, plan, Some(dns.unwrap_or(scope::DNS_SINK)), &state.policy)
 }
 
 /// 放行经网卡的业务（`Some`），或者收回（`None`，连同解析器）。和现在的一样就不动。
@@ -174,9 +230,24 @@ pub fn stop_node(machine: &mut impl Machine) -> Result<(), CommandError> {
 }
 
 fn lock_down(state: &mut Client, machine: &mut impl Machine) -> Result<(), CommandError> {
-    state.policy = Policy::default();
-    state.guard.apply(machine, &state.policy)?;
+    let next = Policy { scope: state.desired.clone(), connected: scope::connected()?, ..Policy::default() };
+    install(state, machine, next)?;
     clear_resolver(state, machine)
+}
+
+fn install(state: &mut Client, machine: &mut impl Machine, next: Policy) -> Result<(), CommandError> {
+    // 从全局保护或已接管的分域切换时，先改解析器再撤旧阻断。首次接管则先封锁占位地址。
+    let split = split_dns(&next);
+    let covered = split && (!state.policy.scope.subnets_only || split_dns(&state.policy)) && state.guard.check(machine)?;
+    if covered {
+        state.guard.split_dns(machine, &next.scope.domains, next.dns.unwrap_or(scope::DNS_SINK))?;
+    }
+    state.guard.apply(machine, &next)?;
+    state.policy = next;
+    if split && !covered {
+        state.guard.split_dns(machine, &state.policy.scope.domains, state.policy.dns.unwrap_or(scope::DNS_SINK))?;
+    }
+    Ok(())
 }
 
 fn withdraw(state: &mut Client, machine: &mut impl Machine) -> Result<(), CommandError> {
@@ -190,7 +261,12 @@ fn withdraw(state: &mut Client, machine: &mut impl Machine) -> Result<(), Comman
 /// 撤掉公司的解析器。撤成了才记下已经撤掉。
 fn clear_resolver(state: &mut Client, machine: &mut impl Machine) -> Result<(), CommandError> {
     state.resolver = true;
-    state.guard.clear_dns(machine)?;
+    if split_dns(&state.policy) {
+        state.guard.split_dns(machine, &state.policy.scope.domains, scope::DNS_SINK)?;
+        state.policy.dns = None;
+    } else {
+        state.guard.clear_dns(machine)?;
+    }
     state.resolver = false;
     Ok(())
 }
@@ -201,8 +277,9 @@ pub fn disable(machine: &mut impl Machine, root: &Path) -> Result<(), CommandErr
     // 服务可能在上次清理过程中退出，持久规则和 PF 令牌仍在，进程内的许可已不存在。
     let state = locked.get_or_insert_with(Client::default);
     state.guard.init(root);
-    state.guard.clear_dns(machine)?;
-    state.guard.remove(machine)?;
+    let dns = state.guard.clear_dns(machine);
+    let firewall = state.guard.remove(machine);
+    dns.and(firewall)?;
     *locked = None;
     Ok(())
 }
@@ -249,7 +326,7 @@ mod tests {
     #[test]
     fn windows_changes_only_the_verified_wintun_interface() {
         let mut plan = Plan { device: "i3t0".to_owned(), own: Ipv4Addr::new(10, 66, 1, 2), cidr: "10.66.0.0/16".parse().unwrap() };
-        let script = windows_plan::route_script(&plan, Some(Ipv4Addr::new(1, 1, 1, 1))).unwrap();
+        let script = windows_plan::route_script(&plan, Some(Ipv4Addr::new(1, 1, 1, 1)), &Policy::default()).unwrap();
         let args = crate::plan::windows::invocation(&script);
         assert!(args.last().unwrap().contains("$ErrorActionPreference = 'Stop'"));
         assert!(script.contains("Get-NetAdapter -Name 'i3t0'"));
@@ -260,8 +337,8 @@ mod tests {
         ));
         assert!(script.contains("Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses '1.1.1.1'"));
         assert!(!script.contains("Remove-NetRoute") && !script.contains("0.0.0.0/0"));
-        assert!(!windows_plan::route_script(&plan, None).unwrap().contains("Set-DnsClientServerAddress"));
+        assert!(!windows_plan::route_script(&plan, None, &Policy::default()).unwrap().contains("Set-DnsClientServerAddress"));
         plan.device = "Ethernet".into();
-        assert!(windows_plan::route_script(&plan, None).is_err());
+        assert!(windows_plan::route_script(&plan, None, &Policy::default()).is_err());
     }
 }

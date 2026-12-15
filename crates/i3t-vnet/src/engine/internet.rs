@@ -1,5 +1,5 @@
 //! 每次只选一个出口，切换时重建引擎。物理路径切换不重建 TUN 或流表。
-//! 此处只承载透明上网，不接受从出口主动发起的连接。
+//! 此处只承载公司内网和公网的三层转发，不接受从出口主动发起的连接。
 use std::collections::{BTreeSet, HashMap};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use i3t_model::internet::not_public;
 use i3t_proto::NodeId;
+use ipnet::Ipv4Net;
+use tokio::sync::watch;
 
 use super::{Index, PeerInfo};
 use crate::ipv4::{Conversation, ICMP, Ipv4, TCP, UDP};
@@ -27,43 +29,101 @@ pub enum InternetMode {
     },
 }
 
-/// 网关此刻能不能转发，能的话本机有哪些 IPv4 地址（发往它们的请求一律拒绝）。巡检写，引擎每个包读。
-/// 虚拟网卡重装时同一个值留着用，新网卡在第一次对账之前不转发。
-#[derive(Clone, Default)]
-pub struct Readiness(Arc<RwLock<Option<Arc<BTreeSet<Ipv4Addr>>>>>);
+/// 同一次巡检确认的可用路径。某个网段的路由消失不影响其他网段，公网也不依赖内网。
+#[derive(Debug, PartialEq, Eq)]
+pub struct GatewayPaths {
+    pub wan: bool,
+    pub subnets: Vec<Ipv4Net>,
+    pub(crate) interface: String,
+    pub(crate) local: BTreeSet<Ipv4Addr>,
+}
 
-impl Readiness {
-    /// 换成对账的结果。返回能不能转发是不是变了。
-    pub fn set(&self, local: Option<Arc<BTreeSet<Ipv4Addr>>>) -> bool {
-        let mut current = self.0.write().expect("readiness lock poisoned");
-        let changed = current.is_some() != local.is_some();
-        *current = local;
-        changed
-    }
+// 内核写入阻塞时要能被暂停唤醒，不能把已经校验过的老包无限期留到恢复后。
+#[derive(Clone)]
+struct Changes(watch::Sender<()>);
 
-    fn local(&self) -> Option<Arc<BTreeSet<Ipv4Addr>>> {
-        self.0.read().expect("readiness lock poisoned").clone()
-    }
-
-    fn ready(&self) -> bool {
-        self.0.read().expect("readiness lock poisoned").is_some()
+impl Default for Changes {
+    fn default() -> Self {
+        Self(watch::channel(()).0)
     }
 }
 
-/// 客户端这一端此刻能不能经出口收发：直出阻断的巡检这一轮全部确认、系统里放行着才开。巡检写，引擎每个包读。
-/// 关着时流表留着，开了之后原来的连接接着用。
+/// 巡检写，引擎每个包读。虚拟网卡重装时同一个值留着用，新网卡在第一次对账之前不转发。
 #[derive(Clone, Default)]
-pub struct Gate(Arc<AtomicBool>);
+pub struct Readiness {
+    paths: Arc<RwLock<Option<Arc<GatewayPaths>>>>,
+    changes: Changes,
+}
+
+impl Readiness {
+    /// 订阅本端放行条件的变化，供引擎和 DNS 取消仍在等待的操作。
+    #[must_use]
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changes.0.subscribe()
+    }
+
+    /// 换成对账的结果，返回路径或地址是否变化。
+    pub fn set(&self, paths: Option<Arc<GatewayPaths>>) -> bool {
+        let mut current = self.paths.write().expect("readiness lock poisoned");
+        let changed = *current != paths;
+        *current = paths;
+        if changed {
+            self.changes.0.send_replace(());
+        }
+        changed
+    }
+
+    /// 公共转发条件已核实。公司 DNS 另行检查解析器，无需公网或公司网段可用。
+    #[must_use]
+    pub fn verified(&self) -> bool {
+        self.paths.read().expect("readiness lock poisoned").is_some()
+    }
+
+    fn forwards(&self, index: &Index, remote: Ipv4Addr) -> bool {
+        self.paths.read().expect("readiness lock poisoned").as_ref().is_some_and(|paths| {
+            !paths.local.contains(&remote)
+                && if remote.is_private() {
+                    paths.subnets.iter().any(|net| net.contains(&remote))
+                } else {
+                    paths.wan && index.interface.as_ref().is_none_or(|dev| dev == &paths.interface)
+                }
+        })
+    }
+}
+
+/// 客户端只在本机对应的保护规则核实后收发。关着时流表留着，开了之后原来的连接接着用。
+#[derive(Clone, Default)]
+pub struct Gate {
+    open: Arc<AtomicBool>,
+    changes: Changes,
+    subnets_only: bool,
+}
 
 impl Gate {
+    /// 订阅本端放行条件的变化，供引擎和 DNS 取消仍在等待的操作。
+    #[must_use]
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changes.0.subscribe()
+    }
+
+    /// 仅公司内网时，误入 TUN 的公网包也不发给网关。切换模式时重建引擎和这个开关。
+    #[must_use]
+    pub fn new(subnets_only: bool) -> Self {
+        Self { subnets_only, ..Self::default() }
+    }
+
     /// 开或者关。返回是不是变了。
     pub fn set(&self, open: bool) -> bool {
-        self.0.swap(open, Ordering::SeqCst) != open
+        let changed = self.open.swap(open, Ordering::SeqCst) != open;
+        if changed {
+            self.changes.0.send_replace(());
+        }
+        changed
     }
 
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.open.load(Ordering::SeqCst)
     }
 }
 
@@ -105,12 +165,15 @@ pub(super) struct Internet {
 
 impl Drop for Internet {
     fn drop(&mut self) {
-        self.flows.lock().entries.clear();
+        let mut flows = self.flows.lock();
+        flows.entries.clear();
+        flows.version = None;
     }
 }
 
 #[derive(Default)]
 struct Flows {
+    version: Option<u64>,
     draining: bool,
     entries: HashMap<Flow, Lifetime>,
     swept: Option<Instant>,
@@ -288,17 +351,17 @@ impl Flow {
     }
 }
 
-fn request(ip: &Ipv4<'_>, index: &Index, peer: NodeId) -> Option<Flow> {
+fn request(ip: &Ipv4<'_>, peer: NodeId) -> Option<Flow> {
     let flow = Flow::of(ip, false, peer)?;
-    if not_public(flow.remote).is_some() || index.cidr.contains(&flow.remote) || matches!(ip.conversation(), Conversation::Other) {
+    if matches!(ip.conversation(), Conversation::Other) {
         return None;
     }
     Some(flow)
 }
 
-/// 发给客户端 `own` 的回包和它所属的流。`router` 是网关的虚拟 IP：ICMP 差错可以来自公网上的路由器，也可以来自网关
+/// 发给客户端 `own` 的回包和它所属的流。`router` 是网关的虚拟 IP：ICMP 差错可以来自途中的路由器，也可以来自网关
 /// 自己（它转发时路径 MTU 不够、TTL 用完，Linux 用虚拟网卡上的这个地址发），覆盖网里别的地址不行。差错引用的
-/// 原始报文要是这个客户端发往覆盖网以外公网地址的包。
+/// 原始报文要是这个客户端发往获准目标的包。
 fn response(ip: &Ipv4<'_>, own: Ipv4Addr, router: Ipv4Addr, index: &Index, peer: NodeId) -> Option<Flow> {
     if ip.destination() != own || ip.is_fragment() || ip.header_len() != 20 {
         return None;
@@ -309,12 +372,9 @@ fn response(ip: &Ipv4<'_>, own: Ipv4Addr, router: Ipv4Addr, index: &Index, peer:
         }
         let quote = ip.quoted()?;
         let flow = Flow::of(&quote, false, peer)?;
-        return (quote.source() == own && not_public(flow.remote).is_none() && !index.cidr.contains(&flow.remote)).then_some(flow);
+        return (quote.source() == own).then_some(flow);
     }
-    if index.cidr.contains(&ip.source())
-        || matches!(ip.conversation(), Conversation::TcpOpen | Conversation::Other)
-        || not_public(ip.source()).is_some()
-    {
+    if matches!(ip.conversation(), Conversation::TcpOpen | Conversation::Other) {
         return None;
     }
     Flow::of(ip, true, peer)
@@ -330,25 +390,66 @@ fn reply_kind(ip: &Ipv4<'_>) -> Reply {
     }
 }
 
-/// 网关这一刻还允不允许这条流：发起它的客户端还有授权、虚拟地址没变，目标端口在白名单里（有白名单时 ICMP 回显不放行）。
-/// 请求、回包、建连之后发出排队的回包、撤权时清理流表都用这一个判断，收紧授权对已有的流和新流一样生效。
-fn allows(index: &Index, flow: &Flow) -> bool {
-    index.by_id.get(&flow.peer).is_some_and(|peer| peer.client && peer.ip == flow.local)
-        && index.ports.as_ref().is_none_or(|ports| flow.protocol != ICMP && ports.contains(&flow.remote_port))
+/// 所有方向都按原请求的目的地址分类，包括回包、ICMP 差错引用的包和等待建连的包。
+/// 内网范围只含控制器批准的 RFC 1918 网段，不能用全局模式绕过它或其他特殊地址限制。
+fn destination(remote: Ipv4Addr, cidr: Ipv4Net, subnets: &[Ipv4Net], wan: bool) -> bool {
+    if cidr.contains(&remote) {
+        return false;
+    }
+    if remote.is_private() {
+        return subnets.iter().any(|net| net.contains(&remote) && (net.prefix_len() >= 31 || net.broadcast() != remote));
+    }
+    wan && not_public(remote).is_none()
 }
 
 impl Internet {
-    /// 撤权（或者网关从 netmap 里没了）时清掉流表，之后的回包一律不收。网关暂时报告没装虚拟网卡不算撤权：
-    /// 那时发不出也收不到，等它恢复，原来的连接还能接着用。
-    pub(super) fn updated(&self, index: &Index) {
+    /// 只看授权，不把临时掉线或等待系统规则当作撤权。
+    fn permitted(&self, index: &Index, flow: &Flow) -> bool {
+        let Some(peer) = index.by_id.get(&flow.peer) else { return false };
         match &self.mode {
-            InternetMode::Client { gateway, .. } if !index.by_id.get(gateway).is_some_and(|peer| peer.gateway) => {
-                self.flows.lock().entries.clear();
+            InternetMode::Off => false,
+            InternetMode::Client { gateway, ready } => {
+                *gateway == peer.id
+                    && peer.gateway
+                    && index.own == flow.local
+                    && destination(flow.remote, index.cidr, &index.gateway_subnets[gateway], !ready.subnets_only)
             }
             InternetMode::Gateway { .. } => {
-                self.flows.lock().entries.retain(|flow, _| allows(index, flow));
+                peer.client
+                    && peer.ip == flow.local
+                    && destination(flow.remote, index.cidr, &index.subnets, true)
+                    && index.ports.as_ref().is_none_or(|ports| flow.protocol != ICMP && ports.contains(&flow.remote_port))
             }
-            _ => {}
+        }
+    }
+
+    fn allows(&self, index: &Index, flow: &Flow) -> bool {
+        self.permitted(index, flow)
+            && match &self.mode {
+                InternetMode::Off => false,
+                InternetMode::Client { ready, .. } => ready.is_open(),
+                InternetMode::Gateway { ready, .. } => ready.forwards(index, flow.remote),
+            }
+    }
+
+    /// 收窄网段、端口和分组时只清理被撤权的流。短暂中断恢复后，已有授权的连接还能接着用。
+    pub(super) fn updated(&self, index: &Index) {
+        let mut flows = self.flows.lock();
+        // watch 可合并多次更新。中间版本可能恰好撤过权，此时无法证明旧流仍获准。
+        // 两个方向共享版本，后跟上来的方向不能再清一次已经按新版登记的流。
+        if flows.version.is_some_and(|v| index.version > v.saturating_add(1)) {
+            flows.entries.clear();
+        } else {
+            flows.entries.retain(|flow, _| self.permitted(index, flow));
+        }
+        flows.version = Some(index.version);
+    }
+
+    pub(super) fn changes(&self) -> Option<watch::Receiver<()>> {
+        match &self.mode {
+            InternetMode::Off => None,
+            InternetMode::Client { ready, .. } => Some(ready.changes()),
+            InternetMode::Gateway { ready, .. } => Some(ready.changes()),
         }
     }
 
@@ -360,7 +461,7 @@ impl Internet {
         match &self.mode {
             InternetMode::Off => false,
             InternetMode::Client { gateway, ready } => *gateway == peer.id && peer.gateway && ready.is_open(),
-            InternetMode::Gateway { ready, .. } => peer.client && ready.ready(),
+            InternetMode::Gateway { ready, .. } => peer.client && ready.verified(),
         }
     }
 
@@ -390,16 +491,16 @@ impl Internet {
         if !self.authorized(peer) {
             return false;
         }
-        match &self.mode {
-            InternetMode::Gateway { .. } => Ipv4::parse(packet)
-                .ok()
-                .and_then(|ip| response(&ip, peer.ip, index.own, index, peer.id))
-                .is_some_and(|flow| allows(index, &flow)),
-            _ => true,
-        }
+        let Ok(ip) = Ipv4::parse(packet) else { return false };
+        let flow = match &self.mode {
+            InternetMode::Off => None,
+            InternetMode::Gateway { .. } => response(&ip, peer.ip, index.own, index, peer.id),
+            InternetMode::Client { .. } => request(&ip, peer.id),
+        };
+        flow.is_some_and(|flow| self.allows(index, &flow))
     }
 
-    /// 从 TUN 读到本机发往公网的请求，或经内核反向 NAT 后发往入口的回包。调用之前已经确认对端不在冷却期里。
+    /// 从 TUN 读到本机发往公司内网或公网的请求，或经内核反向 NAT 后发往入口的回包。调用之前已经确认对端不在冷却期里。
     pub(super) fn route(&self, ip: &Ipv4<'_>, index: &Index) -> Option<NodeId> {
         let now = Instant::now();
         match &self.mode {
@@ -409,7 +510,7 @@ impl Internet {
                 if !self.authorized(*peer) || ip.source() != index.own {
                     return None;
                 }
-                let flow = request(ip, index, peer.id)?;
+                let flow = request(ip, peer.id).filter(|flow| self.allows(index, flow))?;
                 let flags = if flow.protocol == TCP { ip.payload()[13] } else { 0 };
                 self.flows.lock().remember(flow, flags, now).then_some(*gateway)
             }
@@ -421,7 +522,7 @@ impl Internet {
                 }
                 let flow = response(ip, peer.ip, index.own, index, peer.id)?;
                 // 回程由内核连接跟踪决定，授权以这一刻为准：收紧端口或撤权之后，已有的流的回包也不再转发、不再计费。
-                if !allows(index, &flow) || !charge(ip.len()) {
+                if !self.allows(index, &flow) || !charge(ip.len()) {
                     return None;
                 }
                 // 同步寿命，尤其是只收不发的 UDP 和对端发来的 TCP RST。
@@ -437,13 +538,9 @@ impl Internet {
         }
         match &self.mode {
             InternetMode::Off => false,
-            InternetMode::Gateway { charge, connect, ready } => {
-                let Some(local) = ready.local() else { return false };
-                if ip.source() != peer.ip || local.contains(&ip.destination()) {
-                    return false;
-                }
-                let Some(flow) = request(ip, index, peer.id) else { return false };
-                if !allows(index, &flow) {
+            InternetMode::Gateway { charge, connect, .. } => {
+                let Some(flow) = request(ip, peer.id) else { return false };
+                if !self.allows(index, &flow) {
                     return false;
                 }
                 let flags = if flow.protocol == TCP { ip.payload()[13] } else { 0 };
@@ -456,7 +553,7 @@ impl Internet {
             }
             InternetMode::Client { .. } => {
                 let Some(flow) = response(ip, index.own, peer.ip, index, peer.id) else { return false };
-                self.flows.lock().accept(&flow, reply_kind(ip), Instant::now())
+                self.allows(index, &flow) && self.flows.lock().accept(&flow, reply_kind(ip), Instant::now())
             }
         }
     }

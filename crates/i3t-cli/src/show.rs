@@ -28,9 +28,29 @@ pub fn local(state_dir: &Path, identity: &Identity, settings: Option<&Settings>)
         fields.add(t.port, settings.port.to_string());
         if let Some(id) = settings.exit_node {
             fields.add("exit-node", id.to_string());
+            fields.add("exit-mode", settings.exit_mode.clone());
+            fields.add("exit-allow-lan", if settings.exit_mode == "subnets" || settings.exit_allow_lan { "on" } else { "off" }.to_owned());
+            fields.add("exit-authorization", settings.exit_authorization.clone());
         }
-        if let Some(guard) = settings.exit_guard {
-            fields.add("exit-guard", if guard { "on" } else { "unknown" }.to_owned());
+        if !settings.exit_phase.is_empty() && settings.exit_phase != "off" {
+            fields.add("exit-phase", settings.exit_phase.clone());
+            if !settings.exit_subnets.is_empty() {
+                fields.add("exit-subnets", settings.exit_subnets.join(", "));
+            }
+            if !settings.exit_domains.is_empty() {
+                fields.add("exit-domains", settings.exit_domains.join(", "));
+            }
+            if let Some(error) = &settings.exit_error {
+                fields.add("exit-error", error.clone());
+            }
+        }
+        if settings.exit_guard.is_some() || !matches!(settings.exit_phase.as_str(), "" | "off") {
+            let guard = match settings.exit_guard {
+                Some(true) => "on",
+                Some(false) => "incomplete",
+                None => "unknown",
+            };
+            fields.add("exit-guard", guard.to_owned());
         }
         if settings.exit_node.is_some() {
             fields.add("exit-route", if settings.exit_routed { "on" } else { "pending" }.to_owned());
@@ -44,6 +64,11 @@ pub fn local(state_dir: &Path, identity: &Identity, settings: Option<&Settings>)
         }
         if let Some(name) = &settings.gateway_interface {
             fields.add("gateway", name.clone());
+        }
+        if !matches!(settings.gateway_phase.as_str(), "" | "off") {
+            fields.add("gateway-phase", settings.gateway_phase.clone());
+            fields.add("gateway-wan", if settings.gateway_wan { "ready" } else { "pending" }.to_owned());
+            fields.add("gateway-subnets", settings.gateway_subnets.join(", "));
         }
         let declared = [(settings.can_exit, t.exit), (settings.can_relay, t.relay)];
         fields.add(t.declared, lang.list(declared.into_iter().filter_map(|(on, name)| on.then_some(name))));

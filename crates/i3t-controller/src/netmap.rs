@@ -124,8 +124,16 @@ impl NetworkView {
     pub(crate) fn allows_internet(&self, access: &AccessMap<'_>, client: NodeId, gateway: NodeId) -> bool {
         client != gateway
             && self.nodes.get(&gateway).is_some_and(|node| {
-                node.declared.internet_gateway
-                    && node.exit.as_ref().is_some_and(|role| role.internet_groups.iter().any(|group| access.is_member(client, *group)))
+                node.exit.as_ref().is_some_and(|role| {
+                    let capable = if role.internet_interface.is_some() {
+                        // 控制台选卡要求两端都理解新策略。旧客户端离线时也不能凭旧缓存使用新网关。
+                        node.declared.internet_managed
+                            && self.nodes.get(&client).is_some_and(|client| client.protocol >= i3t_model::control::MANAGED_EXIT_REVISION)
+                    } else {
+                        node.declared.internet_gateway
+                    };
+                    capable && role.internet_groups.iter().any(|group| access.is_member(client, *group))
+                })
             })
     }
 
@@ -310,7 +318,11 @@ impl NetworkView {
                 dial_out_only: me.dial_out_only,
                 relay: me.relay.as_ref().map(|settings| RelayRole { bandwidth_mbps: settings.bandwidth_mbps }),
                 exit: me.exit.clone().map(|mut role| {
-                    role.internet_groups.clear();
+                    if role.internet_interface.is_some() && !me.declared.internet_managed {
+                        role.clear_internet();
+                    } else {
+                        role.internet_groups.clear();
+                    }
                     role
                 }),
                 proxies,
@@ -332,6 +344,19 @@ impl NetworkView {
                     .filter(|(_, r)| r.gateway)
                     .filter_map(|(&id, _)| {
                         Some(i3t_model::netmap::GatewayDns { gateway: id, address: self.nodes.get(&id)?.exit.as_ref()?.internet_dns? })
+                    })
+                    .collect(),
+                policies: relations
+                    .iter()
+                    .filter(|(_, r)| r.gateway)
+                    .filter_map(|(&gateway, _)| {
+                        let role = self.nodes.get(&gateway)?.exit.as_ref()?;
+                        role.internet_interface.as_ref()?;
+                        Some(i3t_model::netmap::GatewayPolicy {
+                            gateway,
+                            subnets: role.internet_subnets.clone(),
+                            domains: role.internet_domains.clone(),
+                        })
                     })
                     .collect(),
                 gateways: relations.iter().filter_map(|(&id, r)| r.gateway.then_some(id)).collect(),

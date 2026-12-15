@@ -94,6 +94,9 @@ pub struct Help {
     pub bandwidth: &'static str,
     pub exit_group: &'static str,
     pub exit_enable: &'static str,
+    pub internet_interface: &'static str,
+    pub internet_subnets: &'static str,
+    pub internet_domains: &'static str,
     pub internet_dns: &'static str,
     pub internet_groups: &'static str,
     pub exit_ports: &'static str,
@@ -388,6 +391,7 @@ pub struct Ui {
     pub restart_pending: &'static str,
     pub local_overrides: fn(&str) -> String,
     pub netmap_versions: fn(u64, u64, u64) -> String,
+    pub internet_interfaces: &'static str,
     pub endpoints: &'static str,
     pub observed: &'static str,
     /// 出口地址和它所在的国家或地区。

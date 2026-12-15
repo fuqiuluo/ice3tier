@@ -18,6 +18,15 @@ use super::{DIGEST_LEN, Store, StoreError};
 const SELECT: &str =
     "SELECT nodes.*, (SELECT COALESCE(jsonb_agg(group_id), '[]'::jsonb) FROM group_members WHERE node_id = nodes.id) AS groups FROM nodes";
 
+/// 和声明一起保存最近一次 Hello 的协议版本。升级前的记录不自动获得新协议的权限。
+#[derive(Serialize, Deserialize)]
+struct StoredDeclaration {
+    #[serde(flatten)]
+    declared: Declared,
+    #[serde(default)]
+    protocol: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeRecord {
     pub id: NodeId,
@@ -30,6 +39,7 @@ pub struct NodeRecord {
     pub groups: BTreeSet<GroupId>,
     /// 节点自己声明的"可以承担"（relay、出口）。
     pub declared: Declared,
+    pub protocol: u32,
     /// 管理员的开关：可以作为端口转发的目标。节点不声明它。
     pub forward_target: bool,
     /// 管理员启用了 relay 时有值。
@@ -101,6 +111,7 @@ impl NodeRecord {
     }
 
     fn from_row(row: &Row) -> Read<Self> {
+        let StoredDeclaration { declared, protocol } = row.try_get::<_, Json<StoredDeclaration>>("declared")?.0;
         Ok(Self {
             id: row.try_get::<_, SqlNode>("id")?.0,
             network: row.try_get::<_, SqlNetwork>("network_id")?.0,
@@ -108,7 +119,8 @@ impl NodeRecord {
             name: row.try_get("name")?,
             virtual_ip: row.try_get::<_, SqlIp>("virtual_ip")?.0,
             groups: row.try_get::<_, Json<BTreeSet<GroupId>>>("groups")?.0,
-            declared: row.try_get::<_, Json<Declared>>("declared")?.0,
+            declared,
+            protocol,
             forward_target: row.try_get("forward_target")?,
             relay: row.try_get::<_, Option<Json<RelaySettings>>>("relay")?.map(|json| json.0),
             exit: row.try_get::<_, Option<Json<ExitRole>>>("exit")?.map(|json| json.0),
@@ -306,7 +318,7 @@ impl Store {
                 &SqlNode(node.id),
                 &node.name,
                 &SqlIp(node.virtual_ip),
-                &Json(node.declared),
+                &Json(StoredDeclaration { declared: node.declared, protocol: node.protocol }),
                 &node.forward_target,
                 &node.relay.as_ref().map(Json),
                 &node.exit.as_ref().map(Json),
@@ -510,8 +522,14 @@ mod tests {
         node.name = "nas-01".to_owned();
         node.groups = [store.insert_group(network, "servers").unwrap(), store.insert_group(network, "home").unwrap()].into();
         store.set_node_groups(id, &node.groups).unwrap();
-        node.declared =
-            Declared { exit: true, relay: true, relay_address: Some("203.0.113.9:40330".parse().unwrap()), internet_gateway: true };
+        node.declared = Declared {
+            exit: true,
+            relay: true,
+            relay_address: Some("203.0.113.9:40330".parse().unwrap()),
+            internet_gateway: true,
+            internet_managed: true,
+        };
+        node.protocol = i3t_model::control::PROTOCOL_REVISION;
         node.forward_target = true;
         node.relay = Some(RelaySettings { bandwidth_mbps: Some(200) });
         node.exit = Some(ExitRole { ports: None, lan: true, ..ExitRole::default() });

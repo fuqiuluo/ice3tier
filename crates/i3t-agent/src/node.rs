@@ -186,14 +186,17 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         Source::Static(_) => None,
     };
 
-    let root = state.path().to_owned();
+    let exit_state = state.clone();
+    let initial_map = initial.clone();
     let network = config.network;
-    let serving = config.gateway.is_some();
+    let gateway_capable = config.gateway.is_some()
+        || (cfg!(target_os = "linux") && config.declare.exit && network.exit_node.is_none() && network.enabled && network.firewall);
+    let serving = gateway_capable && (config.gateway.is_some() || initial.me.exit.as_ref().is_some_and(|r| r.internet_interface.is_some()));
     // 公司模式的阻断开着时，底层 socket 由阻断那一边安排绕开（见 `crate::vnet::ClientLock`），这里只按它的状态办。
     // 它的锁可能正被巡检拿着等一个慢的系统命令，所以在阻塞线程里问。
     let port = config.port;
     let protected = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-        crate::vnet::prepare_internet(&root, network, serving)?;
+        crate::vnet::prepare_internet(&exit_state, network, serving, &initial_map)?;
         crate::vnet::node_started(port)?;
         Ok(crate::vnet::client_locked())
     })
@@ -256,7 +259,7 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     let mut drain = Drain::new(update_rx.clone());
 
     // 各层看到的是按本机配置调整过的 netmap。
-    let (local_tx, local_rx) = watch::channel(Arc::new(localize(&initial, &config)));
+    let (local_tx, local_rx) = watch::channel(Arc::new(forwarding_map(&initial, &config, controller.is_some())));
     let endpoint = Arc::new(
         Endpoint::bind(EndpointConfig {
             key: Arc::clone(&key),
@@ -312,8 +315,8 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     let exit = Arc::new(exit);
     use i3t_vnet::engine::InternetMode;
     let mode = if let Some(id) = config.network.exit_node {
-        InternetMode::Client { gateway: id, ready: i3t_vnet::engine::Gate::default() }
-    } else if config.gateway.is_some() {
+        InternetMode::Client { gateway: id, ready: i3t_vnet::engine::Gate::new(network.exit_mode == crate::config::ExitMode::Subnets) }
+    } else if gateway_capable {
         let quota = Arc::clone(&exit);
         let budget = Arc::clone(&exit);
         InternetMode::Gateway {
@@ -324,7 +327,9 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     } else {
         InternetMode::Off
     };
+    let dns = crate::vnet::dns::Gateway::new(&mode, local_rx.clone());
     let vnet = Arc::new(Vnet::start(
+        state.clone(),
         config.network,
         config.gateway.as_ref().map(|g| g.interface.clone()),
         mode,
@@ -340,7 +345,7 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
 
     let serve_exit = tokio::spawn({
         let acceptor = lanes.acceptor();
-        let handler = Arc::new(NodeHandler { exit: Arc::clone(&exit), diag: Arc::clone(&diag) });
+        let handler = Arc::new(NodeHandler { dns, exit: Arc::clone(&exit), diag: Arc::clone(&diag) });
         async move { i3t_flow::serve(&*acceptor, handler).await }
     });
     let save_quota = tokio::spawn(persist::save_quota(state.clone(), Arc::clone(&exit)));
@@ -588,8 +593,15 @@ impl Managed<'_> {
         let mut netmaps = link.netmap();
         let mut states = link.state();
         endpoint.set_controller_online(*states.borrow() == LinkState::Online);
-        let relocalize = |netmaps: &watch::Receiver<Arc<Netmap>>| {
-            local.send_replace(Arc::new(localize(&netmaps.borrow(), config)));
+        let relocalize = |netmaps: &watch::Receiver<Arc<Netmap>>, offline| {
+            let next = forwarding_map(&netmaps.borrow(), config, offline);
+            local.send_if_modified(|current| {
+                if **current == next {
+                    return false;
+                }
+                *current = Arc::new(next);
+                true
+            });
         };
         let has_updates = updates.is_some();
         let updates = async {
@@ -611,7 +623,7 @@ impl Managed<'_> {
                 () = &mut shutdown => return Ok(Outcome::Stopped),
                 Ok(()) = netmaps.changed() => {
                     netmaps.borrow_and_update();
-                    relocalize(&netmaps);
+                    relocalize(&netmaps, *states.borrow() == LinkState::Offline);
                     performance.follow(&netmaps.borrow(), config, endpoint);
                 }
                 draining = drain.changed() => {
@@ -631,6 +643,8 @@ impl Managed<'_> {
                 Some((from, signal)) = link.next_signal() => endpoint.deliver_signal(from, signal),
                 Ok(()) = states.changed() => {
                     let state = *states.borrow_and_update();
+                    // 控制层先清授权再发布终态。两个 watch 同时就绪时，也必须先把撤权交给转发和 DNS。
+                    relocalize(&netmaps, state == LinkState::Offline);
                     link_state.send_replace(state);
                     endpoint.set_controller_online(state == LinkState::Online);
                     match state {
@@ -705,6 +719,17 @@ pub(crate) fn local_entries(config: &Config) -> Vec<LocalEntry> {
     .collect()
 }
 
+/// 控制器可能在对端重建 TUN 的几秒内断线。此时“不具备网卡”的缓存只能说明过去，
+/// 不能一直阻止已授权的两端重建转发。只调整数据面副本，选择列表和持久快照仍保留原报告。
+fn forwarding_map(map: &Netmap, config: &Config, offline: bool) -> Netmap {
+    let mut local = localize(map, config);
+    if offline {
+        let selected = config.network.exit_node.filter(|id| local.internet.gateways.contains(id));
+        local.no_vnet.retain(|id| Some(*id) != selected && !local.internet.clients.contains(id));
+    }
+    local
+}
+
 /// 按本机配置裁剪 controller 下发的 netmap：移除本机未声明的能力。
 /// 即使 controller 被攻破或管理员密码泄露，也无法将未声明能力的节点变成出口或 relay。
 /// 端口转发目标不在此列：该能力仅由管理员开启，下发的转发规则直接生效，
@@ -715,7 +740,10 @@ pub(crate) fn local_entries(config: &Config) -> Vec<LocalEntry> {
 pub fn localize(netmap: &Netmap, config: &Config) -> Netmap {
     let mut netmap = netmap.clone();
     let declared = config.declare;
-    if !declared.exit || config.gateway.is_none() {
+    if !declared.exit
+        || config.network.exit_node.is_some()
+        || (config.gateway.is_none() && netmap.me.exit.as_ref().is_none_or(|e| e.internet_interface.is_none()))
+    {
         netmap.internet.clients.clear();
     }
     if !declared.exit && netmap.me.exit.take().is_some() {
@@ -750,6 +778,31 @@ mod tests {
             proxy_protocol: None,
         }];
         netmap
+    }
+
+    #[test]
+    fn cached_adapter_hints_do_not_overrule_an_exit_grant_or_restore_a_withdrawn_one() {
+        let mut map = enabled_everything();
+        let peer = NodeId::new(2).unwrap();
+        let other = NodeId::new(3).unwrap();
+        map.no_vnet = vec![peer, other];
+        map.internet.gateways.push(peer);
+        let mut client = Config::default();
+        client.network.exit_node = Some(peer);
+        assert_eq!(forwarding_map(&map, &client, true).no_vnet, [other]);
+        assert_eq!(forwarding_map(&map, &client, false).no_vnet, [peer, other]);
+        map.internet.gateways.clear();
+        let revoked = forwarding_map(&map, &client, true);
+        assert!(revoked.internet.gateways.is_empty());
+        assert_eq!(revoked.no_vnet, [peer, other]);
+
+        let gateway = Config::parse("[declare]\nexit = true").unwrap();
+        map.me.exit.as_mut().unwrap().internet_interface = Some("up0".into());
+        map.internet.clients.push(peer);
+        assert_eq!(forwarding_map(&map, &gateway, true).no_vnet, [other]);
+        assert_eq!(forwarding_map(&map, &gateway, false).no_vnet, [peer, other]);
+        map.internet.clients.clear();
+        assert_eq!(forwarding_map(&map, &gateway, true).no_vnet, [peer, other]);
     }
 
     #[test]

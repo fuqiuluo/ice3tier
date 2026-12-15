@@ -385,11 +385,13 @@ impl Worker {
             let mut was_online = false;
             match self.session(&mut was_online).await {
                 Ok(Ended::Revoked) => {
+                    self.withdraw_authorization();
                     tracing::warn!("controller 吊销了这个节点，不再连接");
                     self.state.send_replace(LinkState::Revoked);
                     return;
                 }
                 Ok(Ended::Rejected(reason)) => {
+                    self.withdraw_authorization();
                     tracing::warn!(%reason, "本节点接入请求被 controller 拒绝，已停止重连。请重新加入网络。");
                     self.state.send_replace(LinkState::Rejected);
                     return;
@@ -452,7 +454,7 @@ impl Worker {
                     match message {
                         ToNode::Snapshot(netmap) => {
                             let version = netmap.version;
-                            self.apply(*netmap);
+                            self.apply(*netmap)?;
                             write_message(&mut writer, &ToController::Ack { version }).await?;
                             *was_online = true;
                             self.state.send_if_modified(|state| std::mem::replace(state, LinkState::Online) != LinkState::Online);
@@ -527,6 +529,9 @@ impl Worker {
     /// 上报一次。这条连接上的第一次带完整的路由表，之后只带变化的条目。
     async fn report<W: AsyncWrite + Unpin>(&self, writer: &mut W, session: &mut Session) -> anyhow::Result<()> {
         let mut report = (self.setup.report)();
+        if self.setup.hello.borrow().declared.internet_managed {
+            report.internet_interfaces = gateway_interfaces();
+        }
         report.routes_full = !session.reported;
         (report.routes, report.route_kinds) = session.routes_to_report(report.routes, report.route_kinds);
         session.reported = true;
@@ -539,14 +544,52 @@ impl Worker {
         }
     }
 
-    fn apply(&self, netmap: Netmap) {
-        if let Err(err) = self.setup.state.save_netmap(&netmap) {
-            // 持久化失败不影响本次运行，仅导致下次启动时无法加载该版本。
-            tracing::warn!("保存 netmap 失败：{err:#}");
+    fn withdraw_authorization(&self) {
+        self.netmap.send_modify(|map| crate::state::clear_authorization(Arc::make_mut(map)));
+        self.setup.state.revoke_snapshot();
+    }
+
+    fn apply(&self, mut netmap: Netmap) -> anyhow::Result<()> {
+        {
+            let current = self.netmap.borrow();
+            ensure!(netmap.version > 0 && netmap.version >= current.version, "收到过期 netmap");
+            ensure!(current.version == 0 || netmap.me.id == current.me.id, "收到其他节点的 netmap");
+        }
+        let setup = &self.setup;
+        let key = setup.key.public();
+        if let Err(err) = setup.state.check_snapshot(setup.controller.key, key, &netmap) {
+            self.netmap.send_modify(|map| crate::state::clear_authorization(Arc::make_mut(map)));
+            return Err(err);
+        }
+        if let Err(err) = setup.state.save_snapshot(&setup.controller, key, &netmap) {
+            // 普通组网继续使用新配置。公司转发先全部停止，清掉可能残留的旧授权，不确认这版，重连后再试。
+            crate::state::clear_authorization(&mut netmap);
+            self.netmap.send_replace(Arc::new(netmap));
+            setup.state.discard_snapshot_body();
+            return Err(err).context("无法持久化 netmap，已暂停公司出口");
         }
         tracing::info!(version = netmap.version, peers = netmap.peers.len(), relays = netmap.relays.len(), "应用新的 netmap");
         self.netmap.send_replace(Arc::new(netmap));
+        Ok(())
     }
+}
+
+fn gateway_interfaces() -> Vec<i3t_model::control::GatewayInterface> {
+    use i3t_model::control::{GatewayInterface, MAX_LOCAL_ADDRESSES};
+    let mut entries: Vec<_> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(if_addrs::Interface::is_oper_up)
+        .filter_map(|interface| {
+            let std::net::IpAddr::V4(address) = interface.ip() else { return None };
+            Some(GatewayInterface { name: interface.name, address })
+        })
+        .filter(GatewayInterface::valid)
+        .collect();
+    entries.sort_unstable();
+    entries.dedup();
+    entries.truncate(MAX_LOCAL_ADDRESSES);
+    entries
 }
 
 impl Session {
@@ -946,7 +989,7 @@ mod tests {
         let (hello_tx, hello_rx) = watch::channel(hello);
         let setup = LinkSetup {
             controller: controller.info.clone(),
-            key: Arc::new(NodeKey::generate().unwrap()),
+            key: Arc::new(state.key_or_generate().unwrap()),
             initial: Arc::new(netmap(1)),
             hello: hello_rx,
             report: Box::new(|| Report { flows: 3, ..Report::default() }),
@@ -1041,6 +1084,40 @@ mod tests {
         assert_eq!(netmaps.borrow().version, 2);
         assert_eq!(state.netmap().unwrap().unwrap().version, 2);
         assert_eq!(*link.state().borrow(), LinkState::Online);
+    }
+
+    #[tokio::test]
+    async fn a_failed_revocation_write_stops_company_traffic_and_retries_without_acknowledging() {
+        for blocked in ["netmap.json.tmp", "controller.json.tmp"] {
+            let controller = FakeController::start().await;
+            let (_dir, state) = temp_state();
+            let (setup, _hello) = setup(&controller, state.clone(), QUIET);
+            let link = ControlLink::spawn(setup);
+            let mut netmaps = link.netmap();
+            let (mut stream, _) = controller.accept().await;
+            let _: ToController = expect(&mut stream).await;
+            let mut allowed = netmap(2);
+            allowed.internet.gateways.push(peer(2));
+            write_message(&mut stream, &ToNode::Snapshot(Box::new(allowed.clone()))).await.unwrap();
+            assert_eq!(expect_other(&mut stream).await, ToController::Ack { version: 2 });
+            assert_eq!(state.netmap().unwrap().unwrap(), allowed);
+
+            let blocker = state.path().join(blocked);
+            std::fs::create_dir(&blocker).unwrap();
+            write_message(&mut stream, &ToNode::Snapshot(Box::new(netmap(3)))).await.unwrap();
+            timeout(Duration::from_secs(5), netmaps.wait_for(|map| map.version == 3)).await.unwrap().unwrap();
+            assert!(netmaps.borrow().internet.gateways.is_empty());
+            while let Ok(Some(message)) = timeout(Duration::from_secs(5), read_message::<_, ToController>(&mut stream)).await.unwrap() {
+                assert!(!matches!(message, ToController::Ack { .. }), "撤权没有落盘，不能确认");
+            }
+            assert_eq!(state.netmap().unwrap().unwrap().version, 0);
+            std::fs::remove_dir(blocker).unwrap();
+            let (mut again, _) = timeout(Duration::from_secs(5), controller.accept()).await.unwrap();
+            let _: ToController = expect(&mut again).await;
+            write_message(&mut again, &ToNode::Snapshot(Box::new(netmap(3)))).await.unwrap();
+            assert_eq!(expect_other(&mut again).await, ToController::Ack { version: 3 });
+            assert_eq!(state.netmap().unwrap().unwrap(), netmap(3));
+        }
     }
 
     #[tokio::test]
@@ -1444,15 +1521,24 @@ mod tests {
         ] {
             let controller = FakeController::start().await;
             let (_dir, state) = temp_state();
-            let (link, _hello) = link(&controller, state);
+            let (link, _hello) = link(&controller, state.clone());
             let (mut stream, _) = controller.accept().await;
             let _: ToController = expect(&mut stream).await;
+            let mut allowed = netmap(2);
+            allowed.internet.clients.push(peer(2));
+            write_message(&mut stream, &ToNode::Snapshot(Box::new(allowed))).await.unwrap();
+            assert_eq!(expect_other(&mut stream).await, ToController::Ack { version: 2 });
             write_message(&mut stream, &message).await.unwrap();
             // 节点这时可能正好在发上报，把它读掉，直到连接被节点关闭。
             while read_message::<_, ToController>(&mut stream).await.is_ok_and(|message| message.is_some()) {}
 
             let mut states = link.state();
             timeout(Duration::from_secs(5), states.wait_for(|state| *state == expected)).await.unwrap().unwrap();
+            assert!(link.netmap().borrow().internet.clients.is_empty());
+            let revoked = state.netmap().unwrap().unwrap();
+            assert_eq!(revoked.version, 2);
+            assert!(revoked.internet.clients.is_empty());
+            assert!(state.save_netmap(&netmap(2)).is_err(), "撤权的版本不可重用");
             // 之后不应该再有新的连接进来。
             assert!(timeout(Duration::from_millis(300), controller.listener.accept()).await.is_err());
         }
