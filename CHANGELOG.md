@@ -2,6 +2,14 @@
 
 The node, the controller, the command line and the web UI share one version number.
 
+## 0.2.3 (2026-12-16)
+
+- **The desktop app is in the release downloads** for macOS and Windows: `i3t-desktop-macos-aarch64.zip`, `i3t-desktop-macos-x86_64.zip` and `i3t-desktop-windows-x86_64.zip`. Each has the node program inside, which the app installs as the service. They are signed into the release manifest like the other downloads.
+  - macOS: unzip `ice3tier.app` and move it to Applications. It is not signed and notarized by Apple yet, so run `xattr -dr com.apple.quarantine /Applications/ice3tier.app` before opening it the first time.
+  - Windows: unzip it into a folder you keep and run `ice3tier.exe`; leave `i3t.exe` and `wintun.dll` next to it. The programs are not signed, so the administrator prompt shows an unknown publisher.
+  - Linux has no desktop package yet.
+- The node, the controller, the command line and the web UI have not changed since 0.2.2.
+
 ## 0.2.2 (2026-12-16)
 
 - **New: company exit.** A device that is away sends its traffic through a Linux node in the company network, so services that only accept the company's public address keep working. When that is not possible the traffic is blocked instead of leaving from the local network.
