@@ -145,6 +145,8 @@ export const api = {
 
   exits: (network: NetworkId) => request<ExitView[]>('GET', `${net(network)}/exits`),
   exit: (network: NetworkId, node: NodeId) => request<ExitView>('GET', `${net(network)}/exits/${node}`),
+  /** 核对之后确认，停发的公司出口授权照当前的配置重新下发。没有停发时什么也不做，照样应答这个网络。 */
+  confirmExits: (network: NetworkId) => request<Network>('POST', `${net(network)}/exits/confirm`),
 
   /** `All` 在最前面，其余按名字排（不分大小写）。每个带着成员和用到它的规则。 */
   groups: (network: NetworkId) => request<Group[]>('GET', `${net(network)}/groups`),
