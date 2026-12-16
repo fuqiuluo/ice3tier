@@ -75,7 +75,7 @@ fn union(old: &ExitScope, target: &ExitScope) -> ExitScope {
     result
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     /// 首次开启在配置提交前不动系统。重选相同网关时，选择值相同，须另记范围确认的提交点。
@@ -150,11 +150,14 @@ impl ClientLock {
         Ok(())
     }
 
-    fn review<T>(&mut self, message: &str) -> anyhow::Result<T> {
+    /// 待核查：范围核实不了，所以按最宽的装（[`ExitScope::default`]，全局阻断、不放行局域网），不转发，不收窄，
+    /// 只有管理员恢复才放开。重启之后系统里什么规则都没有，这里照样装：记录坏了不等于同意直出。
+    fn review<T>(&mut self, root: &Path, message: &str) -> anyhow::Result<T> {
+        let installed = self.install(root, ExitScope::default(), Phase::Review);
+        // 主机的网络归别的 Core 管时装不了，阶段照样记下：这个 Core 不能接着转发或者解锁。
         self.phase = Phase::Review;
-        self.verified = false;
-        self.failure = Some(message.to_owned());
         self.tunnel = None;
+        self.failure = Some(installed.map_or_else(|error| format!("{message}: {error:#}"), |()| message.to_owned()));
         anyhow::bail!("{message}")
     }
 
@@ -238,7 +241,7 @@ pub(crate) fn select_client(
                     return Err(error.into());
                 }
                 Ok(Some(choice)) if choice == selected => {}
-                _ => return lock.review("unknown result of saving exit selection"),
+                _ => return lock.review(root, "unknown result of saving exit selection"),
             }
         }
         r.initial = false;
@@ -258,7 +261,7 @@ pub(crate) fn select_client(
             match Config::load(&path).map(|c| Choice::of(c.network)) {
                 Ok(Some(choice)) if choice == selected => {}
                 Ok(choice) if choice == current => return Err(error.into()),
-                _ => return lock.review("unknown result of switching exit selection"),
+                _ => return lock.review(root, "unknown result of switching exit selection"),
             }
         }
         r.confirmed = true;
@@ -299,7 +302,7 @@ pub(super) fn refresh(state: &StateDir, network: Network, map: &Netmap) -> anyho
     let mut target = Selection::new(state, choice.clone(), map)?;
     if let Some(r) = record(root)? {
         if !r.target.same_network(&target) {
-            return lock.review("network identity changed");
+            return lock.review(root, "network identity changed");
         }
         ensure!(r.target.choice == choice && r.phase(Some(&choice)) != Phase::Preparing, "exit switch not committed");
         target.scope = union(&r.target.scope, &target.scope);
@@ -335,7 +338,7 @@ pub fn restore_client(state: &StateDir) -> anyhow::Result<()> {
                 if !root.join("internet.active").try_exists()? && client::residual(&mut Shell).unwrap_or(false) {
                     lock.claim()?;
                     replace_config_file(&root.join("internet.active"), b"review")?;
-                    return lock.review("unclaimed exit protection, use network recover");
+                    return lock.review(root, "unclaimed exit protection, use network recover");
                 }
                 return Ok(());
             }
@@ -348,40 +351,71 @@ pub fn restore_client(state: &StateDir) -> anyhow::Result<()> {
         }
         Some(ExitLock::Engaged) => lock.claim()?,
     }
-    match record(root) {
-        Ok(Some(r)) => {
-            let Ok(config) = Config::load(&state.config_path()) else {
-                return lock.review("unable to verify exit configuration");
-            };
-            let phase = r.phase(Choice::of(config.network).as_ref());
-            if phase == Phase::Off {
-                fs::remove_file(root.join("internet.active"))?;
-                lock.owner = None;
-                return Ok(());
-            }
-            if phase == Phase::Review {
-                return lock.review("exit selection and recovery record disagree");
-            }
-            match state.controller() {
-                Ok(controller) if controller.as_ref().map(|c| c.key.to_string()) == r.target.controller => {}
-                Ok(_) => return lock.review("controller identity changed"),
-                Err(error) => {
-                    lock.install(root, r.scope(), Phase::Arming)?;
-                    lock.failure = Some(error.to_string());
-                    return Err(error);
-                }
-            }
+    // 走到这里，标记表示上锁。每一种判定都装阻断（除了系统从没动过的那一种），核实不了的按最宽的装。
+    let choice = Config::load(&state.config_path()).map(|config| Choice::of(config.network));
+    let controller = state.controller().map(|controller| controller.map(|c| c.key.to_string()));
+    match Restore::judge(record(root), choice, controller) {
+        Restore::Uncommitted => {
+            fs::remove_file(root.join("internet.active"))?;
+            lock.owner = None;
+            Ok(())
+        }
+        Restore::Legacy => lock.install(root, ExitScope::default(), Phase::Arming),
+        Restore::Resume(r, phase) => {
             lock.install(root, r.scope(), phase)?;
             if phase == Phase::Finishing {
                 lock.install(root, r.target.scope.clone(), Phase::Finishing)?;
                 Record { target: r.target, previous: None, initial: false, confirmed: true }.save(root)?;
                 lock.phase = Phase::Arming;
             }
+            Ok(())
         }
-        Ok(None) => lock.install(root, ExitScope::default(), Phase::Arming)?,
-        Err(error) => return lock.review(&error.to_string()),
+        Restore::Unconfirmed(r, error) => {
+            lock.install(root, r.scope(), Phase::Arming)?;
+            lock.failure = Some(error.clone());
+            anyhow::bail!(error)
+        }
+        Restore::Review(message) => lock.review(root, &message),
     }
-    Ok(())
+}
+
+/// 冷启动时标记表示上锁：装多宽，进哪个阶段。先得出判定，[`restore_client`] 再按它安装，判定里没有"什么都不装就返回"这一项。
+#[derive(Debug, PartialEq, Eq)]
+enum Restore {
+    /// 首次选择还没提交，系统没动过：删掉记录，保留原来的网络。
+    Uncommitted,
+    /// 旧版的标记，没有范围记录：按最宽的装。
+    Legacy,
+    /// 记录、配置和控制器身份对得上：按记录恢复。
+    Resume(Record, Phase),
+    /// 记录和配置对得上，控制器身份这次没读出来：按记录的范围装，报错，等下次。
+    Unconfirmed(Record, String),
+    /// 核实不了：按最宽的装，等管理员（[`ClientLock::review`]）。
+    Review(String),
+}
+
+impl Restore {
+    fn judge(
+        record: anyhow::Result<Option<Record>>,
+        choice: anyhow::Result<Option<Choice>>,
+        controller: anyhow::Result<Option<String>>,
+    ) -> Self {
+        let record = match record {
+            Ok(Some(record)) => record,
+            Ok(None) => return Self::Legacy,
+            Err(error) => return Self::Review(format!("{error:#}")),
+        };
+        let Ok(choice) = choice else { return Self::Review("unable to verify exit configuration".to_owned()) };
+        match record.phase(choice.as_ref()) {
+            Phase::Off => Self::Uncommitted,
+            Phase::Review => Self::Review("exit selection and recovery record disagree".to_owned()),
+            phase => match controller {
+                Ok(controller) if controller == record.target.controller => Self::Resume(record, phase),
+                Ok(_) => Self::Review("controller identity changed".to_owned()),
+                Err(error) => Self::Unconfirmed(record, format!("{error:#}")),
+            },
+        }
+    }
 }
 
 pub(crate) fn resume_switch(state: &StateDir, latest: impl Fn() -> anyhow::Result<Option<Netmap>>) -> anyhow::Result<()> {
@@ -577,6 +611,53 @@ mod tests {
         fs::write(dir.path().join("internet.active"), b"{").unwrap();
         assert!(record(dir.path()).is_err());
         assert_eq!(exit_lock(dir.path()), Some(ExitLock::Engaged));
+    }
+
+    /// 标记表示上锁时，冷启动的每一种判定都要装阻断。只有"首次选择没提交"不装：那时系统从没动过。
+    /// 核实不了的（记录坏了、配置读不出来、和配置对不上、换了控制器）一律待核查，不能当成没有保护要恢复。
+    #[test]
+    fn every_cold_start_verdict_installs_protection_unless_nothing_was_ever_committed() {
+        let target = selection(3, ExitMode::Subnets, true, "10.2.0.0/16", "bj.example");
+        let previous = selection(2, ExitMode::Full, false, "10.1.0.0/16", "sh.example");
+        let armed = Record { target: target.clone(), previous: None, initial: false, confirmed: true };
+        let switching = Record { target: target.clone(), previous: Some(previous.clone()), initial: false, confirmed: false };
+        let fresh = Record { target: target.clone(), previous: None, initial: true, confirmed: false };
+        let controller = || Ok(Some("controller".to_owned()));
+        let chosen = |selection: &Selection| Ok(Some(selection.choice.clone()));
+        fn broken<T>() -> anyhow::Result<T> {
+            Err(anyhow::anyhow!("unreadable"))
+        }
+        let review = |verdict: Restore| matches!(verdict, Restore::Review(_));
+
+        assert_eq!(Restore::judge(Ok(Some(armed.clone())), chosen(&target), controller()), Restore::Resume(armed.clone(), Phase::Arming));
+        assert_eq!(
+            Restore::judge(Ok(Some(switching.clone())), chosen(&previous), controller()),
+            Restore::Resume(switching.clone(), Phase::Preparing)
+        );
+        assert_eq!(
+            Restore::judge(Ok(Some(switching.clone())), chosen(&target), controller()),
+            Restore::Resume(switching.clone(), Phase::Finishing)
+        );
+        assert_eq!(Restore::judge(Ok(None), broken(), broken()), Restore::Legacy, "旧版标记不看别的");
+        assert_eq!(Restore::judge(Ok(Some(fresh.clone())), Ok(None), controller()), Restore::Uncommitted);
+        assert_eq!(Restore::judge(Ok(Some(fresh.clone())), chosen(&target), controller()), Restore::Resume(fresh.clone(), Phase::Arming));
+        assert_eq!(
+            Restore::judge(Ok(Some(armed.clone())), chosen(&target), broken()),
+            Restore::Unconfirmed(armed.clone(), "unreadable".to_owned())
+        );
+
+        assert!(review(Restore::judge(broken(), chosen(&target), controller())), "记录损坏");
+        assert!(review(Restore::judge(Ok(Some(armed.clone())), broken(), controller())), "配置读不出来");
+        assert!(review(Restore::judge(Ok(Some(fresh)), broken(), controller())), "配置读不出来时不能当成没提交");
+        assert!(review(Restore::judge(Ok(Some(armed.clone())), Ok(None), controller())), "配置里已经没有出口");
+        assert!(review(Restore::judge(Ok(Some(armed.clone())), chosen(&previous), controller())), "配置选的是别的网关");
+        assert!(review(Restore::judge(Ok(Some(armed.clone())), chosen(&target), Ok(Some("other".to_owned())))), "换了控制器");
+        assert!(review(Restore::judge(Ok(Some(armed)), chosen(&target), Ok(None))), "离开了网络");
+        // 待核查装的是最宽的范围：任何一份记录的范围和它取并集都还是它。
+        let widest = ExitScope::default();
+        assert!(!widest.subnets_only && !widest.allow_lan);
+        let narrowed = union(&switching.scope(), &widest);
+        assert!(!narrowed.subnets_only && !narrowed.allow_lan);
     }
 
     #[test]

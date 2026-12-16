@@ -1653,8 +1653,18 @@ def internet_restore(lab: Lab, work: Path, t: Checks) -> None:
     a.stop()
     marker = a.state / "internet.active"
     marker.write_bytes(b'{"target":')
+    # 断电重启：换一个全新的命名空间，内核里一条规则也没有。记录坏了不等于同意直出，核实不了范围就按全局阻断。
+    a.host = lab.host("corrupt")
+    t.check("损坏记录冷启动前，新命名空间里没有规则、可直连", not firewall() and seen() == a.host.ip)
+    guard = a.host.run(binary("i3t"), "--state-dir", str(a.state), "network", "protect", check=False)
+    t.check("记录损坏时启动前任务报错，但已经装上阻断", guard.returncode != 0 and firewall() and routed() and not seen(), guard.stderr)
+    a.host = lab.host("corruptcore")
     boot()
     wait_until(lambda: "review" in a.i3t("status").stdout, timeout=15, what="损坏记录进入待核查")
+    t.check("记录损坏、冷启动后 Core 自己装上阻断", firewall() and routed() and not seen())
+    a.host.run("nft", "delete", "table", "inet", "i3t_internet")
+    wait_until(firewall, timeout=15, what="待核查期间巡检补回防火墙")
+    t.check("待核查期间规则被删后巡检补回，仍不能直出", routed() and not seen())
     refused = a.i3t("set", "exit-node", "off")
     t.check("记录损坏时保留阻断，普通关闭不能猜测恢复方向",
             refused.returncode != 0 and marker.read_bytes() == b'{"target":' and firewall() and routed() and not seen(), refused.stderr)
@@ -1667,6 +1677,20 @@ def internet_restore(lab: Lab, work: Path, t: Checks) -> None:
     boot()
     wait_until(lambda: "本机接口已启动" in a.read_log(), timeout=15, what="恢复后重启 Core")
     t.check("管理员恢复可重复，重启后保持关闭", not marker.exists() and not firewall() and not routed() and seen() == a.host.ip)
+
+    # 记录完好，配置却指向别的网关（被手工改过、被旧副本覆盖）：同样核实不了，冷启动后同样阻断。
+    a.i3t("set", "exit-node", "2", check=True)
+    a.stop()
+    config = a.state / "config.toml"
+    config.write_text(config.read_text().replace("exit_node = 2", "exit_node = 9"))
+    a.host = lab.host("mismatch")
+    t.check("不一致记录冷启动前，新命名空间可直连", seen() == a.host.ip)
+    boot()
+    wait_until(lambda: "review" in a.i3t("status").stdout, timeout=15, what="记录与配置不一致进入待核查")
+    t.check("记录与配置不一致、冷启动后仍然阻断直出", firewall() and routed() and not seen())
+    a.stop()
+    a.host.run(*cmd, "--yes")
+    t.check("不一致的记录也只由管理员恢复放开", not marker.exists() and not firewall() and seen() == a.host.ip)
 
 
 def internet(lab: Lab, work: Path, t: Checks) -> None:
