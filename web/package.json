@@ -1,7 +1,7 @@
 {
   "name": "ice3tier-web",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "license": "MIT OR Apache-2.0",
   "packageManager": "pnpm@10.34.9",

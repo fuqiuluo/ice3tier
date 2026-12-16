@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-access"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "bytes",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-conn"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "i3t-crypto",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-crypto"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "i3t-proto",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-flow"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "i3t-conn",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-model"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "i3t-proto",
@@ -719,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-path"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "i3t-crypto",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-proto"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "bytes",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-relay"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "i3t-crypto",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-underlay"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "i3t-proto",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-vnet"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "i3t-conn",

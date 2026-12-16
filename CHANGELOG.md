@@ -2,6 +2,27 @@
 
 The node, the controller, the command line and the web UI share one version number.
 
+## 0.2.2 (2026-12-16)
+
+- **New: company exit.** A device that is away sends its traffic through a Linux node in the company network, so services that only accept the company's public address keep working. When that is not possible the traffic is blocked instead of leaving from the local network.
+  - Gateway: a Linux node with the virtual adapter, firewall management and IPv4 forwarding on. Run `i3t set can-exit on` on it, then pick the interface, the groups that may use it, the company subnets and DNS suffixes on the node's page in the web UI, or with `i3tctl exit enable <node> --internet-interface <nic> --internet-group <group> [--internet-subnet <cidr>] [--internet-domain <suffix>] [--internet-dns <ip>]`.
+  - Client (Linux, macOS, Windows): choose the mode and the gateway in the desktop app, or run `i3t set exit-mode subnets|full` and `i3t set exit-node <id>`. `subnets` sends only the company subnets and names under the company suffixes through the gateway. `full` sends all public IPv4 through it and blocks public IPv6; `i3t set exit-allow-lan off` also blocks the local network.
+  - The block stays when the gateway is offline, the grant is revoked, or the node or its service stops. Only `i3t set exit-node off`, or `i3t network recover` run by an administrator, lifts it. `i3t status` shows the state in `exit-phase` and `exit-guard`. While the block is on, the node refuses to switch off the virtual adapter or firewall management, to join or leave a network, and to be uninstalled.
+  - If the node cannot verify its record of what to block after a restart, it blocks all direct traffic, including the local network, until `i3t network recover`.
+  - After the controller's database is restored from a backup, company exit grants are paused for the whole network as soon as a node reports a grant the database has no record of. Review each exit's settings, then confirm in the web UI or with `i3tctl exit confirm`. See the restore section of the deployment guide.
+  - Limits: gateways are Linux only and forward IPv4 only. On macOS the block is installed again when the node service starts after a reboot, so traffic can leave directly until then.
+  - The gateway and the client both need this version.
+- **Japanese** in the web UI and the desktop app. The desktop app has a language menu (follow the system, 简体中文, English, 日本語).
+- Desktop app: the ice3tier logo in the menu bar and an app icon on macOS. Fixed: saving settings could fail or write a broken file when two saves ran at once, or when Windows refused the file for a moment.
+- Node: a second node program on the same machine is refused when it starts (on Linux, in the same network namespace).
+- Fixed, virtual adapter:
+  - The node's own UDP could be routed into its adapter when a peer's address lay inside the network's range, and the connection to that peer then ran inside itself.
+  - Addresses inside the network's range are no longer used as direct paths while the adapter is installed.
+  - The node's UDP port forbids IP fragmentation on Linux, macOS and Windows.
+- Fixed (macOS): UDP that an exit sends to a service on the same machine could time out when the exit's socket got a port that a loopback socket already used.
+- Dependencies with security advisories were updated (`serde_json`, `cross-spawn`).
+- The controller adds tables to its database when it starts. Nodes on 0.2.1 keep working with a 0.2.2 controller.
+
 ## 0.2.1 (2026-12-06)
 
 - **New: a desktop app for the node** (`i3t-desktop`). A menu bar icon (the notification area on Windows) and a small window show whether the node service on this machine runs, which network it is in and how each device is reached. They switch the connection on and off, install, start and uninstall the service, join a network with an enrollment token and leave it. The app talks to the node program only over its local interface. Installing, starting and uninstalling the service ask for an administrator's password each time; everything else does not. Linux has a window but no menu bar icon.
