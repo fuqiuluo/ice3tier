@@ -81,6 +81,21 @@ Run this way, the virtual network adapter needs:
 | Windows | Run as administrator; `wintun.dll` next to `i3t.exe` (in the release zip) |
 | macOS | Run as root |
 
+## Desktop app
+
+On macOS and Windows there is a desktop app: an icon in the menu bar (taskbar) and a small window to see this device and the others in the network, connect or disconnect, and join a network. It is only a client of the node in the system service; when the service is not installed, the window offers to install it, which needs an administrator's approval.
+
+| Platform | File |
+| --- | --- |
+| macOS (Apple silicon) | `i3t-desktop-macos-aarch64.zip` |
+| macOS (Intel) | `i3t-desktop-macos-x86_64.zip` |
+| Windows x86_64 | `i3t-desktop-windows-x86_64.zip` |
+
+- macOS: unzip `ice3tier.app` and move it to Applications. It is not signed and notarized by Apple yet: before opening it the first time, run `xattr -dr com.apple.quarantine /Applications/ice3tier.app` in a terminal.
+- Windows: unzip it into a folder you keep and run `ice3tier.exe`. Leave `i3t.exe` and `wintun.dll` next to it: installing the service uses that `i3t.exe`. The programs are not signed, so the UAC prompt shows an unknown publisher.
+
+There is no desktop package for Linux yet.
+
 ## Build from source
 
 Requires Rust 1.91 or newer, and Node.js 22 with pnpm for the web UI.

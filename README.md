@@ -120,6 +120,8 @@ Download the programs for your platform from the [latest release](https://github
 | macOS (Apple silicon) | `i3t-macos-aarch64`     | `i3t-controller-macos-aarch64`     | `i3tctl-macos-aarch64`     |
 | macOS (Intel)         | `i3t-macos-x86_64`      | `i3t-controller-macos-x86_64`      | `i3tctl-macos-x86_64`      |
 
+The desktop app for macOS and Windows, a menu bar icon with a small window that installs and controls the node service, is `i3t-desktop-macos-aarch64.zip`, `i3t-desktop-macos-x86_64.zip` or `i3t-desktop-windows-x86_64.zip`. It is not signed by Apple or Microsoft yet: on macOS, run `xattr -dr com.apple.quarantine ice3tier.app` before opening it; on Windows, keep `i3t.exe` and `wintun.dll` next to `ice3tier.exe`.
+
 Run them without the install script, in the same order:
 
 ```sh

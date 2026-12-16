@@ -285,7 +285,7 @@ pub struct Manifest {
     /// 较旧版本程序仍可正常识别该清单：签名覆盖原始字节，解析时会忽略未知字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_floor: Option<Version>,
-    /// 节点自更新清单之外的发布文件（`i3t-controller-*`、`i3tctl-*`、Windows 压缩包等），键是文件名。
+    /// 节点自更新清单之外的发布文件（`i3t-controller-*`、`i3tctl-*`、Windows 压缩包、桌面程序的包等），键是文件名。
     ///
     /// 旧版本节点与 controller 会忽略该未知字段；安装脚本用它校验所下载的各非自更新发布产物。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
