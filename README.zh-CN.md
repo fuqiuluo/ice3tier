@@ -120,6 +120,8 @@ curl -x socks5h://127.0.0.1:1080 https://example.com
 | macOS（Apple 芯片）   | `i3t-macos-aarch64`      | `i3t-controller-macos-aarch64`      | `i3tctl-macos-aarch64`      |
 | macOS（Intel）        | `i3t-macos-x86_64`       | `i3t-controller-macos-x86_64`       | `i3tctl-macos-x86_64`       |
 
+macOS 和 Windows 上的桌面程序（菜单栏图标加一个小窗口，安装、控制节点服务）是 `i3t-desktop-macos-aarch64.zip`、`i3t-desktop-macos-x86_64.zip`、`i3t-desktop-windows-x86_64.zip`。它还没有 Apple、微软的签名：macOS 上打开之前先执行 `xattr -dr com.apple.quarantine ice3tier.app`；Windows 上 `i3t.exe`、`wintun.dll` 要留在 `ice3tier.exe` 旁边。
+
 不用安装脚本、直接运行的话，顺序相同：
 
 ```sh

@@ -6,6 +6,7 @@
 //! i3t-linux-x86_64            各个平台的节点程序，名字是 i3t-<平台>，Windows 上加 .exe
 //! i3t-windows-x86_64.exe
 //! i3t-windows-x86_64.zip      Windows 节点安装包（含 wintun.dll）
+//! i3t-desktop-macos-aarch64.zip 桌面程序（macOS 上是 ice3tier.app，Windows 上是程序加 wintun.dll），里面带着当种子的 i3t
 //! i3t-controller-linux-x86_64 controller 与命令行工具
 //! i3tctl-linux-x86_64
 //! …
@@ -171,7 +172,10 @@ fn manifest(version: Version, min_controller: Version, security_floor: Option<Ve
 /// 节点程序之外、需要收入 `manifest.files` 的可执行程序前缀。
 const EXTRA_PROGRAMS: [&str; 2] = ["i3t-controller", "i3tctl"];
 
-/// 目录里的发布产物：节点程序放进 `artifacts`（以平台名为键），controller、命令行工具与 Windows 压缩包放进 `files`（以文件名为键）。
+/// 桌面程序的包的前缀：`i3t-desktop-<平台>.zip`。
+const DESKTOP_PACKAGE: &str = "i3t-desktop";
+
+/// 目录里的发布产物：节点程序放进 `artifacts`（以平台名为键），controller、命令行工具与几种压缩包放进 `files`（以文件名为键）。
 fn collect_release_files(dir: &Path) -> anyhow::Result<(BTreeMap<String, Artifact>, BTreeMap<String, Artifact>)> {
     let t = &texts().ui;
     let read_dir = || (t.read_dir)(&dir.display().to_string());
@@ -209,7 +213,8 @@ fn node_program_platform(file: &str) -> Option<Platform> {
     (platform.program_file(NODE_PROGRAM) == file).then_some(platform)
 }
 
-/// 一个文件名是不是节点程序之外的发布产物：`i3t-controller-<平台>[.exe]`、`i3tctl-<平台>[.exe]` 或 Windows 安装包 `i3t-windows-<架构>.zip`。
+/// 一个文件名是不是节点程序之外的发布产物：`i3t-controller-<平台>[.exe]`、`i3tctl-<平台>[.exe]`、Windows 安装包
+/// `i3t-windows-<架构>.zip`，或者 macOS、Windows 上的桌面程序 `i3t-desktop-<平台>.zip`（Linux 上还不发）。
 fn is_extra_release_file(file: &str) -> bool {
     for program in EXTRA_PROGRAMS {
         if let Some(rest) = file.strip_prefix(program).and_then(|s| s.strip_prefix('-'))
@@ -222,6 +227,12 @@ fn is_extra_release_file(file: &str) -> bool {
     if let Some(rest) = file.strip_prefix(NODE_PROGRAM).and_then(|s| s.strip_prefix('-')).and_then(|s| s.strip_suffix(".zip"))
         && let Ok(platform) = rest.parse::<Platform>()
         && platform.as_str().starts_with("windows-")
+    {
+        return true;
+    }
+    if let Some(rest) = file.strip_prefix(DESKTOP_PACKAGE).and_then(|s| s.strip_prefix('-')).and_then(|s| s.strip_suffix(".zip"))
+        && let Ok(platform) = rest.parse::<Platform>()
+        && (platform.as_str().starts_with("macos-") || platform.as_str().starts_with("windows-"))
     {
         return true;
     }
@@ -351,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn extra_release_files_cover_controller_cli_and_windows_zip_only() {
+    fn extra_release_files_cover_controller_cli_and_the_zips_only() {
         for expected in [
             "i3t-controller-linux-x86_64",
             "i3t-controller-linux-aarch64",
@@ -362,6 +373,9 @@ mod tests {
             "i3tctl-windows-x86_64.exe",
             "i3t-windows-x86_64.zip",
             "i3t-windows-aarch64.zip",
+            "i3t-desktop-macos-aarch64.zip",
+            "i3t-desktop-macos-x86_64.zip",
+            "i3t-desktop-windows-x86_64.zip",
         ] {
             assert!(is_extra_release_file(expected), "{expected} 应该收入 manifest.files");
             assert_eq!(node_program_platform(expected), None, "{expected} 不应该同时进入 artifacts");
@@ -375,6 +389,12 @@ mod tests {
             "i3tctl-linux-x86_64.exe",
             "i3tctl-windows-x86_64",
             "i3t-windows-x86_64.zip.sig",
+            // Linux 上的桌面程序还没有定怎么打包，不发；平台名不对的、不是 zip 的也不收。
+            "i3t-desktop-linux-x86_64.zip",
+            "i3t-desktop-macos.zip",
+            "i3t-desktop-macos-aarch64",
+            "i3t-desktop-windows-x86_64.exe",
+            "i3t-desktop-macos-aarch64.zip.sig",
             "manifest.json",
             "manifest.json.sig",
             "README.txt",

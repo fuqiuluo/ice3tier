@@ -81,6 +81,21 @@ systemd 单元和 polkit 规则文件在 [`deploy/systemd`](https://github.com/f
 | Windows | 以管理员运行；`i3t.exe` 旁边要有 `wintun.dll`（发布的 zip 里带着） |
 | macOS | 以 root 运行 |
 
+## 桌面程序
+
+macOS 和 Windows 上有桌面程序：菜单栏（任务栏）里一个图标加一个小窗口，看本机和网络里的设备、连接或断开、加入网络。它只是系统服务里那个节点的客户端；服务没装时窗口上给一个"安装服务"，要管理员授权。
+
+| 平台 | 文件 |
+| --- | --- |
+| macOS（Apple 芯片） | `i3t-desktop-macos-aarch64.zip` |
+| macOS（Intel） | `i3t-desktop-macos-x86_64.zip` |
+| Windows x86_64 | `i3t-desktop-windows-x86_64.zip` |
+
+- macOS：解压出 `ice3tier.app`，拖进"应用程序"。它还没有 Apple 的签名和公证，第一次打开之前在终端里执行 `xattr -dr com.apple.quarantine /Applications/ice3tier.app`。
+- Windows：解压到一个长期放着的目录，运行 `ice3tier.exe`。`i3t.exe`、`wintun.dll` 要留在它旁边：安装服务时用的就是这份 `i3t.exe`。程序没有签名，UAC 的对话框上写"未知发布者"。
+
+Linux 上还没有桌面程序的包。
+
 ## 从源码构建
 
 需要 Rust 1.91 或更新的版本；Web 界面要 Node.js 22 和 pnpm。

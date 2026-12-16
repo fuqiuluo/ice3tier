@@ -104,8 +104,18 @@ jobs:
       - uses: ./.github/actions/build-webui
       - name: Build macOS x86_64 (dist profile)
         run: cargo build --profile dist --locked --target x86_64-apple-darwin -p i3t -p i3t-controller-bin -p i3tctl
-      - name: Verify cross-built binaries exist
-        run: python3 scripts/smoke-release.py --bin-dir target/x86_64-apple-darwin/dist --no-run
+      # 桌面程序照 release.yml 那样另编一次、打成 i3t-desktop-macos-x86_64.zip：跨架构编 GPUI、打包、签名的问题在这里先暴露。
+      - name: Build and package the desktop app (dist profile)
+        run: |
+          cargo build --profile dist --locked --target x86_64-apple-darwin -p i3t-desktop
+          scripts/package-desktop-macos.sh target/x86_64-apple-darwin/dist/i3t-desktop target/x86_64-apple-darwin/dist/i3t desktop-package
+          mkdir -p dryrun-dist
+          ditto -c -k --keepParent desktop-package/ice3tier.app dryrun-dist/i3t-desktop-macos-x86_64.zip
+      - name: Verify cross-built binaries and the desktop package
+        run: |
+          version=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[] | select(.name == "i3t") | .version')
+          python3 scripts/smoke-release.py --bin-dir target/x86_64-apple-darwin/dist --no-run --version "$version" \
+            --check-desktop-zip dryrun-dist/i3t-desktop-macos-x86_64.zip
 
   # 用 AddressSanitizer 重放所有 fuzz 目标的历史回归样本和种子，确保修过的问题不再复发。
   fuzz-regressions:

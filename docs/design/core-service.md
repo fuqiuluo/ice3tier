@@ -526,7 +526,16 @@
   - 应用图标是 `desktop/assets/app-icon.svg`（深蓝圆角方块上的同一个标志），打包时用系统自带的 `sips` 画成各种大小、
     `iconutil` 合成 `Contents/Resources/ice3tier.icns`，`Info.plist` 的 `CFBundleIconFile` 指着它。仓库里不放画好的图片。
   - 许可证放在 `Contents/Resources`：ice3tier 自己的两份，和图标里冰块的 `LICENSE-noto-emoji`（Apache-2.0 要求随分发附上）。
-  - 发布流程里的桌面包（dmg、msi、deb）、Developer ID 签名和公证还没有做。
+  - 发布流程（`release.yml`）在 macOS、Windows 上各发一个 `i3t-desktop-<平台>.zip`，签进清单的 `files`：
+    - macOS：`scripts/package-desktop-macos.sh` 把发布用的 dist 档位编出的桌面程序和 i3t 打成 App（打包从
+      `build-desktop-macos.sh` 里拆出来，平时那个先编再调它），`ditto` 压成 zip。
+    - Windows：`ice3tier.exe`（桌面程序改个名字）、`i3t.exe`、`wintun.dll` 和许可证平铺在 zip 里。
+    - 包里的 `i3t` 就是单独发布的那个节点程序。桌面程序另起一次 cargo 编：和节点程序一起编的话，cargo 会把桌面程序要的
+      依赖特性合进节点程序。macOS 上签 App 时种子跟着重签（x86_64 的节点程序本来没有签名，不签过不了 App 的签名校验），
+      所以和单独发布的那个只差签名。冒烟时核对种子：Windows 上逐字节一样，macOS 上 Mach-O 的 `LC_UUID` 一样；还核对
+      两个程序的架构、Windows 上桌面程序是图形程序，macOS 上验 App 的签名、只链接系统的库。
+    - Linux 上不发：怎么打包还没定（第 8 节倾向 deb/rpm，种子放在 root 所有的地方）。dmg、安装程序、Developer ID 签名和公证、
+      Authenticode 也还没有做。
 - **验收**：
   - `cargo test -p i3t-desktop`：界面的测试在 GPUI 的无头窗口里点按钮，看发给后台的是不是对的那件事：
     没装时"安装服务"、停着时"启动服务"、被拒时"把我加进来"、输入令牌之后"加入"、回车也是（Core 回答成功之后输入框清空，被吊销的
