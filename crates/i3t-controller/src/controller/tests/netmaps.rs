@@ -1,11 +1,11 @@
 //! 每个节点拿到的 netmap：最小权限，内容变了才动版本号，只发给受影响的节点。
 
-use i3t_model::admin::{Direction, ForwardInput, LaneBlock, PairInput, PairSetting, RelaySettings, UpdateNode, UpdateProxy};
-use i3t_model::control::{Declared, Hello, PROTOCOL_REVISION, Report, ToController};
+use i3t_model::admin::{Direction, ForwardInput, LaneBlock, NetworkId, PairInput, PairSetting, RelaySettings, UpdateNode, UpdateProxy};
+use i3t_model::control::{Declared, Hello, InternetTip, PROTOCOL_REVISION, Report, ToController};
 use i3t_model::netmap::{self, Attachment, Congestion, ExitRole, ForwardProtocol, LaneMode, ListenerProtocol, Reach, Verifier};
 
 use super::super::Controller;
-use super::super::testing::{CAN_DO_ALL, Lab, REMOTE, proxy};
+use super::super::testing::{CAN_DO_ALL, Lab, Member, REMOTE, proxy};
 use super::{add_rule, drop_default_rule, peer_ids, relations, rename};
 
 /// 启用 relay 的设置：只有带宽上限，地址由 controller 自己找出来。
@@ -42,7 +42,7 @@ fn internet_grants_are_independent_of_access_rules_and_revoked_at_both_ends() {
     let frame = i3t_model::control::ToNode::Snapshot(Box::new(client.netmap().clone()));
     let encoded = serde_json::to_vec(&frame).unwrap();
     let i3t_model::control::ToNode::Snapshot(decoded) = serde_json::from_slice(&encoded).unwrap() else { panic!() };
-    assert_eq!(decoded.internet.gateway_since[&gateway.id], decoded.internet.revision);
+    assert!(decoded.internet.revision >= 1 && !decoded.internet.tag.is_empty(), "授权带着版本和凭据");
     assert_eq!(*decoded, *client.netmap());
     assert_eq!(decoded.exit_dns(gateway.id, Some("11.0.0.5".parse().unwrap())), Some(dns));
     assert!(other.netmap().internet.dns.is_empty() && old.netmap().internet.dns.is_empty());
@@ -126,11 +126,8 @@ fn managed_exit_reports_validates_distributes_and_revokes_the_entire_policy() {
     assert_eq!(client.netmap().exit_domains(gateway.id), ["corp.example"]);
     assert_eq!(client.netmap().exit_dns(gateway.id, None), Some(dns));
     let first_grant = client.netmap().internet.revision;
-    assert!(first_grant > 1);
-    let gateway_start = gateway.netmap().internet.client_since[&client.id];
-    let first_policy = gateway.netmap().internet.policy_since[&gateway.id];
-    assert!(legacy.netmap().internet.gateways.is_empty() && legacy.netmap().internet.policies.is_empty());
-    assert_eq!(legacy.netmap().internet.gateway_since[&gateway.id], legacy.netmap().internet.revision);
+    assert!(first_grant >= 1 && !client.netmap().internet.tag.is_empty());
+    assert_eq!(legacy.netmap().internet, netmap::Internet::default());
     assert_eq!(gateway.netmap().internet.clients, [client.id]);
     lab.controller.disconnect(legacy.session);
     assert_eq!(other.netmap().internet, netmap::Internet::default());
@@ -143,19 +140,13 @@ fn managed_exit_reports_validates_distributes_and_revokes_the_entire_policy() {
     assert!(client.netmap().exit_domains(gateway.id).is_empty());
     assert_eq!(client.netmap().exit_dns(gateway.id, Some(dns)), None);
     let updated = client.netmap().internet.revision;
-    assert!(updated > first_grant);
-    assert_eq!(client.netmap().internet.gateway_since[&gateway.id], first_grant);
-    assert_eq!(client.netmap().internet.policy_since[&gateway.id], updated);
-    assert_eq!(gateway.netmap().internet.client_since[&client.id], gateway_start);
-    assert!(gateway.netmap().internet.policy_since[&gateway.id] > first_policy);
+    assert!(updated > first_grant, "授权的内容变了，版本往上走");
     assert_eq!(gateway.netmap().internet.clients, [client.id], "旧客户端离线后仍不能使用新授权");
     gateway.send(&lab.controller, ToController::Hello(Hello { declared: CAN_DO_ALL, ..hello.clone() }));
     lab.settle(&mut [&mut client, &mut gateway]);
     let revoked = client.netmap().internet.revision;
     assert!(revoked > updated);
-    assert!(client.netmap().internet.gateways.is_empty() && client.netmap().internet.policies.is_empty());
-    assert_eq!(client.netmap().internet.gateway_since[&gateway.id], first_grant);
-    assert_eq!(gateway.netmap().internet.client_since[&client.id], gateway_start);
+    assert!(!client.netmap().internet.grants_anything());
     assert!(gateway.netmap().internet.clients.is_empty());
     assert!(gateway.netmap().me.exit.as_ref().unwrap().internet_interface.is_none());
     gateway.send(&lab.controller, ToController::Hello(hello));
@@ -163,25 +154,22 @@ fn managed_exit_reports_validates_distributes_and_revokes_the_entire_policy() {
     assert!(client.netmap().exit_managed(gateway.id));
     let renewed = client.netmap().internet.revision;
     assert!(renewed > revoked);
-    assert_eq!(client.netmap().internet.gateway_since[&gateway.id], first_grant);
-    assert_eq!(gateway.netmap().internet.client_since[&client.id], gateway_start);
-    // 客户端降级时两端都不能转发，恢复能力不能替代新的管理员授权。
+    // 客户端降级时两端都不能转发。它升回来之后授权照旧：管理员的配置没有变过。
     let hello = super::super::testing::modern_hello("0.1.19");
     client.send(&lab.controller, ToController::Hello(Hello { protocol: INTERNET_REVISION, ..hello.clone() }));
     lab.settle(&mut [&mut client, &mut gateway]);
     assert!(client.netmap().internet.gateways.is_empty() && gateway.netmap().internet.clients.is_empty());
-    assert_eq!(client.netmap().internet.gateway_since[&gateway.id], first_grant);
-    assert_eq!(gateway.netmap().internet.client_since[&client.id], gateway_start);
     client.send(&lab.controller, ToController::Hello(hello));
     lab.settle(&mut [&mut client, &mut gateway]);
-    assert_eq!(client.netmap().internet.gateway_since[&gateway.id], first_grant);
-    assert_eq!(client.netmap().internet.policy_since[&gateway.id], updated);
-    assert_eq!(gateway.netmap().internet.client_since[&client.id], gateway_start);
+    assert_eq!(client.netmap().internet.gateways, [gateway.id]);
+    assert_eq!(gateway.netmap().internet.clients, [client.id]);
+    let restored = client.netmap().internet.revision;
+    assert!(restored > renewed);
     lab.controller.enable_exit(network, gateway.id, ExitRole { internet_groups: vec![], ..role }).unwrap();
     lab.settle(&mut [&mut client, &mut gateway]);
     let revoked = client.netmap().internet.revision;
-    assert!(revoked > renewed);
-    assert_eq!(client.netmap().internet, netmap::Internet { revision: revoked, ..netmap::Internet::default() });
+    assert!(revoked > restored, "撤回最后一项授权也是一个新版本");
+    assert!(!client.netmap().internet.grants_anything() && !client.netmap().internet.tag.is_empty());
     assert!(gateway.netmap().internet.clients.is_empty());
 }
 
@@ -700,227 +688,320 @@ fn gateway_hello() -> Hello {
     Hello { declared: Declared { internet_gateway: true, ..CAN_DO_ALL }, ..super::super::testing::modern_hello("0.2.1") }
 }
 
+/// 出口客户端重连时的自我介绍。
+fn client_hello() -> Hello {
+    super::super::testing::modern_hello("0.1.19")
+}
+
+/// 节点最后确认的那一版出口授权：它重连时原样报回 controller。
+fn tip(member: &Member) -> InternetTip {
+    let internet = &member.netmap().internet;
+    InternetTip { revision: internet.revision, tag: internet.tag.clone() }
+}
+
+/// 带着确认过的那一版重连，像真的节点那样。
+fn reconnect(lab: &mut Lab, member: &Member, hello: &Hello) -> Member {
+    lab.connect_as(member.key, &Hello { internet: tip(member), ..hello.clone() }).unwrap()
+}
+
+/// 把整个数据库原样留一份，像 `pg_dump` 那样。
+fn backup(lab: &Lab) {
+    lab.controller.lock().store.execute_batch(
+        "DO $$ DECLARE t text; BEGIN
+             FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename NOT LIKE 'backup\\_%' LOOP
+                 EXECUTE format('DROP TABLE IF EXISTS %I', 'backup_' || t);
+                 EXECUTE format('CREATE TABLE %I AS TABLE %I', 'backup_' || t, t);
+             END LOOP;
+         END $$",
+    );
+}
+
+/// 把数据库换回 [`backup`] 留下的那一份，controller 照重启那样重新读一遍。之后的一切（授权的改动、签发记录、
+/// 停发和确认本身）都没有了。调用之前节点都要先断开：重启之后没有谁还连着。
+fn restore(lab: &Lab) {
+    let mut inner = lab.controller.lock();
+    assert!(inner.live.is_empty(), "恢复备份等于重启，节点都要先断开");
+    inner.store.execute_batch(
+        "DO $$ DECLARE t text; BEGIN
+             SET LOCAL session_replication_role = replica;
+             FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename NOT LIKE 'backup\\_%' LOOP
+                 EXECUTE format('DELETE FROM %I', t);
+                 EXECUTE format('INSERT INTO %I SELECT * FROM %I', t, 'backup_' || t);
+             END LOOP;
+         END $$",
+    );
+    inner.load_sync().unwrap();
+}
+
+fn disconnect_all(lab: &Lab, members: &[&Member]) {
+    for member in members {
+        lab.controller.disconnect(member.session);
+    }
+    lab.settle(&mut []);
+}
+
+fn exit_hold(lab: &Lab, network: NetworkId) -> Option<i3t_model::admin::ExitHold> {
+    lab.controller.network(network).unwrap().exit_hold
+}
+
+fn ports(member: &Member) -> Option<Vec<u16>> {
+    member.netmap().me.exit.as_ref().and_then(|role| role.ports.clone())
+}
+
+/// 网关原先放行 80、443，后来收紧到只放行 443。数据库恢复到收紧之前的备份，管理员又给一名新成员授了权。
+///
+/// 以前由节点按每条关系的起点自己判断，新成员的起点连带认可了备份里的旧范围：新成员拿到 80、443。
+/// 现在网关一连上来，controller 就认出自己的数据库比它见过的旧：这个网络的出口授权全部停发，没有任何记忆的
+/// 新成员也一样，直到管理员核对了配置并确认。
 #[test]
-fn restoring_a_pre_revision_grant_cannot_issue_it_again_as_a_new_decision() {
+fn a_restored_backup_grants_nothing_until_an_administrator_confirms_the_exits() {
+    let mut lab = Lab::new();
+    let network = lab.network("office").id;
+    drop_default_rule(&lab, network);
+    let group = lab.group(network, "travel");
+    let member = |groups| UpdateNode { groups: Some(groups), ..UpdateNode::default() };
+    let mut gateway = lab.join_as(network, &gateway_hello());
+    let mut old = join_speaking(&mut lab, network, PROTOCOL_REVISION);
+    lab.controller.update_node(network, old.id, &member(vec![group])).unwrap();
+    let wide = ExitRole { internet_groups: vec![group], ports: Some(vec![80, 443]), ..ExitRole::default() };
+    lab.controller.enable_exit(network, gateway.id, wide.clone()).unwrap();
+    lab.settle(&mut [&mut gateway, &mut old]);
+    assert_eq!(ports(&gateway), Some(vec![80, 443]));
+    backup(&lab);
+
+    let narrow = ExitRole { ports: Some(vec![443]), ..wide };
+    lab.controller.enable_exit(network, gateway.id, narrow.clone()).unwrap();
+    lab.settle(&mut [&mut gateway, &mut old]);
+    assert_eq!(ports(&gateway), Some(vec![443]));
+    let narrowed = gateway.netmap().internet.revision;
+
+    disconnect_all(&lab, &[&gateway, &old]);
+    restore(&lab);
+    // 恢复之后管理员给新成员授权。网关还没连上来，controller 不知道自己旧了。
+    let mut new = join_speaking(&mut lab, network, PROTOCOL_REVISION);
+    lab.controller.update_node(network, new.id, &member(vec![group])).unwrap();
+    lab.settle(&mut [&mut new]);
+    assert_eq!(exit_hold(&lab, network), None);
+    // 这时库里给网关记的版本号正好追平了它手上的那一版，内容却是另一份（80、443，两名成员）：只比大小认不出来。
+    assert_eq!(lab.netmap(gateway.id).internet.revision, narrowed);
+    assert_eq!(lab.netmap(gateway.id).internet.clients, [old.id, new.id]);
+
+    let mut gateway = reconnect(&mut lab, &gateway, &gateway_hello());
+    lab.settle(&mut [&mut gateway, &mut new]);
+    let hold = exit_hold(&lab, network).expect("出口授权应该停发了");
+    assert_eq!(hold.node, gateway.id);
+    assert_eq!(hold.node_name, Some(lab.controller.node(network, gateway.id).unwrap().node.name));
+    assert!(gateway.netmap().internet.clients.is_empty(), "网关不替任何人转发，新成员也不行");
+    assert!(gateway.netmap().internet.revision > narrowed, "发给它的比它手上的新，它才会接受这次停发");
+    assert!(!new.netmap().internet.grants_anything(), "新成员没有记忆，靠 controller 不发");
+    let mut old = reconnect(&mut lab, &old, &client_hello());
+    lab.settle(&mut [&mut gateway, &mut new, &mut old]);
+    assert!(!old.netmap().internet.grants_anything());
+
+    // 停发期间管理员照常改配置，改了也不下发授权。controller 重启、节点重连都不放开。
+    lab.controller.enable_exit(network, gateway.id, narrow).unwrap();
+    lab.settle(&mut [&mut gateway, &mut new, &mut old]);
+    assert_eq!(ports(&gateway), Some(vec![443]), "网关自己的配置照常下发");
+    assert!(gateway.netmap().internet.clients.is_empty());
+    disconnect_all(&lab, &[&gateway, &new, &old]);
+    lab.controller.lock().load_sync().unwrap();
+    let mut gateway = reconnect(&mut lab, &gateway, &gateway_hello());
+    let mut new = reconnect(&mut lab, &new, &client_hello());
+    let mut old = reconnect(&mut lab, &old, &client_hello());
+    lab.settle(&mut [&mut gateway, &mut new, &mut old]);
+    assert_eq!(exit_hold(&lab, network).map(|hold| hold.node), Some(gateway.id));
+    assert!(gateway.netmap().internet.clients.is_empty());
+    assert!(!new.netmap().internet.grants_anything() && !old.netmap().internet.grants_anything());
+
+    let confirmed = lab.controller.confirm_exits(network).unwrap();
+    assert_eq!(confirmed.exit_hold, None);
+    lab.settle(&mut [&mut gateway, &mut new, &mut old]);
+    assert_eq!(gateway.netmap().internet.clients, [old.id, new.id]);
+    assert_eq!(ports(&gateway), Some(vec![443]), "下发的是管理员核对过的范围");
+    assert_eq!(new.netmap().internet.gateways, [gateway.id]);
+    assert_eq!(old.netmap().internet.gateways, [gateway.id]);
+    let revision = gateway.netmap().internet.revision;
+    assert_eq!(revision >> 32, 1, "确认之后签发的版本落在新的一代里");
+    // 没有停发时再确认一次，什么也不做。
+    lab.controller.confirm_exits(network).unwrap();
+    lab.settle(&mut [&mut gateway, &mut new, &mut old]);
+    assert_eq!(gateway.netmap().internet.revision, revision);
+    let actions: Vec<String> = lab.controller.oplog(50).unwrap().into_iter().map(|entry| entry.action).collect();
+    assert_eq!(actions.iter().filter(|action| *action == "network.exit.hold").count(), 1);
+    assert_eq!(actions.iter().filter(|action| *action == "network.exit.confirm").count(), 1);
+}
+
+/// 恢复之后管理员先改了好几次，库里的版本号已经超过节点手上的。节点那一版不在签发记录里，照样认得出来。
+#[test]
+fn a_fork_is_recognised_after_the_database_has_moved_past_what_the_node_holds() {
     let mut lab = Lab::new();
     let network = lab.network("office").id;
     let group = lab.group(network, "all");
     let mut gateway = lab.join_as(network, &gateway_hello());
     let mut client = join_speaking(&mut lab, network, PROTOCOL_REVISION);
-    let role = ExitRole { internet_groups: vec![group], ..ExitRole::default() };
-    lab.controller.enable_exit(network, gateway.id, role.clone()).unwrap();
+    let role = |ports: &[u16]| ExitRole { internet_groups: vec![group], ports: Some(ports.to_vec()), ..ExitRole::default() };
+    lab.controller.enable_exit(network, gateway.id, role(&[80, 443])).unwrap();
     lab.settle(&mut [&mut gateway, &mut client]);
-    lab.controller.disconnect(gateway.session);
-    lab.controller.disconnect(client.session);
-    lab.settle(&mut []);
+    backup(&lab);
+    lab.controller.enable_exit(network, gateway.id, role(&[443])).unwrap();
+    lab.settle(&mut [&mut gateway, &mut client]);
+    let narrowed = gateway.netmap().internet.revision;
 
-    // 用上一版库没有授权版本的两条记录重启。先改 ACL，两个节点都还没有上线。
-    {
-        let mut inner = lab.controller.lock();
-        inner.store.execute_batch(
-            "UPDATE nodes SET internet_revision = 0, internet_digest = NULL, netmap_digest = NULL,
-                              gateway_since = '{}', client_since = '{}', gateway_policies = '{}'",
-        );
-        inner.load_sync().unwrap();
+    disconnect_all(&lab, &[&gateway, &client]);
+    restore(&lab);
+    for port in [8080, 8081, 8082] {
+        lab.controller.enable_exit(network, gateway.id, role(&[80, 443, port])).unwrap();
     }
-    drop_default_rule(&lab, network);
-    let mut gateway = lab.connect_as(gateway.key, &gateway_hello()).unwrap();
-    let mut client = lab.connect_as(client.key, &super::super::testing::modern_hello("0.1.19")).unwrap();
-    lab.settle(&mut [&mut gateway, &mut client]);
-    let previous = client.netmap().version;
+    assert!(lab.netmap(gateway.id).internet.revision > narrowed);
+    // 客户端的授权从备份到现在没有变过（端口只写在网关那一份里）：它手上的就是记录里的，不算证据。
+    let mut client = reconnect(&mut lab, &client, &client_hello());
+    lab.settle(&mut [&mut client]);
+    assert_eq!(exit_hold(&lab, network), None);
     assert_eq!(client.netmap().internet.gateways, [gateway.id]);
-    assert_eq!(gateway.netmap().internet.clients, [client.id]);
-    assert_eq!(client.netmap().internet.revision, 1);
-    assert_eq!(gateway.netmap().internet.revision, 1);
-    assert_eq!(client.netmap().internet.gateway_since[&gateway.id], 1);
-    assert_eq!(gateway.netmap().internet.client_since[&client.id], 1);
-    assert_eq!(client.netmap().internet.policy_since[&gateway.id], 1);
-    assert_eq!(gateway.netmap().internet.policy_since[&gateway.id], 1);
-    add_rule(&lab, network, "all", "all", Direction::Both);
-    lab.settle(&mut [&mut gateway, &mut client]);
-    assert!(client.netmap().version > previous && client.netmap().peer(gateway.id).unwrap().outbound);
-    for member in [&client, &gateway] {
-        let state = lab.controller.lock().store.node(member.id).unwrap().unwrap().netmap;
-        assert_eq!(state.internet_revision, 1);
-        assert_eq!(state.internet_digest, member.netmap().internet_digest());
-        assert_eq!(state.acked, member.netmap().version);
-    }
 
-    lab.controller.disable_exit(network, gateway.id).unwrap();
+    let mut gateway = reconnect(&mut lab, &gateway, &gateway_hello());
     lab.settle(&mut [&mut gateway, &mut client]);
-    let revoked = client.netmap().internet.revision;
-    assert!(revoked > 1_000_000_000_000_000, "新决定至少推进到 Unix 微秒");
-    assert!(client.netmap().internet_digest().is_none());
-    lab.controller.enable_exit(network, gateway.id, role).unwrap();
-    lab.settle(&mut [&mut gateway, &mut client]);
-    assert!(client.netmap().internet.revision > revoked);
-    assert_eq!(client.netmap().internet.gateways, [gateway.id]);
-    assert_eq!(client.netmap().internet.gateway_since[&gateway.id], client.netmap().internet.revision);
+    assert_eq!(exit_hold(&lab, network).map(|hold| hold.node), Some(gateway.id));
+    assert!(gateway.netmap().internet.clients.is_empty() && !client.netmap().internet.grants_anything());
 }
 
+/// 只是落后的节点（离线期间管理员改过几次）不是证据。别的节点的凭据、改过的版本号、乱写的凭据也不是：
+/// 一个节点不能凭一句话让全网的出口停下来。
 #[test]
-fn dormant_memberships_survive_capability_changes_but_not_group_removal() {
+fn a_node_that_is_merely_behind_or_reports_a_tip_it_was_never_issued_pauses_nothing() {
     let mut lab = Lab::new();
     let network = lab.network("office").id;
-    drop_default_rule(&lab, network);
-    let group = lab.group(network, "travel");
+    let group = lab.group(network, "all");
     let mut gateway = lab.join_as(network, &gateway_hello());
     let mut client = join_speaking(&mut lab, network, PROTOCOL_REVISION);
-    let member = |groups| UpdateNode { groups: Some(groups), ..UpdateNode::default() };
-    let role = ExitRole { internet_groups: vec![group], ..ExitRole::default() };
-    lab.controller.enable_exit(network, gateway.id, role.clone()).unwrap();
-    let pause = ToController::Hello(Hello { declared: CAN_DO_ALL, ..gateway_hello() });
-    gateway.send(&lab.controller, pause.clone());
+    let role = |ports: &[u16]| ExitRole { internet_groups: vec![group], ports: Some(ports.to_vec()), ..ExitRole::default() };
+    lab.controller.enable_exit(network, gateway.id, role(&[80, 443])).unwrap();
     lab.settle(&mut [&mut gateway, &mut client]);
     let before = gateway.netmap().internet.revision;
-    assert_eq!(client.netmap().internet, netmap::Internet::default());
-    lab.controller.update_node(network, client.id, &member(vec![group])).unwrap();
+
+    lab.controller.disconnect(gateway.session);
+    lab.controller.enable_exit(network, gateway.id, role(&[443])).unwrap();
+    lab.controller.enable_exit(network, gateway.id, role(&[443, 8443])).unwrap();
+    let mut gateway = reconnect(&mut lab, &gateway, &gateway_hello());
     lab.settle(&mut [&mut gateway, &mut client]);
-    let assigned = client.netmap().internet.gateway_since[&gateway.id];
-    let accepted = gateway.netmap().internet.client_since[&client.id];
-    assert!(assigned > 0 && accepted > before);
-    assert!(client.netmap().internet.gateways.is_empty() && gateway.netmap().internet.clients.is_empty());
-    assert!(client.netmap().peers.is_empty() && gateway.netmap().peers.is_empty());
-    gateway.send(&lab.controller, ToController::Hello(gateway_hello()));
+    assert_eq!(exit_hold(&lab, network), None);
+    assert_eq!(gateway.netmap().internet.revision, before + 2);
+    assert_eq!((ports(&gateway), gateway.netmap().internet.clients.clone()), (Some(vec![443, 8443]), vec![client.id]));
+
+    let genuine = tip(&client);
+    let current = client.netmap().internet.revision;
+    for claimed in [
+        InternetTip { revision: genuine.revision + 100, ..genuine.clone() },
+        InternetTip { revision: 5 << 32, ..genuine.clone() },
+        InternetTip { tag: tip(&gateway).tag, ..genuine.clone() },
+        tip(&gateway),
+        InternetTip { tag: "AAAA".to_owned(), ..genuine.clone() },
+        InternetTip { tag: String::new(), ..genuine.clone() },
+    ] {
+        lab.controller.disconnect(client.session);
+        client = lab.connect_as(client.key, &Hello { internet: claimed.clone(), ..client_hello() }).unwrap();
+        lab.settle(&mut [&mut gateway, &mut client]);
+        assert_eq!(exit_hold(&lab, network), None, "{claimed:?}");
+        assert_eq!(client.netmap().internet.gateways, [gateway.id], "{claimed:?}");
+        assert_eq!(client.netmap().internet.revision, current, "不认的凭据不改它的版本：{claimed:?}");
+        assert_eq!(gateway.netmap().internet.clients, [client.id]);
+    }
+}
+
+/// 管理员确认之后才回来的节点，手上还是确认之前签发的版本，同样不在签发记录里。那次回退已经核对过，不再停一次：
+/// 不然每台晚归的笔记本都会让全网的出口停下来。确认本身也随数据库一起回退时（又恢复了一次），照样认得出来。
+#[test]
+fn a_node_returning_after_the_confirmation_does_not_pause_the_exits_again() {
+    let mut lab = Lab::new();
+    let network = lab.network("office").id;
+    let group = lab.group(network, "all");
+    let mut gateway = lab.join_as(network, &gateway_hello());
+    let mut client = join_speaking(&mut lab, network, PROTOCOL_REVISION);
+    let mut late = join_speaking(&mut lab, network, PROTOCOL_REVISION);
+    let role = |dns: Option<&str>| ExitRole {
+        internet_groups: vec![group],
+        internet_dns: dns.map(|dns| dns.parse().unwrap()),
+        ..ExitRole::default()
+    };
+    lab.controller.enable_exit(network, gateway.id, role(None)).unwrap();
+    lab.settle(&mut [&mut gateway, &mut client, &mut late]);
+    backup(&lab);
+    // 备份之后授权变过两次，每个节点都确认到了备份里没有的版本。
+    for dns in ["11.0.0.14", "11.0.0.15"] {
+        lab.controller.enable_exit(network, gateway.id, role(Some(dns))).unwrap();
+        lab.settle(&mut [&mut gateway, &mut client, &mut late]);
+    }
+    let held_by_late = tip(&late);
+
+    disconnect_all(&lab, &[&gateway, &client, &late]);
+    restore(&lab);
+    let mut gateway = reconnect(&mut lab, &gateway, &gateway_hello());
+    let mut client = reconnect(&mut lab, &client, &client_hello());
+    lab.settle(&mut [&mut gateway, &mut client]);
+    assert_eq!(exit_hold(&lab, network).map(|hold| hold.node), Some(gateway.id), "记着最先报来的那个");
+    lab.controller.confirm_exits(network).unwrap();
     lab.settle(&mut [&mut gateway, &mut client]);
     assert_eq!(client.netmap().internet.gateways, [gateway.id]);
-    assert_eq!(gateway.netmap().internet.clients, [client.id]);
+    assert_eq!(client.netmap().internet.revision >> 32, 1);
 
-    let old_client_policy = client.netmap().internet.policy_since[&gateway.id];
-    let old_gateway_policy = gateway.netmap().internet.policy_since[&gateway.id];
-    let role = ExitRole { internet_dns: Some("1.1.1.1".parse().unwrap()), ..role };
-    lab.controller.enable_exit(network, gateway.id, role).unwrap();
-    lab.settle(&mut [&mut gateway, &mut client]);
-    assert!(client.netmap().internet.policy_since[&gateway.id] > old_client_policy);
-    assert!(gateway.netmap().internet.policy_since[&gateway.id] > old_gateway_policy);
-    assert_eq!(client.netmap().internet.gateway_since[&gateway.id], assigned);
-    assert_eq!(gateway.netmap().internet.client_since[&client.id], accepted);
+    let mut late = reconnect(&mut lab, &late, &client_hello());
+    lab.settle(&mut [&mut gateway, &mut client, &mut late]);
+    assert_eq!(exit_hold(&lab, network), None, "确认之前签发的版本不再让出口停一次");
+    assert_eq!(late.netmap().internet.gateways, [gateway.id]);
+    assert!(late.netmap().internet.revision > held_by_late.revision, "发给它的比它手上的新");
+    assert_eq!(gateway.netmap().internet.clients, [client.id, late.id]);
+    assert_eq!(client.netmap().internet.gateways, [gateway.id]);
 
-    gateway.send(&lab.controller, pause);
-    lab.controller.update_node(network, client.id, &member(vec![])).unwrap();
-    lab.settle(&mut [&mut gateway, &mut client]);
-    assert!(client.netmap().internet.gateway_since.is_empty() && gateway.netmap().internet.client_since.is_empty());
-    assert!(client.netmap().internet.policy_since.is_empty());
+    // 又恢复了一次同一份备份：上次的确认也没有了。节点手上是第 1 代签发的，库里才第 0 代。
+    disconnect_all(&lab, &[&gateway, &client, &late]);
+    restore(&lab);
+    assert_eq!(exit_hold(&lab, network), None);
+    let mut late = reconnect(&mut lab, &late, &client_hello());
+    lab.settle(&mut [&mut late]);
+    assert_eq!(exit_hold(&lab, network).map(|hold| hold.node), Some(late.id));
+    assert!(!late.netmap().internet.grants_anything());
+    lab.controller.confirm_exits(network).unwrap();
+    let mut gateway = reconnect(&mut lab, &gateway, &gateway_hello());
+    lab.settle(&mut [&mut gateway, &mut late]);
+    assert_eq!(exit_hold(&lab, network), None, "网关手上是第 1 代的版本，这次确认之后已经是第 2 代");
+    assert_eq!(late.netmap().internet.revision >> 32, 2, "新的一代比节点见过的都大");
+    assert_eq!(gateway.netmap().internet.revision >> 32, 2);
+    assert_eq!(gateway.netmap().internet.clients, [client.id, late.id]);
 }
 
+/// 备份正好落在管理员的修改提交之后、下发之前：库里的配置是新的，各节点的版本还是旧的。重启之后照配置重新定版本，
+/// 定出来的和节点后来确认的是同一版（同一个版本号、同一份内容），所以不算回退。
 #[test]
-fn a_backup_between_the_admin_commit_and_publication_does_not_mint_a_new_grant() {
+fn a_backup_between_the_admin_commit_and_publication_reissues_the_same_revision() {
     let mut lab = Lab::new();
     let network = lab.network("office").id;
     let group = lab.group(network, "all");
     let mut gateway = lab.join_as(network, &gateway_hello());
     let mut client = join_speaking(&mut lab, network, PROTOCOL_REVISION);
-    let role = ExitRole { internet_groups: vec![group], ..ExitRole::default() };
-    lab.controller.enable_exit(network, gateway.id, role).unwrap();
-    lab.settle(&mut [&mut client, &mut gateway]);
-    lab.controller.disconnect(gateway.session);
-    lab.controller.disconnect(client.session);
-    lab.settle(&mut []);
-    // 恢复时组成员已经写入，但各节点的快照仍是之前的状态。
+    let role = |ports: &[u16]| ExitRole { internet_groups: vec![group], ports: Some(ports.to_vec()), ..ExitRole::default() };
+    lab.controller.enable_exit(network, gateway.id, role(&[80, 443])).unwrap();
+    lab.settle(&mut [&mut gateway, &mut client]);
+    let before = gateway.netmap().internet.revision;
+    // 管理员的修改已经写进了库，节点的版本和签发记录还没有跟上，这时备份。
     {
-        let mut inner = lab.controller.lock();
-        inner.store.execute_batch(
-            "UPDATE nodes SET internet_revision = 82, internet_digest = NULL, gateway_since = '{}', client_since = '{}', gateway_policies = '{}'",
-        );
-        inner.load_sync().unwrap();
-    }
-    let mut gateway = lab.connect_as(gateway.key, &gateway_hello()).unwrap();
-    let mut client = lab.connect_as(client.key, &super::super::testing::modern_hello("0.1.19")).unwrap();
-    lab.settle(&mut [&mut client, &mut gateway]);
-    assert_eq!(client.netmap().internet.gateway_since[&gateway.id], 82);
-    assert_eq!(gateway.netmap().internet.client_since[&client.id], 82);
-    assert_eq!(client.netmap().internet.policy_since[&gateway.id], 82);
-    assert_eq!(gateway.netmap().internet.policy_since[&gateway.id], 82);
-}
-
-#[test]
-fn changing_an_address_never_renews_policy_and_a_torn_backup_cannot_borrow_a_policy_version() {
-    let mut lab = Lab::new();
-    let network = lab.network("office").id;
-    let group = lab.group(network, "all");
-    let mut gateway = lab.join_as(network, &gateway_hello());
-    let mut client = join_speaking(&mut lab, network, PROTOCOL_REVISION);
-    let role = ExitRole { internet_groups: vec![group], ports: Some(vec![443]), ..ExitRole::default() };
-    lab.controller.enable_exit(network, gateway.id, role.clone()).unwrap();
-    lab.settle(&mut [&mut client, &mut gateway]);
-    let scope = gateway.netmap().internet.policy_since[&gateway.id];
-    let client_scope = client.netmap().internet.policy_since[&gateway.id];
-    let change = UpdateNode { virtual_ip: Some("10.66.7.7".parse().unwrap()), ..UpdateNode::default() };
-    lab.controller.update_node(network, gateway.id, &change).unwrap();
-    lab.settle(&mut [&mut client, &mut gateway]);
-    assert_eq!(gateway.netmap().internet.policy_since[&gateway.id], scope);
-    assert_eq!(client.netmap().internet.policy_since[&gateway.id], client_scope);
-
-    lab.controller.disconnect(gateway.session);
-    lab.controller.disconnect(client.session);
-    lab.settle(&mut []);
-    {
-        let mut inner = lab.controller.lock();
+        let inner = lab.controller.lock();
         let mut node = inner.store.node(gateway.id).unwrap().unwrap();
-        node.exit.as_mut().unwrap().ports = None;
+        node.exit.as_mut().unwrap().ports = Some(vec![443]);
         inner.store.update_node(&node).unwrap();
-        inner.load_sync().unwrap();
     }
-    let mut gateway = lab.connect_as(gateway.key, &gateway_hello()).unwrap();
-    let mut client = lab.connect_as(client.key, &super::super::testing::modern_hello("0.1.19")).unwrap();
-    lab.settle(&mut [&mut client, &mut gateway]);
-    assert_eq!(gateway.netmap().internet.policy_since[&gateway.id], 0);
-    assert_eq!(client.netmap().internet.policy_since[&gateway.id], 0);
-    lab.controller.enable_exit(network, gateway.id, role).unwrap();
-    lab.settle(&mut [&mut client, &mut gateway]);
-    assert!(gateway.netmap().internet.policy_since[&gateway.id] > scope);
-    assert!(client.netmap().internet.policy_since[&gateway.id] > client_scope);
-}
+    backup(&lab);
+    lab.controller.enable_exit(network, gateway.id, role(&[443])).unwrap();
+    lab.settle(&mut [&mut gateway, &mut client]);
+    assert_eq!((gateway.netmap().internet.revision, ports(&gateway)), (before + 1, Some(vec![443])));
 
-#[test]
-fn new_grants_and_restarts_preserve_the_start_of_each_continuous_grant() {
-    let mut lab = Lab::new();
-    let network = lab.network("office").id;
-    drop_default_rule(&lab, network);
-    let group = lab.group(network, "travel");
-    let mut gateway = lab.join_as(network, &gateway_hello());
-    let mut client = join_speaking(&mut lab, network, PROTOCOL_REVISION);
-    let mut other = join_speaking(&mut lab, network, PROTOCOL_REVISION);
-    let member = |groups| UpdateNode { groups: Some(groups), ..UpdateNode::default() };
-    let role = ExitRole { internet_groups: vec![group], ..ExitRole::default() };
-    lab.controller.update_node(network, client.id, &member(vec![group])).unwrap();
-    lab.controller.enable_exit(network, gateway.id, role.clone()).unwrap();
-    lab.settle(&mut [&mut client, &mut gateway, &mut other]);
-    let client_grant = client.netmap().internet.revision;
-    let gateway_grant = gateway.netmap().internet.revision;
-
-    // 旧备份恢复后，即使双方都离线，别的员工和网关获权也不能把这条旧关系的版本抬高。
-    lab.controller.disconnect(gateway.session);
-    lab.controller.disconnect(client.session);
-    let mut second = lab.join_as(network, &gateway_hello());
-    lab.controller.enable_exit(network, second.id, role).unwrap();
-    lab.controller.update_node(network, other.id, &member(vec![group])).unwrap();
-    lab.settle(&mut [&mut other, &mut second]);
-    lab.controller.disconnect(second.session);
-    lab.controller.disconnect(other.session);
-    lab.settle(&mut []);
-    lab.controller.lock().load_sync().unwrap();
-
-    let mut gateway = lab.connect_as(gateway.key, &gateway_hello()).unwrap();
-    let mut client = lab.connect_as(client.key, &super::super::testing::modern_hello("0.1.19")).unwrap();
-    lab.settle(&mut [&mut client, &mut gateway]);
-    let peers = &gateway.netmap().internet;
-    assert!(peers.revision > gateway_grant);
-    assert_eq!(peers.client_since, [(client.id, gateway_grant), (other.id, peers.revision)].into());
-    assert_eq!(lab.netmap(gateway.id).internet, *peers);
-    let choices = &client.netmap().internet;
-    assert!(choices.revision > client_grant);
-    assert_eq!(choices.gateway_since, [(gateway.id, client_grant), (second.id, choices.revision)].into());
-    assert_eq!(lab.netmap(client.id).internet, *choices);
-
-    lab.controller.update_node(network, client.id, &member(vec![])).unwrap();
-    lab.settle(&mut [&mut client, &mut gateway]);
-    assert!(client.netmap().internet.gateway_since.is_empty());
-    assert!(!gateway.netmap().internet.client_since.contains_key(&client.id));
-    lab.controller.update_node(network, client.id, &member(vec![group])).unwrap();
-    lab.settle(&mut [&mut client, &mut gateway]);
-    assert!(gateway.netmap().internet.client_since[&client.id] > gateway_grant);
-    assert!(client.netmap().internet.gateway_since[&gateway.id] > client_grant);
+    disconnect_all(&lab, &[&gateway, &client]);
+    restore(&lab);
+    let mut gateway = reconnect(&mut lab, &gateway, &gateway_hello());
+    let mut client = reconnect(&mut lab, &client, &client_hello());
+    lab.settle(&mut [&mut gateway, &mut client]);
+    assert_eq!(exit_hold(&lab, network), None);
+    assert_eq!((gateway.netmap().internet.revision, ports(&gateway)), (before + 1, Some(vec![443])));
+    assert_eq!(gateway.netmap().internet.clients, [client.id]);
 }
 
 #[test]
@@ -970,7 +1051,7 @@ fn internet_grants_do_not_follow_who_is_connected_to_the_controller() {
     assert!(!client.netmap().exit_offline(gateway.id));
     let client_revision = client.netmap().internet.revision;
     let gateway_revision = gateway.netmap().internet.revision;
-    assert!(client_revision > 1 && gateway_revision > 1);
+    assert!(client_revision >= 1 && gateway_revision >= 1);
 
     // 网关和 controller 断开：客户端照旧能用它，只多一个"离线"的提示。
     lab.controller.disconnect(gateway.session);

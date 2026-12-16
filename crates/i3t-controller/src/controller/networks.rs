@@ -150,6 +150,37 @@ impl Controller {
         inner.network_view(&updated)
     }
 
+    /// 管理员核对过出口的配置：照现在的配置恢复下发这个网络的公司出口授权（见 [`tips`](super::tips)）。
+    /// 没有停发时什么也不做。
+    ///
+    /// 授权的代数加一，比停发期间见过的都大：之后签发的版本比每个节点手上的都新，节点会接受；之后才重连、
+    /// 手上还是确认之前的版本的节点，不会让出口再停一次。
+    ///
+    /// # Errors
+    ///
+    /// 没有这个网络。
+    pub fn confirm_exits(&self, id: NetworkId) -> Result<Network, Error> {
+        let mut inner = self.lock();
+        let now = inner.clock.now();
+        let (network, confirmed) = inner.store.atomically(|store| {
+            let mut network = store.network(id)?.ok_or(Error::NotFound(Entity::Network))?;
+            let Some(hold) = network.exit_hold.take() else { return Ok((network, false)) };
+            network.exit_epoch = network.exit_epoch.max(hold.epoch).saturating_add(1);
+            store.set_network_exit_hold(id, network.exit_epoch, None)?;
+            let refs = [LogRef::new(RefKind::Network, id.0)];
+            let params = json!({ "network": id, "network_name": network.name });
+            let detail = format!("确认网络 {} 的公司出口授权，按当前配置恢复下发", network.name);
+            store.log_refs(now, Some(id), action::NETWORK_EXIT_CONFIRM, &detail, &refs, params)?;
+            Ok::<_, Error>((network, true))
+        })?;
+        if confirmed {
+            tracing::info!(network = %id, name = %network.name, epoch = network.exit_epoch, "管理员确认了公司出口授权，恢复下发");
+            inner.refresh(id, Seeds::All, None)?;
+            self.wake_if_needed(&inner);
+        }
+        inner.network_view(&network)
+    }
+
     /// 删掉一个空的网络，连同它的分组、规则、凭据、注册令牌和只限它的 MCP 令牌。
     ///
     /// # Errors
@@ -194,6 +225,14 @@ impl Inner {
             vnet_offload: record.vnet_offload,
             vnet_mtu: record.vnet_mtu,
             defaults: Some(NetworkDefaults::default()),
+            exit_hold: match record.exit_hold {
+                Some(hold) => Some(i3t_model::admin::ExitHold {
+                    at: hold.at,
+                    node: hold.node,
+                    node_name: self.store.node(hold.node)?.map(|node| node.name),
+                }),
+                None => None,
+            },
         })
     }
 }

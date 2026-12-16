@@ -504,7 +504,8 @@ impl Session {
     }
 
     async fn exit_command(&self, command: ExitCommand) -> anyhow::Result<()> {
-        let network = self.network().await?.id;
+        let current = self.network().await?;
+        let network = current.id;
         match command {
             ExitCommand::Enable {
                 internet_groups,
@@ -555,12 +556,21 @@ impl Session {
             }
             ExitCommand::List => {
                 let names = self.names(network).await?;
+                // 停发着的时候出口照样列得出来，却没有谁能用：先说清楚。
+                if !self.json {
+                    render::exit_hold(&current);
+                }
                 self.show_list(self.get(&format!("/networks/{network}/exits")).await?, |exits| render::exits(exits, &names))
             }
             ExitCommand::Test { node, target } => {
                 let node = self.node(network, &node).await?;
                 let input = ExitTestInput { target };
                 self.show(self.send(Method::POST, &format!("/networks/{network}/exits/{}/test", node.id), &input).await?, render::exit_test)
+            }
+            ExitCommand::Confirm => {
+                let held = current.exit_hold.is_some();
+                let confirmed = self.send(Method::POST, &format!("/networks/{network}/exits/confirm"), &serde_json::json!({})).await?;
+                self.show(confirmed, |_: &Network| render::exits_confirmed(held))
             }
         }
     }

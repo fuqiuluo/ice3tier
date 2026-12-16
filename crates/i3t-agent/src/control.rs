@@ -435,7 +435,7 @@ impl Worker {
     async fn session(&mut self, was_online: &mut bool) -> anyhow::Result<Ended> {
         let stream = self.connect().await?;
         let (reader, mut writer) = tokio::io::split(stream);
-        let hello = self.setup.hello.borrow_and_update().clone();
+        let hello = self.hello();
         write_message(&mut writer, &ToController::Hello(hello)).await?;
         let mut session = Session::default();
         // 报到之后马上上报一次：完整的路由表，和更新的状态。controller 等这一次到了才会给节点下发更新指令。
@@ -516,7 +516,7 @@ impl Worker {
                     report_at.reset();
                 }
                 Ok(()) = self.setup.hello.changed() => {
-                    let hello = self.setup.hello.borrow_and_update().clone();
+                    let hello = self.hello();
                     write_message(&mut writer, &ToController::Hello(hello)).await?;
                 }
                 () = tokio::time::sleep_until(last_heard + idle_timeout) => {
@@ -547,6 +547,13 @@ impl Worker {
     fn withdraw_authorization(&self) {
         self.netmap.send_modify(|map| crate::state::clear_authorization(Arc::make_mut(map)));
         self.setup.state.revoke_snapshot();
+    }
+
+    /// 现在的自我介绍，带上本机确认过的最后一版公司出口授权。每次发之前现读：它随收到的 netmap 变。
+    fn hello(&mut self) -> Hello {
+        let mut hello = self.setup.hello.borrow_and_update().clone();
+        hello.internet = self.setup.state.internet_tip();
+        hello
     }
 
     fn apply(&self, mut netmap: Netmap, first: bool) -> anyhow::Result<()> {
@@ -938,6 +945,7 @@ mod tests {
 
     use super::testing::{FakeController, expect, expect_other, expect_report, netmap};
     use super::*;
+    use i3t_model::control::InternetTip;
 
     const FAST: Timing = Timing {
         report_interval: Duration::from_millis(50),
@@ -1095,15 +1103,15 @@ mod tests {
         let _: ToController = expect(&mut stream).await;
         let mut withdrawn = netmap(20);
         withdrawn.internet.revision = 200;
+        withdrawn.internet.tag = "r200".into();
         write_message(&mut stream, &ToNode::Snapshot(Box::new(withdrawn))).await.unwrap();
         assert_eq!(expect_other(&mut stream).await, ToController::Ack { version: 20 });
 
         let mut restored = netmap(5);
         restored.me.name = "restored".into();
         restored.internet.revision = 100;
+        restored.internet.tag = "g100".into();
         restored.internet.gateways.push(peer(2));
-        restored.internet.gateway_since.insert(peer(2), 100);
-        restored.internet.policy_since.insert(peer(2), 100);
         let message = ToNode::Snapshot(Box::new(restored));
         write_message(&mut stream, &message).await.unwrap();
         while let Ok(Some(message)) = timeout(Duration::from_secs(5), read_message::<_, ToController>(&mut stream)).await.unwrap() {
@@ -1112,7 +1120,9 @@ mod tests {
         assert_eq!(state.netmap().unwrap().unwrap().version, 20);
 
         let (mut again, _) = timeout(Duration::from_secs(5), controller.accept()).await.unwrap();
-        let _: ToController = expect(&mut again).await;
+        // 重连时把确认过的那一版原样报回：controller 靠它认出数据库比节点见过的旧。
+        let ToController::Hello(hello) = expect(&mut again).await else { panic!("第一条消息不是 hello") };
+        assert_eq!(hello.internet, InternetTip { revision: 200, tag: "r200".into() });
         write_message(&mut again, &message).await.unwrap();
         assert_eq!(expect_other(&mut again).await, ToController::Ack { version: 5 });
         let saved = state.netmap().unwrap().unwrap();
@@ -1131,9 +1141,8 @@ mod tests {
         let _: ToController = expect(&mut stream).await;
         let mut old = netmap(2);
         old.internet.revision = 100;
+        old.internet.tag = "g100".into();
         old.internet.gateways.push(peer(2));
-        old.internet.gateway_since.insert(peer(2), 100);
-        old.internet.policy_since.insert(peer(2), 100);
         let message = ToNode::Snapshot(Box::new(old));
         write_message(&mut stream, &message).await.unwrap();
         assert_eq!(expect_other(&mut stream).await, ToController::Ack { version: 2 });
@@ -1173,6 +1182,8 @@ mod tests {
             let (mut stream, _) = controller.accept().await;
             let _: ToController = expect(&mut stream).await;
             let mut allowed = netmap(2);
+            allowed.internet.revision = 1;
+            allowed.internet.tag = "g1".into();
             allowed.internet.gateways.push(peer(2));
             write_message(&mut stream, &ToNode::Snapshot(Box::new(allowed.clone()))).await.unwrap();
             assert_eq!(expect_other(&mut stream).await, ToController::Ack { version: 2 });
@@ -1180,7 +1191,10 @@ mod tests {
 
             let blocker = state.path().join(blocked);
             std::fs::create_dir(&blocker).unwrap();
-            write_message(&mut stream, &ToNode::Snapshot(Box::new(netmap(3)))).await.unwrap();
+            let mut revoked = netmap(3);
+            revoked.internet.revision = 2;
+            revoked.internet.tag = "r2".into();
+            write_message(&mut stream, &ToNode::Snapshot(Box::new(revoked.clone()))).await.unwrap();
             timeout(Duration::from_secs(5), netmaps.wait_for(|map| map.version == 3)).await.unwrap().unwrap();
             assert!(netmaps.borrow().internet.gateways.is_empty());
             while let Ok(Some(message)) = timeout(Duration::from_secs(5), read_message::<_, ToController>(&mut stream)).await.unwrap() {
@@ -1190,9 +1204,9 @@ mod tests {
             std::fs::remove_dir(blocker).unwrap();
             let (mut again, _) = timeout(Duration::from_secs(5), controller.accept()).await.unwrap();
             let _: ToController = expect(&mut again).await;
-            write_message(&mut again, &ToNode::Snapshot(Box::new(netmap(3)))).await.unwrap();
+            write_message(&mut again, &ToNode::Snapshot(Box::new(revoked.clone()))).await.unwrap();
             assert_eq!(expect_other(&mut again).await, ToController::Ack { version: 3 });
-            assert_eq!(state.netmap().unwrap().unwrap(), netmap(3));
+            assert_eq!(state.netmap().unwrap().unwrap(), revoked);
         }
     }
 

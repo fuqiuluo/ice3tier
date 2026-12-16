@@ -1489,6 +1489,11 @@ async fn exits_and_listen_status_are_served_from_what_the_nodes_report() {
     let one: model::ExitView = api.ok(Method::GET, &format!("{base}/exits/{}", exit.id), None).await;
     assert_eq!(one.node.id, exit.id);
     api.fails(Method::GET, &format!("{base}/exits/{}", laptop.id), None, StatusCode::NOT_FOUND).await;
+    // 出口授权没有停发时，确认什么也不做，照样返回这个网络。`confirm` 不会被当成节点编号。
+    let confirmed: model::Network = api.ok(Method::POST, &format!("{base}/exits/confirm"), None).await;
+    assert_eq!(confirmed.exit_hold, None);
+    let still: Vec<model::ExitView> = api.ok(Method::GET, &format!("{base}/exits"), None).await;
+    assert_eq!(still.len(), 1);
 
     let listed: Value = api.ok(Method::GET, &format!("{base}/forwards"), None).await;
     assert_eq!(listed[0]["listen"]["state"], json!("listening"));

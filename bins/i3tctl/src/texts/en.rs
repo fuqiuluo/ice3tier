@@ -82,6 +82,7 @@ const HELP: Help = Help {
     exit_list: "List exits",
     exit_test: "Have an exit try a target under its own policy: resolve, connect, TLS handshake on port 443",
     exit_test_target: "host[:port], port defaults to 443",
+    exit_confirm: "After reviewing each exit's groups, subnets, ports and DNS, resume company exit grants with the current settings (grants pause when the database was restored from an older backup)",
     group_group: "Groups",
     group_list: "List groups",
     group_show: "Show a group's members and rules",
@@ -304,6 +305,15 @@ const UI: Ui = Ui {
     vnet_offload: "Adapter segmentation offload",
     vnet_mtu: "Adapter default MTU",
     default_is: |default| format!(" (default {default})"),
+    exit_hold: |node| {
+        format!(
+            "Company exit grants are paused: node {node} confirmed a grant the controller has no record of, \
+             so the database may have been restored from an older backup.\n\
+             Review each exit's groups, subnets, ports and DNS, then run i3tctl exit confirm."
+        )
+    },
+    exit_confirmed: "Confirmed. Company exit grants resume with the current settings",
+    exit_not_held: "Company exit grants are not paused; nothing to confirm",
 
     nodes_header: ["ID", "NAME", "VIRTUAL-IP", "STATE", "ROLES", "VERSION", "PLATFORM", "GROUPS"],
     no_nodes: "No nodes yet",
@@ -618,6 +628,14 @@ fn log(entry: &LogEntry) -> Option<String> {
         action::NETWORK_CREATE => format!("Network {} created ({})", p.thing("network_name", "network"), p.text("cidr")),
         action::NETWORK_UPDATE => format!("Network {} changed", p.thing("network_name", "network")),
         action::NETWORK_DELETE => format!("Network {} deleted", p.thing("network_name", "network")),
+        action::NETWORK_EXIT_HOLD => format!(
+            "{} confirmed a company exit grant that is not on record; exit grants of network {} paused",
+            p.thing("node_name", "node"),
+            p.thing("network_name", "network")
+        ),
+        action::NETWORK_EXIT_CONFIRM => {
+            format!("Company exit grants of network {} confirmed and resumed", p.thing("network_name", "network"))
+        }
         action::NODE_ENROLL if p.has("predecessor") => {
             format!("Node {} joined ({}), replacing {}", node(), p.text("virtual_ip"), p.thing("predecessor_name", "predecessor"))
         }

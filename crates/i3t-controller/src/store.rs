@@ -77,7 +77,7 @@ pub use cooldown::CooldownKind;
 pub use forward::ForwardRecord;
 pub use group::{BUILTIN_GROUP, GroupRecord, folded};
 pub use mcp::{McpTokenRecord, NewMcpToken, mcp_token_at};
-pub use network::{NetworkRecord, NewNetwork};
+pub use network::{ExitHold, NetworkRecord, NewNetwork};
 pub use node::{NetmapState, NewNode, NodeRecord, ReachRecord};
 pub use oplog::LogFilter;
 pub(crate) use oplog::acting_as;

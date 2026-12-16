@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lab as lablib  # noqa: E402
 from harness import (  # noqa: E402
-    Checks, Controller, Node, RestoredController, controller_data, create_groups, dump_database, restore_database,
+    Checks, Controller, Node, RestoredController, binary, controller_data, create_groups, dump_database, restore_database,
     start_controller, start_whoami, tail, vnet_ready,
 )
 from lab import Lab, wait_until  # noqa: E402
@@ -114,7 +114,10 @@ def backup_and_restore(lab: Lab, work: Path, t: Checks) -> None:
 
 
 def backup_revoked_exit(lab: Lab, work: Path, t: Checks) -> None:
-    """恢复一份仍授权公司出口的备份。两端接受普通组网和 ACL 的变更，已经确认的撤权不能被旧授权覆盖。"""
+    """恢复一份仍授权公司出口的备份。两端接受普通组网和 ACL 的变更。
+
+    节点重连时报它确认过的那一版出口授权，controller 认出自己的数据库比节点旧：出口授权整个停发，
+    直到管理员核对并确认。期间客户端保留直出保护。"""
     controller = Controller(lab.host("ctl"), work)
     controller.ctl("network", "create", "lab", "--cidr", "10.66.0.0/16")
     create_groups(controller, "travel", "staff", "servers")
@@ -193,6 +196,11 @@ def backup_revoked_exit(lab: Lab, work: Path, t: Checks) -> None:
             and any(p["id"] == b.id and p["name"] == "restored-office" for p in cached(a)["peers"]) and reaches(a, b))
     check_protection("恢复旧备份后")
 
+    def hold() -> dict | None:
+        return restored.ctl("network", "show").get("exit_hold")
+
+    t.check("controller 认出数据库比节点旧，出口授权停发，记下是哪个节点报的", (hold() or {}).get("node") in (a.id, b.id), str(hold()))
+
     def permits_peer() -> bool:
         return any(p["id"] == b.id and p["outbound"] for p in cached(a)["peers"])
 
@@ -204,7 +212,7 @@ def backup_revoked_exit(lab: Lab, work: Path, t: Checks) -> None:
     wait_until(lambda: synced(restored) and permits_peer(), timeout=30, what="两端确认新的普通 ACL")
     t.check("恢复后新建 ACL 能恢复普通互访", reaches(a, b))
 
-    # 只改普通配置，不重新授予出口权限。即使越过两端各自记录的最高版本，旧授权也不能生效。
+    # 只改普通配置。即使越过两端各自记录的最高版本，备份里的授权也不下发。
     for index in range(16):
         if all(restored.node(n)["netmap_version"] > prior[n.id] for n in (a, b)):
             break
@@ -225,7 +233,7 @@ def backup_revoked_exit(lab: Lab, work: Path, t: Checks) -> None:
     restored.proc = start_controller(restored.host, data, restored.database, restored.address, restored.out, restored.log)
     wait_until(lambda: synced(restored), timeout=60, what="两端重连并确认配置")
     check_protection("重连恢复的 controller 后")
-    # 变更网关的临时能力和 DNS 都没有重新授予成员资格。
+    # 网关的能力变化、管理员改出口的配置都不算确认：停发期间改什么都不下发授权。
     for value in ("off", "on"):
         b.i3t("set", "network", value, check=True)
         wait_until(lambda: synced(restored) and bool(restored.node(b)["declared"].get("internet_managed")) == (value == "on"),
@@ -234,12 +242,17 @@ def backup_revoked_exit(lab: Lab, work: Path, t: Checks) -> None:
     restored.ctl("exit", "enable", str(b.id), "--internet-group", "travel", "--internet-interface", "up0", "--internet-dns", web.ip)
     wait_until(lambda: synced(restored) and restored.node(b)["exit"].get("internet_dns") == web.ip, timeout=30, what="网关 DNS 更新")
     check_protection("管理员只修改网关 DNS 后")
-    t.check("两端都提示恢复后被阻止的授权", all("exit-error" in n.i3t("status").stdout for n in (a, b)))
-    restored.ctl("group", "remove", "travel", str(a.id))
-    wait_until(lambda: synced(restored), timeout=30, what="确认移出出口授权组")
-    restored.ctl("group", "add", "travel", str(a.id))
-    t.check("管理员重新授权后，两端收到新授权并经原网关恢复",
-            waited(lambda: synced(restored) and granted() and seen() == b.host.ip, 30, "重新授权生效"))
+    t.check("停发期间节点收到的是普通的撤权，不报版本冲突", all("exit-error" not in n.i3t("status").stdout for n in (a, b)))
+    listing = restored.host.run(binary("i3tctl"), "--token", restored.token, "exit", "list", check=False).stdout
+    t.check("命令行列出口时说明授权已暂停、怎样恢复", "i3tctl exit confirm" in listing, listing[:400])
+    t.check("停发一直保持到管理员确认", (hold() or {}).get("node") in (a.id, b.id), str(hold()))
+    # 管理员核对了出口的配置（备份里 travel 分组还在，决定保留），确认之后照现在的配置重新下发。
+    confirmed = restored.ctl("exit", "confirm")
+    t.check("确认之后不再停发", confirmed.get("exit_hold") is None and hold() is None, str(confirmed.get("exit_hold")))
+    t.check("管理员确认后，两端收到授权并经原网关恢复",
+            waited(lambda: synced(restored) and granted() and seen() == b.host.ip, 30, "确认后授权生效"))
+    actions = [entry["action"] for entry in restored.ctl("log", "--action", "network.exit")]
+    t.check("停发和确认都在操作记录里", "network.exit.hold" in actions and "network.exit.confirm" in actions, str(actions[:12]))
     a.i3t("set", "exit-node", "off", check=True)
     t.check("明确关闭公司模式后可以直出", waited(lambda: seen() == a.host.ip, 10, "恢复直出"))
 

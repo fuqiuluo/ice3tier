@@ -9,10 +9,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
-use i3t_model::admin::{LogRef, action};
+use i3t_model::admin::{LogRef, RefKind, action};
 use i3t_model::control::{
-    Hello, MAX_LOCAL_ADDRESSES, MAX_PACKAGE_CHUNK, MAX_PEER_USE, MAX_RELAY_USERS, MAX_REPORTED_SWITCHES, RelayTry, Report, RouteSwitch,
-    ToController, ToNode, VnetReport, VnetState,
+    Hello, InternetTip, MAX_LOCAL_ADDRESSES, MAX_PACKAGE_CHUNK, MAX_PEER_USE, MAX_RELAY_USERS, MAX_REPORTED_SWITCHES, RelayTry, Report,
+    RouteSwitch, ToController, ToNode, VnetReport, VnetState,
 };
 use i3t_model::netmap::Attachment;
 use i3t_model::update::{Platform, Version};
@@ -21,11 +21,12 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::switchboard::{Answer, Undelivered};
+use super::tips::epoch_of;
 use super::usage::UsageReport;
 use super::{Controller, Handling, Inner, Live, Seeds, first_failure};
 use crate::error::{Entity, Error, Rejection, error_chain};
 use crate::netmap::{MAX_ENDPOINTS, VnetFacts};
-use crate::store::{NewSwitch, NodeRecord};
+use crate::store::{ExitHold, NewSwitch, NodeRecord};
 use crate::{node_addresses, relay_reach};
 
 /// 单个节点的挂靠关系最多保留的 relay 数量。默认仅挂靠 2 个；管理员固定与 controller 分配的共享挂靠合计亦远低于此上限。
@@ -281,6 +282,9 @@ impl Inner {
     pub(super) fn admit(&mut self, mut node: NodeRecord, joined: Joined<'_>) -> Result<Admitted, Error> {
         let Joined { hello, remote, outbox, enrolling } = joined;
         let seeds = self.apply_hello(&mut node, hello, remote)?;
+        // 在登记它上线、算它的 netmap 之前核对：数据库比它见过的旧的话，发给它的第一份里就不能带出口授权。
+        // 同一条连接上再发来的自我介绍不用再核对：数据库换成旧的要重启 controller，连接早就断了。
+        let seeds = seeds.and(self.check_internet_tip(&node, &hello.internet)?);
         let conn = self.next_conn();
         let live = Live {
             conn,
@@ -352,6 +356,69 @@ impl Inner {
         // 它会不会自己更新可能变了。重算没成也要做：自我介绍已经记下了。
         let rolled = self.roll_out();
         first_failure(refreshed, rolled)
+    }
+
+    /// 核对刚连上来的节点报的、它最后确认的那一版公司出口授权（见 [`tips`](super::tips)）。返回因此要多重算的节点。
+    ///
+    /// 那一版是本 controller 签发的、签发记录里却没有：数据库比这个节点见过的旧。这时
+    ///
+    /// - 这个节点的版本从它报的往上接：之后发给它的都比它手上的新，它才会接受。
+    /// - 那一版的代数不比网络现在的小，说明还没有管理员核对过这次回退：整个网络的出口授权停发，记下是谁报的。
+    ///   已经停着的话只更新见过的最大代数。
+    /// - 代数比现在的小，是管理员确认之前签发的，那次回退已经核对过：不再停。
+    ///
+    /// 验不过的凭据（别的节点的、改过的、不是本 controller 签的）当作没有报：一个节点不能凭一句话让全网的出口停下来。
+    /// 它手上的版本要是真比这里的新，它自己不会接受这里发的授权，只影响它自己。
+    fn check_internet_tip(&mut self, node: &NodeRecord, tip: &InternetTip) -> Result<Option<Seeds>, Error> {
+        if tip.is_none() {
+            return Ok(None);
+        }
+        let Some(digest) = self.tips.verify(node.id, tip) else {
+            tracing::warn!(node = %node.id, name = %node.name, revision = tip.revision, "节点报告的出口授权版本不是本 controller 签发给它的，已忽略");
+            return Ok(None);
+        };
+        if self.store.internet_tip_issued(node.id, tip.revision, digest.as_ref())? {
+            return Ok(None);
+        }
+        // 库里给它记的版本可能只是还没跟上配置：备份正好落在管理员的修改提交之后、下发之前。先照现在的配置把它的版本
+        // 定下来再看：定出来的就是它手上那一版（同一个版本号、同一份内容）的话，什么都没有丢。
+        // 它这时还没有登记上线，所以只落盘，不下发。
+        self.refresh(node.network, Seeds::of([node.id]), None)?;
+        if self.store.internet_tip_issued(node.id, tip.revision, digest.as_ref())? {
+            return Ok(None);
+        }
+        let network = self.require_network(node.network)?;
+        let state = &mut self.sync.entry(node.id).or_default().state;
+        state.internet_revision = state.internet_revision.max(tip.revision).saturating_add(1);
+        let epoch = epoch_of(tip.revision);
+        if epoch < network.exit_epoch {
+            tracing::info!(node = %node.id, name = %node.name, revision = tip.revision, "节点确认过的出口授权版本早于管理员上一次确认，按当前配置重新下发");
+            return Ok(Some(Seeds::of([node.id])));
+        }
+        let now = self.clock.now();
+        match network.exit_hold {
+            Some(hold) if hold.epoch >= epoch => {}
+            Some(hold) => self.store.set_network_exit_hold(network.id, network.exit_epoch, Some(&ExitHold { epoch, ..hold }))?,
+            None => {
+                let hold = ExitHold { at: now, node: node.id, epoch };
+                self.store.atomically(|store| {
+                    store.set_network_exit_hold(network.id, network.exit_epoch, Some(&hold))?;
+                    let detail = format!(
+                        "节点 {} 确认过的公司出口授权不在记录里，数据库可能已恢复到旧备份，网络 {} 的出口授权已暂停",
+                        node.name, network.name
+                    );
+                    let params = json!({ "network": network.id, "network_name": network.name, "node": node.id, "node_name": node.name });
+                    let refs = [LogRef::new(RefKind::Network, network.id.0), LogRef::node(node.id)];
+                    store.log_refs(now, Some(network.id), action::NETWORK_EXIT_HOLD, &detail, &refs, params)?;
+                    Ok::<_, Error>(())
+                })?;
+                tracing::warn!(
+                    network = %network.id, node = %node.id, name = %node.name, revision = tip.revision,
+                    "节点确认过的公司出口授权不在签发记录里：数据库比节点见过的旧。出口授权已暂停，等管理员核对后确认"
+                );
+            }
+        }
+        Ok(Some(Seeds::All))
     }
 
     /// 记下节点的自我介绍。节点撤回了某项声明时，已经启用的那项能力随之关闭。返回因此要重算的节点。

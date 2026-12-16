@@ -3,7 +3,7 @@
 //! controller 按最小权限为每个节点单独算一份：只有它能访问或者能访问它的对端，只有它自己的代理和端口转发。
 //! 节点不需要知道标签和访问规则，它拿到的是编译之后的结果（每个对端上的 [`Peer::inbound`] 和 [`Peer::outbound`]）。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::RangeInclusive;
@@ -43,42 +43,30 @@ pub struct Netmap {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Internet {
-    /// 本节点公司出口授权的独立版本。撤回最后一项授权也要下发版本，0 表示旧协议或从未有过授权。
+    /// 本节点公司出口授权的版本，内容每变一次加一，和普通组网的版本各走各的。撤回最后一项授权也要下发，
+    /// 0 表示从未有过授权。高位是网络的授权代数（管理员每确认一次恢复加一），节点只当它是一个只增不减的数。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub revision: u64,
+    /// controller 给这一版签发的凭据。节点不解释它，存下来，重连时连同版本原样报回（[`crate::control::Hello::internet`]）：
+    /// controller 据此认出自己的数据库是不是比节点见过的旧。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tag: String,
     /// 本节点可以选择哪些网关。
     #[serde(default)]
     pub gateways: Vec<NodeId>,
-    /// 管理员授予本节点使用各网关的起点。即使协议或能力暂时不可用也保留，实际放行只看 gateways。
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "grant_revisions")]
-    pub gateway_since: BTreeMap<NodeId, u64>,
-    /// 各网关当前转发策略的起点，包括本机自己的出口。策略修订不改变成员授权的起点。
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "grant_revisions")]
-    pub policy_since: BTreeMap<NodeId, u64>,
     /// 仅下发获授权网关指定的 DNS。使用列表便于带 type 标签的控制帧反序列化。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns: Vec<GatewayDns>,
-    /// 控制台选卡的公司出口，只有授权客户端能看到。网卡名和分组留在网关侧。
+    /// 仅下发控制台指定网卡的网关及其公司网段和域名。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policies: Vec<GatewayPolicy>,
     /// 哪些节点可以经本节点上网。
     #[serde(default)]
     pub clients: Vec<NodeId>,
-    /// 管理员授予各客户端使用本节点的起点。只和本节点的授权版本比较，实际放行只看 clients。
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "grant_revisions")]
-    pub client_since: BTreeMap<NodeId, u64>,
     /// `gateways` 里此刻没有连着 controller 的网关。只用于显示和选择时的提示：已经选中的网关照常使用，
     /// 它和 controller 断开不代表数据面断开。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offline: Vec<NodeId>,
-}
-
-// 带 type 标签的控制帧先缓存 JSON 对象，反序列化其键时须显式从字符串转换。
-fn grant_revisions<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<NodeId, u64>, D::Error> {
-    BTreeMap::<String, u64>::deserialize(deserializer)?
-        .into_iter()
-        .map(|(key, value)| key.parse().map(|id| (id, value)).map_err(serde::de::Error::custom))
-        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,13 +101,19 @@ fn is_zero(value: &u64) -> bool {
 
 impl Internet {
     fn is_empty(&self) -> bool {
-        self.revision == 0 && self.gateways.is_empty() && self.clients.is_empty() && self.dns.is_empty() && self.policies.is_empty()
+        self.revision == 0 && !self.grants_anything()
+    }
+
+    /// 里面有授权：能选的网关、能用本机的客户端，或者跟着它们下发的 DNS 和网段。
+    #[must_use]
+    pub fn grants_anything(&self) -> bool {
+        !(self.gateways.is_empty() && self.clients.is_empty() && self.dns.is_empty() && self.policies.is_empty())
     }
 }
 
 impl Netmap {
     /// 只比较公司出口的有效授权。对端身份包括公钥和虚拟地址，普通 ACL、在线状态和临时端点均不参与。
-    /// controller 将列表排好序后下发。摘要格式须在两端和后续版本间保持一致。
+    /// 只有 controller 算它、拿它判断内容变没变：节点手上的是 controller 签发的 [`Internet::tag`]，所以算法以后可以改。
     #[must_use]
     pub fn internet_digest(&self) -> Option<[u8; 32]> {
         let Internet { gateways, clients, dns, policies, .. } = &self.internet;
@@ -1149,8 +1143,7 @@ mod tests {
         map.internet.gateways.push(gateway);
         let grant = map.internet_digest().unwrap();
         map.internet.revision = 99;
-        map.internet.gateway_since.insert(gateway, 1);
-        map.internet.policy_since.insert(gateway, 23);
+        map.internet.tag = "issued".into();
         map.version += 1;
         map.network.name = "new".into();
         map.me.name = "new".into();

@@ -120,8 +120,12 @@ pub struct NetworkView {
 }
 
 impl NetworkView {
-    /// 仅管理员授予的关系。协议降级、退出转发模式等只会暂时使其不可用，不能重新计算授权的起点。
-    pub(crate) fn internet_grant(&self, access: &AccessMap<'_>, client: NodeId, gateway: NodeId) -> Option<&ExitRole> {
+    /// 管理员授予 `client` 经 `gateway` 上网的关系。整个网络的出口授权停发着（[`ExitHold`](crate::store::ExitHold)）时
+    /// 一条也没有：数据库比节点见过的旧，里面的授权要等管理员核对。
+    fn internet_grant(&self, access: &AccessMap<'_>, client: NodeId, gateway: NodeId) -> Option<&ExitRole> {
+        if self.network.exit_hold.is_some() {
+            return None;
+        }
         let role = self.nodes.get(&gateway)?.exit.as_ref()?;
         (client != gateway && role.internet_groups.iter().any(|group| access.is_member(client, *group))).then_some(role)
     }
@@ -355,10 +359,9 @@ impl NetworkView {
             relay_clients,
             no_vnet,
             internet: i3t_model::netmap::Internet {
+                // 版本和凭据在定下这一版时填（`NetmapState::stamp_internet`）。
                 revision: 0,
-                gateway_since: BTreeMap::new(),
-                policy_since: BTreeMap::new(),
-                client_since: BTreeMap::new(),
+                tag: String::new(),
                 clients: relations.iter().filter_map(|(&id, r)| r.client.then_some(id)).collect(),
                 dns: relations
                     .iter()

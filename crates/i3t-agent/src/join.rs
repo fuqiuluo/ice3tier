@@ -1,7 +1,7 @@
 //! 加入网络：`i3t join` 做的事。
 
 use i3t_model::Netmap;
-use i3t_model::control::{Declared, EnrollToken, Hello, PROTOCOL_REVISION};
+use i3t_model::control::{Declared, EnrollToken, Hello, InternetTip, PROTOCOL_REVISION};
 
 use crate::config::{Capability, Change, Config};
 use crate::control;
@@ -93,6 +93,8 @@ pub fn hello(config: &Config, program: &Program) -> Hello {
         protocol: PROTOCOL_REVISION,
         self_update: Some(program.self_update()),
         throughput_tests: config.tests.throughput,
+        // 连接每次发之前从状态目录里现读（`control::Worker::hello`）。注册时的节点还没有确认过任何授权。
+        internet: InternetTip::default(),
     }
 }
 

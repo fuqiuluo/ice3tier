@@ -77,6 +77,7 @@ pub fn router(controller: Arc<Controller>, webui: &WebUi) -> Router {
         .route(&format!("{network}/nodes/{{node}}/update"), get(show_node_update).post(force_node_update))
         .route(&format!("{network}/nodes/{{node}}/listeners"), get(node_listeners))
         .route(&format!("{network}/exits"), get(list_exits))
+        .route(&format!("{network}/exits/confirm"), post(confirm_exits))
         .route(&format!("{network}/exits/{{node}}"), get(show_exit))
         .route(&format!("{network}/exits/{{node}}/test"), post(test_exit))
         .route(&format!("{network}/routes"), get(route_matrix))
@@ -498,6 +499,10 @@ async fn node_listeners(State(app): State<App>, Path((network, node)): Path<(Net
 
 async fn list_exits(State(app): State<App>, Path(network): Path<NetworkId>) -> Reply {
     ok(&app, move |controller| controller.exits(network)).await
+}
+
+async fn confirm_exits(State(app): State<App>, Path(network): Path<NetworkId>) -> Reply {
+    ok(&app, move |controller| controller.confirm_exits(network)).await
 }
 
 async fn show_exit(State(app): State<App>, Path((network, node)): Path<(NetworkId, NodeId)>) -> Reply {
