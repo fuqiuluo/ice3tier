@@ -180,6 +180,21 @@ export interface Network {
   vnet_mtu?: number
   /** 各项设置的默认值；比这个字段旧的 controller 不给，这时说不出哪些设置改过。 */
   defaults?: NetworkDefaults | null
+  /** 公司出口授权停发着，等管理员核对后确认（`POST …/exits/confirm`）；没有停发时是 `null`。比这个字段旧的 controller 不给。 */
+  exit_hold?: ExitHold | null
+}
+
+/**
+ * 公司出口授权为什么停发：有节点确认过的授权不在 controller 的记录里，数据库多半恢复到了旧的备份。
+ * 确认之前这个网络的出口授权一条都不发。
+ */
+export interface ExitHold {
+  /** 什么时候发现的。 */
+  at: Timestamp
+  /** 最先报来的节点。 */
+  node: NodeId
+  /** 它的名字；节点后来被删掉了就没有。 */
+  node_name?: string | null
 }
 
 /** 网络各项设置的默认值：按它标出哪些设置改过，恢复默认就是把它写回去。 */

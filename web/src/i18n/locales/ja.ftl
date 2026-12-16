@@ -1133,6 +1133,14 @@ exits-rowRefusedHint = アクセスポリシー、送信ポリシー、ドレイ
 exits-rowFailedExit = 出口側の失敗
 exits-rowAborted = 中止
 exits-rowAge = 最終報告
+exits-hold-title = 社内ゲートウェイの許可を一時停止中
+exits-hold-body = ノード { $name } が確認した許可が controller の記録にありません。データベースが古いバックアップに復元された可能性があります。バックアップには、後で取り消した許可や、絞り込む前の転送範囲が残っている可能性があるため、このネットワークでは社内ゲートウェイの許可を配信していません。クライアントは直接通信の遮断を維持し、ゲートウェイは転送しません。各出口のグループ、サブネット、ポート、DNS を確認してから確定してください。
+exits-hold-detected = 検出：{ $age }
+exits-hold-resume = 確認して配信を再開
+exits-hold-resumeTitle = { $name } の社内ゲートウェイの許可の配信を再開しますか？
+exits-hold-resumeBody = 確定すると、現在の設定で社内ゲートウェイの許可をすべてのノードに配信します。先に各出口の設定を確認してください。
+exits-hold-resumeConfirm = 配信を再開
+exits-hold-resumed = 社内ゲートウェイの許可の配信を再開しました
 
 ## forwards
 
@@ -1432,6 +1440,8 @@ settings-log-actions-mcp_key_rotate = MCP 署名鍵をローテーション
 settings-log-actions-network_create = ネットワークを作成
 settings-log-actions-network_update = ネットワークを変更
 settings-log-actions-network_delete = ネットワークを削除
+settings-log-actions-network_exit_hold = 社内ゲートウェイの許可を一時停止（データベースがノードより古い）
+settings-log-actions-network_exit_confirm = 社内ゲートウェイの許可を確認し、配信を再開
 settings-log-actions-node_enroll = ノードが参加
 settings-log-actions-node_update = ノードを変更
 settings-log-actions-node_delete = ノードを削除

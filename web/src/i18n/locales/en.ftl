@@ -1345,6 +1345,14 @@ exits-rowRefusedHint = Access policies, egress policy, draining, quota, connecti
 exits-rowFailedExit = Exit failures
 exits-rowAborted = Aborted
 exits-rowAge = Reported
+exits-hold-title = Company exit grants paused
+exits-hold-body = Node { $name } confirmed an exit grant the controller has no record of, so the database may have been restored from an older backup. The backup may contain grants that were later revoked or forwarding scopes that were later narrowed, so this network’s exit grants are not being sent: clients keep blocking direct egress and gateways do not forward. Review each exit’s groups, subnets, ports and DNS, then confirm.
+exits-hold-detected = Detected { $age }
+exits-hold-resume = Confirm and resume
+exits-hold-resumeTitle = Resume company exit grants for { $name }?
+exits-hold-resumeBody = Company exit grants will be sent to all nodes with the current settings. Review each exit’s settings first.
+exits-hold-resumeConfirm = Resume grants
+exits-hold-resumed = Company exit grants resumed
 
 ## forwards
 
@@ -1656,6 +1664,8 @@ settings-log-actions-mcp_key_rotate = MCP signing key changed
 settings-log-actions-network_create = Network created
 settings-log-actions-network_update = Network updated
 settings-log-actions-network_delete = Network deleted
+settings-log-actions-network_exit_hold = Exit grants paused (database older than a node)
+settings-log-actions-network_exit_confirm = Exit grants confirmed and resumed
 settings-log-actions-node_enroll = Node joined
 settings-log-actions-node_update = Node updated
 settings-log-actions-node_delete = Node deleted

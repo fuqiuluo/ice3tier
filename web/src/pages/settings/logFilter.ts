@@ -90,6 +90,8 @@ export const LOG_ACTIONS: readonly string[] = [
   'network.create',
   'network.update',
   'network.delete',
+  'network.exit.hold',
+  'network.exit.confirm',
   'node.enroll',
   'node.update',
   'node.delete',

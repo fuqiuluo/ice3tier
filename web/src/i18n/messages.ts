@@ -1157,6 +1157,16 @@ export interface Messages {
     rowFailedExit: string
     rowAborted: string
     rowAge: string
+    hold: {
+      title: string
+      body: (args: { name: Arg }) => string
+      detected: (args: { age: Arg }) => string
+      resume: string
+      resumeTitle: (args: { name: Arg }) => string
+      resumeBody: string
+      resumeConfirm: string
+      resumed: string
+    }
   }
   forwards: {
     title: string
@@ -1483,6 +1493,8 @@ export interface Messages {
         network_create: string
         network_update: string
         network_delete: string
+        network_exit_hold: string
+        network_exit_confirm: string
         node_enroll: string
         node_update: string
         node_delete: string
@@ -2811,6 +2823,9 @@ export const PARAMETERIZED: ReadonlySet<string> = new Set([
   'exits-health-degradedShort',
   'exits-quotaResets',
   'exits-quotaLabel',
+  'exits-hold-body',
+  'exits-hold-detected',
+  'exits-hold-resumeTitle',
   'forwards-picked',
   'forwards-focusMissing',
   'forwards-toggle',

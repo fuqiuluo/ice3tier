@@ -1163,6 +1163,17 @@ exits-rowFailedExit = 出口失败
 exits-rowAborted = 中途断开
 exits-rowAge = 上报
 
+# exits-hold：公司出口授权停发着（数据库比节点见过的旧，多半是恢复了旧备份）：每个页面顶上的提醒，和核对之后的确认。
+
+exits-hold-title = 公司出口授权已暂停
+exits-hold-body = 节点 { $name } 确认过的出口授权不在 controller 的记录里，数据库可能已恢复到旧备份。备份里可能有后来撤掉的授权或放宽之前的转发范围，所以这个网络的出口授权暂不下发：客户端保留直连保护，网关不转发。请核对各出口的分组、网段、端口和 DNS，然后确认。
+exits-hold-detected = 发现于 { $age }
+exits-hold-resume = 确认并恢复下发
+exits-hold-resumeTitle = 恢复下发 { $name } 的公司出口授权？
+exits-hold-resumeBody = 确认后将按当前配置向所有节点下发公司出口授权。请先核对各出口的配置。
+exits-hold-resumeConfirm = 恢复下发
+exits-hold-resumed = 公司出口授权已恢复下发
+
 ## forwards
 
 forwards-title = 端口转发
@@ -1477,6 +1488,8 @@ settings-log-actions-mcp_key_rotate = 更换 MCP 签名密钥
 settings-log-actions-network_create = 新建网络
 settings-log-actions-network_update = 修改网络
 settings-log-actions-network_delete = 删除网络
+settings-log-actions-network_exit_hold = 出口授权暂停（数据库比节点旧）
+settings-log-actions-network_exit_confirm = 确认出口授权，恢复下发
 settings-log-actions-node_enroll = 节点加入
 settings-log-actions-node_update = 修改节点
 settings-log-actions-node_delete = 删除节点

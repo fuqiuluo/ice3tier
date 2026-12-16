@@ -6,6 +6,7 @@ import { Navigate, Outlet, useNavigate, useParams } from 'react-router'
 import { useReachable } from '@/api/connection'
 import { q } from '@/api/queries'
 import { session } from '@/auth/session'
+import { ExitHoldBanner } from '@/components/exit-hold'
 import { ErrorState, SkeletonBlock } from '@/components/states'
 import { t } from '@/i18n'
 import { isBoolean, readStored, writeStored } from '@/lib/storage'
@@ -91,6 +92,12 @@ export function AppLayout() {
                 {t.errors.connectionLost}
               </div>
             )}
+            {/* 当前网络的公司出口授权停发着：每个页面顶上都提醒，不跟着正文滚走。窄屏上字多，最多占面板的一半，自己滚动。 */}
+            <ExitHoldBanner
+              key={current.id}
+              network={current}
+              className="max-h-1/2 shrink-0 overflow-y-auto rounded-none px-4 md:px-8"
+            />
             <main id="main" tabIndex={-1} className="min-h-0 min-w-0 flex-1 overflow-y-auto outline-none">
               <Outlet />
             </main>
