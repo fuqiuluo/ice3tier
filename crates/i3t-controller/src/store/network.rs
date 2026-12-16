@@ -2,8 +2,10 @@
 
 use i3t_model::admin::{NetworkId, Timestamp};
 use i3t_model::netmap::{Reach, RoutingMode};
+use i3t_proto::NodeId;
 use i3t_proto::flow::Class;
 use ipnet::Ipv4Net;
+use serde::{Deserialize, Serialize};
 use tokio_postgres::Row;
 
 use super::codec::{Int, Json, Read, SqlNetwork, Text, Unsigned};
@@ -28,6 +30,22 @@ pub struct NetworkRecord {
     /// 节点的虚拟网卡：和内核之间是不是一大块一大块地交接，和默认的 MTU。
     pub vnet_offload: bool,
     pub vnet_mtu: u16,
+    /// 公司出口授权的代数，写在每个授权版本号的高位。管理员每确认一次恢复加一。
+    pub exit_epoch: u64,
+    /// 公司出口授权停发着，等管理员核对。见 [`ExitHold`]。
+    pub exit_hold: Option<ExitHold>,
+}
+
+/// 有节点报来一个本 controller 签发过、数据库里却没有记录的出口授权版本：数据库比节点见过的旧（多半是恢复了备份）。
+/// 备份里可能有后来撤掉的授权、放宽之前的转发范围，所以整个网络的出口授权先不发，等管理员核对之后确认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitHold {
+    /// 什么时候发现的。
+    pub at: Timestamp,
+    /// 最先报来的节点。
+    pub node: NodeId,
+    /// 报来的版本里最大的代数。确认时新的代数要比它大，之后签发的版本才比节点手上的都新。
+    pub epoch: u64,
 }
 
 impl NetworkRecord {
@@ -52,6 +70,8 @@ impl NetworkRecord {
             bundle_small_packets: row.try_get("bundle_small_packets")?,
             vnet_offload: row.try_get("vnet_offload")?,
             vnet_mtu: row.try_get::<_, Int<u16>>("vnet_mtu")?.0,
+            exit_epoch: row.try_get::<_, Unsigned>("exit_epoch")?.0,
+            exit_hold: row.try_get::<_, Option<Json<ExitHold>>>("exit_hold")?.map(|json| json.0),
         })
     }
 }
@@ -155,6 +175,18 @@ impl Store {
         Ok(())
     }
 
+    /// 停发（`Some`）或者恢复发（`None`）这个网络的公司出口授权，同时写下授权的代数。不走 [`Store::update_network`]：
+    /// 那是管理员改设置用的，不能顺手带上这两样。
+    ///
+    /// # Errors
+    ///
+    /// 写数据库失败。
+    pub fn set_network_exit_hold(&self, id: NetworkId, epoch: u64, hold: Option<&ExitHold>) -> Result<(), StoreError> {
+        let sql = "UPDATE networks SET exit_epoch = $2, exit_hold = $3 WHERE id = $1";
+        self.execute(sql, &[&SqlNetwork(id), &Unsigned(epoch), &hold.map(Json)])?;
+        Ok(())
+    }
+
     /// 删掉一个网络，连同它的分组、规则、凭据、注册令牌和冷却记录。网络里还有节点时会因为外键失败。
     ///
     /// # Errors
@@ -170,6 +202,28 @@ impl Store {
 mod tests {
     use super::*;
     use crate::store::fixtures::home;
+
+    #[test]
+    fn the_exit_hold_and_epoch_are_kept_apart_from_the_settings() {
+        let store = Store::temporary();
+        let id = store.insert_network(&home()).unwrap();
+        let fresh = store.network(id).unwrap().unwrap();
+        assert_eq!((fresh.exit_epoch, fresh.exit_hold), (0, None));
+        let hold = ExitHold { at: 1_700, node: NodeId::new(7).unwrap(), epoch: 2 };
+        store.set_network_exit_hold(id, 0, Some(&hold)).unwrap();
+        let mut held = store.network(id).unwrap().unwrap();
+        assert_eq!((held.exit_epoch, held.exit_hold), (0, Some(hold)));
+        // 管理员改别的设置不会把它放开。
+        held.vnet_mtu = 1300;
+        held.exit_hold = None;
+        held.exit_epoch = 9;
+        store.update_network(&held).unwrap();
+        let after = store.network(id).unwrap().unwrap();
+        assert_eq!((after.vnet_mtu, after.exit_epoch, after.exit_hold), (1300, 0, Some(hold)));
+        store.set_network_exit_hold(id, 3, None).unwrap();
+        let confirmed = store.network(id).unwrap().unwrap();
+        assert_eq!((confirmed.exit_epoch, confirmed.exit_hold), (3, None));
+    }
 
     #[test]
     fn networks_round_trip_and_ids_are_not_reused() {

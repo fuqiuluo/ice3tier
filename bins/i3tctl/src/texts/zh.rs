@@ -82,6 +82,7 @@ const HELP: Help = Help {
     exit_list: "出口列表",
     exit_test: "让出口节点按其策略测试访问指定目标：执行解析、连接及 443 端口 TLS 握手",
     exit_test_target: "主机[:端口]，端口默认 443",
+    exit_confirm: "核对出口的分组、网段、端口和 DNS 之后，确认按当前配置恢复下发公司出口授权（数据库恢复到旧备份后授权会暂停）",
     group_group: "分组",
     group_list: "分组列表",
     group_show: "分组详情：成员和用到它的规则",
@@ -304,6 +305,14 @@ const UI: Ui = Ui {
     vnet_offload: "虚拟网卡分段卸载",
     vnet_mtu: "虚拟网卡默认 MTU",
     default_is: |default| format!("（默认 {default}）"),
+    exit_hold: |node| {
+        format!(
+            "公司出口授权已暂停：节点 {node} 确认过的授权不在控制器的记录里，数据库可能已恢复到旧备份。\n\
+             请核对各出口的分组、网段、端口和 DNS，然后执行 i3tctl exit confirm。"
+        )
+    },
+    exit_confirmed: "已确认，公司出口授权按当前配置恢复下发",
+    exit_not_held: "公司出口授权没有暂停，无需确认",
 
     nodes_header: ["编号", "名字", "虚拟 IP", "状态", "角色", "版本", "平台", "分组"],
     no_nodes: "还没有节点",
@@ -604,6 +613,12 @@ fn log(entry: &LogEntry) -> Option<String> {
         action::NETWORK_CREATE => format!("新建网络 {}（{}）", p.thing("network_name", "network"), p.text("cidr")),
         action::NETWORK_UPDATE => format!("修改网络 {}", p.thing("network_name", "network")),
         action::NETWORK_DELETE => format!("删除网络 {}", p.thing("network_name", "network")),
+        action::NETWORK_EXIT_HOLD => format!(
+            "{} 确认过的公司出口授权不在记录里，网络 {} 的出口授权已暂停",
+            p.thing("node_name", "node"),
+            p.thing("network_name", "network")
+        ),
+        action::NETWORK_EXIT_CONFIRM => format!("确认网络 {} 的公司出口授权，恢复下发", p.thing("network_name", "network")),
         action::NODE_ENROLL if p.has("predecessor") => {
             format!("{} 加入（{}），继任 {}", node(), p.text("virtual_ip"), p.thing("predecessor_name", "predecessor"))
         }

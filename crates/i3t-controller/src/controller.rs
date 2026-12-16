@@ -31,6 +31,7 @@ mod switchboard;
 pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
+mod tips;
 mod update;
 mod usage;
 mod views;
@@ -211,6 +212,8 @@ pub(crate) struct Inner {
     switchboard: Arc<Mutex<Switchboard>>,
     /// 签过的 MCP 令牌，和 [`Controller::mcp_grant`] 查的是同一份。照数据库补齐时按库里记的重建它。
     pub(crate) mcp: Arc<mcp::McpAuth>,
+    /// 给公司出口授权的每一版签发凭据，核对节点报回来的（见 [`tips`]）。
+    pub(crate) tips: tips::TipSigner,
     /// 各个节点最近上报的路由表。节点离线之后留着，界面上显示成过期的；controller 重启就没有了。
     pub(crate) routes: BTreeMap<NodeId, routes::Reported>,
     /// 出口和用出口的节点报的计数，算健康和交叉核对用。节点离线之后留着；controller 重启就没有了。
@@ -345,6 +348,7 @@ impl Controller {
             admin_token: Arc::clone(&admin_token),
             switchboard: Arc::clone(&switchboard),
             mcp: Arc::clone(&mcp),
+            tips: tips::TipSigner::new(&key),
             routes: BTreeMap::new(),
             usage: usage::Usage::default(),
             diag: diag::Diag::default(),
@@ -521,7 +525,7 @@ impl Controller {
         let netmap = view.compile(&view.access(), node, &sync.relations, &*inner);
         Ok(netmap.map(|mut netmap| {
             netmap.version = sync.state.version;
-            sync.state.stamp_internet(&mut netmap.internet);
+            inner.tips.stamp(node, &sync.state, &mut netmap.internet);
             netmap
         }))
     }

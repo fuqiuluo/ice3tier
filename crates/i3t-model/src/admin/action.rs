@@ -16,6 +16,10 @@ pub const MCP_KEY_ROTATE: &str = "mcp.key.rotate";
 pub const NETWORK_CREATE: &str = "network.create";
 pub const NETWORK_UPDATE: &str = "network.update";
 pub const NETWORK_DELETE: &str = "network.delete";
+/// 有节点确认过的公司出口授权不在 controller 的签发记录里（数据库多半恢复到了旧的备份），这个网络的出口授权停发。
+pub const NETWORK_EXIT_HOLD: &str = "network.exit.hold";
+/// 管理员核对之后确认，出口授权照当前的配置重新下发。
+pub const NETWORK_EXIT_CONFIRM: &str = "network.exit.confirm";
 
 pub const NODE_ENROLL: &str = "node.enroll";
 pub const NODE_UPDATE: &str = "node.update";

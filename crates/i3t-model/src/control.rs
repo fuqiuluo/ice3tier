@@ -311,6 +311,29 @@ pub struct Hello {
     /// 节点接不接受吞吐测试（本机配置文件里的开关，默认接受）。只有节点协议至少是 [`TEST_REVISION`] 时才有意义。
     #[serde(default)]
     pub throughput_tests: bool,
+    /// 节点最后确认的公司出口授权。从没有过授权的节点、旧版本的节点不报。
+    #[serde(default, skip_serializing_if = "InternetTip::is_none")]
+    pub internet: InternetTip,
+}
+
+/// 节点最后确认的那一版公司出口授权：版本和 controller 当时签发的凭据，原样报回
+/// （[`Internet::revision`](crate::netmap::Internet::revision)、[`Internet::tag`](crate::netmap::Internet::tag)）。
+///
+/// controller 记着给每个节点签发过哪些版本。节点报来一个它签发过、现在却不在记录里的版本，说明数据库被恢复到了旧的
+/// 备份：备份里可能还有后来撤掉的授权、放宽之前的范围，要等管理员核对。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct InternetTip {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub tag: String,
+}
+
+impl InternetTip {
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        self.revision == 0
+    }
 }
 
 /// 节点能不能自己更新。不能的节点 controller 不会让它更新，界面上标出原因和手动更新的做法。

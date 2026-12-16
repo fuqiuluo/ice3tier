@@ -346,6 +346,25 @@ pub fn network(network: &Network) {
     fields.add(t.vnet_offload, setting(on_off(network.vnet_offload), defaults.map(|defaults| on_off(defaults.vnet_offload))));
     fields.add(t.vnet_mtu, setting(network.vnet_mtu.to_string(), defaults.map(|defaults| defaults.vnet_mtu.to_string())));
     fields.print();
+    exit_hold(network);
+}
+
+/// 公司出口授权停发着的话说出来，和怎么恢复。
+pub fn exit_hold(network: &Network) {
+    if let Some(text) = exit_hold_text(network) {
+        println!("{text}");
+    }
+}
+
+fn exit_hold_text(network: &Network) -> Option<String> {
+    let (t, _, _) = context();
+    let hold = network.exit_hold.as_ref()?;
+    Some((t.exit_hold)(&hold.node_name.clone().unwrap_or_else(|| format!("#{}", hold.node))))
+}
+
+pub fn exits_confirmed(held: bool) {
+    let (t, _, _) = context();
+    println!("{}", if held { t.exit_confirmed } else { t.exit_not_held });
 }
 
 pub fn nodes(nodes: &[Node]) {

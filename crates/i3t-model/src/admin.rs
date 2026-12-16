@@ -238,6 +238,23 @@ pub struct Network {
     /// 各项设置的默认值。较旧版本 controller 不会返回该字段，解析为 `null`（此时无法区分哪些设置已偏离默认值）。
     #[serde(default)]
     pub defaults: Option<NetworkDefaults>,
+    /// 公司出口授权停发着，等管理员核对后确认（`POST …/exits/confirm`）。没有停发时是 `null`。
+    #[serde(default)]
+    pub exit_hold: Option<ExitHold>,
+}
+
+/// 公司出口授权为什么停发：有节点确认过的授权不在 controller 的签发记录里，说明数据库比节点见过的旧，多半是恢复了
+/// 旧的备份。备份里可能有后来撤掉的授权、放宽之前的转发范围，所以这个网络的出口授权一条都不发，直到管理员核对了
+/// 出口的分组、网段、端口和 DNS 并确认。期间客户端保留本机的直出保护，网关不转发。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitHold {
+    /// 什么时候发现的。
+    pub at: Timestamp,
+    /// 最先报来的节点。
+    pub node: NodeId,
+    /// 它的名字。节点后来被删掉了的话没有。
+    #[serde(default)]
+    pub node_name: Option<String>,
 }
 
 /// 网络各项设置的默认值：新建网络时没写的那些取它。界面和命令行按它标出哪些设置改过；恢复默认就是把这里的值写回去。

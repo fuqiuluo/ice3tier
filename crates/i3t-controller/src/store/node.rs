@@ -1,6 +1,6 @@
 //! 节点。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use i3t_model::admin::{GroupId, NetworkId, NodeRef, RelaySettings, Timestamp, UpdateFailure};
@@ -97,13 +97,10 @@ pub struct NetmapState {
     pub version: u64,
     /// 当前内容（不含版本号）的摘要，用来判断内容变没变。
     pub digest: Option<[u8; DIGEST_LEN]>,
-    /// 公司出口授权单独演进，撤回最后一项时仍保留版本。
+    /// 公司出口授权的版本，内容（`internet_digest`）每变一次加一，撤回最后一项时仍保留。高位是网络的授权代数。
     pub internet_revision: u64,
+    /// 当前这一版授权内容的摘要。没有任何授权时是 `None`。
     pub internet_digest: Option<[u8; DIGEST_LEN]>,
-    pub gateway_since: BTreeMap<NodeId, u64>,
-    pub client_since: BTreeMap<NodeId, u64>,
-    /// 按网关记录管理员授予的转发范围。含本机自己的出口，不下发给对端。
-    pub gateway_policies: BTreeMap<NodeId, ([u8; DIGEST_LEN], u64)>,
     /// 最近一次发给节点的版本。
     pub sent: u64,
     /// 节点确认已经应用的版本。
@@ -154,9 +151,6 @@ impl NodeRecord {
                 digest: row.try_get::<_, Option<Blob<DIGEST_LEN>>>("netmap_digest")?.map(|digest| digest.0),
                 internet_revision: row.try_get::<_, Unsigned>("internet_revision")?.0,
                 internet_digest: row.try_get::<_, Option<Blob<DIGEST_LEN>>>("internet_digest")?.map(|digest| digest.0),
-                gateway_since: row.try_get::<_, Json<BTreeMap<NodeId, u64>>>("gateway_since")?.0,
-                client_since: row.try_get::<_, Json<BTreeMap<NodeId, u64>>>("client_since")?.0,
-                gateway_policies: row.try_get::<_, Json<BTreeMap<NodeId, ([u8; DIGEST_LEN], u64)>>>("gateway_policies")?.0,
                 sent: row.try_get::<_, Unsigned>("sent_version")?.0,
                 acked: row.try_get::<_, Unsigned>("acked_version")?.0,
             },
@@ -426,14 +420,23 @@ impl Store {
         Ok(())
     }
 
-    /// 同一次写入保存普通组网和公司出口的版本、摘要。发送和确认进度另记。
+    /// 同一次写入保存普通组网和公司出口的版本、摘要，并把这一版出口授权记进签发记录（`internet_tips`）。
+    /// 发送和确认进度另记。
+    ///
+    /// 签发记录和版本在同一条语句里写：先落盘，后下发，所以节点手上的每一版这里都有，除非数据库后来被换成了旧的。
+    /// 同一个版本号重写时以后写的为准：先写的那次没有收到提交的回答，也就没有发给节点。
     ///
     /// # Errors
     ///
     /// 写数据库失败。
     pub fn set_node_netmap(&self, id: NodeId, state: &NetmapState) -> Result<(), StoreError> {
-        let sql = "UPDATE nodes SET netmap_version = $2, netmap_digest = $3, internet_revision = $4, internet_digest = $5,
-                                    gateway_since = $6, client_since = $7, gateway_policies = $8 WHERE id = $1";
+        let sql = "WITH written AS (
+                       UPDATE nodes SET netmap_version = $2, netmap_digest = $3, internet_revision = $4, internet_digest = $5
+                       WHERE id = $1 RETURNING id
+                   )
+                   INSERT INTO internet_tips (node_id, revision, digest)
+                   SELECT id, $4, $5 FROM written WHERE $4 <> 0
+                   ON CONFLICT (node_id, revision) DO UPDATE SET digest = EXCLUDED.digest";
         self.execute(
             sql,
             &[
@@ -442,12 +445,21 @@ impl Store {
                 &state.digest.map(Blob),
                 &Unsigned(state.internet_revision),
                 &state.internet_digest.map(Blob),
-                &Json(&state.gateway_since),
-                &Json(&state.client_since),
-                &Json(&state.gateway_policies),
             ],
         )?;
         Ok(())
+    }
+
+    /// controller 给 `id` 签发过版本 `revision`、内容摘要是 `digest` 的出口授权。
+    ///
+    /// # Errors
+    ///
+    /// 读数据库失败。
+    pub fn internet_tip_issued(&self, id: NodeId, revision: u64, digest: Option<&[u8; DIGEST_LEN]>) -> Result<bool, StoreError> {
+        let sql = "SELECT EXISTS (
+                       SELECT 1 FROM internet_tips WHERE node_id = $1 AND revision = $2 AND digest IS NOT DISTINCT FROM $3
+                   )";
+        self.query_one(sql, &[&SqlNode(id), &Unsigned(revision), &digest.copied().map(Blob)], |row| row.try_get(0))
     }
 
     /// # Errors
@@ -588,15 +600,25 @@ mod tests {
         node.netmap = NetmapState {
             version: 5,
             digest: Some([7; DIGEST_LEN]),
-            internet_revision: 1_800_000_000_000_000,
+            internet_revision: (3 << 32) | 14,
             internet_digest: Some([9; DIGEST_LEN]),
-            gateway_since: [(NodeId::new(7).unwrap(), 13)].into(),
-            client_since: [(NodeId::new(3).unwrap(), 14)].into(),
-            gateway_policies: [(NodeId::new(7).unwrap(), ([11; DIGEST_LEN], 18))].into(),
             sent: 5,
             acked: 4,
         };
+        // 从没有过出口授权的节点不留签发记录。之后每一版都记下，撤回（摘要为空）也算一版。
+        store.set_node_netmap(id, &NetmapState { version: 3, digest: Some([1; DIGEST_LEN]), ..NetmapState::default() }).unwrap();
+        assert!(!store.internet_tip_issued(id, 0, None).unwrap());
+        let earlier = NetmapState { version: 4, digest: Some([2; DIGEST_LEN]), internet_revision: 13, ..NetmapState::default() };
+        store.set_node_netmap(id, &earlier).unwrap();
         store.set_node_netmap(id, &node.netmap).unwrap();
+        // 普通组网的版本变了、出口授权没变时再写一遍，不多出一条记录。
+        store.set_node_netmap(id, &node.netmap).unwrap();
+        assert!(store.internet_tip_issued(id, 13, None).unwrap());
+        assert!(store.internet_tip_issued(id, (3 << 32) | 14, Some(&[9; DIGEST_LEN])).unwrap());
+        assert!(!store.internet_tip_issued(id, (3 << 32) | 14, Some(&[8; DIGEST_LEN])).unwrap(), "同一个版本号、另一份内容");
+        assert!(!store.internet_tip_issued(id, (3 << 32) | 14, None).unwrap());
+        assert!(!store.internet_tip_issued(id, 15, None).unwrap());
+        assert_eq!(store.query_i64("SELECT count(*) FROM internet_tips"), 2);
         store.set_node_sent(id, 5).unwrap();
         store.set_node_acked(id, 4).unwrap();
         let failure = UpdateFailure {

@@ -326,6 +326,7 @@ pub enum ExitCommand {
         node: String,
         target: String,
     },
+    Confirm,
 }
 
 #[derive(Subcommand)]
@@ -935,6 +936,7 @@ fn describe(command: clap::Command, h: &Help, v: &Values) -> clap::Command {
                 .mut_subcommand("test", |sub| {
                     sub.about(h.exit_test).mut_arg("node", node).mut_arg("target", |arg| arg.help(h.exit_test_target).value_name(v.target))
                 })
+                .mut_subcommand("confirm", |sub| sub.about(h.exit_confirm))
         })
         .mut_subcommand("group", |sub| {
             sub.about(h.group_group)
@@ -1258,6 +1260,8 @@ mod tests {
         assert_eq!(internet_domains, ["corp.example", "intranet"]);
         assert_eq!(internet_dns.unwrap().octets(), [10, 2, 3, 4]);
         assert!(fails(&["exit", "enable", "gw", "--internet-subnet", "192.168.1.0/40"]));
+        assert!(matches!(parse(&["exit", "confirm"]).command, Command::Exit(ExitCommand::Confirm)));
+        assert!(fails(&["exit", "confirm", "gw"]), "确认的是整个网络的出口授权，不带节点");
     }
 
     #[test]

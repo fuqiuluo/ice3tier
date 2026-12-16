@@ -1,13 +1,16 @@
 //! 控制器记录与最后一份快照相互校验。先持久化身份、版本和摘要，后写正文，
 //! 中途退出或正文被旧副本覆盖时只用本机信息重连，不恢复任何旧授权。
 //! 静态模式直接读用户指定的文件，不经过这个缓存。
+//!
+//! 公司出口授权另有自己的版本（[`ExitStamp`]）：节点不接受比确认过的更旧的，重连时把确认过的那一版报给 controller。
+//! 数据库被恢复到旧备份时由 controller 认出来、停发授权，节点这边不逐条判断哪些关系是备份里复活的。
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv4Addr;
 
 use anyhow::{Context, ensure};
 use i3t_model::Netmap;
+use i3t_model::control::InternetTip;
 use i3t_model::netmap::{Internet, Network};
 use i3t_proto::{NodeId, PublicKey};
 use ring::digest;
@@ -46,119 +49,39 @@ pub(super) struct Stamp {
     digest: Option<[u8; 32]>,
 }
 
-/// 保留已经确认的授权版本，以及当时仍有效的每条关系及其起始版本。
-/// 备份中的旧关系不能借另一个人的新授权复活，即使两次变更之间本节点一直离线。
+/// 本节点确认过的最后一版公司出口授权：版本和 controller 签发的凭据。
+///
+/// 节点只做一件事：不接受比它旧的。新的一版里哪些关系该不该有，节点凭自己的记忆判断不了（新成员、重装的机器
+/// 根本没有记忆），那是 controller 的事：重连时把这一版报给它（[`StateDir::internet_tip`]），它发现自己的数据库
+/// 比节点见过的旧，就停发整个网络的出口授权，等管理员核对。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ExitStamp {
     revision: u64,
-    digest: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    tag: String,
+    /// 收到过更旧的或者同版不同内容的授权，或者被 controller 明确吊销：转发停着，等一个更新的版本。
     suspended: bool,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    gateways: BTreeSet<(NodeId, u64)>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    clients: BTreeSet<(NodeId, u64)>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    policies: BTreeSet<(NodeId, u64)>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    blocked: BTreeSet<NodeId>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    blocked_clients: BTreeSet<NodeId>,
 }
 
 impl ExitStamp {
-    /// 控制器给旧库的存量关系统一标 1。升级时只承认本机也持有的同一份旧授权。
-    /// 即使普通配置已追过旧版本，也不能把补出的 1 当成管理员重新授权。
-    fn migrate(&mut self, old: &Netmap, incoming: &Netmap) {
-        self.revision = 1;
-        self.digest = incoming.internet_digest();
-        if self.suspended || old.version == 0 || old.me.virtual_ip != incoming.me.virtual_ip || old.network.cidr != incoming.network.cidr {
-            return;
-        }
-        let identity = |map: &Netmap, id| map.peer(id).map(|p| (p.key, p.virtual_ip));
-        let same_peer = |id| identity(old, id) == identity(incoming, id);
-        for &id in &old.internet.gateways {
-            if !same_peer(id) {
-                continue;
-            }
-            self.gateways.insert((id, 1));
-            if old.exit_managed(id) == incoming.exit_managed(id)
-                && old.exit_subnets(id) == incoming.exit_subnets(id)
-                && old.exit_domains(id) == incoming.exit_domains(id)
-                && old.exit_dns(id, None) == incoming.exit_dns(id, None)
-            {
-                self.policies.insert((id, 1));
-            }
-        }
-        self.clients.extend(old.internet.clients.iter().copied().filter(|&id| same_peer(id)).map(|id| (id, 1)));
-        if old.me.exit == incoming.me.exit && !self.clients.is_empty() {
-            self.policies.insert((old.me.id, 1));
-        }
-    }
-
-    /// 返回是否过滤了内容。过滤后的正文可以离线使用，原始授权不写入 netmap.json。
-    fn apply(&mut self, map: &mut Netmap, rollback: bool) -> bool {
-        let revision = map.internet.revision;
-        let digest = map.internet_digest();
-        // 旧协议没有独立版本，只能沿用同一条未发生回退的普通版本序列。
-        let stale = revision < self.revision
-            || revision == self.revision && (self.suspended || revision != 0 && digest != self.digest)
-            || rollback && revision == 0;
-        self.blocked.clear();
-        self.blocked_clients.clear();
-        if stale {
-            // 暂停转发，保留上次确认的起点，待可信版本到来后核对连续有效的其他关系。
-            self.suspended = true;
-            self.blocked.extend(&map.internet.gateways);
-            self.blocked_clients.extend(&map.internet.clients);
-            if digest.is_none() && map.internet == Internet::default() {
-                return false;
-            }
-            clear_authorization(map);
-            return true;
-        }
-
-        self.suspended = false;
-        self.digest = digest;
-        let previous = std::mem::replace(&mut self.revision, revision);
-        if revision == 0 {
+    /// 核对收到的授权，过期或冲突时从 `map` 里拿掉。返回是否改了 `map`：改过的正文可以离线使用，原始授权不写入 netmap.json。
+    fn apply(&mut self, map: &mut Netmap) -> bool {
+        let Internet { revision, tag, .. } = &map.internet;
+        // 没有版本的授权无从核对。同一版只能是同一份内容；停着的时候重发同一版不算数。
+        let stale = *revision < self.revision
+            || *revision == self.revision && (self.suspended || *tag != self.tag)
+            || *revision == 0 && map.internet_digest().is_some();
+        if !stale {
+            self.suspended = false;
+            self.revision = *revision;
+            self.tag.clone_from(tag);
             return false;
         }
-
-        let policy = &mut map.internet;
-        // 成员资格与网关策略分别核验。新策略不能恢复已撤销的成员，新增成员也不能恢复旧策略。
-        // 暂时失去转发能力时 since 仍在，设备恢复后可继续使用同一份授权。
-        let mut policies = BTreeSet::new();
-        let mut retain = |since: &mut BTreeMap<NodeId, u64>, allowed: &mut BTreeSet<(NodeId, u64)>, gateway: Option<NodeId>| {
-            let before = since.len();
-            since.retain(|&id, &mut start| {
-                let gateway = gateway.unwrap_or(id);
-                let Some(&scope) = policy.policy_since.get(&gateway) else { return false };
-                let member_ok = start > previous || allowed.contains(&(id, start));
-                let policy_ok = start > previous || scope > previous || self.policies.contains(&(gateway, scope));
-                let keep = (1..=revision).contains(&start) && (1..=revision).contains(&scope) && member_ok && policy_ok;
-                if keep {
-                    policies.insert((gateway, scope));
-                }
-                keep
-            });
-            *allowed = since.iter().map(|(&id, &start)| (id, start)).collect();
-            before != since.len()
-        };
-        let filtered_gateways = retain(&mut policy.gateway_since, &mut self.gateways, None);
-        let filtered_clients = retain(&mut policy.client_since, &mut self.clients, Some(map.me.id));
-        self.policies = policies;
-        self.blocked.extend(policy.gateways.iter().filter(|id| !policy.gateway_since.contains_key(id)));
-        self.blocked_clients.extend(policy.clients.iter().filter(|id| !policy.client_since.contains_key(id)));
-        if filtered_gateways || filtered_clients || !self.blocked.is_empty() || !self.blocked_clients.is_empty() {
-            policy.clients.retain(|id| !self.blocked_clients.contains(id));
-            policy.gateways.retain(|id| !self.blocked.contains(id));
-            policy.offline.retain(|id| !self.blocked.contains(id));
-            policy.dns.retain(|entry| !self.blocked.contains(&entry.gateway));
-            policy.policies.retain(|entry| !self.blocked.contains(&entry.gateway));
-            policy.policy_since.retain(|&id, &mut scope| self.policies.contains(&(id, scope)));
-            return true;
-        }
-        false
+        // 暂停转发，保留确认过的版本：重连时照旧报它，controller 才知道该从哪里往上发。
+        self.suspended = true;
+        let before = map.clone();
+        clear_authorization(map);
+        *map != before
     }
 }
 
@@ -179,7 +102,7 @@ impl Snapshot {
         ensure!(map.version != 0, "netmap 版本不能为零");
         let mut bytes = serde_json::to_vec_pretty(map)?;
         let original = sha256(&bytes);
-        let (generation, mut exit, rollback) = if let Some(stamp) = previous {
+        let (generation, mut exit) = if let Some(stamp) = previous {
             ensure!(stamp.controller_key == controller.key && stamp.node_key == node_key && map.me.id == stamp.id, "netmap 身份不符");
             let rollback = map.version < stamp.version
                 || map.version == stamp.version && (stamp.digest.is_none() || stamp.received.or(stamp.digest) != Some(original));
@@ -188,16 +111,16 @@ impl Snapshot {
                 tracing::warn!(
                     previous = stamp.version,
                     version = map.version,
-                    "controller 重连后普通组网版本回退或冲突，单独核验公司出口授权"
+                    "controller 重连后普通组网版本回退或冲突，公司出口授权按它自己的版本核对"
                 );
             }
-            (stamp.generation.checked_add(1).context("本机快照序号耗尽")?, stamp.exit, rollback)
+            (stamp.generation.checked_add(1).context("本机快照序号耗尽")?, stamp.exit)
         } else {
-            (1, ExitStamp::default(), false)
+            (1, ExitStamp::default())
         };
-        let filtered = exit.apply(map, rollback);
+        let filtered = exit.apply(map);
         let digest = if filtered {
-            tracing::warn!(revision = exit.revision, "公司出口授权过期或冲突，已阻止旧授权");
+            tracing::warn!(revision = exit.revision, "公司出口授权过期或冲突，已暂停转发，等 controller 发来更新的版本");
             bytes = serde_json::to_vec_pretty(map)?;
             sha256(&bytes)
         } else {
@@ -339,27 +262,21 @@ impl StateDir {
         if let Some(record) = &record {
             ensure!(controller.key == record.controller.key, "controller 身份已改变");
         }
-        let mut previous = record.and_then(|r| r.snapshot);
-        if let Some(stamp) = &mut previous
-            && stamp.exit.revision == 0
-            && map.internet.revision != 0
-            && let Some(old) = self.netmap()?
-        {
-            stamp.exit.migrate(&old, map);
-        }
-        Snapshot::new(controller, key, map, previous, first)
+        Snapshot::new(controller, key, map, record.and_then(|r| r.snapshot), first)
     }
 
-    pub(crate) fn exit_restore_error(&self, gateway: Option<NodeId>) -> Option<String> {
+    /// 本节点确认过的最后一版公司出口授权，每次连上 controller 时报给它。读不出来时不报：controller 当它没有记忆。
+    #[must_use]
+    pub fn internet_tip(&self) -> InternetTip {
+        let exit = self.registration().ok().flatten().and_then(|record| record.snapshot).map(|stamp| stamp.exit).unwrap_or_default();
+        InternetTip { revision: exit.revision, tag: exit.tag }
+    }
+
+    /// 转发因为授权版本停着时给用户看的原因。
+    pub(crate) fn exit_restore_error(&self) -> Option<String> {
         let exit = self.registration().ok()??.snapshot?.exit;
-        let message = if gateway.is_some_and(|id| exit.blocked.contains(&id)) {
-            "公司出口授权版本回退或冲突，已暂停转发".to_owned()
-        } else if !exit.blocked_clients.is_empty() {
-            format!("公司出口授权版本回退或冲突，已阻止 {} 个客户端转发", exit.blocked_clients.len())
-        } else {
-            return None;
-        };
-        Some(format!("{message}。请确认控制器已升级，撤销受影响的授权，待两端确认后重新授权。"))
+        exit.suspended
+            .then(|| "公司出口授权版本回退或冲突，已暂停转发。请确认控制器已升级，并由管理员在控制台核对、确认出口授权。".to_owned())
     }
 
     /// 明确撤权排除最后一次授权的整个版本。即便控制器重发同一版也不得恢复。
@@ -370,11 +287,6 @@ impl StateDir {
         {
             stamp.digest = None;
             stamp.exit.suspended |= stamp.exit.revision != 0;
-            stamp.exit.gateways.clear();
-            stamp.exit.clients.clear();
-            stamp.exit.policies.clear();
-            stamp.exit.blocked.clear();
-            stamp.exit.blocked_clients.clear();
             if let Err(err) = self.write_registration(&record) {
                 tracing::error!("未能写入 netmap 撤权主记录：{err:#}");
             }
@@ -402,6 +314,8 @@ mod tests {
         let key = state.key_or_generate().unwrap().public();
         let controller = ControllerInfo { address: "control.example:443".to_owned(), key: PublicKey::from_bytes([5; 32]) };
         let mut map = netmap(12);
+        map.internet.revision = 1;
+        map.internet.tag = "issued-1".to_owned();
         map.internet.clients.push(NodeId::new(2).unwrap());
         map.me.exit = Some(ExitRole { internet_interface: Some("en0".to_owned()), ..ExitRole::default() });
         state.save_snapshot(&controller, key, &mut map).unwrap();
@@ -416,16 +330,24 @@ mod tests {
         assert!(map.me.exit.is_none() && map.peers.is_empty());
     }
 
-    fn grant(version: u64, revision: u64, since: u64) -> Netmap {
+    /// 一份带授权的 netmap：可以经 2 号网关上网。`tag` 是 controller 给这一版签发的凭据，节点不解释。
+    fn grant(version: u64, revision: u64, tag: &str) -> Netmap {
         let gateway = NodeId::new(2).unwrap();
         let mut map = netmap(version);
         map.internet.revision = revision;
+        map.internet.tag = tag.to_owned();
         map.internet.gateways.push(gateway);
-        map.internet.gateway_since.insert(gateway, since);
-        map.internet.policy_since.insert(gateway, since);
         map.internet.offline.push(gateway);
         map.internet.dns.push(i3t_model::netmap::GatewayDns { gateway, address: "192.168.0.1".parse().unwrap() });
         map.internet.policies.push(i3t_model::netmap::GatewayPolicy { gateway, subnets: vec![], domains: vec!["corp.example".into()] });
+        map
+    }
+
+    /// 撤回了全部授权的 netmap：内容空了，版本照样往上走。
+    fn revoked(version: u64, revision: u64, tag: &str) -> Netmap {
+        let mut map = netmap(version);
+        map.internet.revision = revision;
+        map.internet.tag = tag.to_owned();
         map
     }
 
@@ -449,12 +371,10 @@ mod tests {
     #[test]
     fn pending_rollback_beats_the_larger_wire_version_even_after_restart() {
         let (_dir, state, controller, key, _) = cache();
-        let mut revoked = netmap(24);
-        revoked.internet.revision = 200;
-        state.save_netmap(&revoked).unwrap();
+        state.save_netmap(&revoked(24, 200, "r200")).unwrap();
         let blocker = state.root.join("controller.json.tmp");
         fs::create_dir(&blocker).unwrap();
-        let restored = grant(8, 100, 100);
+        let restored = grant(8, 100, "g100");
         let mut applied = restored.clone();
         let snapshot = state.prepare_snapshot(&controller, key, &mut applied, true).unwrap();
         assert_eq!(applied, netmap(8));
@@ -464,157 +384,87 @@ mod tests {
         fs::remove_dir(blocker).unwrap();
         reopened.save_netmap(&restored).unwrap();
         assert_eq!(reopened.netmap().unwrap().unwrap(), netmap(8));
-        assert!(reopened.exit_restore_error(NodeId::new(2)).is_some());
+        assert!(reopened.exit_restore_error().is_some());
         assert!(!state.root.join(PENDING).exists());
-        reopened.save_netmap(&grant(30, 100, 100)).unwrap();
+        // 停着的时候报的还是确认过的那一版：controller 要从它往上发。
+        assert_eq!(reopened.internet_tip(), InternetTip { revision: 200, tag: "r200".to_owned() });
+        reopened.save_netmap(&grant(30, 100, "g100")).unwrap();
         assert_eq!(reopened.netmap().unwrap().unwrap(), netmap(30));
+        let renewed = grant(31, 201, "g201");
+        reopened.save_netmap(&renewed).unwrap();
+        assert_eq!(reopened.netmap().unwrap().unwrap(), renewed);
+        assert!(reopened.exit_restore_error().is_none());
+        assert_eq!(reopened.internet_tip(), InternetTip { revision: 201, tag: "g201".to_owned() });
     }
 
+    /// 节点只认一条：不接受比确认过的更旧的。新的一版里有什么，不由节点逐条判断。
+    /// 以前节点按每条关系的起点自己判断哪些是备份里复活的，新成员的起点会连带认可旧的网关策略。
     #[test]
-    fn a_new_grant_does_not_renew_a_revoked_peer_while_offline() {
+    fn a_newer_revision_is_taken_whole_and_an_older_one_is_refused_whole() {
         let (_dir, state, _, _, _) = cache();
-        let mut revoked = netmap(15);
-        revoked.internet.revision = 200;
-        state.save_netmap(&revoked).unwrap();
-        // 第一次收到恢复后的配置时，普通版本和授权版本都已超过旧值。
-        let other = NodeId::new(3).unwrap();
-        let mut restored = grant(16, 300, 100);
-        restored.internet.gateways.push(other);
-        restored.internet.gateway_since.insert(other, 300);
-        restored.internet.policy_since.insert(other, 300);
-        state.save_netmap(&restored).unwrap();
-        state.save_netmap(&restored).unwrap();
-        let accepted = state.netmap().unwrap().unwrap().internet;
-        assert_eq!(accepted.gateways, [other]);
-        assert_eq!(accepted.gateway_since, BTreeMap::from([(other, 300)]));
-        assert!(accepted.offline.is_empty() && accepted.policies.is_empty() && accepted.dns.is_empty());
-        let renewed = grant(17, 400, 400);
+        let first = grant(13, 100, "g100");
+        state.save_netmap(&first).unwrap();
+        assert_eq!(state.netmap().unwrap().unwrap(), first);
+        assert_eq!(state.internet_tip(), InternetTip { revision: 100, tag: "g100".to_owned() });
+        let mut wider = grant(14, 101, "g101");
+        wider.internet.gateways.push(NodeId::new(3).unwrap());
+        state.save_netmap(&wider).unwrap();
+        assert_eq!(state.netmap().unwrap().unwrap(), wider);
+        // 普通组网的版本照常往上走，授权的版本却回去了：整份授权都不用，本机记着的还是 101。
+        state.save_netmap(&grant(15, 100, "g100")).unwrap();
+        assert_eq!(state.netmap().unwrap().unwrap(), netmap(15));
+        assert!(state.exit_restore_error().is_some());
+        assert_eq!(state.internet_tip(), InternetTip { revision: 101, tag: "g101".to_owned() });
+        // 重发确认过的那一版也不恢复：停着之后要等更新的版本。
+        let mut again = wider.clone();
+        again.version = 16;
+        state.save_netmap(&again).unwrap();
+        assert_eq!(state.netmap().unwrap().unwrap(), netmap(16));
+        let renewed = grant(17, 102, "g102");
         state.save_netmap(&renewed).unwrap();
         assert_eq!(state.netmap().unwrap().unwrap(), renewed);
+        assert!(state.exit_restore_error().is_none());
     }
 
     #[test]
-    fn capability_changes_do_not_break_an_uninterrupted_grant_or_authorize_an_old_policy() {
+    fn the_same_revision_with_another_tag_and_grants_without_a_revision_are_refused() {
         let (_dir, state, _, _, _) = cache();
-        state.save_netmap(&grant(13, 200, 200)).unwrap();
-        let mut unavailable = netmap(14);
-        unavailable.internet.revision = 300;
-        unavailable.internet.gateway_since = grant(13, 200, 200).internet.gateway_since;
-        unavailable.internet.policy_since = unavailable.internet.gateway_since.clone();
-        state.save_netmap(&unavailable).unwrap();
-        let available = grant(15, 400, 200);
-        state.save_netmap(&available).unwrap();
-        assert_eq!(state.netmap().unwrap().unwrap(), available);
-        state.save_netmap(&grant(16, 500, 100)).unwrap();
-        assert!(state.netmap().unwrap().unwrap().internet.gateways.is_empty());
-    }
+        state.save_netmap(&grant(13, 200, "g200")).unwrap();
+        // 同一版只能是同一份内容。凭据不同，说明 controller 那边同一个版本号发过两份。
+        let mut conflict = grant(14, 200, "other");
+        conflict.internet.dns.clear();
+        state.save_netmap(&conflict).unwrap();
+        assert_eq!(state.netmap().unwrap().unwrap(), netmap(14));
+        assert_eq!(state.internet_tip(), InternetTip { revision: 200, tag: "g200".to_owned() });
 
-    #[test]
-    fn equal_revision_conflicts_and_missing_or_impossible_grant_starts_are_blocked() {
-        for start in [None, Some(0), Some(301)] {
-            let (_dir, state, _, _, _) = cache();
-            state.save_netmap(&grant(13, 200, 200)).unwrap();
-            let mut conflict = grant(14, 200, 200);
-            conflict.internet.dns.clear();
-            state.save_netmap(&conflict).unwrap();
-            assert_eq!(state.netmap().unwrap().unwrap(), netmap(14));
-            let mut invalid = grant(15, 300, start.unwrap_or(0));
-            if start.is_none() {
-                invalid.internet.gateway_since.clear();
-            }
-            state.save_netmap(&invalid).unwrap();
-            assert!(state.netmap().unwrap().unwrap().internet.gateways.is_empty());
+        let (_dir, state, _, _, _) = cache();
+        state.save_netmap(&revoked(13, 5, "r5")).unwrap();
+        for version in [14, 15] {
+            // 没有版本的授权无从核对，哪怕本机什么都没确认过。
+            let unversioned = grant(version, 0, "");
+            state.save_netmap(&unversioned).unwrap();
+            assert_eq!(state.netmap().unwrap().unwrap(), netmap(version));
         }
+        let fresh = tempfile::tempdir().unwrap();
+        let state = StateDir::open(fresh.path()).unwrap();
+        let key = state.key_or_generate().unwrap().public();
+        let controller = ControllerInfo { address: "control.example:443".to_owned(), key: PublicKey::from_bytes([5; 32]) };
+        let mut unversioned = grant(3, 0, "");
+        state.save_snapshot(&controller, key, &mut unversioned).unwrap();
+        assert_eq!(state.netmap().unwrap().unwrap(), netmap(3));
+        assert!(state.internet_tip().is_none());
     }
 
     #[test]
-    fn an_upgraded_database_cannot_regrant_a_revoked_legacy_relationship() {
-        for revoked in [false, true] {
-            let (_dir, state, controller, key, _) = cache();
-            let mut old = if revoked { netmap(15) } else { grant(15, 0, 0) };
-            old.internet.gateway_since.clear();
-            old.internet.policy_since.clear();
-            state.save_snapshot(&controller, key, &mut old).unwrap();
-            let mut record = state.read_json::<serde_json::Value>(CONTROLLER_FILE).unwrap().unwrap();
-            let stamp = record["snapshot"].as_object_mut().unwrap();
-            stamp.remove("exit");
-            stamp.remove("generation");
-            state.write_json(CONTROLLER_FILE, &record).unwrap();
-            state.save_netmap(&grant(20, 1, 1)).unwrap();
-            assert_eq!(state.netmap().unwrap().unwrap().internet.gateways.is_empty(), revoked);
-            let renewed = grant(21, 200, 200);
-            state.save_netmap(&renewed).unwrap();
-            assert_eq!(state.netmap().unwrap().unwrap(), renewed);
-        }
-    }
-
-    #[test]
-    fn membership_and_policy_rollbacks_are_independent() {
-        let gateway = NodeId::new(2).unwrap();
-        for revoked in [false, true] {
-            let (_dir, state, _, _, _) = cache();
-            state.save_netmap(&grant(13, 100, 100)).unwrap();
-            let mut policy = if revoked { netmap(14) } else { grant(14, 200, 100) };
-            policy.internet.revision = 200;
-            if !revoked {
-                policy.internet.policy_since.insert(gateway, 200);
-                policy.internet.policies[0].domains.clear();
-            }
-            state.save_netmap(&policy).unwrap();
-            // 新 DNS 不能恢复已撤权的成员。其他成员的加入也不能恢复已收窄的旧策略。
-            let mut restored = grant(15, 300, 100);
-            if revoked {
-                restored.internet.policy_since.insert(gateway, 300);
-                restored.internet.dns.clear();
-            }
-            state.save_netmap(&restored).unwrap();
-            assert!(state.netmap().unwrap().unwrap().internet.gateways.is_empty());
-        }
-    }
-
-    #[test]
-    fn an_unrelated_grant_during_upgrade_preserves_the_other_legacy_member() {
-        let (_dir, state, _, _, old) = cache();
-        let first = old.internet.clients[0];
-        let second = NodeId::new(3).unwrap();
-        let mut upgraded = old;
-        upgraded.version += 1;
-        upgraded.internet.revision = 50;
-        upgraded.internet.clients.push(second);
-        upgraded.internet.client_since = BTreeMap::from([(first, 1), (second, 50)]);
-        upgraded.internet.policy_since.insert(upgraded.me.id, 1);
-        state.save_netmap(&upgraded).unwrap();
-        assert_eq!(state.netmap().unwrap().unwrap(), upgraded);
-    }
-
-    #[test]
-    fn a_legacy_rollback_stays_blocked_until_a_versioned_regrant() {
-        let (_dir, state, controller, key, mut old) = cache();
-        old.version -= 1;
-        state.prepare_snapshot(&controller, key, &mut old.clone(), true).unwrap().persist(&state).unwrap();
-        old.version = 100;
-        state.save_netmap(&old).unwrap();
-        assert!(state.netmap().unwrap().unwrap().internet.clients.is_empty());
-        old.version += 1;
-        old.internet.revision = 500;
-        old.internet.client_since.insert(old.internet.clients[0], 500);
-        old.internet.policy_since.insert(old.me.id, 500);
-        state.save_netmap(&old).unwrap();
-        assert_eq!(state.netmap().unwrap().unwrap(), old);
-    }
-
-    #[test]
-    fn policy_changes_during_an_upgrade_do_not_invalidate_continuous_membership() {
-        let (_dir, state, controller, key, _) = cache();
-        let mut old = grant(15, 0, 0);
-        old.internet.gateway_since.clear();
-        old.internet.policy_since.clear();
-        state.save_snapshot(&controller, key, &mut old).unwrap();
-        let mut upgraded = grant(16, 20, 1);
-        upgraded.internet.dns.clear();
-        upgraded.internet.policy_since.insert(NodeId::new(2).unwrap(), 20);
-        state.save_netmap(&upgraded).unwrap();
-        assert_eq!(state.netmap().unwrap().unwrap(), upgraded);
+    fn a_node_that_never_had_a_grant_reports_no_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::open(dir.path()).unwrap();
+        assert!(state.internet_tip().is_none(), "没有加入网络");
+        let key = state.key_or_generate().unwrap().public();
+        let controller = ControllerInfo { address: "control.example:443".to_owned(), key: PublicKey::from_bytes([5; 32]) };
+        state.save_snapshot(&controller, key, &mut netmap(4)).unwrap();
+        assert!(state.internet_tip().is_none());
+        assert!(state.exit_restore_error().is_none());
     }
 
     #[test]
@@ -708,7 +558,16 @@ mod tests {
         assert_eq!(revoked.version, old.version);
         assert_eq!(revoked.internet, Internet::default());
         assert!(reopened.save_netmap(&old).is_err(), "不能重放撤权前的同一版授权");
-        let renewed = Netmap { version: old.version + 1, ..old.clone() };
+        let mut renewed = Netmap { version: old.version + 1, ..old.clone() };
+        reopened.save_netmap(&renewed).unwrap();
+        assert_eq!(
+            reopened.netmap().unwrap().unwrap().internet,
+            Internet::default(),
+            "吊销排除的是那一整版授权，换个普通版本号重发也不恢复"
+        );
+        renewed.version += 1;
+        renewed.internet.revision += 1;
+        renewed.internet.tag = "issued-2".to_owned();
         reopened.save_netmap(&renewed).unwrap();
         assert_eq!(reopened.netmap().unwrap().unwrap(), renewed);
         state.save_controller(&controller).unwrap();

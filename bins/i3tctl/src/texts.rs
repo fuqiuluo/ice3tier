@@ -110,6 +110,7 @@ pub struct Help {
     pub exit_list: &'static str,
     pub exit_test: &'static str,
     pub exit_test_target: &'static str,
+    pub exit_confirm: &'static str,
     pub group_group: &'static str,
     pub group_list: &'static str,
     pub group_show: &'static str,
@@ -345,6 +346,10 @@ pub struct Ui {
     pub vnet_mtu: &'static str,
     /// 写在一项改过的设置后面：它的默认值是什么。
     pub default_is: fn(&str) -> String,
+    /// 公司出口授权停发着：是哪个节点报的（名字，没有时是编号）。
+    pub exit_hold: fn(&str) -> String,
+    pub exit_confirmed: &'static str,
+    pub exit_not_held: &'static str,
 
     pub nodes_header: [&'static str; 8],
     pub no_nodes: &'static str,
@@ -765,6 +770,8 @@ mod tests {
             })),
             ("mcp.token.revoke", json!({ "token": 3, "name": "claude-code", "jti": "abc" })),
             ("mcp.key.rotate", json!({ "revoked": 2 })),
+            ("network.exit.hold", json!({ "network": 1, "network_name": "home", "node": 2, "node_name": "laptop" })),
+            ("network.exit.confirm", json!({ "network": 1, "network_name": "home" })),
         ]
         .into_iter()
         .map(|(action, params)| entry(action, params))
@@ -785,6 +792,8 @@ mod tests {
         let find = |action: &str| actions.iter().find(|entry| entry.action == action).unwrap();
         let members = (en::TEXTS.log)(find("group.members")).unwrap();
         assert!(members.contains("boxes") && members.contains("laptop") && members.contains("#7"), "{members}");
+        let held = (zh::TEXTS.log)(find("network.exit.hold")).unwrap();
+        assert!(held.contains("laptop") && held.contains("home"), "写明是哪个节点报的、哪个网络：{held}");
         let rule = (zh::TEXTS.log)(find("rule.create")).unwrap();
         assert!(rule.contains("All") && rule.contains("servers"), "规则写分组的名字：{rule}");
         let issued = (en::TEXTS.log)(find("mcp.token.create")).unwrap();
