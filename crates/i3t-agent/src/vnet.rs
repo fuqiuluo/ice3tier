@@ -500,7 +500,8 @@ impl ClientLock {
 
     /// 巡检一轮。各项各自维护，一项出错不跳过别的项：
     ///
-    /// - 基础阻断。不看网卡的参数，网卡那边出什么错都不妨碍它。
+    /// - 基础阻断。不看网卡的参数，网卡那边出什么错都不妨碍它。待核查时也照常维护：那时没有网卡（[`Self::attach`] 不收），
+    ///   只剩这一项，别的程序删了规则、重启后系统里什么都没有，都靠它补上。
     /// - 有网卡时：防伪造规则，它跟着网卡，解析器写错了也照样维护；解析器合法的话，经网卡的路由（和解析器）缺了就补。
     ///   路由不等基础阻断：阻断出了问题时业务进网卡，引擎不转，总比走物理网卡好。
     ///
@@ -510,9 +511,6 @@ impl ClientLock {
     /// 返回这一轮第一个没确认的那一项的错误。
     fn reconcile(&mut self, backend: &mut impl Backend) -> Result<(), CommandError> {
         if !self.on() {
-            return Ok(());
-        }
-        if self.phase == Phase::Review {
             return Ok(());
         }
         let base = backend.protect(self.tunnel.as_ref().map(|tunnel| &tunnel.plan).or(self.retiring.as_ref()));
@@ -632,7 +630,7 @@ pub(crate) fn client_status(state: &crate::state::StateDir) -> anyhow::Result<(c
     let mut failure = lock.failure.clone();
     let guard = if config.network.exit_node.is_none() && marker.is_none() {
         None
-    } else if !lock.on() || !lock.verified || lock.phase == Phase::Review {
+    } else if !lock.on() || !lock.verified {
         Some(false)
     } else {
         match client::protected(&mut Shell) {
@@ -1523,6 +1521,24 @@ mod tests {
         restarted.maintain(&mut system).unwrap();
         assert_eq!(exit_lock(root.path()), None);
         assert_eq!(system.taken(), ["disable", "disable", "disable"]);
+    }
+
+    /// 待核查只冻结转发和解锁，阻断照常巡检。以前这个阶段巡检直接返回，重启后没人装规则，流量从本地网卡直出。
+    #[test]
+    fn review_keeps_the_base_block_maintained_and_never_permits_the_tunnel() {
+        let (mut lock, mut system) = engaged();
+        lock.phase = Phase::Review;
+        lock.reconcile(&mut system).unwrap();
+        assert!(lock.verified);
+        assert_eq!(system.taken(), ["protect -", "permit -"]);
+        assert!(lock.attach(&mut system, tunnel(), None, Antispoof::Exempt, Gate::default()).is_err(), "待核查不收网卡");
+        assert!(system.taken().is_empty() && !ready(&lock));
+        system.failing = vec!["protect"];
+        assert!(lock.reconcile(&mut system).is_err());
+        assert!(!lock.verified, "阻断没确认时不能报告保护有效");
+        system.failing.clear();
+        lock.reconcile(&mut system).unwrap();
+        assert!(lock.verified && system.bypass);
     }
 
     /// 解锁之后到的网卡关闭、节点停止、巡检都不能把阻断装回去。
