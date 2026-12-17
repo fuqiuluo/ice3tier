@@ -225,8 +225,10 @@ impl Guard {
         // 先检查公司路由，再装覆盖公网的大网段，避免已有的大网段路由掩盖 LAN 冲突。
         let mut prefixes = around_this_network(policy.prefixes());
         prefixes.sort_by_key(|net| std::cmp::Reverse(net.prefix_len()));
+        // 虚拟网段的路由建网卡时就在网卡上了，探测地址落在里面证明不了外面的大网段已经接管。
+        let covered: Vec<Ipv4Net> = prefixes.iter().copied().chain([plan.cidr]).collect();
         for &network in &prefixes {
-            let Some(ip) = route_probe(network, &prefixes) else { continue };
+            let Some(ip) = route_probe(network, &covered) else { continue };
             let probe = ip.to_string();
             let get = ["-n", "get", "-inet", &probe];
             if run(machine, Program::Route, &get, None).ok().as_deref().and_then(interface) != Some(&plan.device) {
@@ -512,6 +514,15 @@ mod tests {
         // 公司网段自己盖住 0.0.0.0 时也一样；整段都在 0.0.0.0/8 里的不装。
         let company = ["0.0.0.0/4", "0.0.0.0/8", "0.0.0.0/12", "8.0.0.0/5"].map(|net| net.parse::<Ipv4Net>().unwrap());
         assert_eq!(around_this_network(company.to_vec()), nets[..4]);
+    }
+
+    #[test]
+    fn the_virtual_network_route_does_not_pass_for_the_wider_public_route_around_it() {
+        // 虚拟网段 8.0.0.0/24 建网卡时就装在网卡上，正好盖住 8.0.0.0/5 的网络地址。
+        let plan = Plan { own: Ipv4Addr::new(8, 0, 0, 2), cidr: "8.0.0.0/24".parse().unwrap(), ..plan() };
+        let mut machine = Mock { routes: vec![plan.cidr.to_string()], ..Mock::default() };
+        Guard::default().routes(&mut machine, &plan, None, &Policy::default()).unwrap();
+        assert_eq!(machine.routes[1..], FULL);
     }
 
     #[test]
