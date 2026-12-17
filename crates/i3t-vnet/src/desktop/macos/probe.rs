@@ -6,6 +6,9 @@ use crate::desktop::{
 };
 use std::path::PathBuf;
 
+/// 与生产的各段一样是网段路由，不能使用 Darwin 特殊处理的 HOST 路由。
+const ROUTE: &str = "192.0.2.120/30";
+
 struct Fixture(String);
 
 impl Machine for Fixture {
@@ -23,9 +26,18 @@ impl Machine for Fixture {
                 args.extend(["-k".into(), TARGET.to_string()]);
             }
             Program::Pfctl => {}
+            // 公网的各段都换成同一条测试路由来查，查到了再把网段和掩码换回问的那一段。
+            Program::Route if args[1] == "get" && args[3].contains('/') => {
+                let asked = args[3].parse::<ipnet::Ipv4Net>().unwrap();
+                let test = ROUTE.parse::<ipnet::Ipv4Net>().unwrap();
+                args[3] = ROUTE.into();
+                let text = Shell.run(program, &args, input)?;
+                return Ok(text
+                    .replace(&format!("destination: {}", test.network()), &format!("destination: {}", asked.network()))
+                    .replace(&format!("mask: {}", test.netmask()), &format!("mask: {}", asked.netmask())));
+            }
             Program::Route if args[1] == "get" => args[3] = TARGET.to_string(),
-            // 与生产 /1 一样是网段路由，不能使用 Darwin 特殊处理的 HOST 路由。
-            Program::Route if args[1] == "add" => args[3] = "192.0.2.120/30".into(),
+            Program::Route if args[1] == "add" => args[3] = ROUTE.into(),
             _ => panic!("unexpected command {program} {args:?}"),
         }
         Shell.run(program, &args, input)

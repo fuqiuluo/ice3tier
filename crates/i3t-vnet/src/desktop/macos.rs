@@ -18,8 +18,20 @@ fn pf(machine: &mut impl Machine, args: &[&str]) -> Result<String, CommandError>
     run(machine, Program::Pfctl, args, None)
 }
 
+fn field<'a>(output: &'a str, name: &str) -> Option<&'a str> {
+    output.lines().find_map(|line| line.trim().strip_prefix(name)?.strip_prefix(':').map(str::trim))
+}
+
 fn interface(output: &str) -> Option<&str> {
-    output.lines().find_map(|line| line.trim().strip_prefix("interface:").map(str::trim))
+    field(output, "interface")
+}
+
+/// 这条路由本身装在网卡上。`route get <网段>/<长度>` 只认网段和掩码都相同的那条，没有就退回默认路由。
+fn installed(machine: &mut impl Machine, network: Ipv4Net, device: &str) -> bool {
+    let Ok(text) = run(machine, Program::Route, &["-n", "get", "-inet", &network.to_string()], None) else { return false };
+    field(&text, "destination") == Some(&network.network().to_string())
+        && field(&text, "mask") == Some(&network.netmask().to_string())
+        && interface(&text) == Some(device)
 }
 
 pub(super) fn residual(machine: &mut impl Machine) -> Result<bool, CommandError> {
@@ -105,7 +117,7 @@ fn around_this_network(prefixes: Vec<Ipv4Net>) -> Vec<Ipv4Net> {
             routes.extend(ipnet::Ipv4Subnets::new(Ipv4Addr::new(1, 0, 0, 0), net.broadcast(), 0));
         }
     }
-    // 公司网段可能正好是其中一段。
+    // 拆出来的段可能正好是另一个公司网段。
     routes.sort();
     routes.dedup();
     routes
@@ -222,8 +234,12 @@ impl Guard {
         policy: &Policy,
     ) -> Result<(), CommandError> {
         validate(plan)?;
+        let add = |machine: &mut _, network: Ipv4Net| {
+            run(machine, Program::Route, &["-n", "add", "-net", &network.to_string(), "-interface", &plan.device], None).map(drop)
+        };
         // 先检查公司路由，再装覆盖公网的大网段，避免已有的大网段路由掩盖 LAN 冲突。
-        let mut prefixes = around_this_network(policy.prefixes());
+        // 公司网段要确认发往它的包真的进了网卡，所以探测一处地址。
+        let mut prefixes = around_this_network(policy.company_prefixes());
         prefixes.sort_by_key(|net| std::cmp::Reverse(net.prefix_len()));
         // 虚拟网段的路由建网卡时就在网卡上了，探测地址落在里面证明不了外面的大网段已经接管。
         let covered: Vec<Ipv4Net> = prefixes.iter().copied().chain([plan.cidr]).collect();
@@ -232,9 +248,20 @@ impl Guard {
             let probe = ip.to_string();
             let get = ["-n", "get", "-inet", &probe];
             if run(machine, Program::Route, &get, None).ok().as_deref().and_then(interface) != Some(&plan.device) {
-                run(machine, Program::Route, &["-n", "add", "-net", &network.to_string(), "-interface", &plan.device], None)?;
+                add(machine, network)?;
                 if interface(&run(machine, Program::Route, &get, None)?) != Some(&plan.device) {
                     return Err(error(Program::Route, "utun route inactive"));
+                }
+            }
+        }
+        // 公网只确认每一段路由本身在网卡上：更具体的直连、别的 VPN 的路由本来就优先，由 PF 管。
+        if !policy.scope.subnets_only {
+            for network in around_this_network(vec![Ipv4Net::default()]) {
+                if !installed(machine, network, &plan.device) {
+                    add(machine, network)?;
+                    if !installed(machine, network, &plan.device) {
+                        return Err(error(Program::Route, "utun route inactive"));
+                    }
                 }
             }
         }
@@ -395,6 +422,8 @@ mod tests {
         fail_dns: bool,
         fail_clear: bool,
         routes: Vec<String>,
+        /// 别的网卡上的路由（直连网段、别的 VPN）。
+        foreign: Vec<String>,
         dns: String,
         unlocked: bool,
     }
@@ -428,11 +457,19 @@ mod tests {
                     String::new()
                 }
                 Program::Route if cmd.starts_with("-n get -inet ") => {
-                    let ip = args[3].parse::<Ipv4Addr>().unwrap();
-                    if self.routes.iter().any(|net| net.parse::<Ipv4Net>().unwrap().contains(&ip)) {
-                        "interface: utun8".into()
-                    } else {
-                        "interface: en0".into()
+                    // 和 route(8) 一样：给地址按最长前缀匹配；给网段只认网段和掩码都相同的，否则退回默认路由。
+                    let table = self.routes.iter().map(|net| (net, "utun8")).chain(self.foreign.iter().map(|net| (net, "en0")));
+                    let table = table.map(|(net, dev)| (net.parse::<Ipv4Net>().unwrap(), dev)).collect::<Vec<_>>();
+                    let found = match args[3].parse::<Ipv4Net>() {
+                        Ok(exact) => table.into_iter().find(|(net, _)| *net == exact),
+                        Err(_) => {
+                            let ip = args[3].parse::<Ipv4Addr>().unwrap();
+                            table.into_iter().filter(|(net, _)| net.contains(&ip)).max_by_key(|(net, _)| net.prefix_len())
+                        }
+                    };
+                    match found {
+                        Some((net, dev)) => format!("destination: {}\n   mask: {}\ninterface: {dev}", net.network(), net.netmask()),
+                        None => "destination: default\n   mask: default\ninterface: en0".into(),
                     }
                 }
                 Program::Route if cmd.starts_with("-n add -net ") => {
@@ -517,12 +554,29 @@ mod tests {
     }
 
     #[test]
-    fn the_virtual_network_route_does_not_pass_for_the_wider_public_route_around_it() {
-        // 虚拟网段 8.0.0.0/24 建网卡时就装在网卡上，正好盖住 8.0.0.0/5 的网络地址。
-        let plan = Plan { own: Ipv4Addr::new(8, 0, 0, 2), cidr: "8.0.0.0/24".parse().unwrap(), ..plan() };
-        let mut machine = Mock { routes: vec![plan.cidr.to_string()], ..Mock::default() };
-        Guard::default().routes(&mut machine, &plan, None, &Policy::default()).unwrap();
+    fn narrower_routes_neither_stand_in_for_nor_block_a_wider_route() {
+        let guard = Guard::default();
+        // 虚拟网段的路由建网卡时就装在网卡上，正好盖住 8.0.0.0/5 和公司网段 10.0.0.0/8 各自的网络地址；
+        // 别的网卡上还有一条更具体的直连路由，也落在 8.0.0.0/5 里。
+        let plan = Plan { own: Ipv4Addr::new(8, 0, 0, 2), cidr: "8.0.0.0/7".parse().unwrap(), ..plan() };
+        let mut machine = Mock { routes: vec![plan.cidr.to_string()], foreign: vec!["10.0.0.0/24".into()], ..Mock::default() };
+        let mut policy = Policy::default();
+        guard.routes(&mut machine, &plan, None, &policy).unwrap();
         assert_eq!(machine.routes[1..], FULL);
+        machine.foreign.clear();
+        let plan = Plan { own: Ipv4Addr::new(10, 0, 0, 2), cidr: "10.0.0.0/16".parse().unwrap(), ..plan };
+        policy.scope.subnets_only = true;
+        policy.scope.subnets.push("10.0.0.0/8".parse().unwrap());
+        machine.routes = vec![plan.cidr.to_string()];
+        guard.routes(&mut machine, &plan, None, &policy).unwrap();
+        assert_eq!(machine.routes, ["10.0.0.0/16", "10.0.0.0/8"]);
+        // 巡检：删掉的那一段补回来，其余不重装。
+        policy.scope.subnets_only = false;
+        guard.routes(&mut machine, &plan, None, &policy).unwrap();
+        machine.routes.retain(|net| net != "16.0.0.0/4");
+        guard.routes(&mut machine, &plan, None, &policy).unwrap();
+        assert_eq!(machine.routes.last().unwrap(), "16.0.0.0/4");
+        assert_eq!(machine.routes.len(), 2 + FULL.len());
     }
 
     #[test]
