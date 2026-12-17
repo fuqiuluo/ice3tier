@@ -73,6 +73,8 @@ impl Scope {
         let physical = super::uplink(&mut Shell).unwrap();
         let name = &interfaces.iter().find(|i| i.index == Some(physical)).unwrap().name;
         println!("default interface {name}, scoped lookup {:?}; test interface {local}, scoped lookup {:?}", get(name), get(local));
+        // 生产的上联就是这块网卡。目的地址已经由网卡路由接管，绑在上联上的套接字靠退回默认路由出去（#128）。
+        assert_eq!(get(name).as_ref(), Some(name), "a socket bound to the uplink lost its route");
         if get(local).as_ref() != Some(local) {
             run(&mut Shell, Program::Route, &["-n", "add", "-net", "192.0.2.112/28", "-interface", local, "-ifscope", local], None)
                 .unwrap();
