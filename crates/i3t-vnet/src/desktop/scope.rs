@@ -68,12 +68,19 @@ impl Policy {
         allowed
     }
 
-    /// 公司网段与一条更具体或相同的本地直连路由重合时，补两条更具体的 TUN 路由。
+    /// 全局模式再加两条 /1。macOS 不用：它得空出 0.0.0.0，见 `macos::around_this_network`。
+    #[cfg(any(windows, test))]
     pub(super) fn prefixes(&self) -> Vec<Ipv4Net> {
-        let mut routes = std::collections::BTreeSet::new();
+        let mut routes = std::collections::BTreeSet::from_iter(self.company_prefixes());
         if !self.scope.subnets_only {
             routes.extend(Ipv4Net::default().subnets(1).expect("two /1 networks"));
         }
+        routes.into_iter().collect()
+    }
+
+    /// 公司网段与一条更具体或相同的本地直连路由重合时，补两条更具体的 TUN 路由。
+    pub(super) fn company_prefixes(&self) -> Vec<Ipv4Net> {
+        let mut routes = std::collections::BTreeSet::new();
         for net in &self.scope.subnets {
             let mut exact = false;
             for lan in self.connected.iter().filter(|lan| net.contains(&lan.net)) {
