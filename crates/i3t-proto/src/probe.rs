@@ -1,13 +1,14 @@
 //! 探测帧（节点和节点之间的直连验证、打洞、测延迟）。
 //!
 //! ```text
-//! A → B  PING  0x08 | 来源 A 4 | 目的 B 4 | 随机数 8 | 签名 64 | 填充到 100 字节
-//! B → A  PONG  0x09 | 来源 B 4 | 目的 A 4 | 随机数 8 | 地址 7 或 19 | 签名 64            最长 100 字节
+//! A → B  PING  0x08 | 来源 A 4 | 目的 B 4 | 随机数 8 | 签名 64 | 填充到 100 或 1200 字节
+//! B → A  PONG  0x09 | 来源 B 4 | 目的 A 4 | 随机数 8 | 地址 7 或 19 | 签名 64 | 大包填充到 1200 字节
 //! ```
 //!
 //! 整数都是大端。地址是 B 看到的这个 PING 的来源地址，编码和中转会话帧里的一样（[`crate::session`]）。
 //!
-//! A 向 B 的某个候选地址发 PING，收到带着同一个随机数、签名正确的 PONG，这个地址才算 B 的已验证直连地址。
+//! A 先向 B 的候选地址发小 PING 打洞，收到有效的小 PONG 后换一个随机数再试大包。大 PING、PONG 都有
+//! QUIC Initial 要求的 1200 字节，往返成功才算验证通过。大小包用不同的签名用途，增减填充不能互相冒充。
 //!
 //! 同样的两种帧也用来做端到端的路径探测：A 把 PING 当作"连接层的包"套上中转头，经它现在走的那条 relay 路径发给 B，
 //! B 从它自己到 A 的路把 PONG 发回来（这时"看到的地址"没有意义，填 `0.0.0.0:0`）。回答到了，说明这条路径确实送得到 B。
@@ -16,7 +17,7 @@
 //!
 //! # 对没有认证过的来源
 //!
-//! - **应答不大于请求。** PING 带填充，与最长 PONG 等长；长度短于规定值的 PING 一律拒绝。
+//! - **应答不大于请求。** 只有收到完整的大 PING 才回大 PONG。
 //! - 每个探测帧都带发送方的签名，所以收的一方要先验签名才知道该不该理。验签名不便宜，
 //!   实现要先用不花钱的条件筛一遍（目的是不是自己、来源是不是 netmap 里的对端），并且对陌生地址来的 PING 限速。
 //! - 收的一方不因为一个 PING 记下任何长期状态：PONG 里要的东西都在 PING 里。
@@ -27,8 +28,8 @@
 //!
 //! | 帧 | 用途标签 | 消息 |
 //! |---|---|---|
-//! | PING | [`Ping::PURPOSE`] | [`Ping::signed_message`]：来源、目的、随机数 |
-//! | PONG | [`Pong::PURPOSE`] | [`Pong::signed_message`]：来源、目的、随机数、地址 |
+//! | PING | [`Size::ping_purpose`] | [`Ping::signed_message`]：来源、目的、随机数 |
+//! | PONG | [`Size::pong_purpose`] | [`Pong::signed_message`]：来源、目的、随机数、地址 |
 //!
 //! 签名消息包含目的节点，因此发给 B 的探测帧无法复用于 C。重放 PONG 亦无效，因为随机数不匹配。
 //!
@@ -42,17 +43,18 @@
 //! 管理员发起的主动测试在一条指定的路径上发一列探测量延迟和丢包，用另外两种帧：
 //!
 //! ```text
-//! A → B  TPING 0x0f | 来源 A 4 | 目的 B 4 | 测试编号 8 | 序号 4 | relay 数 n 1 | n 个 relay 4n | 签名 64 | 填充到 102 字节
-//! B → A  TPONG 0x10 | 来源 B 4 | 目的 A 4 | 测试编号 8 | 序号 4 | 停留 4 | 已收到 4 | 标志 1 | 签名 64                 94 字节
+//! A → B  TPING 0x0f | 来源 A 4 | 目的 B 4 | 测试编号 8 | 序号 4 | relay 数 n 1 | n 个 relay 4n | 签名 64 | 填充到 102 或 1200 字节
+//! B → A  TPONG 0x10 | 来源 B 4 | 目的 A 4 | 测试编号 8 | 序号 4 | 停留 4 | 已收到 4 | 标志 1 | 签名 64 | 94 或 1200 字节
 //! ```
 //!
+//! - 序号在签名内，偶数序号的 TPING 和 TPONG 都填充到 1200 字节，奇数序号用小包。
 //! - `n` 是 0 时 TPING 直接发到 B 的直连地址；不是 0 时它和连接包一样套上中转头，按顺序经过这 n 个 relay。
 //!   B 把 TPONG 从同一条路径倒着发回来（直连的回到 TPING 的来源地址），这样量到的是这条路径两个方向的往返。
 //!   当 B 无法沿反向路径返回时（例如与末跳 relay 无会话），则经自身当前路径回传，并将标志第 0 位置为 0。
 //! - 停留是 B 从收到 TPING 到发出 TPONG 用了多少微秒，A 从往返时间里减掉它，量到的就只是路上的时间。
 //! - 已收到是 B 在这个测试的这条路径上一共收到了几个不同的 TPING（含这一个），A 用它把丢包分成去和回两个方向。
 //! - 测试编号来自 controller 给两端的同一个指令。B 只回答它知道的、还在时间窗里的测试，并且只回答指令里那个对端的；
-//!   每个序号只回答一次，所以重放一个 TPING 引不出第二个 TPONG。TPING 带填充，比 TPONG 长。
+//!   每个序号只回答一次，所以重放一个 TPING 引不出第二个 TPONG。TPING 不小于同序号的 TPONG。
 //! - 签名的用途标签和普通的探测不同，两种帧互相拿去冒充没有用。
 
 use std::net::SocketAddr;
@@ -65,6 +67,50 @@ pub const KIND_PING: u8 = 0x08;
 pub const KIND_PONG: u8 = 0x09;
 pub const KIND_TEST_PING: u8 = 0x0f;
 pub const KIND_TEST_PONG: u8 = 0x10;
+
+/// QUIC Initial 所在的 UDP 数据报的最小长度。
+pub const LARGE_LEN: usize = 1200;
+
+/// 普通探测的大小由帧长决定，不另外传长度字段。已建立路径的保活从大包开始。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Size {
+    Small,
+    #[default]
+    Large,
+}
+
+impl Size {
+    pub(crate) const fn padded_len(self, small: usize, large: usize) -> usize {
+        match self {
+            Self::Small => small,
+            Self::Large => large,
+        }
+    }
+
+    #[must_use]
+    pub const fn alternate(self) -> Self {
+        match self {
+            Self::Small => Self::Large,
+            Self::Large => Self::Small,
+        }
+    }
+
+    #[must_use]
+    pub const fn ping_purpose(self) -> &'static str {
+        match self {
+            Self::Small => Ping::PURPOSE,
+            Self::Large => "probe-ping-1200",
+        }
+    }
+
+    #[must_use]
+    pub const fn pong_purpose(self) -> &'static str {
+        match self {
+            Self::Small => Pong::PURPOSE,
+            Self::Large => "probe-pong-1200",
+        }
+    }
+}
 
 /// 主动测试的编号。controller 给的，同一个测试在两端是同一个数。
 pub type TestId = u64;
@@ -112,6 +158,7 @@ impl Head {
 /// PING：`src` 问 `dst`"你在这个地址上吗"。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ping {
+    pub size: Size,
     pub src: NodeId,
     pub dst: NodeId,
     pub nonce: Nonce,
@@ -120,9 +167,9 @@ pub struct Ping {
 }
 
 impl Ping {
-    /// 帧的长度，含填充。和最长的 PONG 一样长。
+    /// 小 PING 的长度，含填充。和最长的小 PONG 一样长。
     pub const LEN: usize = Pong::MAX_LEN;
-    /// 签名的用途标签。
+    /// 小 PING 的签名用途。
     pub const PURPOSE: &str = "probe-ping";
 
     #[must_use]
@@ -131,14 +178,12 @@ impl Ping {
     }
 
     #[must_use]
-    pub fn to_bytes(self) -> [u8; Self::LEN] {
-        let mut bytes = [0; Self::LEN];
-        let (head, rest) = bytes.split_at_mut(HEAD_LEN);
-        head[0] = KIND_PING;
-        head[1..1 + NodeId::WIRE_LEN].copy_from_slice(&self.src.to_be_bytes());
-        head[1 + NodeId::WIRE_LEN..1 + 2 * NodeId::WIRE_LEN].copy_from_slice(&self.dst.to_be_bytes());
-        head[1 + 2 * NodeId::WIRE_LEN..].copy_from_slice(&self.nonce);
-        rest[..SIGNATURE_LEN].copy_from_slice(&self.signature);
+    pub fn to_bytes(self) -> Vec<u8> {
+        let len = self.size.padded_len(Self::LEN, LARGE_LEN);
+        let mut bytes = Vec::with_capacity(len);
+        Head { src: self.src, dst: self.dst, nonce: self.nonce }.put(KIND_PING, &mut bytes);
+        bytes.extend_from_slice(&self.signature);
+        bytes.resize(len, 0);
         bytes
     }
 
@@ -146,17 +191,20 @@ impl Ping {
     /// 只看格式，签名由收的一方去验。
     #[must_use]
     pub fn parse(datagram: &[u8]) -> Option<Self> {
-        if datagram.len() < Self::LEN {
-            return None;
-        }
+        let size = match datagram.len() {
+            Self::LEN => Size::Small,
+            LARGE_LEN => Size::Large,
+            _ => return None,
+        };
         let (head, rest) = Head::take(datagram, KIND_PING)?;
-        Some(Self { src: head.src, dst: head.dst, nonce: head.nonce, signature: *rest.first_chunk::<SIGNATURE_LEN>()? })
+        Some(Self { size, src: head.src, dst: head.dst, nonce: head.nonce, signature: *rest.first_chunk::<SIGNATURE_LEN>()? })
     }
 }
 
 /// PONG：`src` 回答 `dst` 的 PING。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pong {
+    pub size: Size,
     /// 回答的一方，也就是 PING 的目的节点。
     pub src: NodeId,
     /// PING 的来源节点。
@@ -170,9 +218,9 @@ pub struct Pong {
 }
 
 impl Pong {
-    /// 帧最长多少字节（IPv6 地址时）。
+    /// 小 PONG 最长多少字节（IPv6 地址时）。
     pub const MAX_LEN: usize = HEAD_LEN + MAX_ADDR_LEN + SIGNATURE_LEN;
-    /// 签名的用途标签。
+    /// 小 PONG 的签名用途。
     pub const PURPOSE: &str = "probe-pong";
 
     #[must_use]
@@ -184,10 +232,13 @@ impl Pong {
 
     #[must_use]
     pub fn to_bytes(self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(Self::MAX_LEN);
+        let mut bytes = Vec::with_capacity(self.size.padded_len(Self::MAX_LEN, LARGE_LEN));
         Head { src: self.src, dst: self.dst, nonce: self.nonce }.put(KIND_PONG, &mut bytes);
         session::put_addr(&mut bytes, self.observed);
         bytes.extend_from_slice(&self.signature);
+        if self.size == Size::Large {
+            bytes.resize(LARGE_LEN, 0);
+        }
         bytes
     }
 
@@ -196,9 +247,18 @@ impl Pong {
     pub fn parse(datagram: &[u8]) -> Option<Self> {
         let (head, rest) = Head::take(datagram, KIND_PONG)?;
         let (observed, rest) = session::take_addr(rest)?;
-        let signature = *<&[u8; SIGNATURE_LEN]>::try_from(rest).ok()?;
-        Some(Self { src: head.src, dst: head.dst, nonce: head.nonce, observed, signature })
+        let size = match datagram.len() {
+            LARGE_LEN => Size::Large,
+            _ if rest.len() == SIGNATURE_LEN => Size::Small,
+            _ => return None,
+        };
+        Some(Self { size, src: head.src, dst: head.dst, nonce: head.nonce, observed, signature: *rest.first_chunk::<SIGNATURE_LEN>()? })
     }
+}
+
+/// 用已签名的序号约定大小，收发双方无需维护额外状态，丢包也不会打乱顺序。
+const fn test_len(seq: u32, small: usize) -> usize {
+    if seq.is_multiple_of(2) { LARGE_LEN } else { small }
 }
 
 /// TPING 和 TPONG 开头相同的部分：类型、来源、目的、测试编号、序号。
@@ -256,7 +316,7 @@ pub struct TestPing {
 }
 
 impl TestPing {
-    /// 帧的长度，含填充：经 4 个 relay 时的长度。比 TPONG 长。
+    /// 小 TPING 的长度，按经过 4 个 relay 的情况补齐。
     pub const LEN: usize = TEST_HEAD_LEN + 1 + MAX_RELAY_HOPS * NodeId::WIRE_LEN + SIGNATURE_LEN;
     pub const PURPOSE: &str = "test-ping";
 
@@ -274,23 +334,23 @@ impl TestPing {
     }
 
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; Self::LEN] {
-        let mut encoded = Vec::with_capacity(Self::LEN);
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let len = test_len(self.seq, Self::LEN);
+        let mut encoded = Vec::with_capacity(len);
         self.head().put(Some(KIND_TEST_PING), &mut encoded);
         put_path(&mut encoded, self.path);
         encoded.extend_from_slice(&self.signature);
-        let mut bytes = [0; Self::LEN];
-        bytes[..encoded.len()].copy_from_slice(&encoded);
-        bytes
+        encoded.resize(len, 0);
+        encoded
     }
 
     /// 非完整 TPING 时返回 `None`。长度小于 [`TestPing::LEN`] 的一律拒绝，避免应答大于请求。
     #[must_use]
     pub fn parse(datagram: &[u8]) -> Option<Self> {
-        if datagram.len() < Self::LEN {
+        let (TestHead { src, dst, test, seq }, rest) = TestHead::take(datagram, KIND_TEST_PING)?;
+        if datagram.len() != test_len(seq, Self::LEN) {
             return None;
         }
-        let (TestHead { src, dst, test, seq }, rest) = TestHead::take(datagram, KIND_TEST_PING)?;
         let (&count, rest) = rest.split_first()?;
         let count = usize::from(count);
         if count > MAX_RELAY_HOPS {
@@ -325,10 +385,11 @@ pub struct TestPong {
 }
 
 impl TestPong {
+    /// 小 TPONG 的长度。
     pub const LEN: usize = TEST_HEAD_LEN + 4 + 4 + 1 + SIGNATURE_LEN;
     pub const PURPOSE: &str = "test-pong";
 
-    /// `src` 签名的消息：除了类型和签名以外的全部字段。`signature` 字段不参与，签名之前可以先填零。
+    /// `src` 签名的消息：除了类型、签名和填充以外的全部字段。`signature` 字段不参与，签名之前可以先填零。
     #[must_use]
     pub fn signed_message(&self) -> Vec<u8> {
         let mut message = Vec::with_capacity(Self::LEN);
@@ -349,20 +410,22 @@ impl TestPong {
 
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(Self::LEN);
+        let len = test_len(self.seq, Self::LEN);
+        let mut bytes = Vec::with_capacity(len);
         self.head().put(Some(KIND_TEST_PONG), &mut bytes);
         self.put_tail(&mut bytes);
         bytes.extend_from_slice(&self.signature);
+        bytes.resize(len, 0);
         bytes
     }
 
     /// 不是一个完整的 TPONG 时返回 `None`。只看格式，签名由收的一方去验。
     #[must_use]
     pub fn parse(datagram: &[u8]) -> Option<Self> {
-        if datagram.len() != Self::LEN {
+        let (TestHead { src, dst, test, seq }, rest) = TestHead::take(datagram, KIND_TEST_PONG)?;
+        if datagram.len() != test_len(seq, Self::LEN) {
             return None;
         }
-        let (TestHead { src, dst, test, seq }, rest) = TestHead::take(datagram, KIND_TEST_PONG)?;
         let (&held, rest) = rest.split_first_chunk::<4>()?;
         let (&received, rest) = rest.split_first_chunk::<4>()?;
         let (&flags, rest) = rest.split_first()?;
@@ -455,7 +518,7 @@ mod tests {
     }
 
     fn ping() -> Ping {
-        Ping { src: node(0x0a0b_0c0d), dst: node(2), nonce: NONCE, signature: SIGNATURE }
+        Ping { size: Size::Small, src: node(0x0a0b_0c0d), dst: node(2), nonce: NONCE, signature: SIGNATURE }
     }
 
     #[test]
@@ -471,7 +534,7 @@ mod tests {
 
     #[test]
     fn pong_has_the_documented_layout_and_round_trips_for_both_address_families() {
-        let pong = Pong { src: node(2), dst: node(1), nonce: NONCE, observed: v4(), signature: SIGNATURE };
+        let pong = Pong { size: Size::Small, src: node(2), dst: node(1), nonce: NONCE, observed: v4(), signature: SIGNATURE };
         let bytes = pong.to_bytes();
         assert_eq!(&bytes[..17], [0x09, 0, 0, 0, 2, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(&bytes[17..24], [4, 203, 0, 113, 7, 0x4f, 0x6a]);
@@ -489,8 +552,26 @@ mod tests {
     fn pong_is_never_larger_than_ping() {
         let ping_len = ping().to_bytes().len();
         for observed in [v4(), v6()] {
-            let pong = Pong { src: node(2), dst: node(1), nonce: NONCE, observed, signature: SIGNATURE };
+            let pong = Pong { size: Size::Small, src: node(2), dst: node(1), nonce: NONCE, observed, signature: SIGNATURE };
             assert!(pong.to_bytes().len() <= ping_len);
+        }
+    }
+
+    #[test]
+    fn large_probes_round_trip_at_exactly_the_quic_initial_size() {
+        let ping = Ping { size: Size::Large, ..ping() };
+        let request = ping.to_bytes();
+        assert_eq!(request.len(), 1200);
+        assert_eq!(Frame::parse(&request), Some(Frame::Ping(ping)));
+        assert_eq!(Frame::parse(&request[..1199]), None);
+        assert_eq!(Frame::parse(&[&request[..], &[0]].concat()), None);
+        for observed in [v4(), v6()] {
+            let pong = Pong { size: Size::Large, src: node(2), dst: node(1), nonce: NONCE, observed, signature: SIGNATURE };
+            let reply = pong.to_bytes();
+            assert_eq!(reply.len(), request.len());
+            assert_eq!(Frame::parse(&reply), Some(Frame::Pong(pong)));
+            assert_eq!(Frame::parse(&reply[..1199]), None);
+            assert_eq!(Frame::parse(&[&reply[..], &[0]].concat()), None);
         }
     }
 
@@ -504,7 +585,7 @@ mod tests {
 
     #[test]
     fn malformed_frames_are_not_recognised() {
-        let pong = Pong { src: node(2), dst: node(1), nonce: NONCE, observed: v4(), signature: SIGNATURE }.to_bytes();
+        let pong = Pong { size: Size::Small, src: node(2), dst: node(1), nonce: NONCE, observed: v4(), signature: SIGNATURE }.to_bytes();
         assert_eq!(Pong::parse(&pong[..pong.len() - 1]), None);
         assert_eq!(Pong::parse(&[&pong[..], &[0]].concat()), None);
         let mut bad_family = pong.clone();
@@ -541,12 +622,37 @@ mod tests {
         for len in 0..TestPing::LEN {
             assert_eq!(TestPing::parse(&relayed[..len]), None, "短于 {} 字节的不认：{len}", TestPing::LEN);
         }
-        let mut repeated = relayed;
+        let mut repeated = relayed.clone();
         repeated[26..30].copy_from_slice(&8u32.to_be_bytes());
         assert_eq!(TestPing::parse(&repeated), None, "同一个 relay 出现两次");
         let mut too_long = relayed;
         too_long[21] = 5;
         assert_eq!(TestPing::parse(&too_long), None);
+    }
+
+    #[test]
+    fn active_tests_alternate_sizes_by_signed_sequence_number() {
+        for path in [None, Some(RelayPath::new(&[node(8), node(9)]).unwrap())] {
+            let ping = TestPing { seq: 8, ..test_ping(path) };
+            let pong = TestPong {
+                src: ping.dst,
+                dst: ping.src,
+                test: ping.test,
+                seq: ping.seq,
+                held_us: 0,
+                received: 1,
+                same_path: true,
+                signature: SIGNATURE,
+            };
+            let (request, reply) = (ping.to_bytes(), pong.to_bytes());
+            assert_eq!((request.len(), reply.len()), (LARGE_LEN, LARGE_LEN));
+            assert_eq!(TestPing::parse(&request), Some(ping));
+            assert_eq!(TestPong::parse(&reply), Some(pong));
+            assert_eq!(TestPing::parse(&request[..TestPing::LEN]), None);
+            assert_eq!(TestPong::parse(&reply[..TestPong::LEN]), None);
+            assert_eq!(TestPing { seq: 9, ..ping }.to_bytes().len(), TestPing::LEN);
+            assert_eq!(TestPong { seq: 9, ..pong }.to_bytes().len(), TestPong::LEN);
+        }
     }
 
     #[test]

@@ -55,7 +55,7 @@ impl Stranger {
 
 fn ping(src: &Node, dst: NodeId, nonce: [u8; 8]) -> probe::Ping {
     let signature = *src.key.sign(probe::Ping::PURPOSE, &probe::Ping::signed_message(src.id, dst, &nonce)).as_bytes();
-    probe::Ping { src: src.id, dst, nonce, signature }
+    probe::Ping { size: probe::Size::Small, src: src.id, dst, nonce, signature }
 }
 
 fn relayed(dst: NodeId, src: NodeId, packet: &[u8]) -> Vec<u8> {
@@ -93,6 +93,7 @@ async fn frames_that_are_malformed_unsigned_or_from_strangers_get_no_reply() {
     // 没有人问过的 PONG，签名是真的。
     let message = probe::Pong::signed_message(b.id, a.id, &nonce, stranger.addr());
     let pong = probe::Pong {
+        size: probe::Size::Small,
         src: b.id,
         dst: a.id,
         nonce,
@@ -105,7 +106,7 @@ async fn frames_that_are_malformed_unsigned_or_from_strangers_get_no_reply() {
     // A 不是 relay：中转会话的握手、保活、要它转发的包、地址查询，都没有人理。
     stranger.send(&Init { node: b.id, nonce }.to_bytes(), &a).await;
     stranger.send(&Auth { node: b.id, nonce, cookie: [0; 16], signature: [0; 64] }.to_bytes(), &a).await;
-    stranger.send(&session::Ping { node: b.id, nonce }.to_bytes(), &a).await;
+    stranger.send(&session::Ping { size: probe::Size::Small, node: b.id, nonce }.to_bytes(), &a).await;
     stranger.send(&relayed(b.id, outsider.id, b"forward me"), &a).await;
     stranger.send(&addr::Query { nonce }.to_bytes(), &a).await;
     // relay 才会发的帧，从一个不是 relay 的地址来。

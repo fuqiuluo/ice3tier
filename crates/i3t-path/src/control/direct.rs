@@ -74,18 +74,18 @@ impl Control {
             return;
         }
         let message = probe::Ping::signed_message(ping.src, ping.dst, &ping.nonce);
-        if i3t_crypto::verify(&peer.key, probe::Ping::PURPOSE, &message, &Signature::from_bytes(ping.signature)).is_err() {
+        if i3t_crypto::verify(&peer.key, ping.size.ping_purpose(), &message, &Signature::from_bytes(ping.signature)).is_err() {
             tracing::debug!(%from, src = %ping.src, "PING 签名校验失败，已丢弃");
             return;
         }
-        if peer.direct.active().is_some_and(|(addr, _)| addr == from) {
+        if ping.size == probe::Size::Large && peer.direct.active().is_some_and(|(addr, _)| addr == from) {
             peer.slot.last_rx_direct.touch(&self.shared.clock);
         }
         let message = probe::Pong::signed_message(me, ping.src, &ping.nonce, from);
-        let signature = *self.key.sign(probe::Pong::PURPOSE, &message).as_bytes();
-        let pong = probe::Pong { src: me, dst: ping.src, nonce: ping.nonce, observed: from, signature };
+        let signature = *self.key.sign(ping.size.pong_purpose(), &message).as_bytes();
+        let pong = probe::Pong { size: ping.size, src: me, dst: ping.src, nonce: ping.nonce, observed: from, signature };
         self.shared.port.send_datagram(&pong.to_bytes(), from);
-        let reverse = peer.direct.on_ping(from, now);
+        let reverse = peer.direct.on_ping(from, ping.size, now);
         self.perform(ping.src, reverse);
     }
 
@@ -96,7 +96,7 @@ impl Control {
         let (guard, virtual_ip) = (self.guard(), self.vnet_address());
         let Some(peer) = self.peers.get_mut(&pong.src) else { return };
         // 对端从直连回答了本端经 relay 发的路径探测（它那个方向走的是直连）。
-        if peer.probe.pending.is_some_and(|(nonce, _)| nonce == pong.nonce) || peer.local_leg.expects(&pong.nonce) {
+        if peer.probe.pending.is_some_and(|(nonce, _)| nonce == pong.nonce) || peer.local_leg.expected_size(&pong.nonce).is_some() {
             self.on_path_pong(pong.src, pong, now);
             return;
         }
@@ -105,11 +105,11 @@ impl Control {
             return;
         }
         // 先看它是不是在回答本端发过的 PING，是才值得验签名。
-        if !peer.direct.expects_pong(from, &pong.nonce) {
+        if !peer.direct.expects_pong(from, &pong.nonce, pong.size) {
             return;
         }
         let message = probe::Pong::signed_message(pong.src, pong.dst, &pong.nonce, pong.observed);
-        if i3t_crypto::verify(&peer.key, probe::Pong::PURPOSE, &message, &Signature::from_bytes(pong.signature)).is_err() {
+        if i3t_crypto::verify(&peer.key, pong.size.pong_purpose(), &message, &Signature::from_bytes(pong.signature)).is_err() {
             tracing::debug!(%from, src = %pong.src, "PONG 签名校验失败，已丢弃");
             return;
         }
@@ -124,10 +124,15 @@ impl Control {
             tracing::debug!(%from, src = %pong.src, observed = %pong.observed, "对端上报的观测地址不属于本节点，可能存在中间转发，已忽略该 PONG");
             return;
         }
+        if pong.size == probe::Size::Small {
+            let large = peer.direct.on_small_pong(from, &pong.nonce, now);
+            self.perform(pong.src, large);
+            return;
+        }
         if peer.direct.active().is_some_and(|(addr, _)| addr == from) {
             peer.slot.last_rx_direct.touch(&self.shared.clock);
         }
-        if let Some(Change::Up { addr }) = peer.direct.on_pong(from, &pong.nonce, now) {
+        if let Some(Change::Up { addr }) = peer.direct.on_large_pong(from, &pong.nonce, now) {
             tracing::debug!(peer = %pong.src, %addr, "直连地址验证通过");
         }
     }
@@ -147,15 +152,15 @@ impl Control {
         // 验签名之前就记下：这个间隔限的是验签名的次数，签名不对的也算一次。
         peer.probe.answered = Some(now);
         let message = probe::Ping::signed_message(ping.src, ping.dst, &ping.nonce);
-        if i3t_crypto::verify(&peer.key, probe::Ping::PURPOSE, &message, &Signature::from_bytes(ping.signature)).is_err() {
+        if i3t_crypto::verify(&peer.key, ping.size.ping_purpose(), &message, &Signature::from_bytes(ping.signature)).is_err() {
             tracing::debug!(peer = %from, "路径探测签名校验失败，已丢弃");
             return;
         }
         // 探测是经 relay 来的，没有"看到的来源地址"可报。
         let observed = SocketAddr::from(([0, 0, 0, 0], 0));
         let message = probe::Pong::signed_message(me, from, &ping.nonce, observed);
-        let signature = *self.key.sign(probe::Pong::PURPOSE, &message).as_bytes();
-        let pong = probe::Pong { src: me, dst: from, nonce: ping.nonce, observed, signature };
+        let signature = *self.key.sign(ping.size.pong_purpose(), &message).as_bytes();
+        let pong = probe::Pong { size: ping.size, src: me, dst: from, nonce: ping.nonce, observed, signature };
         peer.slot.send_frame(&self.shared, &pong.to_bytes());
     }
 
@@ -163,15 +168,23 @@ impl Control {
     pub(super) fn on_path_pong(&mut self, from: NodeId, pong: &probe::Pong, now: Instant) {
         let Some(peer) = self.peers.get_mut(&from) else { return };
         let path_probe = peer.probe.pending.is_some_and(|(nonce, _)| nonce == pong.nonce);
-        if pong.src != from || pong.dst != self.shared.me || !(path_probe || peer.local_leg.expects(&pong.nonce)) {
+        let expected = if path_probe {
+            peer.probe.size
+        } else if let Some(size) = peer.local_leg.expected_size(&pong.nonce) {
+            size
+        } else {
+            return;
+        };
+        if pong.size != expected || pong.src != from || pong.dst != self.shared.me {
             return;
         }
         let message = probe::Pong::signed_message(pong.src, pong.dst, &pong.nonce, pong.observed);
-        if i3t_crypto::verify(&peer.key, probe::Pong::PURPOSE, &message, &Signature::from_bytes(pong.signature)).is_err() {
+        if i3t_crypto::verify(&peer.key, pong.size.pong_purpose(), &message, &Signature::from_bytes(pong.signature)).is_err() {
             tracing::debug!(peer = %from, "路径探测应答签名校验失败，已丢弃");
             return;
         }
         if path_probe {
+            peer.probe.size = pong.size.alternate();
             peer.probe.pending = None;
             peer.probe.missed = 0;
             // 路径已恢复可达：清除此前因探测持续无响应且无备选路径时遗留的起因，避免后续常规切换误报为探测超时。
@@ -200,10 +213,10 @@ impl Control {
     pub(super) fn perform(&self, peer: NodeId, actions: impl IntoIterator<Item = Action>) {
         for action in actions {
             match action {
-                Action::Ping { to, nonce } => {
+                Action::Ping { to, nonce, size } => {
                     let message = probe::Ping::signed_message(self.shared.me, peer, &nonce);
-                    let signature = *self.key.sign(probe::Ping::PURPOSE, &message).as_bytes();
-                    let ping = probe::Ping { src: self.shared.me, dst: peer, nonce, signature };
+                    let signature = *self.key.sign(size.ping_purpose(), &message).as_bytes();
+                    let ping = probe::Ping { size, src: self.shared.me, dst: peer, nonce, signature };
                     self.shared.port.send_datagram(&ping.to_bytes(), to);
                 }
                 Action::Signal(signal) => self.shared.send_signal(peer, &signal),

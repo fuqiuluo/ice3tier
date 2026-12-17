@@ -223,6 +223,20 @@ fn is_request(data: &[u8]) -> bool {
     matches!(i3t_proto::Datagram::parse(data), Ok(i3t_proto::Datagram::Session(frame)) if frame.is_request())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backbone_link_losing_large_udp_packets_in_one_direction_uses_tcp() {
+    let (a, d, r1, r2) = (Node::start(1), Node::start(2), Node::start(7), Node::start(8));
+    let from = r1.addr();
+    r2.port.set_filter(Some(Arc::new(move |direction, peer, data: &[u8]| {
+        !(direction == Direction::Inbound && peer == from && data.len() >= 625)
+    })));
+    two_relay_chain(&a, &d, &r1, &r2, 2).await;
+    d.spawn_echo();
+    eventually("R1 和 R2 之间的骨干改走 TCP", 3 * SOON, || both_on_tcp(backbone_legs(&r1, &r2))).await;
+    echo_once(&a, &d, b"TCP backbone").await;
+    assert_eq!(a.route_to(&d), Route::Relay { relays: vec![r1.id, r2.id] });
+}
+
 #[test]
 fn a_backbone_link_whose_udp_works_in_one_direction_only_stays_on_its_tcp_and_no_session_moves() {
     mesh::with_backbone_udp_retry(
@@ -357,6 +371,15 @@ async fn a_node_does_not_build_routes_longer_than_the_network_allows() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_multi_hop_route_that_silently_stops_delivering_is_abandoned_and_the_stream_survives() {
+    check_multi_hop_failover(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_multi_hop_route_that_only_loses_large_forwarded_packets_is_abandoned() {
+    check_multi_hop_failover(true).await;
+}
+
+async fn check_multi_hop_failover(large_only: bool) {
     let (a, d) = (Node::start(1), Node::start(2));
     let (r1, r2, r3) = (Node::start(7), Node::start(8), Node::start(9));
     a.block(&[&d, &r2]);
@@ -379,8 +402,13 @@ async fn a_multi_hop_route_that_silently_stops_delivering_is_abandoned_and_the_s
     // 也没有谁能把"送不到"告诉 A。D 发给 A 的包照样到得了，所以光看"有没有收到对端的包"也看不出来。
     // A 靠经这条路径发的端到端探测发现，把从 R2 出的路径一条条放弃，最后换到备用的 R3。
     let lost_from = r2.addr();
-    d.port
-        .set_filter(Some(Arc::new(move |direction, peer, _: &[u8]| !(direction == i3t_underlay::Direction::Inbound && peer == lost_from))));
+    d.port.set_filter(Some(Arc::new(move |direction, peer, data: &[u8]| {
+        if direction != Direction::Inbound || peer != lost_from {
+            return true;
+        }
+        // 只丢转发的大包时，特意放行中转会话的大小保活，只有端到端探测能发现问题。
+        large_only && (data.len() < 625 || Frame::parse(data).is_some())
+    })));
     let noticed = Instant::now();
     // 还通的路是从 R3 出的那些（直接经 R3，或者先到 R1 再到 R3，代价差不多）。
     a.wait_route(&d, "从 R3 出", |route| matches!(route, Route::Relay { relays } if relays.last() == Some(&r3.id))).await;

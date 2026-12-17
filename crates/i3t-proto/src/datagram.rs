@@ -448,8 +448,8 @@ mod tests {
             session::Frame::Challenge(session::Challenge { nonce, cookie: [3; session::COOKIE_LEN] }),
             session::Frame::Auth(session::Auth { node: node(1), nonce, cookie: [3; 16], signature: [4; 64] }),
             session::Frame::Ok(session::Accepted { nonce, valid_for: 30, observed, signature: [4; 64] }),
-            session::Frame::Ping(session::Ping { node: node(1), nonce }),
-            session::Frame::Pong(session::Pong { nonce, observed }),
+            session::Frame::Ping(session::Ping { size: probe::Size::Small, node: node(1), nonce }),
+            session::Frame::Pong(session::Pong { size: probe::Size::Small, nonce, observed }),
             session::Frame::Error(session::Refused { reason: session::RefusalReason::NoSession, node: node(1) }),
         ];
         for frame in frames {
@@ -458,7 +458,7 @@ mod tests {
                 session::Frame::Challenge(challenge) => challenge.to_bytes().to_vec(),
                 session::Frame::Auth(auth) => auth.to_bytes().to_vec(),
                 session::Frame::Ok(ok) => ok.to_bytes(),
-                session::Frame::Ping(ping) => ping.to_bytes().to_vec(),
+                session::Frame::Ping(ping) => ping.to_bytes(),
                 session::Frame::Pong(pong) => pong.to_bytes(),
                 session::Frame::Error(refused) => refused.to_bytes().to_vec(),
             };
@@ -471,9 +471,9 @@ mod tests {
     fn probe_and_address_frames_are_classified_by_their_first_byte() {
         let nonce = [7; 8];
         let observed = "[2001:db8::1]:443".parse().unwrap();
-        let ping = probe::Ping { src: node(1), dst: node(2), nonce, signature: [4; 64] };
+        let ping = probe::Ping { size: probe::Size::Small, src: node(1), dst: node(2), nonce, signature: [4; 64] };
         assert_eq!(Datagram::parse(&ping.to_bytes()), Ok(Datagram::Probe(probe::Frame::Ping(ping))));
-        let pong = probe::Pong { src: node(2), dst: node(1), nonce, observed, signature: [4; 64] };
+        let pong = probe::Pong { size: probe::Size::Small, src: node(2), dst: node(1), nonce, observed, signature: [4; 64] };
         assert_eq!(Datagram::parse(&pong.to_bytes()), Ok(Datagram::Probe(probe::Frame::Pong(pong))));
 
         let query = addr::Query { nonce };

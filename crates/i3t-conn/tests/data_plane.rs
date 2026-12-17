@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{Node, Peer, SOON, Transfer, View, drain_reasons, echo_once, is_direct, is_none, is_relay};
-use i3t_conn::{Acceptor, Connector, DropReason, OpenError};
+use i3t_conn::{Acceptor, Connector, Direction, DropReason, OpenError};
 use i3t_model::control::Route;
 use i3t_model::netmap::Congestion;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -50,6 +50,44 @@ async fn two_nodes_with_known_endpoints_exchange_a_stream_directly() {
     assert_eq!(a.endpoint.endpoints(), [a.addr()], "绑定在具体地址上时，候选端点就是它");
 }
 
+/// #127：A → B 全通，B → A 只有小包能到，两个方向的小包探测都有回答。
+fn drop_large_replies(a: &Node, b: &Node) {
+    let from = b.addr();
+    a.set_filter(Some(Arc::new(move |direction, peer, data| !(direction == Direction::Inbound && peer == from && data.len() >= 625))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_path_that_loses_large_packets_in_one_direction_never_verifies() {
+    let (a, b) = (Node::start(1), Node::start(2));
+    drop_large_replies(&a, &b);
+    a.apply(&View { peers: &[Peer::direct(&b)], ..View::default() });
+    b.apply(&View { peers: &[Peer::direct(&a)], ..View::default() });
+    b.spawn_echo();
+
+    assert_eq!(a.endpoint.open(b.id).await.unwrap_err(), OpenError::NoRoute(b.id));
+    assert!(is_none(&a.route_to(&b)) && is_none(&b.route_to(&a)));
+    a.unblock();
+    a.wait_route(&b, "直连恢复", is_direct).await;
+    b.wait_route(&a, "直连恢复", is_direct).await;
+    echo_once(&a, &b, b"recovered").await;
+    assert!(is_direct(&a.route_to(&b)) && is_direct(&b.route_to(&a)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verified_direct_path_falls_back_to_relay_when_only_large_replies_stop_arriving() {
+    let (a, r, b) = (Node::start(1), Node::start(9), Node::start(2));
+    through_relay(&a, &r, &b, true, None).await;
+    b.spawn_echo();
+    a.wait_route(&b, "直连", is_direct).await;
+    b.wait_route(&a, "直连", is_direct).await;
+
+    drop_large_replies(&a, &b);
+    a.wait_route(&b, "经 relay", is_relay).await;
+    b.wait_route(&a, "经 relay", is_relay).await;
+    echo_once(&a, &b, b"through relay").await;
+    assert!(is_relay(&a.route_to(&b)) && is_relay(&b.route_to(&a)));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_works_through_a_relay_over_udp_when_there_is_no_direct_path() {
     let (a, r, b) = (Node::start(1), Node::start(9), Node::start(2));
@@ -66,6 +104,38 @@ async fn a_stream_works_through_a_relay_over_udp_when_there_is_no_direct_path() 
     assert_eq!(a.endpoint.attached().iter().map(|attachment| attachment.relay).collect::<Vec<_>>(), [r.id]);
     // relay 把它看到的地址告诉了节点。
     assert_eq!(a.endpoint.endpoints(), [a.addr()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_only_returns_small_udp_packets_is_used_over_tcp() {
+    let (a, r, b) = (Node::start(1), Node::start(9), Node::start(2));
+    drop_large_replies(&a, &r);
+    let mut changes = a.endpoint.route_changes();
+    through_relay(&a, &r, &b, false, Some("relay_only")).await;
+    b.spawn_echo();
+
+    echo_once(&a, &b, b"relay over TCP").await;
+    let reasons = drain_reasons(&mut changes, &b);
+    assert!(reasons.iter().any(|reason| reason.contains("TCP")), "{reasons:?}");
+    assert!(!reasons.iter().any(|reason| reason.contains("UDP")), "{reasons:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attached_relay_switches_to_tcp_when_large_udp_replies_stop_arriving() {
+    let (a, r, b) = (Node::start(1), Node::start(9), Node::start(2));
+    let mut changes = a.endpoint.route_changes();
+    through_relay(&a, &r, &b, false, Some("relay_only")).await;
+    b.spawn_echo();
+    echo_once(&a, &b, b"relay over UDP").await;
+    assert!(drain_reasons(&mut changes, &b).iter().any(|reason| reason.contains("UDP")));
+
+    drop_large_replies(&a, &r);
+    let started = Instant::now();
+    while !drain_reasons(&mut changes, &b).iter().any(|reason| reason.contains("TCP")) {
+        assert!(started.elapsed() < 3 * SOON, "仅小包通时应放弃 UDP 会话");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    echo_once(&a, &b, b"relay over TCP").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

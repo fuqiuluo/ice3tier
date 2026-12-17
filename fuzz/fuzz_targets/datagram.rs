@@ -78,7 +78,7 @@ fn session_bytes(frame: session::Frame) -> Vec<u8> {
         session::Frame::Challenge(challenge) => challenge.to_bytes().to_vec(),
         session::Frame::Auth(auth) => auth.to_bytes().to_vec(),
         session::Frame::Ok(accepted) => accepted.to_bytes(),
-        session::Frame::Ping(ping) => ping.to_bytes().to_vec(),
+        session::Frame::Ping(ping) => ping.to_bytes(),
         session::Frame::Pong(pong) => pong.to_bytes(),
         // ERROR 的回显不在解析出来的值里，编码时补的是 0：只比较解析出来的部分。
         session::Frame::Error(refused) => refused.to_bytes().to_vec(),
@@ -87,9 +87,9 @@ fn session_bytes(frame: session::Frame) -> Vec<u8> {
 
 fn probe_bytes(frame: &probe::Frame) -> Vec<u8> {
     match frame {
-        probe::Frame::Ping(ping) => ping.to_bytes().to_vec(),
+        probe::Frame::Ping(ping) => ping.to_bytes(),
         probe::Frame::Pong(pong) => pong.to_bytes(),
-        probe::Frame::TestPing(ping) => ping.to_bytes().to_vec(),
+        probe::Frame::TestPing(ping) => ping.to_bytes(),
         probe::Frame::TestPong(pong) => pong.to_bytes(),
     }
 }

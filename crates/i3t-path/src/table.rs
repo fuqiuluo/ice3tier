@@ -717,7 +717,13 @@ mod tests {
         let (shared, _receivers) = shared_with_queues();
         let from: SocketAddr = "203.0.113.9:4000".parse().unwrap();
         let probe = || {
-            let ping = i3t_proto::probe::Ping { src: NodeId::new(2).unwrap(), dst: shared.me, nonce: [1; 8], signature: [0; 64] };
+            let ping = i3t_proto::probe::Ping {
+                size: i3t_proto::probe::Size::Small,
+                src: NodeId::new(2).unwrap(),
+                dst: shared.me,
+                nonce: [1; 8],
+                signature: [0; 64],
+            };
             Inbound::Probe(i3t_proto::probe::Frame::Ping(ping))
         };
         assert!(shared.queue_frame(from, probe()));

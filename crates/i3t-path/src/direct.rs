@@ -3,7 +3,8 @@
 //! 这里是一台不做 I/O 的状态机：外面告诉它时间和收到了什么，它回答该发什么、直连现在可不可用。
 //! 签名和验签都在外面做，交进来的 PING / PONG 都是已经验过签名的。
 //!
-//! 一个地址要先验证才能用：向它发 PING，收到带着同一个随机数的 PONG。验证过的地址每 5 秒再探测一次，
+//! 一个地址要先验证才能用：小包往返打通后，再用 1200 字节的探测确认两个方向都能传 QUIC 握手包。
+//! 大包只发往回答过本端小包的地址，避免向伪造的来源地址发大包。验证过的地址每 5 秒交替探测大小包，
 //! 连续超时或者丢得太多就判为不可用。没有可用地址时按固定的节奏重试：每次尝试向所有候选地址发几轮 PING，
 //! 并且发信令请对端同时向本端发，这就是打洞。
 //!
@@ -27,6 +28,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use i3t_model::control::{RouteHint, Signal};
+use i3t_proto::probe::Size;
 use i3t_proto::session::Nonce;
 use i3t_underlay::ifaddr;
 
@@ -93,7 +95,7 @@ pub(crate) struct Policy<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     /// 向 `to` 发一个带这个随机数的 PING。
-    Ping { to: SocketAddr, nonce: Nonce },
+    Ping { to: SocketAddr, nonce: Nonce, size: Size },
     /// 把这条信令送给对端。
     Signal(Signal),
 }
@@ -154,7 +156,7 @@ struct Candidate {
     reported: bool,
     /// 最近一次从任何来源得知这个地址。
     refreshed: Instant,
-    /// 最近一次本端发往这个地址的 PING 得到了对端签了名的回答。
+    /// 最近一次本端发往这个地址的大 PING 得到了对端签了名的大 PONG。
     proven: Option<Instant>,
     /// 最近一次从这个地址收到对端签了名的 PING。
     pinged: Option<Instant>,
@@ -195,6 +197,7 @@ impl Candidate {
 struct Pending {
     nonce: Nonce,
     addr: SocketAddr,
+    size: Size,
     sent: Instant,
     /// 发送该探测时正处于打洞协商轮次中（近期收到过对端打洞信令）。若收到应答则判定为打洞成功
     /// （除非对端此前已主动探测到本端，见 [`Candidate::unsolicited`]）；否则判定为对端地址直接可达。
@@ -208,9 +211,10 @@ struct Active {
     /// 最近一次得到回答。
     confirmed: Instant,
     last_probe: Instant,
-    /// 在等回答的那个保活探测是什么时候发的。
-    awaiting: Option<Instant>,
-    timeouts: u8,
+    /// 本轮保活及重试的随机数和发送时刻，最多 MAX_TIMEOUTS 个。任一应答匹配即结束整轮。
+    awaiting: Vec<(Nonce, Instant)>,
+    /// 同一轮保活始终使用同一种大小。
+    ping_size: Size,
     /// 最近几次保活探测是不是丢了。
     history: VecDeque<bool>,
     /// 给选路用的延迟、抖动和丢包估计。保活和探测包列的结果都记在这里。
@@ -231,14 +235,25 @@ impl Active {
             rtt: Rtt::new(sample),
             confirmed: now,
             last_probe: now,
-            awaiting: None,
-            timeouts: 0,
+            awaiting: Vec::with_capacity(usize::from(MAX_TIMEOUTS)),
+            ping_size: Size::Large,
             history: VecDeque::new(),
             estimate,
             train: Train::new(),
             punched,
             since: now,
         }
+    }
+
+    fn keepalive_sent(&self, nonce: &Nonce, size: Size) -> Option<Instant> {
+        if size != self.ping_size {
+            return None;
+        }
+        self.awaiting.iter().find_map(|(pending, sent)| (pending == nonce).then_some(*sent))
+    }
+
+    fn expects(&self, nonce: &Nonce, size: Size) -> bool {
+        self.keepalive_sent(nonce, size).is_some() || self.train.expected_size(nonce) == Some(size)
     }
 
     fn record(&mut self, lost: bool) {
@@ -441,7 +456,7 @@ impl DirectPath {
             return None;
         }
         let coordinated = self.signalled_recently(now);
-        Some(self.probe(addr, coordinated, now))
+        Some(self.probe(addr, Size::Small, coordinated, now))
     }
 
     /// 在用的直连地址和到它的延迟。
@@ -465,9 +480,9 @@ impl DirectPath {
         self.candidates_changed();
     }
 
-    /// 在用的地址是不是可疑：有保活探测没有得到回答。
+    /// 在用的地址是不是可疑：本轮保活已超时重试。
     pub(crate) fn in_doubt(&self) -> bool {
-        self.active.as_ref().is_some_and(|active| active.timeouts > 0)
+        self.active.as_ref().is_some_and(|active| active.awaiting.len() > 1)
     }
 
     /// 可以认作"这个对端发来的连接包"的来源地址：本端验证过的，加上刚收到过对端签了名的 PING 的。
@@ -550,7 +565,7 @@ impl DirectPath {
     }
 
     /// 从 `from` 收到了对端的 PING（签名已经验过，PONG 由外面去回）。返回要不要向 `from` 发一个反方向的 PING。
-    pub(crate) fn on_ping(&mut self, from: SocketAddr, now: Instant) -> Option<Action> {
+    pub(crate) fn on_ping(&mut self, from: SocketAddr, size: Size, now: Instant) -> Option<Action> {
         self.learn(from, now);
         let quiet = |at: Option<Instant>| at.is_none_or(|at| now.saturating_duration_since(at) >= PENDING_TTL);
         let in_round = !quiet(self.signalled);
@@ -566,7 +581,8 @@ impl DirectPath {
         if !in_round && quiet(candidate.probed) {
             candidate.unsolicited = Some(now);
         }
-        if in_use {
+        // 大包可能是上一轮验证的第二步，抵达时已过反向探测间隔。照常记录来源，只让小包发起反向验证。
+        if in_use || size == Size::Large {
             return None;
         }
         // 该地址因丢包过高正处于暂避期，无需发送反向验证（但其数据包在 `pinged` 有效期内仍被接纳）。
@@ -580,45 +596,71 @@ impl DirectPath {
             return None;
         }
         candidate.reverse_probed = Some(now);
-        Some(self.probe(from, coordinated, now))
+        Some(self.probe(from, Size::Small, coordinated, now))
     }
 
     /// 检查是否向 `from` 发送过带该随机数的 PING 且仍在等待应答（验签前预过滤，避免无效验签开销）。
-    pub(crate) fn expects_pong(&self, from: SocketAddr, nonce: &Nonce) -> bool {
-        self.pending.iter().any(|pending| pending.nonce == *nonce && pending.addr == from)
-            || self.active.as_ref().is_some_and(|active| active.addr == from && active.train.expects(nonce))
+    pub(crate) fn expects_pong(&self, from: SocketAddr, nonce: &Nonce, size: Size) -> bool {
+        self.pending_index(from, nonce, size).is_some()
+            || self.active.as_ref().is_some_and(|active| active.addr == from && active.expects(nonce, size))
     }
 
-    /// 处理来自 `from` 且已验签的 PONG。若随机数与发往 `from` 的任一待应答 PING 均不匹配，则忽略。
-    pub(crate) fn on_pong(&mut self, from: SocketAddr, nonce: &Nonce, now: Instant) -> Option<Change> {
-        // 探测包列里的回答只用来估丢包和延迟，也算这个地址还活着的证明。
-        if let Some(active) = &mut self.active
-            && active.addr == from
-            && active.train.on_reply(nonce, now, &mut active.estimate)
-        {
+    fn pending_index(&self, from: SocketAddr, nonce: &Nonce, size: Size) -> Option<usize> {
+        self.pending.iter().position(|pending| pending.nonce == *nonce && pending.addr == from && pending.size == size)
+    }
+
+    /// 在用地址的探测不参与候选验证。探测包列只计入质量，不能重置保活超时。
+    fn on_active_pong(&mut self, from: SocketAddr, nonce: &Nonce, size: Size, now: Instant) -> bool {
+        let Some(active) = self.active.as_mut().filter(|active| active.addr == from) else { return false };
+        let Some(sent) = active.keepalive_sent(nonce, size) else {
+            active.train.on_reply(&(*nonce, size), now, &mut active.estimate);
+            return true;
+        };
+        let sample = now.saturating_duration_since(sent);
+        if sample <= PENDING_TTL {
+            active.rtt.update(sample);
+            active.estimate.sample(sample, now);
             active.confirmed = now;
-            self.prove(from, now);
+            active.awaiting.clear();
+            active.ping_size = size.alternate();
+            active.record(false);
+            if let Some(candidate) = self.candidate_mut(from) {
+                candidate.proven = Some(now);
+            }
+        }
+        true
+    }
+
+    /// 候选的小包回答触发同一地址的大包验证。另取随机数，独立计时，避免把两次往返相加当成 RTT。
+    pub(crate) fn on_small_pong(&mut self, from: SocketAddr, nonce: &Nonce, now: Instant) -> Option<Action> {
+        if self.on_active_pong(from, nonce, Size::Small, now) {
             return None;
         }
-        let index = self.pending.iter().position(|pending| pending.nonce == *nonce && pending.addr == from)?;
+        let index = self.pending_index(from, nonce, Size::Small)?;
+        let answered = self.pending.remove(index)?;
+        if now.saturating_duration_since(answered.sent) > PENDING_TTL || self.is_shunned(from, now) {
+            return None;
+        }
+        Some(self.probe(from, Size::Large, answered.coordinated, now))
+    }
+
+    /// 只有大包往返通过才能启用直连。
+    pub(crate) fn on_large_pong(&mut self, from: SocketAddr, nonce: &Nonce, now: Instant) -> Option<Change> {
+        if self.on_active_pong(from, nonce, Size::Large, now) {
+            return None;
+        }
+        let index = self.pending_index(from, nonce, Size::Large)?;
         let answered = self.pending.remove(index)?;
         let sample = now.saturating_duration_since(answered.sent);
+        if sample > PENDING_TTL {
+            return None;
+        }
         // 探测发出后，该地址可能已被其他候选淘汰。对端签名的应答是最强证明，因此重新记录；
         // 若无法写入（候选表已满且均为对端上报的地址）则放弃使用，因为收包仅接受候选表中的地址。
         self.learn(from, now);
         self.candidate_mut(from)?.proven = Some(now);
         let shunned = self.is_shunned(from, now);
         match &mut self.active {
-            Some(active) if active.addr == from => {
-                active.rtt.update(sample);
-                active.estimate.sample(sample, now);
-                active.confirmed = now;
-                active.timeouts = 0;
-                if active.awaiting.take().is_some() {
-                    active.record(false);
-                }
-                None
-            }
             // 局域网直连无条件优先：已经在用公网地址时，局域网地址验证通过就换过去。别的情况先到先得。
             Some(active) if !ifaddr::is_private(from.ip()) || ifaddr::is_private(active.addr.ip()) => None,
             // 因丢包过高处于暂避期的地址：忽略其延迟返回的旧探测应答。
@@ -627,6 +669,7 @@ impl DirectPath {
                 let unsolicited = self.candidates.iter().any(|candidate| {
                     candidate.addr == from && candidate.unsolicited.is_some_and(|at| now.saturating_duration_since(at) < PENDING_TTL)
                 });
+                self.pending.retain(|pending| pending.addr != from);
                 self.active = Some(Active::new(from, sample, answered.coordinated && !unsolicited, now));
                 self.punch = Punch::Idle;
                 self.failure = None;
@@ -661,14 +704,12 @@ impl DirectPath {
     fn maintain(&mut self, now: Instant, policy: &Policy<'_>, step: &mut Step) {
         let Some(active) = &mut self.active else { return };
         let since_probe = now.saturating_duration_since(active.last_probe);
-        let due = match active.awaiting {
-            Some(sent) if now.saturating_duration_since(sent) < active.rtt.probe_timeout() => false,
+        let due = match active.awaiting.last() {
+            Some(_) if since_probe < active.rtt.probe_timeout() => false,
             Some(_) => {
-                active.awaiting = None;
-                active.timeouts += 1;
                 active.record(true);
                 active.estimate.lost();
-                let verdict = if active.timeouts >= MAX_TIMEOUTS {
+                let verdict = if active.awaiting.len() >= usize::from(MAX_TIMEOUTS) {
                     Some(DownReason::Timeouts)
                 } else if active.too_lossy() {
                     Some(DownReason::Loss)
@@ -695,13 +736,12 @@ impl DirectPath {
             None => since_probe >= PROBE_INTERVAL || (policy.silent && since_probe >= SILENCE),
         };
         if due {
-            let addr = active.addr;
-            active.awaiting = Some(now);
+            let nonce = i3t_underlay::random_bytes();
+            active.awaiting.push((nonce, now));
             active.last_probe = now;
-            let coordinated = self.signalled_recently(now);
-            step.actions.push(self.probe(addr, coordinated, now));
-        } else if let Some(nonce) = active.train.poll(now, policy.train, active.rtt.probe_timeout(), &mut active.estimate) {
-            step.actions.push(Action::Ping { to: active.addr, nonce });
+            step.actions.push(Action::Ping { to: active.addr, nonce, size: active.ping_size });
+        } else if let Some((nonce, size)) = active.train.poll(now, policy.train, active.rtt.probe_timeout(), &mut active.estimate) {
+            step.actions.push(Action::Ping { to: active.addr, nonce, size });
         }
     }
 
@@ -741,7 +781,7 @@ impl DirectPath {
     fn volley(&mut self, now: Instant) -> Vec<Action> {
         let targets: Vec<SocketAddr> = self.candidates.iter().map(|candidate| candidate.addr).collect();
         let coordinated = self.signalled_recently(now);
-        targets.into_iter().map(|addr| self.probe(addr, coordinated, now)).collect()
+        targets.into_iter().map(|addr| self.probe(addr, Size::Small, coordinated, now)).collect()
     }
 
     /// 刚从对端收到过打洞信令：现在发的探测在打洞的那一轮里。
@@ -749,7 +789,7 @@ impl DirectPath {
         self.signalled.is_some_and(|signalled| now.saturating_duration_since(signalled) < PENDING_TTL)
     }
 
-    fn probe(&mut self, to: SocketAddr, coordinated: bool, now: Instant) -> Action {
+    fn probe(&mut self, to: SocketAddr, size: Size, coordinated: bool, now: Instant) -> Action {
         let nonce: Nonce = i3t_underlay::random_bytes();
         if self.pending.len() == MAX_PENDING {
             self.pending.pop_front();
@@ -757,8 +797,8 @@ impl DirectPath {
         if let Some(candidate) = self.candidate_mut(to) {
             candidate.probed = Some(now);
         }
-        self.pending.push_back(Pending { nonce, addr: to, sent: now, coordinated });
-        Action::Ping { to, nonce }
+        self.pending.push_back(Pending { nonce, addr: to, size, sent: now, coordinated });
+        Action::Ping { to, nonce, size }
     }
 
     /// 判断是否允许向 `addr` 发送探测。对端上报的端点与信令可能包含任意地址，不可发送或不合法的地址将被过滤。
@@ -826,12 +866,6 @@ impl DirectPath {
         true
     }
 
-    fn prove(&mut self, addr: SocketAddr, now: Instant) {
-        if let Some(candidate) = self.candidate_mut(addr) {
-            candidate.proven = Some(now);
-        }
-    }
-
     fn candidate_mut(&mut self, addr: SocketAddr) -> Option<&mut Candidate> {
         self.candidates.iter_mut().find(|candidate| candidate.addr == addr)
     }
@@ -879,11 +913,29 @@ mod tests {
     }
 
     fn pings(actions: &[Action]) -> Vec<(SocketAddr, Nonce)> {
-        actions.iter().filter_map(|action| if let Action::Ping { to, nonce } = action { Some((*to, *nonce)) } else { None }).collect()
+        actions.iter().filter_map(|action| if let Action::Ping { to, nonce, .. } = action { Some((*to, *nonce)) } else { None }).collect()
     }
 
     fn signals(actions: &[Action]) -> Vec<&Signal> {
         actions.iter().filter_map(|action| if let Action::Signal(signal) = action { Some(signal) } else { None }).collect()
+    }
+
+    impl DirectPath {
+        fn answer_keepalive(&mut self, from: SocketAddr, nonce: &Nonce, now: Instant) {
+            let size = self.active.as_ref().unwrap().ping_size;
+            assert!(self.expects_pong(from, nonce, size));
+            assert!(self.on_active_pong(from, nonce, size, now));
+        }
+
+        /// 模拟两次成功的往返。小包立即回答，大包在 `now` 回答，便于指定选路用的 RTT。
+        fn verify(&mut self, from: SocketAddr, nonce: &Nonce, now: Instant) -> Option<Change> {
+            let sent = self.pending[self.pending_index(from, nonce, Size::Small).unwrap()].sent;
+            let Some(Action::Ping { to, nonce, size: Size::Large }) = self.on_small_pong(from, nonce, sent) else {
+                panic!("小包通过后应验证大包")
+            };
+            assert_eq!(to, from);
+            self.on_large_pong(from, &nonce, now)
+        }
     }
 
     /// 一条已经验证通过的直连，返回它和验证通过的时刻。
@@ -894,7 +946,7 @@ mod tests {
         let step = path.poll(start, &policy(&[]));
         let (to, nonce) = pings(&step.actions)[0];
         let up = start + 20 * MS;
-        assert_eq!(path.on_pong(to, &nonce, up), Some(Change::Up { addr: peer }));
+        assert_eq!(path.verify(to, &nonce, up), Some(Change::Up { addr: peer }));
         (path, up)
     }
 
@@ -961,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn a_candidate_becomes_usable_only_after_a_matching_pong() {
+    fn a_candidate_needs_both_round_trips_at_the_same_address() {
         let start = Instant::now();
         let peer = addr("203.0.113.7:20330");
         let local = [addr("198.51.100.1:20330")];
@@ -975,14 +1027,40 @@ mod tests {
         assert_eq!(to, peer);
         assert_eq!(path.active(), None, "发了 PING 还不算验证过");
 
-        assert_eq!(path.on_pong(peer, &[0; 8], start + 10 * MS), None, "随机数不对");
-        assert_eq!(path.on_pong(addr("203.0.113.8:20330"), &nonce, start + 10 * MS), None, "不是从被问的地址来的");
+        assert_eq!(path.on_small_pong(peer, &[0; 8], start + 10 * MS), None, "随机数不对");
+        assert_eq!(path.on_small_pong(addr("203.0.113.8:20330"), &nonce, start + 10 * MS), None, "不是从被问的地址来的");
         assert_eq!(path.active(), None);
 
-        assert_eq!(path.on_pong(peer, &nonce, start + 30 * MS), Some(Change::Up { addr: peer }));
+        assert_eq!(path.on_large_pong(peer, &nonce, start + 10 * MS), None, "大包不能替小包作答");
+        let Some(Action::Ping { to, nonce: large, size: Size::Large }) = path.on_small_pong(peer, &nonce, start + 20 * MS) else {
+            panic!("应继续验证大包")
+        };
+        assert_eq!(to, peer);
+        assert_ne!(large, nonce);
+        assert_eq!(path.on_small_pong(peer, &nonce, start + 21 * MS), None, "重放不再引出大包");
+        assert_eq!(path.on_small_pong(peer, &large, start + 22 * MS), None, "小包不能替大包作答");
+        assert_eq!(path.on_large_pong(addr("203.0.113.8:20330"), &large, start + 23 * MS), None);
+        assert_eq!(path.active(), None);
+        assert_eq!(path.sources(start + 24 * MS).count(), 0);
+        assert_eq!(path.on_large_pong(peer, &large, start + 50 * MS), Some(Change::Up { addr: peer }));
         let (active, rtt) = path.active().unwrap();
         assert_eq!((active, rtt.get()), (peer, 30 * MS));
-        assert_eq!(path.on_pong(peer, &nonce, start + 40 * MS), None, "同一个 PONG 不能用两次");
+        assert_eq!(path.on_large_pong(peer, &large, start + 60 * MS), None, "同一个 PONG 不能用两次");
+    }
+
+    #[test]
+    fn expired_replies_cannot_start_or_complete_large_validation_between_ticks() {
+        let now = Instant::now();
+        let peer = addr("203.0.113.7:20330");
+        let mut path = DirectPath::new();
+        let Some(Action::Ping { nonce, .. }) = path.on_ping(peer, Size::Small, now) else { panic!("应反向验证") };
+        let late = now + PENDING_TTL + MS;
+        assert_eq!(path.on_small_pong(peer, &nonce, late), None);
+
+        let Some(Action::Ping { nonce, .. }) = path.on_ping(peer, Size::Small, late) else { panic!("应重新验证") };
+        let Some(Action::Ping { nonce, .. }) = path.on_small_pong(peer, &nonce, late) else { panic!("应继续验证大包") };
+        assert_eq!(path.on_large_pong(peer, &nonce, late + PENDING_TTL + MS), None);
+        assert_eq!(path.active(), None);
     }
 
     #[test]
@@ -1058,9 +1136,38 @@ mod tests {
         let [(to, nonce)] = pings(&step.actions)[..] else { panic!("该发保活探测了：{step:?}") };
         assert_eq!(to, peer);
         assert!(signals(&step.actions).is_empty(), "保活不发信令");
-        assert_eq!(path.on_pong(peer, &nonce, up + PROBE_INTERVAL + 10 * MS), None);
+        assert_eq!(path.on_large_pong(peer, &nonce, up + PROBE_INTERVAL + 10 * MS), None);
         assert!(!path.in_doubt());
         assert!(path.poll(up + PROBE_INTERVAL + 20 * MS, &policy).actions.is_empty());
+        let step = path.poll(up + PROBE_INTERVAL * 2, &policy);
+        let [Action::Ping { size: Size::Small, nonce, .. }] = step.actions.as_slice() else { panic!("{step:?}") };
+        assert_eq!(path.on_small_pong(peer, nonce, up + PROBE_INTERVAL * 2 + 10 * MS), None);
+        assert!(matches!(path.poll(up + PROBE_INTERVAL * 3, &policy).actions.as_slice(), [Action::Ping { size: Size::Large, .. }]));
+    }
+
+    #[test]
+    fn small_train_replies_cannot_keep_a_path_alive_when_large_probes_time_out() {
+        let peer = addr("203.0.113.7:20330");
+        let (mut path, up) = established(peer);
+        let training = Policy { train: true, ..policy(&[]) };
+        let mut now = up + PROBE_INTERVAL;
+        let timeout = path.active().unwrap().1.probe_timeout();
+        for _ in 0..MAX_TIMEOUTS {
+            let step = path.poll(now, &training);
+            let [Action::Ping { size: Size::Large, nonce, .. }] = step.actions.as_slice() else { panic!("{step:?}") };
+            assert!(!path.expects_pong(peer, nonce, Size::Small));
+            assert_eq!(path.on_small_pong(peer, nonce, now + MS), None);
+            for delay in [50, 100] {
+                let step = path.poll(now + delay * MS, &training);
+                let [Action::Ping { size, nonce, .. }] = step.actions.as_slice() else { panic!("{step:?}") };
+                if *size == Size::Small {
+                    assert_eq!(path.on_small_pong(peer, nonce, now + (delay + 10) * MS), None);
+                }
+            }
+            assert_eq!(path.active.as_ref().unwrap().confirmed, up);
+            now += timeout;
+        }
+        assert_eq!(path.poll(now, &training).change, Some(Change::Down { reason: DownReason::Timeouts }));
     }
 
     #[test]
@@ -1078,7 +1185,7 @@ mod tests {
             assert_eq!(step.change, None);
             assert_eq!(pings(&step.actions).len(), 1, "超时之后立刻再问，不等 5 秒");
             assert!(path.in_doubt());
-            assert_eq!(path.active.as_ref().unwrap().timeouts, expected_timeouts);
+            assert_eq!(path.active.as_ref().unwrap().awaiting.len(), usize::from(expected_timeouts) + 1);
         }
         now += timeout;
         let step = path.poll(now, &policy);
@@ -1086,6 +1193,29 @@ mod tests {
         assert_eq!(path.active(), None);
         assert_eq!(pings(&step.actions).len(), 1, "同一步里就开始重新验证");
         assert!(matches!(path.punch, Punch::Attempt { round: 0, .. }));
+    }
+
+    #[test]
+    fn a_late_keepalive_reply_after_a_retry_completes_its_round_once() {
+        let peer = addr("203.0.113.7:20330");
+        let (mut path, up) = established(peer);
+        let policy = policy(&[]);
+        let sent = up + PROBE_INTERVAL;
+        let first = pings(&path.poll(sent, &policy).actions)[0].1;
+        let retry = pings(&path.poll(sent + 300 * MS, &policy).actions)[0].1;
+        assert!(path.in_doubt());
+        assert!(!path.expects_pong(peer, &first, Size::Small));
+        assert!(path.expects_pong(peer, &first, Size::Large));
+        assert_eq!(path.on_large_pong(peer, &first, sent + 400 * MS), None);
+        assert!(!path.in_doubt());
+        let mut expected = Rtt::new(20 * MS);
+        expected.update(400 * MS);
+        assert_eq!(path.active(), Some((peer, expected)), "按原包的发送时刻计算 RTT");
+        assert!(!path.expects_pong(peer, &first, Size::Large));
+        assert!(!path.expects_pong(peer, &retry, Size::Large));
+        assert!(path.poll(sent + 900 * MS, &policy).actions.is_empty());
+        let next = path.poll(sent + 300 * MS + PROBE_INTERVAL, &policy);
+        assert!(matches!(next.actions.as_slice(), [Action::Ping { size: Size::Small, .. }]));
     }
 
     #[test]
@@ -1100,7 +1230,7 @@ mod tests {
         let retry = path.poll(now, &policy);
         let (_, nonce) = pings(&retry.actions)[0];
         assert!(path.in_doubt());
-        assert_eq!(path.on_pong(peer, &nonce, now + 5 * MS), None);
+        assert_eq!(path.on_large_pong(peer, &nonce, now + 5 * MS), None);
         assert!(!path.in_doubt());
         assert_eq!(path.active().map(|(addr, _)| addr), Some(peer));
     }
@@ -1116,7 +1246,7 @@ mod tests {
             let step = path.poll(now, &policy);
             let (_, nonce) = pings(&step.actions)[0];
             if round % 2 == 0 {
-                path.on_pong(peer, &nonce, now + 5 * MS);
+                path.answer_keepalive(peer, &nonce, now + 5 * MS);
                 continue;
             }
             now += path.active().unwrap().1.probe_timeout();
@@ -1127,7 +1257,7 @@ mod tests {
                 return (path, now, nonce);
             }
             let (_, nonce) = pings(&step.actions)[0];
-            path.on_pong(peer, &nonce, now + 5 * MS);
+            path.answer_keepalive(peer, &nonce, now + 5 * MS);
         }
         panic!("三分之一的丢包率早该判掉了");
     }
@@ -1159,7 +1289,7 @@ mod tests {
                 assert_eq!(step.change, None);
                 nonce = pings(&step.actions)[0].1;
             }
-            path.on_pong(peer, &nonce, now + 5 * MS);
+            path.answer_keepalive(peer, &nonce, now + 5 * MS);
         }
         assert_eq!(path.active().map(|(addr, _)| addr), Some(peer));
     }
@@ -1171,10 +1301,10 @@ mod tests {
         let policy = policy(&[]);
 
         // 判掉之前发的探测这时才答回来。
-        assert_eq!(path.on_pong(peer, &unanswered, down + 10 * MS), None);
+        assert_eq!(path.on_large_pong(peer, &unanswered, down + 10 * MS), None);
         // 对端的直连还在，它的保活 PING 照常来：不引出反向验证，它发来的包照样认。
         let later = down + Duration::from_secs(1);
-        assert_eq!(path.on_ping(peer, later), None);
+        assert_eq!(path.on_ping(peer, Size::Small, later), None);
         assert_eq!(path.sources(later).collect::<Vec<_>>(), [peer]);
         // 对端请本端一起打洞：回答它，但不跟着去试。
         let actions = path.on_signal(&Signal::PunchRequest { endpoints: vec![peer] }, later, &policy);
@@ -1187,7 +1317,7 @@ mod tests {
         let retry = down + PUNCH_IDLE_RETRY;
         let step = path.poll(retry, &policy);
         let (to, nonce) = pings(&step.actions)[0];
-        assert_eq!(path.on_pong(to, &nonce, retry + 20 * MS), Some(Change::Up { addr: peer }));
+        assert_eq!(path.verify(to, &nonce, retry + 20 * MS), Some(Change::Up { addr: peer }));
     }
 
     #[test]
@@ -1196,11 +1326,11 @@ mod tests {
         let moved = addr("203.0.113.7:40000");
         let (mut path, down, _) = taken_down_for_loss(peer);
         let at = down + Duration::from_secs(3);
-        let Some(Action::Ping { to, nonce }) = path.on_ping(moved, at) else {
+        let Some(Action::Ping { to, nonce, size: Size::Small }) = path.on_ping(moved, Size::Small, at) else {
             panic!("对端从新地址来的探测应该引出反向验证")
         };
         assert_eq!(to, moved);
-        assert_eq!(path.on_pong(moved, &nonce, at + 20 * MS), Some(Change::Up { addr: moved }));
+        assert_eq!(path.verify(moved, &nonce, at + 20 * MS), Some(Change::Up { addr: moved }));
     }
 
     #[test]
@@ -1212,7 +1342,7 @@ mod tests {
         assert!(path.set_reported(&[peer, addr("203.0.113.8:20330")], at));
         let step = path.poll(at, &policy);
         let (_, nonce) = pings(&step.actions).into_iter().find(|(to, _)| *to == peer).expect("两个候选都该探测");
-        assert_eq!(path.on_pong(peer, &nonce, at + 20 * MS), Some(Change::Up { addr: peer }), "候选变了就从头来，原来那个地址也算数");
+        assert_eq!(path.verify(peer, &nonce, at + 20 * MS), Some(Change::Up { addr: peer }), "候选变了就从头来，原来那个地址也算数");
     }
 
     #[test]
@@ -1231,15 +1361,17 @@ mod tests {
         let mut path = DirectPath::new();
         assert_eq!(path.sources(start).count(), 0);
 
-        let Some(Action::Ping { to, nonce }) = path.on_ping(from, start) else { panic!("应该反过来验证这个地址") };
+        let Some(Action::Ping { to, nonce, size: Size::Small }) = path.on_ping(from, Size::Small, start) else {
+            panic!("应该反过来验证这个地址")
+        };
         assert_eq!(to, from);
         assert_eq!(path.sources(start).collect::<Vec<_>>(), [from], "收到过签了名的 PING 的地址，可以认它发来的连接包");
         assert_eq!(path.active(), None, "但还不能往它发");
-        assert_eq!(path.on_ping(from, start + 500 * MS), None, "重放同一个 PING 不会让本端多发");
-        assert!(path.on_ping(from, start + REVERSE_PROBE_INTERVAL).is_some());
+        assert_eq!(path.on_ping(from, Size::Small, start + 500 * MS), None, "重放同一个 PING 不会让本端多发");
+        assert!(path.on_ping(from, Size::Small, start + REVERSE_PROBE_INTERVAL).is_some());
 
-        assert_eq!(path.on_pong(from, &nonce, start + 30 * MS), Some(Change::Up { addr: from }));
-        assert_eq!(path.on_ping(from, start + 5 * REVERSE_PROBE_INTERVAL), None, "已经在用的地址有自己的保活");
+        assert_eq!(path.verify(from, &nonce, start + 30 * MS), Some(Change::Up { addr: from }));
+        assert_eq!(path.on_ping(from, Size::Small, start + 5 * REVERSE_PROBE_INTERVAL), None, "已经在用的地址有自己的保活");
     }
 
     #[test]
@@ -1252,16 +1384,18 @@ mod tests {
         assert_eq!(pings(&path.poll(start, &policy(&[])).actions).len(), 1);
 
         // 对端随后探测本端：不等本端的下一轮（300ms 之后），马上反过来验证，两边差不多同时改走直连。
-        let Some(Action::Ping { to, nonce }) = path.on_ping(peer, start + 5 * MS) else { panic!("应该反过来验证这个地址") };
+        let Some(Action::Ping { to, nonce, size: Size::Small }) = path.on_ping(peer, Size::Small, start + 5 * MS) else {
+            panic!("应该反过来验证这个地址")
+        };
         assert_eq!(to, peer);
-        assert_eq!(path.on_pong(peer, &nonce, start + 6 * MS), Some(Change::Up { addr: peer }));
+        assert_eq!(path.verify(peer, &nonce, start + 6 * MS), Some(Change::Up { addr: peer }));
 
         // 反向验证本身还是每秒最多一次：重放对端的 PING 不会让本端多发。
         let mut path = DirectPath::new();
         path.set_reported(&[peer], start);
         path.poll(start, &policy(&[]));
-        assert!(path.on_ping(peer, start + 5 * MS).is_some());
-        assert_eq!(path.on_ping(peer, start + 500 * MS), None);
+        assert!(path.on_ping(peer, Size::Small, start + 5 * MS).is_some());
+        assert_eq!(path.on_ping(peer, Size::Small, start + 500 * MS), None);
     }
 
     #[test]
@@ -1270,11 +1404,13 @@ mod tests {
         // 对端紧接着从那里来的 PING（多半就是被本端的反向验证引出来的）不能再引出一个，不然两边一来一回停不下来。
         let (primary, spare) = (addr("203.0.113.7:20330"), addr("198.51.100.4:20330"));
         let (mut path, up) = established(primary);
-        let Some(Action::Ping { to, nonce }) = path.on_ping(spare, up) else { panic!("应该反过来验证这个地址") };
+        let Some(Action::Ping { to, nonce, size: Size::Small }) = path.on_ping(spare, Size::Small, up) else {
+            panic!("应该反过来验证这个地址")
+        };
         assert_eq!(to, spare);
-        assert_eq!(path.on_pong(spare, &nonce, up + MS), None, "已经有在用的地址，不换");
-        assert_eq!(path.on_ping(spare, up + 2 * MS), None, "一秒之内这个地址已经反向验证过了");
-        assert!(path.on_ping(spare, up + REVERSE_PROBE_INTERVAL).is_some());
+        assert_eq!(path.verify(spare, &nonce, up + 20 * MS), None, "两个地址一样快，保留原路");
+        assert_eq!(path.on_ping(spare, Size::Small, up + 21 * MS), None, "一秒之内这个地址已经反向验证过了");
+        assert!(path.on_ping(spare, Size::Small, up + REVERSE_PROBE_INTERVAL).is_some());
         assert_eq!(path.active().map(|(addr, _)| addr), Some(primary));
     }
 
@@ -1283,7 +1419,7 @@ mod tests {
         // 没法发、不该发的地址（这里是链路本地地址）不记成候选，也就不反过来验证：那里的直连本来就用不了。
         let start = Instant::now();
         let mut path = DirectPath::new();
-        assert_eq!(path.on_ping(addr("169.254.1.2:20330"), start), None);
+        assert_eq!(path.on_ping(addr("169.254.1.2:20330"), Size::Small, start), None);
 
         // 候选地址记满了、又都挤不掉（对端上报的）：新来的地址也不反过来验证，每个来源地址的频率限制就不用另外记。
         let mut full = DirectPath::new();
@@ -1291,8 +1427,8 @@ mod tests {
             (0..MAX_CANDIDATES).map(|index| SocketAddr::from(([203, 0, 113, 1], 20330 + u16::try_from(index).unwrap()))).collect();
         full.set_reported(&reported, start);
         assert_eq!(full.candidates.len(), MAX_CANDIDATES);
-        assert_eq!(full.on_ping(addr("198.51.100.4:20330"), start), None);
-        assert!(full.on_ping(reported[0], start).is_some(), "记着的地址照常反过来验证");
+        assert_eq!(full.on_ping(addr("198.51.100.4:20330"), Size::Small, start), None);
+        assert!(full.on_ping(reported[0], Size::Small, start).is_some(), "记着的地址照常反过来验证");
     }
 
     #[test]
@@ -1310,14 +1446,16 @@ mod tests {
             let mut b = DirectPath::new();
             let answer = b.on_signal(&Signal::PunchRequest { endpoints: vec![pa] }, start + 40 * MS, &policy(&[pb]));
             let (_, b_probe) = pings(&answer)[0];
-            let Some(Action::Ping { nonce: a_reverse, .. }) = a.on_ping(pb, start + 41 * MS) else { panic!("A 应该反过来验证 B") };
+            let Some(Action::Ping { nonce: a_reverse, .. }) = a.on_ping(pb, Size::Small, start + 41 * MS) else {
+                panic!("A 应该反过来验证 B")
+            };
             (a, b, b_probe, a_reverse)
         };
         let reply = Signal::PunchReply { endpoints: vec![pb] };
 
         // A 的反向验证先得到回答，回应信令还没到。
         let (mut a, _, _, a_reverse) = begin();
-        assert_eq!(a.on_pong(pb, &a_reverse, start + 42 * MS), Some(Change::Up { addr: pb }));
+        assert_eq!(a.verify(pb, &a_reverse, start + 42 * MS), Some(Change::Up { addr: pb }));
         assert_eq!(a.kind(), Some(DirectKind::Punched), "反向验证先到");
 
         // 回应信令先到，A 跟着发一轮；反向验证的回答先到，或者那一轮的回答先到。
@@ -1325,16 +1463,18 @@ mod tests {
             let (mut a, _, _, a_reverse) = begin();
             let (_, a_volley) = pings(&a.on_signal(&reply, start + 45 * MS, &policy(&[pa])))[0];
             let first = if volley_first { a_volley } else { a_reverse };
-            assert_eq!(a.on_pong(pb, &first, start + 46 * MS), Some(Change::Up { addr: pb }));
+            assert_eq!(a.verify(pb, &first, start + 46 * MS), Some(Change::Up { addr: pb }));
             assert_eq!(a.kind(), Some(DirectKind::Punched), "回应信令之后，那一轮的回答先到：{volley_first}");
         }
 
         // B 这边：A 的反向验证的 PING 先到（B 自己的探测还没有回音），之后哪个回答先到都一样。
         for own_first in [false, true] {
             let (_, mut b, b_probe, _) = begin();
-            let Some(Action::Ping { nonce: b_reverse, .. }) = b.on_ping(pa, start + 42 * MS) else { panic!("B 应该反过来验证 A") };
+            let Some(Action::Ping { nonce: b_reverse, .. }) = b.on_ping(pa, Size::Small, start + 42 * MS) else {
+                panic!("B 应该反过来验证 A")
+            };
             let first = if own_first { b_probe } else { b_reverse };
-            assert_eq!(b.on_pong(pa, &first, start + 43 * MS), Some(Change::Up { addr: pa }));
+            assert_eq!(b.verify(pa, &first, start + 43 * MS), Some(Change::Up { addr: pa }));
             assert_eq!(b.kind(), Some(DirectKind::Punched), "B 自己那一轮的回答先到：{own_first}");
         }
 
@@ -1342,7 +1482,7 @@ mod tests {
         let mut reachable = DirectPath::new();
         reachable.set_reported(&[pb], start);
         let (_, first) = pings(&reachable.poll(start, &policy(&[pa])).actions)[0];
-        assert_eq!(reachable.on_pong(pb, &first, start + 5 * MS), Some(Change::Up { addr: pb }));
+        assert_eq!(reachable.verify(pb, &first, start + 5 * MS), Some(Change::Up { addr: pb }));
         assert_eq!(reachable.kind(), Some(DirectKind::Reachable));
     }
 
@@ -1352,14 +1492,18 @@ mod tests {
         // 别人截下对端的一个 PING，从 `spoofed` 重放过来：签名是对的，但对端并不在那里。
         let spoofed = addr("203.0.113.7:4000");
         let mut path = DirectPath::new();
-        let Some(Action::Ping { nonce, .. }) = path.on_ping(spoofed, start) else { panic!("应该反过来验证这个地址") };
+        let Some(Action::Ping { nonce, .. }) = path.on_ping(spoofed, Size::Small, start) else {
+            panic!("应该反过来验证这个地址")
+        };
         assert_eq!(path.sources(start).collect::<Vec<_>>(), [spoofed], "对端可能已经先改走直连了，它的包先认着");
         assert_eq!(path.sources(start + PINGED_TTL).count(), 0, "反向的验证一直没有回答：过一阵就不认了");
 
         // 对端确实在那里：反向的验证有了回答，这个地址就按验证过的地址认。
         let mut path = DirectPath::new();
-        let Some(Action::Ping { nonce: reverse, .. }) = path.on_ping(spoofed, start) else { panic!("应该反过来验证这个地址") };
-        path.on_pong(spoofed, &reverse, start + 20 * MS);
+        let Some(Action::Ping { nonce: reverse, .. }) = path.on_ping(spoofed, Size::Small, start) else {
+            panic!("应该反过来验证这个地址")
+        };
+        path.verify(spoofed, &reverse, start + 20 * MS);
         assert_eq!(path.sources(start + PINGED_TTL).collect::<Vec<_>>(), [spoofed]);
         assert_ne!(nonce, reverse);
     }
@@ -1483,8 +1627,8 @@ mod tests {
         assert_eq!(path.poll(start, &passive), Step::default());
         // 它来找本端时照样反向验证，验证过的地址照样保活。
         let from = addr("203.0.113.7:5555");
-        let Some(Action::Ping { nonce, .. }) = path.on_ping(from, start) else { panic!("应该反向验证") };
-        assert_eq!(path.on_pong(from, &nonce, start + 10 * MS), Some(Change::Up { addr: from }));
+        let Some(Action::Ping { nonce, .. }) = path.on_ping(from, Size::Small, start) else { panic!("应该反向验证") };
+        assert_eq!(path.verify(from, &nonce, start + 10 * MS), Some(Change::Up { addr: from }));
         assert_eq!(pings(&path.poll(start + PROBE_INTERVAL + 10 * MS, &passive).actions).len(), 1);
     }
 
@@ -1523,15 +1667,15 @@ mod tests {
         let probes = pings(&step.actions);
         let nonce_of = |target: SocketAddr| probes.iter().find(|(to, _)| *to == target).unwrap().1;
 
-        assert_eq!(path.on_pong(public, &nonce_of(public), start + 30 * MS), Some(Change::Up { addr: public }));
-        assert_eq!(path.on_pong(lan, &nonce_of(lan), start + 40 * MS), Some(Change::Up { addr: lan }), "局域网地址优先");
+        assert_eq!(path.verify(public, &nonce_of(public), start + 30 * MS), Some(Change::Up { addr: public }));
+        assert_eq!(path.verify(lan, &nonce_of(lan), start + 40 * MS), Some(Change::Up { addr: lan }), "局域网地址优先");
 
         let mut path = DirectPath::new();
         path.set_reported(&[public, lan], start);
         let probes = pings(&path.poll(start, &policy(&[])).actions);
         let nonce_of = |target: SocketAddr| probes.iter().find(|(to, _)| *to == target).unwrap().1;
-        assert_eq!(path.on_pong(lan, &nonce_of(lan), start + 30 * MS), Some(Change::Up { addr: lan }));
-        assert_eq!(path.on_pong(public, &nonce_of(public), start + 40 * MS), None, "已经在用局域网地址就不换");
+        assert_eq!(path.verify(lan, &nonce_of(lan), start + 30 * MS), Some(Change::Up { addr: lan }));
+        assert_eq!(path.verify(public, &nonce_of(public), start + 40 * MS), None, "已经在用局域网地址就不换");
         assert_eq!(path.sources(start + 40 * MS).count(), 2, "两个地址来的包都认");
     }
 
@@ -1541,7 +1685,7 @@ mod tests {
         while now < until {
             now = (now + Duration::from_secs(1)).min(until);
             for (to, nonce) in pings(&path.poll(now, &policy(&[])).actions) {
-                path.on_pong(to, &nonce, now);
+                path.answer_keepalive(to, &nonce, now);
             }
         }
     }
@@ -1554,10 +1698,12 @@ mod tests {
         // 对端没有上报任何端点；信标是唯一的线索。
         assert!(path.poll(start, &policy(&[])).actions.iter().all(|action| !matches!(action, Action::Ping { .. })));
         let probe = path.on_lan_sighting(lan, start + 10 * MS, &policy(&[]));
-        let Some(Action::Ping { to, nonce }) = probe else { panic!("应该立刻去探测信标里的地址：{probe:?}") };
+        let Some(Action::Ping { to, nonce, size: Size::Small }) = probe else {
+            panic!("应该立刻去探测信标里的地址：{probe:?}")
+        };
         assert_eq!(to, lan);
         assert_eq!(path.active(), None, "看到信标不等于验证过");
-        assert_eq!(path.on_pong(lan, &nonce, start + 12 * MS), Some(Change::Up { addr: lan }));
+        assert_eq!(path.verify(lan, &nonce, start + 12 * MS), Some(Change::Up { addr: lan }));
         assert_eq!(path.kind(), Some(DirectKind::Lan));
         assert!(path.is_lan_active());
 
@@ -1607,7 +1753,7 @@ mod tests {
         let mut path = DirectPath::new();
         path.set_reported(&[reported], start);
         path.on_signal(&Signal::PunchReply { endpoints: vec![signalled] }, start, &policy);
-        path.on_ping(pinged, start);
+        path.on_ping(pinged, Size::Small, start);
         // 一整轮都没有打通，之后每分钟才再试一次。
         let mut now = start;
         while !matches!(path.punch, Punch::Exhausted { .. }) {
@@ -1664,9 +1810,9 @@ mod tests {
         let other = addr("192.168.1.8:20330");
         let now = down + Duration::from_secs(52);
         let probe = path.on_lan_sighting(other, now, &policy);
-        let Some(Action::Ping { to, nonce }) = probe else { panic!("别的地址照样探测：{probe:?}") };
+        let Some(Action::Ping { to, nonce, size: Size::Small }) = probe else { panic!("别的地址照样探测：{probe:?}") };
         assert_eq!((to, path.punch), (other, shunned));
-        assert_eq!(path.on_pong(other, &nonce, now + MS), Some(Change::Up { addr: other }), "别的地址验证通过了照样用");
+        assert_eq!(path.verify(other, &nonce, now + MS), Some(Change::Up { addr: other }), "别的地址验证通过了照样用");
     }
 
     #[test]
@@ -1727,7 +1873,7 @@ mod tests {
         // 只在信标里见过的照陌生地址算：造几个信标换不来几份额度。
         assert_eq!(path.charge(lan, start), None);
         // 对端签了名的探测从这个地址来过之后，它就是一个普通的候选了。
-        path.on_ping(lan, start + MS);
+        path.on_ping(lan, Size::Small, start + MS);
         assert_eq!(path.charge(lan, start + MS), Some(true));
     }
 
@@ -1740,7 +1886,7 @@ mod tests {
         // 探测里来的 11 个，然后是信标里来的 4 个：表满了，信标里的那几个最新。
         let pinged: Vec<SocketAddr> = (1..=11u16).map(|port| SocketAddr::from(([198, 51, 100, 1], port))).collect();
         for from in &pinged {
-            path.on_ping(*from, start + MS * u32::from(from.port()));
+            path.on_ping(*from, Size::Small, start + MS * u32::from(from.port()));
         }
         for port in 1..=4 {
             path.on_lan_sighting(SocketAddr::from(([192, 168, 1, 66], port)), start + Duration::from_secs(1), &policy(&[]));
@@ -1751,14 +1897,14 @@ mod tests {
 
         // 又有一个地址来了对端的探测：让出位置的是信标里的线索，不是更早从探测里得知的地址。
         let newcomer = addr("198.51.100.2:9");
-        path.on_ping(newcomer, start + Duration::from_secs(2));
+        path.on_ping(newcomer, Size::Small, start + Duration::from_secs(2));
         assert!(has(&path, newcomer) && has(&path, reported));
         assert!(pinged.iter().all(|from| has(&path, *from)), "别处学来的候选一个都没有少");
         assert_eq!(sighted_only(&path), 3);
 
         // 信标里的挤完了，才轮到最久没有出现的那个。
         for port in 10..=13 {
-            path.on_ping(SocketAddr::from(([198, 51, 100, 2], port)), start + Duration::from_secs(3));
+            path.on_ping(SocketAddr::from(([198, 51, 100, 2], port)), Size::Small, start + Duration::from_secs(3));
         }
         assert_eq!((sighted_only(&path), path.candidates.len()), (0, MAX_CANDIDATES));
         assert!(!has(&path, pinged[0]) && has(&path, pinged[1]) && has(&path, reported));
@@ -1796,13 +1942,13 @@ mod tests {
         let mut path = DirectPath::new();
         path.poll(start, &policy(&[]));
         let probe = path.on_lan_sighting(lan, start + MS, &policy(&[]));
-        let Some(Action::Ping { to, nonce }) = probe else { panic!("应该探测信标里的地址：{probe:?}") };
+        let Some(Action::Ping { to, nonce, size: Size::Small }) = probe else { panic!("应该探测信标里的地址：{probe:?}") };
         // 回答还在路上，造出来的信标把它从信标的名额里挤了出去。
         for port in 1..=4 {
             path.on_lan_sighting(SocketAddr::from(([192, 168, 1, 66], port)), start + 2 * MS, &policy(&[]));
         }
         assert!(path.candidates.iter().all(|candidate| candidate.addr != lan));
-        assert_eq!(path.on_pong(to, &nonce, start + 3 * MS), Some(Change::Up { addr: lan }));
+        assert_eq!(path.verify(to, &nonce, start + 3 * MS), Some(Change::Up { addr: lan }));
         assert!(path.sources(start + 3 * MS).any(|source| source == lan), "它发来的连接包要认得出来");
         assert_eq!(path.charge(lan, start + 3 * MS), Some(true));
         // 在用的地址不会再被挤掉。
@@ -1850,14 +1996,16 @@ mod tests {
         punched.poll(start, &policy(&local));
         let actions = punched.on_signal(&Signal::PunchReply { endpoints: vec![peer] }, start + 100 * MS, &policy(&local));
         let (to, nonce) = pings(&actions)[0];
-        assert_eq!(punched.on_pong(to, &nonce, start + 130 * MS), Some(Change::Up { addr: peer }));
+        assert_eq!(punched.verify(to, &nonce, start + 130 * MS), Some(Change::Up { addr: peer }));
         assert_eq!(punched.kind(), Some(DirectKind::Punched));
 
         // 对端在打洞之前就探测到了本端，本端反过来验证通过：本端的地址本来就连得上，这条路不用打洞，
         // 和对端那边（它的探测头一次就得到了回答）说的一样。
         let mut dialled = DirectPath::new();
-        let Some(Action::Ping { to, nonce }) = dialled.on_ping(peer, start) else { panic!("应该反向验证") };
-        dialled.on_pong(to, &nonce, start + 20 * MS);
+        let Some(Action::Ping { to, nonce, size: Size::Small }) = dialled.on_ping(peer, Size::Small, start) else {
+            panic!("应该反向验证")
+        };
+        dialled.verify(to, &nonce, start + 20 * MS);
         assert_eq!(dialled.kind(), Some(DirectKind::Reachable));
 
         // 打洞信令先到，本端已经在那一轮里往对端发了探测，对端的探测才到：两边是在同一轮里碰上的。
@@ -1865,9 +2013,9 @@ mod tests {
         met.set_reported(&[peer], start);
         let volley = met.on_signal(&Signal::PunchRequest { endpoints: vec![peer] }, start, &policy(&local));
         assert!(!pings(&volley).is_empty());
-        assert!(met.on_ping(peer, start + 10 * MS).is_some(), "本端那一轮的探测可能被对面挡掉了，照样反向验证");
+        assert!(met.on_ping(peer, Size::Small, start + 10 * MS).is_some(), "本端那一轮的探测可能被对面挡掉了，照样反向验证");
         let (to, nonce) = pings(&volley)[0];
-        met.on_pong(to, &nonce, start + 30 * MS);
+        met.verify(to, &nonce, start + 30 * MS);
         assert_eq!(met.kind(), Some(DirectKind::Punched));
 
         let (v6, _up) = established(addr("[2001:db8::7]:20330"));
@@ -1886,9 +2034,11 @@ mod tests {
             for (to, nonce) in pings(&path.poll(now, &training).actions) {
                 assert_eq!(to, peer);
                 sent += 1;
-                assert!(path.expects_pong(peer, &nonce));
+                let size = if sent % 2 == 1 { Size::Small } else { Size::Large };
+                assert!(path.expects_pong(peer, &nonce, size));
+                assert!(!path.expects_pong(peer, &nonce, size.alternate()));
                 if sent % 5 != 0 {
-                    assert_eq!(path.on_pong(peer, &nonce, now + 20 * MS), None);
+                    assert!(path.on_active_pong(peer, &nonce, size, now + 20 * MS));
                 }
             }
         }
@@ -1912,7 +2062,7 @@ mod tests {
         let reported = addr("203.0.113.7:20330");
         path.set_reported(&[reported], start);
         for port in 1..=100u16 {
-            path.on_ping(SocketAddr::from(([198, 51, 100, 1], port)), start + MS * u32::from(port));
+            path.on_ping(SocketAddr::from(([198, 51, 100, 1], port)), Size::Small, start + MS * u32::from(port));
         }
         assert_eq!(path.candidates.len(), MAX_CANDIDATES);
         assert!(path.candidates.iter().any(|candidate| candidate.addr == reported), "对端上报的不会被挤掉");
@@ -1946,7 +2096,7 @@ mod tests {
         let answer = path.on_signal(&Signal::PunchRequest { endpoints: inside.to_vec() }, now, &policy);
         assert!(pings(&answer).is_empty(), "信令照常回答，但不向这些地址发探测");
         assert_eq!(path.on_lan_sighting(inside[0], now, &policy), None);
-        assert_eq!(path.on_ping(inside[2], now), None, "不反过来验证");
+        assert_eq!(path.on_ping(inside[2], Size::Small, now), None, "不反过来验证");
         assert_eq!(path.candidate_count(), 0);
         assert!(path.sources(now).next().is_none(), "也不认它发来的连接包");
         assert!(pings(&path.poll(now, &policy).actions).is_empty());
@@ -1965,14 +2115,14 @@ mod tests {
         let later = up + PROBE_INTERVAL;
         let (to, nonce) = pings(&path.poll(later, &policy(&[])).actions)[0];
         assert_eq!(to, peer);
-        assert!(path.expects_pong(peer, &nonce));
+        assert!(path.expects_pong(peer, &nonce, Size::Large));
 
         assert!(path.set_guard(guard("10.66.0.0/16")), "在用的地址被撤掉了");
         assert_eq!(path.active(), None);
         assert_eq!(path.candidate_count(), 1, "范围外的候选留着");
         assert!(path.sources(later).next().is_none(), "不再认它发来的连接包");
-        assert!(!path.expects_pong(peer, &nonce), "在等的回答作废");
-        assert_eq!(path.on_pong(peer, &nonce, later + MS), None, "迟到的 PONG 恢复不了它");
+        assert!(!path.expects_pong(peer, &nonce, Size::Large), "在等的回答作废");
+        assert_eq!(path.on_large_pong(peer, &nonce, later + MS), None, "迟到的 PONG 恢复不了它");
         assert_eq!(path.active(), None);
         assert!(!path.set_guard(guard("10.66.0.0/16")), "范围没变就什么都不做");
 

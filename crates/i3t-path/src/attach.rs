@@ -10,6 +10,7 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use i3t_proto::probe::Size;
 use i3t_proto::session::{Accepted, Challenge, Cookie, Echo, Nonce, Pong};
 
 use crate::estimate::{Estimate, Quality, Train};
@@ -24,7 +25,7 @@ const NO_SESSION_CHECK_GAP: Duration = Duration::from_secs(1);
 pub(crate) enum Send {
     Init { nonce: Nonce },
     Auth { nonce: Nonce, cookie: Cookie },
-    Ping { nonce: Nonce },
+    Ping { nonce: Nonce, size: Size },
 }
 
 /// 会话的状态变了。
@@ -77,6 +78,8 @@ enum State {
 #[derive(Debug)]
 pub(crate) struct Session {
     state: State,
+    /// 大小保活交替。只在匹配的回答到达后切换，超时继续验证丢包的那种大小。
+    ping_size: Size,
     /// 该段链路的延迟、抖动与丢包统计，汇总保活探测与探测包列的测量结果。
     estimate: Estimate,
     train: Train,
@@ -95,6 +98,7 @@ impl Session {
     pub(crate) const fn new() -> Self {
         Self {
             state: State::Idle,
+            ping_size: Size::Large,
             estimate: Estimate::new(),
             train: Train::new(),
             training: false,
@@ -106,7 +110,16 @@ impl Session {
 
     /// 运行在 TCP 上的会话。`estimate` 沿用同一链路前一会话保留的测量数据（见 [`measured`](Self::measured)）。
     pub(crate) const fn over_tcp(estimate: Estimate) -> Self {
-        Self { state: State::Idle, estimate, train: Train::new(), training: false, interval: PROBE_INTERVAL, checked: None, reliable: true }
+        Self {
+            state: State::Idle,
+            ping_size: Size::Large,
+            estimate,
+            train: Train::new(),
+            training: false,
+            interval: PROBE_INTERVAL,
+            checked: None,
+            reliable: true,
+        }
     }
 
     /// 该段链路的累计测量数据。会话断开后链路物理条件未变，可保留供下一会话继续使用。
@@ -202,21 +215,26 @@ impl Session {
         }
         // 两步都重发过的话还不知道延迟：不等保活间隔，马上量一次。
         let last_ping = if self.rtt().is_some() { now } else { now.checked_sub(self.interval).unwrap_or(now) };
+        self.ping_size = Size::Large;
         self.state = State::Up { nonce, last_ping, awaiting: None, missed: 0 };
         Step { send: None, event: Some(Event::Up { observed: ok.observed }) }
     }
 
-    /// 处理 PONG 帧。返回 relay 观察到的本节点地址；随机数不匹配时返回 `None`。
+    /// 处理 PONG 帧。返回 relay 观察到的本节点地址；随机数或包大小不匹配时返回 `None`。
     pub(crate) fn on_pong(&mut self, pong: &Pong, now: Instant) -> Option<SocketAddr> {
         let State::Up { nonce: session, last_ping, awaiting, .. } = self.state else { return None };
         match awaiting {
             Some((nonce, sent)) if pong.nonce == nonce => {
+                if pong.size != self.ping_size {
+                    return None;
+                }
+                self.ping_size = self.ping_size.alternate();
                 self.estimate.sample(now.saturating_duration_since(sent), now);
                 self.state = State::Up { nonce: session, last_ping, awaiting: None, missed: 0 };
                 Some(pong.observed)
             }
             // 不是在回答保活，那就看是不是探测包列里的一个。
-            Some(_) | None => self.train.on_reply(&pong.nonce, now, &mut self.estimate).then_some(pong.observed),
+            Some(_) | None => self.train.on_reply(&(pong.nonce, pong.size), now, &mut self.estimate).then_some(pong.observed),
         }
     }
 
@@ -231,7 +249,7 @@ impl Session {
     /// 其余无法核对的回显仅作为提示：立即发送 PING 向 relay 核实，以 relay 的实际响应为准。
     pub(crate) fn on_no_session(&mut self, echo: &Echo, now: Instant) -> Step {
         let State::Up { nonce, last_ping, awaiting, missed } = self.state else { return Step::default() };
-        if awaiting.is_some_and(|(pinged, _)| pinged == *echo) || self.train.expects(echo) {
+        if awaiting.is_some_and(|(pinged, _)| pinged == *echo) || self.train.expected_size(echo).is_some() {
             return self.fail("relay 报告本节点无会话");
         }
         if awaiting.is_some() || self.checked.is_some_and(|at| now.saturating_duration_since(at) < NO_SESSION_CHECK_GAP) {
@@ -240,7 +258,7 @@ impl Session {
         self.checked = Some(now);
         let ping: Nonce = i3t_underlay::random_bytes();
         self.state = State::Up { nonce, last_ping: last_ping.max(now), awaiting: Some((ping, now)), missed };
-        Step { send: Some(Send::Ping { nonce: ping }), event: None }
+        Step { send: Some(Send::Ping { nonce: ping, size: self.ping_size }), event: None }
     }
 
     /// 推进定时器。`urgent` 表示近期持续经该 relay 发包但一段时间内未收到任何回包。
@@ -283,7 +301,7 @@ impl Session {
             // 超时之后不等下一个保活间隔，立刻再问。它的回答要是迟到了（走 TCP 时常见：TCP 在重传），照样记下延迟。
             Some((nonce, sent)) => {
                 self.estimate.lost();
-                self.train.overdue(nonce, sent);
+                self.train.overdue((nonce, self.ping_size), sent);
                 (true, missed + 1)
             }
             None => (since_ping >= self.interval || (urgent && since_ping >= SILENCE), missed),
@@ -298,11 +316,11 @@ impl Session {
         if !due {
             // 不到发保活的时候：探测包列该发的话发一个。它的回答只用来估丢包，不影响会话还在不在的判断。
             let probe = self.train.poll(now, self.training, timeout, &mut self.estimate);
-            return Step { send: probe.map(|nonce| Send::Ping { nonce }), event: None };
+            return Step { send: probe.map(|(nonce, size)| Send::Ping { nonce, size }), event: None };
         }
         let nonce: Nonce = i3t_underlay::random_bytes();
         self.state = State::Up { nonce: session, last_ping: now, awaiting: Some((nonce, now)), missed };
-        Step { send: Some(Send::Ping { nonce }), event: None }
+        Step { send: Some(Send::Ping { nonce, size: self.ping_size }), event: None }
     }
 
     /// 决定当前握手步骤发送后的等待与重试策略：UDP 按间隔重发直至达到上限后放弃；TCP 不重发，仅延长等待超时。
@@ -428,8 +446,8 @@ mod tests {
         assert!(matches!(session.poll(resent, false).send, Some(Send::Auth { .. })));
         assert!(session.on_ok(&ok(nonce), resent + 10 * MS).event.is_some());
         assert_eq!(session.rtt(), None);
-        let Some(Send::Ping { nonce }) = session.poll(resent + 11 * MS, false).send else { panic!("应该马上量一次延迟") };
-        session.on_pong(&Pong { nonce, observed: observed() }, resent + 31 * MS);
+        let Some(Send::Ping { nonce, size }) = session.poll(resent + 11 * MS, false).send else { panic!("应该马上量一次延迟") };
+        session.on_pong(&Pong { size, nonce, observed: observed() }, resent + 31 * MS);
         assert_eq!(session.rtt().map(Rtt::get), Some(20 * MS));
     }
 
@@ -452,13 +470,31 @@ mod tests {
     fn the_session_is_pinged_every_five_seconds_and_pong_updates_rtt_and_observed_address() {
         let (mut session, up) = established();
         assert_eq!(session.poll(up + PROBE_INTERVAL - MS, false), Step::default());
-        let Some(Send::Ping { nonce }) = session.poll(up + PROBE_INTERVAL, false).send else { panic!("该发保活了") };
+        let Some(Send::Ping { nonce, size }) = session.poll(up + PROBE_INTERVAL, false).send else { panic!("该发保活了") };
 
         let moved: SocketAddr = "203.0.113.7:4001".parse().unwrap();
-        assert_eq!(session.on_pong(&Pong { nonce: [0; 8], observed: moved }, up + PROBE_INTERVAL + 5 * MS), None, "随机数不对");
-        assert_eq!(session.on_pong(&Pong { nonce, observed: moved }, up + PROBE_INTERVAL + 60 * MS), Some(moved));
-        assert_eq!(session.on_pong(&Pong { nonce, observed: moved }, up + PROBE_INTERVAL + 70 * MS), None, "同一个 PONG 不算两次");
+        assert_eq!(session.on_pong(&Pong { size, nonce: [0; 8], observed: moved }, up + PROBE_INTERVAL + 5 * MS), None, "随机数不对");
+        assert_eq!(session.on_pong(&Pong { size, nonce, observed: moved }, up + PROBE_INTERVAL + 60 * MS), Some(moved));
+        assert_eq!(session.on_pong(&Pong { size, nonce, observed: moved }, up + PROBE_INTERVAL + 70 * MS), None, "同一个 PONG 不算两次");
         assert_eq!(session.rtt().map(Rtt::get), Some(25 * MS), "握手的两个往返都是 20ms，再加上一个 60ms 的样本");
+    }
+
+    #[test]
+    fn small_replies_cannot_keep_a_relay_session_alive_when_large_packets_are_lost() {
+        let (mut session, up) = established();
+        let mut now = up + PROBE_INTERVAL;
+        for expected in [Size::Large, Size::Small] {
+            let Some(Send::Ping { nonce, size }) = session.poll(now, false).send else { panic!("该发保活了") };
+            assert_eq!(size, expected);
+            assert!(session.on_pong(&Pong { nonce, size, observed: observed() }, now + 10 * MS).is_some());
+            now += PROBE_INTERVAL;
+        }
+        for _ in 0..MAX_TIMEOUTS {
+            let Some(Send::Ping { nonce, size: Size::Large }) = session.poll(now, false).send else { panic!("应继续验证大包") };
+            assert_eq!(session.on_pong(&Pong { nonce, size: Size::Small, observed: observed() }, now + MS), None);
+            now += session.rtt().unwrap().probe_timeout();
+        }
+        assert!(matches!(session.poll(now, false).event, Some(Event::Down { .. })));
     }
 
     #[test]
@@ -483,9 +519,11 @@ mod tests {
         let (mut session, up) = established();
         let timeout = session.rtt().unwrap().probe_timeout();
         session.poll(up + PROBE_INTERVAL, false);
-        let Some(Send::Ping { nonce }) = session.poll(up + PROBE_INTERVAL + timeout, false).send else { panic!("该重发保活了") };
+        let Some(Send::Ping { nonce, size }) = session.poll(up + PROBE_INTERVAL + timeout, false).send else {
+            panic!("该重发保活了")
+        };
         assert!(session.in_doubt());
-        assert!(session.on_pong(&Pong { nonce, observed: observed() }, up + PROBE_INTERVAL + timeout + 5 * MS).is_some());
+        assert!(session.on_pong(&Pong { size, nonce, observed: observed() }, up + PROBE_INTERVAL + timeout + 5 * MS).is_some());
         assert!(session.is_up() && !session.in_doubt());
     }
 
@@ -499,7 +537,7 @@ mod tests {
     #[test]
     fn a_refusal_that_answers_a_keepalive_ends_the_session_so_that_it_can_be_rebuilt() {
         let (mut session, up) = established();
-        let Some(Send::Ping { nonce }) = session.poll(up + PROBE_INTERVAL, false).send else { panic!("该发保活了") };
+        let Some(Send::Ping { nonce, .. }) = session.poll(up + PROBE_INTERVAL, false).send else { panic!("该发保活了") };
         assert_eq!(
             session.on_no_session(&nonce, up + PROBE_INTERVAL + 10 * MS).event,
             Some(Event::Down { reason: "relay 报告本节点无会话" })
@@ -514,11 +552,11 @@ mod tests {
         // 伪造来源地址的人冒充 relay 说本节点没有会话：会话不拆，只是马上发一个 PING 去问。
         let at = up + Duration::from_secs(1);
         let step = session.on_no_session(&[0xee; 8], at);
-        let Some(Send::Ping { nonce }) = step.send else { panic!("应该马上发一个 PING 去问：{step:?}") };
+        let Some(Send::Ping { nonce, size }) = step.send else { panic!("应该马上发一个 PING 去问：{step:?}") };
         assert!(session.is_up() && step.event.is_none());
         // 再多伪造的也不会让它多发：问的那个还在等回答，或者一秒之内问过。
         assert_eq!(session.on_no_session(&[0xef; 8], at + 10 * MS), Step::default());
-        session.on_pong(&Pong { nonce, observed: observed() }, at + 20 * MS);
+        session.on_pong(&Pong { size, nonce, observed: observed() }, at + 20 * MS);
         assert!(session.is_up(), "relay 照常回答了：是伪造的");
         assert_eq!(session.on_no_session(&[0xef; 8], at + 30 * MS), Step::default(), "一秒之内问过了");
         assert!(session.on_no_session(&[0xef; 8], at + NO_SESSION_CHECK_GAP).send.is_some());
@@ -547,10 +585,10 @@ mod tests {
         // 两秒里每 50ms 推进一步：探测包列发出 10 个，每三个回答两个。
         for step in 1..40u32 {
             let now = up + 50 * MS * step;
-            if let Some(Send::Ping { nonce }) = session.poll(now, false).send {
+            if let Some(Send::Ping { nonce, size }) = session.poll(now, false).send {
                 pings.push(nonce);
                 if pings.len() % 3 != 0 {
-                    assert_eq!(session.on_pong(&Pong { nonce, observed: observed() }, now + 20 * MS), Some(observed()));
+                    assert_eq!(session.on_pong(&Pong { size, nonce, observed: observed() }, now + 20 * MS), Some(observed()));
                 }
             }
         }
@@ -569,8 +607,10 @@ mod tests {
         let (mut session, up) = established();
         let timeout = session.rtt().unwrap().probe_timeout();
         session.poll(up + PROBE_INTERVAL, false);
-        let Some(Send::Ping { nonce }) = session.poll(up + PROBE_INTERVAL + timeout, false).send else { panic!("该重发保活了") };
-        session.on_pong(&Pong { nonce, observed: observed() }, up + PROBE_INTERVAL + timeout + 5 * MS);
+        let Some(Send::Ping { nonce, size }) = session.poll(up + PROBE_INTERVAL + timeout, false).send else {
+            panic!("该重发保活了")
+        };
+        session.on_pong(&Pong { size, nonce, observed: observed() }, up + PROBE_INTERVAL + timeout + 5 * MS);
         for _ in 0..7 {
             session.estimate.sample(20 * MS, up + PROBE_INTERVAL + timeout + 5 * MS);
         }
@@ -584,17 +624,17 @@ mod tests {
     fn leg_cost(stalls: bool) -> f64 {
         let (mut session, up) = established();
         session.set_training(true);
-        let mut answers: Vec<(Instant, Nonce)> = Vec::new();
+        let mut answers: Vec<(Instant, Nonce, Size)> = Vec::new();
         let mut sent = 0u32;
         for step in 1..1200u32 {
             let now = up + 50 * MS * step;
-            for (at, nonce) in answers.extract_if(.., |(at, _)| *at <= now) {
-                session.on_pong(&Pong { nonce, observed: observed() }, at);
+            for (at, nonce, size) in answers.extract_if(.., |(at, ..)| *at <= now) {
+                session.on_pong(&Pong { size, nonce, observed: observed() }, at);
             }
-            if let Some(Send::Ping { nonce }) = session.poll(now, false).send {
+            if let Some(Send::Ping { nonce, size }) = session.poll(now, false).send {
                 sent += 1;
                 let delay = if stalls && sent.is_multiple_of(3) { 900 * MS } else { 20 * MS };
-                answers.push((now + delay, nonce));
+                answers.push((now + delay, nonce, size));
             }
             assert!(session.is_up(), "停顿不到连续三次保活超时，会话一直在");
         }

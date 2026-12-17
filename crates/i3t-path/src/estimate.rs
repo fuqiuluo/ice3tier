@@ -31,6 +31,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use i3t_proto::probe::Size;
 use i3t_proto::session::Nonce;
 
 use crate::cost::Segment;
@@ -167,15 +168,15 @@ impl Estimate {
     }
 }
 
-/// 探测包列：每隔一段时间连着发一组探测，专门用来估丢包率（默认每 30 秒一组 10 个）。
+/// 探测包列：每隔一段时间交替发送一组大小包，专门用来估丢包率（默认每 30 秒一组 10 个）。
 ///
 /// 它只管节奏和对账：外面每隔一小段时间问一次"现在要不要发一个"，把回答交回来；没有等到回答的记成丢失，
 /// 回答迟到的再记一个延迟样本（见模块文档）。同一段链路上保活用的探测超时了也交给它等迟到的回答（[`overdue`](Self::overdue)）。
 #[derive(Debug)]
 pub(crate) struct Train {
-    pending: Vec<(Nonce, Instant)>,
+    pending: Vec<((Nonce, Size), Instant)>,
     /// 已经记成丢失、还在等迟到的回答的探测，最老的在前面。
-    overdue: VecDeque<(Nonce, Instant)>,
+    overdue: VecDeque<((Nonce, Size), Instant)>,
     /// 这一组还要发几个。
     remaining: u8,
     /// 下一组什么时候开始。
@@ -188,15 +189,15 @@ impl Train {
     }
 
     /// 推进一步。`wanted`：这段链路是不是在正在评估的候选路径上；不是就不发新的。
-    /// 等了超过 `timeout` 的探测记成丢失。返回值是现在要发的一个探测的随机数；每次调用最多发一个，
+    /// 等了超过 `timeout` 的探测记成丢失。返回值是现在要发的一个探测的随机数和大小；每次调用最多发一个，
     /// 所以一组探测自然地按调用的间隔散开，不会挤成一个突发。
-    pub(crate) fn poll(&mut self, now: Instant, wanted: bool, timeout: Duration, estimate: &mut Estimate) -> Option<Nonce> {
+    pub(crate) fn poll(&mut self, now: Instant, wanted: bool, timeout: Duration, estimate: &mut Estimate) -> Option<(Nonce, Size)> {
         let (waiting, expired): (Vec<_>, Vec<_>) =
             self.pending.drain(..).partition(|(_, sent)| now.saturating_duration_since(*sent) < timeout);
         self.pending = waiting;
-        for (nonce, sent) in expired {
+        for (probe, sent) in expired {
             estimate.lost();
-            self.overdue(nonce, sent);
+            self.overdue(probe, sent);
         }
         self.overdue.retain(|(_, sent)| now.saturating_duration_since(*sent) < OVERDUE_LIMIT);
         if !wanted {
@@ -208,27 +209,28 @@ impl Train {
             self.next_round = Some(now + TRAIN_INTERVAL);
         }
         self.remaining = self.remaining.checked_sub(1)?;
-        let nonce: Nonce = i3t_underlay::random_bytes();
-        self.pending.push((nonce, now));
-        Some(nonce)
+        let size = if self.remaining.is_multiple_of(2) { Size::Large } else { Size::Small };
+        let probe = (i3t_underlay::random_bytes(), size);
+        self.pending.push((probe, now));
+        Some(probe)
     }
 
     /// 一个已经记成丢失的探测（`sent` 时发的），它的回答要是迟到了，仍然记一个延迟样本。
-    pub(crate) fn overdue(&mut self, nonce: Nonce, sent: Instant) {
+    pub(crate) fn overdue(&mut self, probe: (Nonce, Size), sent: Instant) {
         if self.overdue.len() == OVERDUE_KEPT {
             self.overdue.pop_front();
         }
-        self.overdue.push_back((nonce, sent));
+        self.overdue.push_back((probe, sent));
     }
 
     /// 一个回答到了。它回答的是这一列里的探测（或者一个超时了的探测）时记一个样本，返回 `true`。
-    pub(crate) fn on_reply(&mut self, nonce: &Nonce, now: Instant, estimate: &mut Estimate) -> bool {
-        if let Some(index) = self.pending.iter().position(|(pending, _)| pending == nonce) {
+    pub(crate) fn on_reply(&mut self, probe: &(Nonce, Size), now: Instant, estimate: &mut Estimate) -> bool {
+        if let Some(index) = self.pending.iter().position(|(pending, _)| pending == probe) {
             let (_, sent) = self.pending.swap_remove(index);
             estimate.sample(now.saturating_duration_since(sent), now);
             return true;
         }
-        let Some(index) = self.overdue.iter().position(|(overdue, _)| overdue == nonce) else { return false };
+        let Some(index) = self.overdue.iter().position(|(overdue, _)| overdue == probe) else { return false };
         let Some((_, sent)) = self.overdue.remove(index) else { return false };
         let delay = now.saturating_duration_since(sent);
         if delay < OVERDUE_LIMIT {
@@ -237,9 +239,9 @@ impl Train {
         true
     }
 
-    /// 是不是发过带这个随机数的探测、还在等回答（包括迟到的）。
-    pub(crate) fn expects(&self, nonce: &Nonce) -> bool {
-        self.pending.iter().chain(&self.overdue).any(|(pending, _)| pending == nonce)
+    /// 在等这个随机数的哪种回答（包括迟到的）。
+    pub(crate) fn expected_size(&self, nonce: &Nonce) -> Option<Size> {
+        self.pending.iter().chain(&self.overdue).find_map(|((pending, size), _)| (pending == nonce).then_some(*size))
     }
 
     /// 链路已断开：清除所有待应答与迟到追踪记录。
@@ -262,6 +264,7 @@ impl Train {
 /// 不宜如 [`Train`] 连续发送；未收到应答亦不计为丢包（可能被对端限频丢弃），迟到应答仍计入延迟样本。
 #[derive(Debug)]
 pub(crate) struct Sampler {
+    size: Size,
     estimate: Estimate,
     pending: Option<(Nonce, Instant)>,
     /// 超时了、还在等迟到的回答的那些，借 [`Train`] 的记账。
@@ -271,7 +274,11 @@ pub(crate) struct Sampler {
 
 impl Sampler {
     pub(crate) const fn new() -> Self {
-        Self { estimate: Estimate::new(), pending: None, late: Train::new(), sent: None }
+        Self { size: Size::Large, estimate: Estimate::new(), pending: None, late: Train::new(), sent: None }
+    }
+
+    pub(crate) const fn size(&self) -> Size {
+        self.size
     }
 
     pub(crate) const fn measured(&self) -> &Estimate {
@@ -282,7 +289,7 @@ impl Sampler {
     pub(crate) fn poll(&mut self, now: Instant, wanted: bool, interval: Duration) -> Option<Nonce> {
         let timeout = self.estimate.rtt().map_or(crate::timing::PROBE_TIMEOUT_MAX, Rtt::probe_timeout);
         if let Some((nonce, sent)) = self.pending.filter(|(_, sent)| now.saturating_duration_since(*sent) >= timeout) {
-            self.late.overdue(nonce, sent);
+            self.late.overdue((nonce, self.size), sent);
             self.pending = None;
         }
         // 只为了扔掉等得太久的那些；它不在列里，不会发新的。
@@ -297,19 +304,20 @@ impl Sampler {
         Some(nonce)
     }
 
-    /// 是不是在等这个随机数的回答（包括迟到的）。
-    pub(crate) fn expects(&self, nonce: &Nonce) -> bool {
-        self.pending.is_some_and(|(pending, _)| pending == *nonce) || self.late.expects(nonce)
+    /// 在等这个随机数的哪种回答（包括迟到的）。
+    pub(crate) fn expected_size(&self, nonce: &Nonce) -> Option<Size> {
+        if self.pending.is_some_and(|(pending, _)| pending == *nonce) { Some(self.size) } else { self.late.expected_size(nonce) }
     }
 
     /// 一个回答到了。是在回答本 sampler 发的探测时记一个样本，返回 `true`。
     pub(crate) fn on_reply(&mut self, nonce: &Nonce, now: Instant) -> bool {
         if let Some((_, sent)) = self.pending.filter(|(pending, _)| pending == nonce) {
             self.pending = None;
+            self.size = self.size.alternate();
             self.estimate.measure(now.saturating_duration_since(sent), now);
             return true;
         }
-        self.late.on_reply(nonce, now, &mut self.estimate)
+        self.late.expected_size(nonce).is_some_and(|size| self.late.on_reply(&(*nonce, size), now, &mut self.estimate))
     }
 }
 
@@ -418,7 +426,7 @@ mod tests {
         let quality = estimate.quality(start + Duration::from_secs(70)).unwrap();
         assert_eq!((quality.lost, quality.probes), (0, 30));
         assert_eq!(quality.rtt, 20 * MS);
-        assert!(!train.on_reply(&[0; 8], start, &mut estimate), "不是这一列里的探测");
+        assert!(!train.on_reply(&([0; 8], Size::Small), start, &mut estimate), "不是这一列里的探测");
     }
 
     #[test]
@@ -466,7 +474,7 @@ mod tests {
         train.poll(start + timeout, true, timeout, &mut estimate);
         assert_eq!(estimate.quality(start + timeout).unwrap().lost, 1);
         // 回答在 900ms 之后才到（TCP 重传完了）：认得出来，丢失不撤销，延迟和抖动跟着涨。
-        assert!(train.expects(&nonce));
+        assert_eq!(train.expected_size(&nonce.0), Some(nonce.1));
         assert!(train.on_reply(&nonce, start + 900 * MS, &mut estimate));
         let quality = estimate.quality(start + 900 * MS).unwrap();
         assert_eq!((quality.lost, quality.probes), (1, 11), "一次停顿只算一次");
@@ -478,7 +486,7 @@ mod tests {
         let late = train.poll(start + TRAIN_INTERVAL, true, timeout, &mut estimate).unwrap();
         train.poll(start + TRAIN_INTERVAL + timeout, true, timeout, &mut estimate);
         train.poll(start + TRAIN_INTERVAL + OVERDUE_LIMIT, true, timeout, &mut estimate);
-        assert!(!train.expects(&late));
+        assert_eq!(train.expected_size(&late.0), None);
     }
 
     #[test]
@@ -489,10 +497,10 @@ mod tests {
         let mut train = Train::new();
         let nonces: Vec<Nonce> = (0..=OVERDUE_KEPT).map(|index| [u8::try_from(index).unwrap(); 8]).collect();
         for nonce in &nonces {
-            train.overdue(*nonce, start);
+            train.overdue((*nonce, Size::Large), start);
         }
-        assert!(!train.expects(&nonces[0]), "最多等 {OVERDUE_KEPT} 个，最老的先放弃");
-        assert!(train.on_reply(&nonces[OVERDUE_KEPT], start + 500 * MS, &mut estimate));
+        assert!(train.expected_size(&nonces[0]).is_none(), "最多等 {OVERDUE_KEPT} 个，最老的先放弃");
+        assert!(train.on_reply(&(nonces[OVERDUE_KEPT], Size::Large), start + 500 * MS, &mut estimate));
         assert!(estimate.rtt().unwrap().get() > 20 * MS);
     }
 
@@ -578,7 +586,7 @@ mod tests {
         let mut sampler = Sampler::new();
         assert_eq!(sampler.poll(start, false, interval), None, "不需要的时候不发");
         let first = sampler.poll(start, true, interval).unwrap();
-        assert!(sampler.expects(&first));
+        assert!(sampler.expected_size(&first).is_some());
         assert_eq!(sampler.poll(start + 100 * MS, true, interval), None, "一次只有一个在等回答");
         assert!(sampler.on_reply(&first, start + 260 * MS));
         assert!(!sampler.on_reply(&first, start + 270 * MS), "同一个回答只算一次");
@@ -599,13 +607,13 @@ mod tests {
         let stalled = sampler.poll(start + interval, true, interval).unwrap();
         // 等了超时（这里是延迟的 4 倍，1 秒）还没有回答：转去等它迟到的回答。下一个照样按间隔发。
         assert_eq!(sampler.poll(start + interval + Duration::from_secs(1), true, interval), None);
-        assert!(sampler.expects(&stalled));
+        assert!(sampler.expected_size(&stalled).is_some());
         let next = sampler.poll(start + interval * 2, true, interval).unwrap();
         // 迟到 1.2 秒的回答记一个样本；对端频率上限挡掉的那种永远不来，也不算丢包。
         assert!(sampler.on_reply(&stalled, start + interval + 1200 * MS));
         let measured = sampler.measured();
         assert_eq!(measured.over_tcp(start + interval * 2).unwrap().rtt, (250 * MS + 1200 * MS) / 2);
         assert_eq!(measured.quality(start + interval * 2).map(|quality| (quality.lost, quality.probes)), Some((0, 0)));
-        assert!(sampler.expects(&next));
+        assert!(sampler.expected_size(&next).is_some());
     }
 }
