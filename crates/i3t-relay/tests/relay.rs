@@ -14,6 +14,7 @@ use common::{Client, RELAY_ID, Role, SILENCE, TcpClient, TestRelay, WAIT, node, 
 use i3t_crypto::NodeKey;
 use i3t_proto::Datagram;
 use i3t_proto::backbone::RelayState;
+use i3t_proto::probe::Size;
 use i3t_proto::session::{Auth, Frame, Init, Ping, Pong, RefusalReason, Refused};
 use i3t_relay::DropReason;
 use tokio::net::{TcpStream, UdpSocket};
@@ -30,11 +31,13 @@ async fn the_handshake_opens_a_session_and_ping_reports_the_observed_address() {
     assert!(relay.relay().session_at(client.id, client.addr()));
     assert!(!relay.relay().session_at(client.id, "127.0.0.1:9".parse().unwrap()));
 
-    let ping = Ping { node: client.id, nonce: [7; 8] };
-    client.send(&ping.to_bytes(), &relay).await;
-    let reply = client.recv().await;
-    assert!(reply.len() <= Ping::LEN, "PONG 不能比 PING 大");
-    assert_eq!(Frame::parse(&reply), Some(Frame::Pong(Pong { nonce: [7; 8], observed: client.addr() })));
+    for size in [Size::Small, Size::Large] {
+        let ping = Ping { size, node: client.id, nonce: [7; 8] }.to_bytes();
+        client.send(&ping, &relay).await;
+        let reply = client.recv().await;
+        assert!(reply.len() <= ping.len(), "PONG 不能比 PING 大");
+        assert_eq!(Frame::parse(&reply), Some(Frame::Pong(Pong { size, nonce: [7; 8], observed: client.addr() })));
+    }
 
     let counters = relay.relay().counters();
     assert_eq!((counters.sessions, counters.sessions_opened), (1, 1));
@@ -83,7 +86,7 @@ async fn a_sender_without_a_session_is_refused_with_a_rate_limited_error() {
     assert_eq!(relay.relay().counters().forwarded_packets, 0);
 
     // 没有会话时的 PING 也是同样的回答，回显 PING 的随机数。
-    a.send(&Ping { node: a.id, nonce: [1; 8] }.to_bytes(), &relay).await;
+    a.send(&Ping { size: Size::Small, node: a.id, nonce: [1; 8] }.to_bytes(), &relay).await;
     let reply = a.recv().await;
     assert_eq!(Frame::parse(&reply), Some(Frame::Error(Refused { reason: RefusalReason::NoSession, node: a.id })));
     assert_eq!(Refused::echo(&reply), Some([1; 8]));
@@ -110,12 +113,12 @@ async fn a_refused_keepalive_is_answered_even_right_after_a_refused_relayed_fram
     // 节点以为自己有会话（relay 重启过）：中转帧引出一个错误帧，节点马上发 PING 核实，relay 对 PING 的回答不能被压下去。
     a.send(&relayed(b.id, a.id, &[0x41; 1200]), &relay).await;
     assert!(Refused::echo(&a.recv().await).is_some());
-    a.send(&Ping { node: a.id, nonce: [9; 8] }.to_bytes(), &relay).await;
+    a.send(&Ping { size: Size::Small, node: a.id, nonce: [9; 8] }.to_bytes(), &relay).await;
     let reply = a.recv().await;
     assert_eq!(Frame::parse(&reply), Some(Frame::Error(Refused { reason: RefusalReason::NoSession, node: a.id })));
     assert_eq!(Refused::echo(&reply), Some([9; 8]));
     // 接着再来一个 PING：这一秒里不再回。
-    a.send(&Ping { node: a.id, nonce: [10; 8] }.to_bytes(), &relay).await;
+    a.send(&Ping { size: Size::Small, node: a.id, nonce: [10; 8] }.to_bytes(), &relay).await;
     a.expect_silence().await;
 }
 
@@ -187,7 +190,13 @@ async fn bad_handshakes_and_unknown_frames_get_no_reply_at_all() {
     client.expect_silence().await;
 
     // 不认识的类型、relay 自己才会发的帧、空的中转头。
-    for junk in [vec![0x00; 40], vec![0x0d; 40], vec![0x3f; 40], Pong { nonce, observed: client.addr() }.to_bytes(), vec![0x01, 0, 0]] {
+    for junk in [
+        vec![0x00; 40],
+        vec![0x0d; 40],
+        vec![0x3f; 40],
+        Pong { size: Size::Small, nonce, observed: client.addr() }.to_bytes(),
+        vec![0x01, 0, 0],
+    ] {
         client.send(&junk, &relay).await;
     }
     client.expect_silence().await;
@@ -234,8 +243,8 @@ async fn a_tcp_leg_uses_the_same_handshake_and_mixes_with_udp_clients() {
     assert_eq!(b.recv().await, frame);
 
     // 保活也在这条 TCP 里。
-    a.send(&Ping { node: a.id, nonce: [5; 8] }.to_bytes()).await;
-    assert_eq!(Frame::parse(&a.recv().await), Some(Frame::Pong(Pong { nonce: [5; 8], observed: a.local })));
+    a.send(&Ping { size: Size::Small, node: a.id, nonce: [5; 8] }.to_bytes()).await;
+    assert_eq!(Frame::parse(&a.recv().await), Some(Frame::Pong(Pong { size: Size::Small, nonce: [5; 8], observed: a.local })));
 
     // TCP 上同样不能冒别人的名字。
     a.send(&relayed(udp.id, b.id, b"forged")).await;
@@ -393,7 +402,7 @@ async fn a_new_key_for_a_client_in_the_netmap_closes_the_session_its_old_key_ope
     // 拿着旧钥匙的一方还在原来的地址上：它发的包不转发，它的保活也续不了期（PING 没有签名，只认会话）。
     a.send(&relayed(b.id, a.id, b"sent under the old key"), &relay).await;
     assert_eq!(Frame::parse(&a.recv().await), Some(Frame::Error(Refused { reason: RefusalReason::NoSession, node: a.id })));
-    a.send(&Ping { node: a.id, nonce: [2; 8] }.to_bytes(), &relay).await;
+    a.send(&Ping { size: Size::Small, node: a.id, nonce: [2; 8] }.to_bytes(), &relay).await;
     assert_eq!(Frame::parse(&a.recv().await), Some(Frame::Error(Refused { reason: RefusalReason::NoSession, node: a.id })));
     // 发给这个编号的包也不往它那里送。
     b.send(&relayed(a.id, b.id, b"for the holder of the new key"), &relay).await;

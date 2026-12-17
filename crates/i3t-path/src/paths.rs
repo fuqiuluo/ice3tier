@@ -982,7 +982,7 @@ mod tests {
         relay.handled.lock().unwrap().clear();
         let init = Init { node: node(2), nonce: [1; 8] }.to_bytes().to_vec();
         assert!(demux(&paths, "203.0.113.60:5000", std::slice::from_ref(&init)).is_none());
-        assert!(demux(&paths, RELAY_ADDR, &[Pong { nonce: [1; 8], observed: client }.to_bytes()]).is_none());
+        assert!(demux(&paths, RELAY_ADDR, &[Pong { size: probe::Size::Small, nonce: [1; 8], observed: client }.to_bytes()]).is_none());
         assert_eq!(*relay.handled.lock().unwrap(), [(client, init.len(), init)]);
 
         // 别的地址冒充那个节点发给本节点的帧：本地 relay 不认，丢掉。
@@ -995,24 +995,27 @@ mod tests {
         let table = paths.shared.table();
         let stranger = addr("203.0.113.50:1");
         let control = |from: SocketAddr, datagram: &[u8]| matches!(paths.classify(&table, from, datagram), Verdict::Control(_));
-        let ping = |src: u32, dst: u32| probe::Ping { src: node(src), dst: node(dst), nonce: [1; 8], signature: [0; 64] }.to_bytes();
+        let ping = |src: u32, dst: u32| {
+            probe::Ping { size: probe::Size::Small, src: node(src), dst: node(dst), nonce: [1; 8], signature: [0; 64] }.to_bytes()
+        };
 
         // 探测：只有发给本节点、自称来自 netmap 里的对端的才交给控制任务去验签名。
         assert!(control(stranger, &ping(2, ME)));
         assert!(!control(stranger, &ping(2, 77)), "不是发给本节点的");
         assert!(!control(stranger, &ping(77, ME)), "自称的来源不是对端");
-        let pong = probe::Pong { src: node(77), dst: node(ME), nonce: [1; 8], observed: stranger, signature: [0; 64] };
+        let pong =
+            probe::Pong { size: probe::Size::Small, src: node(77), dst: node(ME), nonce: [1; 8], observed: stranger, signature: [0; 64] };
         assert!(!control(stranger, &pong.to_bytes()));
 
         // relay 的应答只认 netmap 里 relay 的地址。错误帧连同它回显的字节一起交过去。
         let error = Refused { reason: i3t_proto::session::RefusalReason::NoSession, node: node(ME) }.to_bytes_echoing(&[7; 8]);
-        assert!(!control(stranger, &Pong { nonce: [1; 8], observed: stranger }.to_bytes()));
+        assert!(!control(stranger, &Pong { size: probe::Size::Small, nonce: [1; 8], observed: stranger }.to_bytes()));
         assert!(!control(stranger, &error));
         assert!(matches!(
             paths.classify(&table, addr(RELAY_ADDR), &error),
             Verdict::Control(Inbound::Refusal(_, [7, 7, 7, 7, 7, 7, 7, 7]))
         ));
-        assert!(control(addr(RELAY_ADDR), &Pong { nonce: [1; 8], observed: stranger }.to_bytes()));
+        assert!(control(addr(RELAY_ADDR), &Pong { size: probe::Size::Small, nonce: [1; 8], observed: stranger }.to_bytes()));
 
         // 空的连接包不交给连接层。
         assert!(matches!(paths.classify(&table, addr(RELAY_ADDR), &relayed(ME, 2, &[])), Verdict::Drop));
@@ -1039,7 +1042,7 @@ mod tests {
     async fn test_probes_reach_the_control_task_only_for_an_open_test_with_the_peer_that_sent_them() {
         let (paths, _netmap) = paths();
         let ping = |src: u32, test: u64| {
-            probe::TestPing { src: node(src), dst: node(ME), test, seq: 0, path: None, signature: [0; 64] }.to_bytes().to_vec()
+            probe::TestPing { src: node(src), dst: node(ME), test, seq: 0, path: None, signature: [0; 64] }.to_bytes()
         };
         let table = paths.shared.table();
         let control =
@@ -1093,8 +1096,8 @@ mod tests {
             let nonce = [nonce; 8];
             let message = probe::Ping::signed_message(node(2), node(ME), &nonce);
             let signature = *peer_key.sign(probe::Ping::PURPOSE, &message).as_bytes();
-            let ping = probe::Ping { src: node(2), dst: node(ME), nonce, signature };
-            assert!(demux(&paths, &from, &[ping.to_bytes().to_vec()]).is_none());
+            let ping = probe::Ping { size: probe::Size::Small, src: node(2), dst: node(ME), nonce, signature };
+            assert!(demux(&paths, &from, &[ping.to_bytes()]).is_none());
             let mut buf = [0u8; 2048];
             loop {
                 let Ok(Ok((len, _))) = tokio::time::timeout(Duration::from_millis(300), peer.recv_from(&mut buf)).await else {

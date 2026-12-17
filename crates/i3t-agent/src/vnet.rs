@@ -1753,7 +1753,7 @@ mod tests {
         let answered = async |nonce: u8| {
             let nonce = [nonce; 8];
             let signature = *peer_key.sign(probe::Ping::PURPOSE, &probe::Ping::signed_message(other, me, &nonce)).as_bytes();
-            peer.send_to(&probe::Ping { src: other, dst: me, nonce, signature }.to_bytes(), node).await.unwrap();
+            peer.send_to(&probe::Ping { size: probe::Size::Small, src: other, dst: me, nonce, signature }.to_bytes(), node).await.unwrap();
             let mut buf = [0u8; 2048];
             loop {
                 let Ok(Ok((len, _))) = tokio::time::timeout(Duration::from_millis(300), peer.recv_from(&mut buf)).await else {

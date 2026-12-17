@@ -865,7 +865,7 @@ impl RelayLink {
                 let signature = *who.key.sign(Auth::PURPOSE, &message).as_bytes();
                 Auth { node: who.me, nonce, cookie, signature }.to_bytes().to_vec()
             }
-            Send::Ping { nonce } => Ping { node: who.me, nonce }.to_bytes().to_vec(),
+            Send::Ping { nonce, size } => Ping { node: who.me, nonce, size }.to_bytes(),
         }
     }
 
@@ -1416,7 +1416,10 @@ mod tests {
                     .collect();
                 seen = self.wire.tcp.len();
                 for ping in pings {
-                    self.tcp_frame(Frame::Pong(Pong { nonce: ping.nonce, observed: addr("203.0.113.7:5555") }), at + 20 * MS);
+                    self.tcp_frame(
+                        Frame::Pong(Pong { size: ping.size, nonce: ping.nonce, observed: addr("203.0.113.7:5555") }),
+                        at + 20 * MS,
+                    );
                 }
             }
         }
@@ -1475,10 +1478,17 @@ mod tests {
                     .collect();
                 (udp_seen, tcp_seen) = (self.wire.udp.len(), self.wire.tcp.len());
                 for (to, ping) in udp_pings {
-                    self.udp_frame_from(to, Frame::Pong(Pong { nonce: ping.nonce, observed: addr("203.0.113.7:4000") }), at + 10 * MS);
+                    self.udp_frame_from(
+                        to,
+                        Frame::Pong(Pong { size: ping.size, nonce: ping.nonce, observed: addr("203.0.113.7:4000") }),
+                        at + 10 * MS,
+                    );
                 }
                 for ping in tcp_pings {
-                    self.tcp_frame(Frame::Pong(Pong { nonce: ping.nonce, observed: addr("203.0.113.7:5555") }), at + 10 * MS);
+                    self.tcp_frame(
+                        Frame::Pong(Pong { size: ping.size, nonce: ping.nonce, observed: addr("203.0.113.7:5555") }),
+                        at + 10 * MS,
+                    );
                 }
             }
             at
@@ -1586,7 +1596,7 @@ mod tests {
                 .collect();
             answered = setup.wire.tcp.len();
             for ping in pings {
-                setup.tcp_frame(Frame::Pong(Pong { nonce: ping.nonce, observed: addr("203.0.113.7:5555") }), at);
+                setup.tcp_frame(Frame::Pong(Pong { size: ping.size, nonce: ping.nonce, observed: addr("203.0.113.7:5555") }), at);
             }
         }
         assert_eq!(setup.link.leg(), Some(Leg::Tcp));
@@ -1900,7 +1910,7 @@ mod tests {
         let Frame::Ping(ping) = setup.last_udp() else { panic!("该发保活了：{:?}", setup.wire.udp) };
         assert_eq!(ping.node, node(ME));
         let moved = addr("203.0.113.7:4999");
-        setup.udp_frame(Frame::Pong(Pong { nonce: ping.nonce, observed: moved }), crate::timing::PROBE_INTERVAL + 30 * MS);
+        setup.udp_frame(Frame::Pong(Pong { size: ping.size, nonce: ping.nonce, observed: moved }), crate::timing::PROBE_INTERVAL + 30 * MS);
         assert_eq!(setup.link.observed(setup.start + crate::timing::PROBE_INTERVAL + 30 * MS), Some(moved));
     }
 

@@ -5,27 +5,28 @@
 //!
 //! ```text
 //! 握手
-//! 节点 → relay  INIT       0x02 | 节点编号 4 | 随机数 8 | 填充到 32 字节
-//! relay → 节点  CHALLENGE  0x03 | 随机数 8 | cookie 16                                          25 字节
+//! 节点 → relay  INIT       0x02 | 节点编号 4 | 随机数 8 | 填充到 1226 字节
+//! relay → 节点  CHALLENGE  0x03 | 随机数 8 | cookie 16 | 填充到 1226 字节
 //! 节点 → relay  AUTH       0x04 | 节点编号 4 | 随机数 8 | cookie 16 | 签名 64 | 填充到 96 字节
 //! relay → 节点  OK         0x05 | 随机数 8 | 有效期 2 | 地址 7 或 19 | 签名 64                 最长 94 字节
 //!
 //! 保活
-//! 节点 → relay  PING       0x06 | 节点编号 4 | 随机数 8 | 填充到 32 字节
-//! relay → 节点  PONG       0x07 | 随机数 8 | 地址 7 或 19                                      最长 28 字节
+//! 节点 → relay  PING       0x06 | 节点编号 4 | 随机数 8 | 填充到 32 或 1226 字节
+//! relay → 节点  PONG       0x07 | 随机数 8 | 地址 7 或 19 | 大包填充到 1226 字节
 //!
 //! 拒绝
 //! relay → 节点  ERROR      0x0c | 原因 1 | 节点编号 4 | 回显 8                                   14 字节
 //! ```
 //!
 //! 整数都是大端。地址的编码是：地址族 1 字节（4 或 6）、地址 4 或 16 字节、端口 2 字节。
+//! INIT 和 CHALLENGE 验证带最长中转头的 QUIC Initial 能往返，AUTH 和 OK 验证小包。保活时按请求大小回包。
 //! 有效期的单位是秒：这么久收不到 PING，relay 就把会话删掉。
 //!
 //! # relay 对没有认证过的来源做什么
 //!
 //! 这几条是格式本身保证的，不靠实现自觉：
 //!
-//! - **应答不比请求大。** INIT、AUTH、PING 都带填充，比它们各自的应答长；ERROR 比任何能引出它的帧都短。
+//! - **应答不比请求大。** INIT、AUTH、PING 都带填充，长度不小于各自的应答；ERROR 比任何能引出它的帧都短。
 //!   因此伪造来源地址无法利用 relay 放大流量。长度短于规定值的请求一律拒绝。
 //! - **来源地址得到证明之前，relay 不记状态，也不验签名。** CHALLENGE 里的 cookie 是 relay 用只有自己知道的密钥
 //!   对"来源地址 + 节点编号 + 时间片"算出来的，算完就忘。AUTH 把 cookie 带回来，relay 重算一遍对得上，
@@ -62,6 +63,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::node::NodeId;
+use crate::probe::Size;
+
+/// 中转数据报还要在 QUIC 载荷前加上中转头。
+pub const LARGE_LEN: usize = crate::probe::LARGE_LEN + crate::datagram::RouteHeader::MAX_LEN;
 
 pub const KIND_INIT: u8 = 0x02;
 pub const KIND_CHALLENGE: u8 = 0x03;
@@ -154,8 +159,8 @@ pub struct Init {
 }
 
 impl Init {
-    /// 帧的长度，含填充。比 CHALLENGE 长。
-    pub const LEN: usize = 32;
+    /// 帧的长度，含填充。和 CHALLENGE 等长。
+    pub const LEN: usize = LARGE_LEN;
 
     #[must_use]
     pub fn to_bytes(self) -> [u8; Self::LEN] {
@@ -167,6 +172,9 @@ impl Init {
     /// 非完整 INIT 时返回 `None`。长度小于 [`Init::LEN`] 的一律拒绝，避免应答大于请求。
     #[must_use]
     pub fn parse(datagram: &[u8]) -> Option<Self> {
+        if datagram.len() != Self::LEN {
+            return None;
+        }
         let (node, nonce, _padding) = parse_request_head(datagram, KIND_INIT, Self::LEN)?;
         Some(Self { node, nonce })
     }
@@ -181,14 +189,14 @@ pub struct Challenge {
 }
 
 impl Challenge {
-    pub const LEN: usize = 1 + NONCE_LEN + COOKIE_LEN;
+    pub const LEN: usize = LARGE_LEN;
 
     #[must_use]
     pub fn to_bytes(self) -> [u8; Self::LEN] {
         let mut bytes = [0; Self::LEN];
         bytes[0] = KIND_CHALLENGE;
         bytes[1..=NONCE_LEN].copy_from_slice(&self.nonce);
-        bytes[1 + NONCE_LEN..].copy_from_slice(&self.cookie);
+        bytes[1 + NONCE_LEN..1 + NONCE_LEN + COOKIE_LEN].copy_from_slice(&self.cookie);
         bytes
     }
 
@@ -309,17 +317,18 @@ impl Accepted {
 /// PING：会话的保活。relay 只认从会话绑定的地址（或那条 TCP）来的。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ping {
+    pub size: Size,
     pub node: NodeId,
     pub nonce: Nonce,
 }
 
 impl Ping {
-    /// 帧的长度，含填充。比最长的 PONG 长。
+    /// 小 PING 的长度，含填充。比最长的小 PONG 长。
     pub const LEN: usize = 32;
 
     #[must_use]
-    pub fn to_bytes(self) -> [u8; Self::LEN] {
-        let mut bytes = [0; Self::LEN];
+    pub fn to_bytes(self) -> Vec<u8> {
+        let mut bytes = vec![0; self.size.padded_len(Self::LEN, LARGE_LEN)];
         request_head(&mut bytes, KIND_PING, self.node, &self.nonce);
         bytes
     }
@@ -328,13 +337,19 @@ impl Ping {
     #[must_use]
     pub fn parse(datagram: &[u8]) -> Option<Self> {
         let (node, nonce, _padding) = parse_request_head(datagram, KIND_PING, Self::LEN)?;
-        Some(Self { node, nonce })
+        let size = match datagram.len() {
+            Self::LEN => Size::Small,
+            LARGE_LEN => Size::Large,
+            _ => return None,
+        };
+        Some(Self { node, nonce, size })
     }
 }
 
 /// PONG：relay 对 PING 的回答。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pong {
+    pub size: Size,
     /// 原样抄回 PING 里的随机数。
     pub nonce: Nonce,
     /// relay 看到的节点地址。
@@ -342,15 +357,18 @@ pub struct Pong {
 }
 
 impl Pong {
-    /// 帧最长多少字节（IPv6 地址时）。
+    /// 小 PONG 最长多少字节（IPv6 地址时）。
     pub const MAX_LEN: usize = 1 + NONCE_LEN + MAX_ADDR_LEN;
 
     #[must_use]
     pub fn to_bytes(self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(Self::MAX_LEN);
+        let mut bytes = Vec::with_capacity(self.size.padded_len(Self::MAX_LEN, LARGE_LEN));
         bytes.push(KIND_PONG);
         bytes.extend_from_slice(&self.nonce);
         put_addr(&mut bytes, self.observed);
+        if self.size == Size::Large {
+            bytes.resize(LARGE_LEN, 0);
+        }
         bytes
     }
 
@@ -358,8 +376,15 @@ impl Pong {
     pub fn parse(datagram: &[u8]) -> Option<Self> {
         let (&[KIND_PONG], rest) = datagram.split_first_chunk::<1>()? else { return None };
         let (&nonce, rest) = rest.split_first_chunk::<NONCE_LEN>()?;
-        let (observed, []) = take_addr(rest)? else { return None };
-        Some(Self { nonce, observed })
+        let (observed, padding) = take_addr(rest)?;
+        let size = if padding.is_empty() {
+            Size::Small
+        } else if datagram.len() == LARGE_LEN {
+            Size::Large
+        } else {
+            return None;
+        };
+        Some(Self { nonce, observed, size })
     }
 }
 
@@ -534,7 +559,7 @@ mod tests {
     fn init_has_the_documented_layout_and_round_trips() {
         let init = Init { node: node(0x0a0b_0c0d), nonce: NONCE };
         let bytes = init.to_bytes();
-        assert_eq!(bytes.len(), 32);
+        assert_eq!(bytes.len(), 1226);
         assert_eq!(&bytes[..13], [0x02, 0x0a, 0x0b, 0x0c, 0x0d, 1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(bytes[13..].iter().all(|&byte| byte == 0));
         assert_eq!(Init::parse(&bytes), Some(init));
@@ -545,9 +570,10 @@ mod tests {
     fn challenge_has_the_documented_layout_and_round_trips() {
         let challenge = Challenge { nonce: NONCE, cookie: COOKIE };
         let bytes = challenge.to_bytes();
-        assert_eq!(bytes.len(), 25);
+        assert_eq!(bytes.len(), 1226);
         assert_eq!(&bytes[..9], [0x03, 1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(&bytes[9..], COOKIE);
+        assert_eq!(&bytes[9..25], COOKIE);
+        assert!(bytes[25..].iter().all(|&byte| byte == 0));
         assert_eq!(Challenge::parse(&bytes), Some(challenge));
         assert_eq!(Frame::parse(&bytes), Some(Frame::Challenge(challenge)));
     }
@@ -598,7 +624,7 @@ mod tests {
 
     #[test]
     fn ping_and_pong_have_the_documented_layout_and_round_trip() {
-        let ping = Ping { node: node(9), nonce: NONCE };
+        let ping = Ping { size: Size::Small, node: node(9), nonce: NONCE };
         let bytes = ping.to_bytes();
         assert_eq!(bytes.len(), 32);
         assert_eq!(&bytes[..13], [0x06, 0, 0, 0, 9, 1, 2, 3, 4, 5, 6, 7, 8]);
@@ -607,13 +633,13 @@ mod tests {
         assert_eq!(Frame::parse(&bytes), Some(Frame::Ping(ping)));
 
         for observed in [v4(), v6()] {
-            let pong = Pong { nonce: NONCE, observed };
+            let pong = Pong { size: Size::Small, nonce: NONCE, observed };
             let bytes = pong.to_bytes();
             assert_eq!(&bytes[..9], [0x07, 1, 2, 3, 4, 5, 6, 7, 8]);
             assert_eq!(Pong::parse(&bytes), Some(pong));
             assert_eq!(Frame::parse(&bytes), Some(Frame::Pong(pong)));
         }
-        assert_eq!(Pong { nonce: NONCE, observed: v6() }.to_bytes().len(), Pong::MAX_LEN);
+        assert_eq!(Pong { size: Size::Small, nonce: NONCE, observed: v6() }.to_bytes().len(), Pong::MAX_LEN);
     }
 
     #[test]
@@ -648,17 +674,33 @@ mod tests {
     }
 
     #[test]
+    fn large_keepalives_require_the_full_datagram_in_both_directions() {
+        let ping = Ping { size: Size::Large, node: node(1), nonce: NONCE };
+        let request = ping.to_bytes();
+        assert_eq!(request.len(), LARGE_LEN);
+        assert_eq!(Ping::parse(&request), Some(ping));
+        assert_eq!(Ping::parse(&request[..LARGE_LEN - 1]), None);
+        for observed in [v4(), v6()] {
+            let pong = Pong { size: ping.size, nonce: NONCE, observed };
+            let reply = pong.to_bytes();
+            assert_eq!(reply.len(), request.len());
+            assert_eq!(Pong::parse(&reply), Some(pong));
+            assert_eq!(Pong::parse(&reply[..LARGE_LEN - 1]), None);
+        }
+    }
+
+    #[test]
     fn every_reply_fits_inside_the_request_that_can_trigger_it() {
         let challenge = Challenge { nonce: NONCE, cookie: COOKIE }.to_bytes();
         assert!(challenge.len() <= Init { node: node(1), nonce: NONCE }.to_bytes().len());
 
         let auth = Auth { node: node(1), nonce: NONCE, cookie: COOKIE, signature: SIGNATURE }.to_bytes();
-        let ping = Ping { node: node(1), nonce: NONCE }.to_bytes();
+        let ping = Ping { size: Size::Small, node: node(1), nonce: NONCE }.to_bytes();
         let error = Refused { reason: RefusalReason::NoSession, node: node(1) }.to_bytes();
         for observed in [v4(), v6()] {
             let ok = Accepted { nonce: NONCE, valid_for: 30, observed, signature: SIGNATURE }.to_bytes();
             assert!(ok.len() <= auth.len());
-            assert!(Pong { nonce: NONCE, observed }.to_bytes().len() <= ping.len());
+            assert!(Pong { size: Size::Small, nonce: NONCE, observed }.to_bytes().len() <= ping.len());
         }
         // ERROR 由 PING 或者一个中转帧引出。比它短的中转帧 relay 不回答，所以这里只看 PING。
         assert!(error.len() <= ping.len());
@@ -668,9 +710,11 @@ mod tests {
     fn requests_shorter_than_their_padded_length_are_not_recognised() {
         let init = Init { node: node(1), nonce: NONCE }.to_bytes();
         let auth = Auth { node: node(1), nonce: NONCE, cookie: COOKIE, signature: SIGNATURE }.to_bytes();
-        let ping = Ping { node: node(1), nonce: NONCE }.to_bytes();
+        let ping = Ping { size: Size::Small, node: node(1), nonce: NONCE }.to_bytes();
         for len in 0..Init::LEN {
             assert_eq!(Init::parse(&init[..len]), None);
+        }
+        for len in 0..Ping::LEN {
             assert_eq!(Ping::parse(&ping[..len]), None);
         }
         for len in 0..Auth::LEN {
@@ -692,7 +736,7 @@ mod tests {
         bad_family[11] = 5;
         assert_eq!(Accepted::parse(&bad_family), None);
 
-        let pong = Pong { nonce: NONCE, observed: v6() }.to_bytes();
+        let pong = Pong { size: Size::Small, nonce: NONCE, observed: v6() }.to_bytes();
         assert_eq!(Pong::parse(&pong[..pong.len() - 1]), None);
         assert_eq!(Pong::parse(&[&pong[..], &[0]].concat()), None);
     }
@@ -702,7 +746,7 @@ mod tests {
         let mut init = Init { node: node(1), nonce: NONCE }.to_bytes();
         init[1..5].fill(0);
         assert_eq!(Init::parse(&init), None);
-        let ping = Ping { node: node(1), nonce: NONCE }.to_bytes();
+        let ping = Ping { size: Size::Small, node: node(1), nonce: NONCE }.to_bytes();
         assert_eq!(Init::parse(&ping), None, "PING 不是 INIT，虽然长得一样");
         assert_eq!(Frame::parse(&[]), None);
         assert_eq!(Frame::parse(&[0x08; 32]), None);
@@ -710,7 +754,7 @@ mod tests {
 
     #[test]
     fn mapped_ipv4_is_reported_as_ipv4() {
-        let pong = Pong { nonce: NONCE, observed: "[::ffff:203.0.113.7]:5000".parse().unwrap() };
+        let pong = Pong { size: Size::Small, nonce: NONCE, observed: "[::ffff:203.0.113.7]:5000".parse().unwrap() };
         assert_eq!(Pong::parse(&pong.to_bytes()).unwrap().observed, "203.0.113.7:5000".parse().unwrap());
     }
 
@@ -743,8 +787,8 @@ mod tests {
 
     #[test]
     fn requests_and_replies_are_told_apart() {
-        let request = Frame::Ping(Ping { node: node(1), nonce: NONCE });
-        let reply = Frame::Pong(Pong { nonce: NONCE, observed: v4() });
+        let request = Frame::Ping(Ping { size: Size::Small, node: node(1), nonce: NONCE });
+        let reply = Frame::Pong(Pong { size: Size::Small, nonce: NONCE, observed: v4() });
         assert!(request.is_request() && !reply.is_request());
         assert!(Frame::is_session_kind(0x02) && Frame::is_session_kind(0x07) && Frame::is_session_kind(0x0c));
         assert!(!Frame::is_session_kind(0x01) && !Frame::is_session_kind(0x08) && !Frame::is_session_kind(0x0b));

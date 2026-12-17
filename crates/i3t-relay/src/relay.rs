@@ -688,7 +688,7 @@ impl Inner {
             Frame::Auth(auth) => self.authenticate(source, &auth, now),
             Frame::Ping(ping) => {
                 if self.write().sessions.refresh(ping.node, source.origin(), now) {
-                    self.reply(source, &Pong { nonce: ping.nonce, observed: source.addr }.to_bytes());
+                    self.reply(source, &Pong { size: ping.size, nonce: ping.nonce, observed: source.addr }.to_bytes());
                 } else {
                     self.counters.dropped(DropReason::NoSession, 1);
                     let refused = Refused { reason: RefusalReason::NoSession, node: ping.node };

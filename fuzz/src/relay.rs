@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use i3t_crypto::NodeKey;
 use i3t_model::Netmap;
 use i3t_proto::NodeId;
+use i3t_proto::probe::Size;
 use i3t_proto::session::{Auth, Frame, Init, Ping};
 use i3t_relay::Relay;
 use i3t_underlay::{Ecn, UdpPort};
@@ -118,7 +119,7 @@ impl RelayWorld {
                 assert!(self.attach(member), "节点 {} 的会话掉了，重新握手也握不上", member.id);
                 continue;
             }
-            let ping = Ping { node: member.id, nonce: i3t_underlay::random_bytes() };
+            let ping = Ping { size: Size::Small, node: member.id, nonce: i3t_underlay::random_bytes() };
             self.relay.handle_udp(member.addr(), None, &ping.to_bytes(), Ping::LEN);
         }
     }

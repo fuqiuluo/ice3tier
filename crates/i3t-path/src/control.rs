@@ -270,6 +270,8 @@ struct Attempt {
 /// 经现在这条多级路径做的端到端探测。
 #[derive(Debug, Default)]
 struct PathProbe {
+    /// 大小交替，探测失败时继续重试同一种大小。
+    size: probe::Size,
     /// 在等回答的那个探测。
     pending: Option<(Nonce, Instant)>,
     last_sent: Option<Instant>,
@@ -957,8 +959,9 @@ impl Control {
                         if peer.probe.last_sent.is_none_or(|at| now.saturating_duration_since(at) >= interval) {
                             let nonce: Nonce = i3t_underlay::random_bytes();
                             let message = probe::Ping::signed_message(shared.me, id, &nonce);
-                            let signature = *key.sign(probe::Ping::PURPOSE, &message).as_bytes();
-                            peer.slot.send_frame(shared, &probe::Ping { src: shared.me, dst: id, nonce, signature }.to_bytes());
+                            let size = peer.probe.size;
+                            let signature = *key.sign(size.ping_purpose(), &message).as_bytes();
+                            peer.slot.send_frame(shared, &probe::Ping { size, src: shared.me, dst: id, nonce, signature }.to_bytes());
                             peer.probe.pending = Some((nonce, now));
                             peer.probe.last_sent = Some(now);
                         }
@@ -979,8 +982,9 @@ impl Control {
                 && view.needs_local_probe(id, peer);
             if let Some(nonce) = peer.local_leg.poll(now, wanted, PROBE_INTERVAL) {
                 let message = probe::Ping::signed_message(shared.me, id, &nonce);
-                let signature = *key.sign(probe::Ping::PURPOSE, &message).as_bytes();
-                table::send_frame_via(shared, id, &Hop::Local, &probe::Ping { src: shared.me, dst: id, nonce, signature }.to_bytes());
+                let size = peer.local_leg.size();
+                let signature = *key.sign(size.ping_purpose(), &message).as_bytes();
+                table::send_frame_via(shared, id, &Hop::Local, &probe::Ping { size, src: shared.me, dst: id, nonce, signature }.to_bytes());
             }
 
             let mut why = None;
@@ -1454,13 +1458,27 @@ mod tests {
         fn ping(&self, from: u32, nonce: Nonce) -> probe::Ping {
             let (src, dst) = (node(from), node(ME));
             let signature = *self.keys[&src].sign(probe::Ping::PURPOSE, &probe::Ping::signed_message(src, dst, &nonce)).as_bytes();
-            probe::Ping { src, dst, nonce, signature }
+            probe::Ping { size: probe::Size::Small, src, dst, nonce, signature }
         }
 
         fn pong(&self, from: u32, nonce: Nonce, observed: SocketAddr) -> probe::Pong {
-            let (src, dst) = (node(from), node(ME));
+            self.signed_pong(node(from), nonce, observed, probe::Size::Small)
+        }
+
+        fn signed_pong(&self, src: NodeId, nonce: Nonce, observed: SocketAddr, size: probe::Size) -> probe::Pong {
+            let dst = node(ME);
             let message = probe::Pong::signed_message(src, dst, &nonce, observed);
-            probe::Pong { src, dst, nonce, observed, signature: *self.keys[&src].sign(probe::Pong::PURPOSE, &message).as_bytes() }
+            probe::Pong { size, src, dst, nonce, observed, signature: *self.keys[&src].sign(size.pong_purpose(), &message).as_bytes() }
+        }
+
+        /// 交回小包应答，再回答控制任务发出的大包。
+        async fn answer_both(&mut self, socket: &Socket, small: &probe::Pong, now: Instant) {
+            self.control.on_pong(socket.addr(), small, now);
+            assert_eq!(self.control.peers[&small.src].direct.active(), None);
+            let Some(probe::Frame::Ping(large)) = socket.probe().await else { panic!("应继续验证大包") };
+            assert_eq!((large.size, large.dst), (probe::Size::Large, small.src));
+            let pong = self.signed_pong(small.src, large.nonce, small.observed, large.size);
+            self.control.on_pong(socket.addr(), &pong, now);
         }
 
         fn direct_owner(&self, addr: SocketAddr) -> Option<NodeId> {
@@ -1518,8 +1536,31 @@ mod tests {
         harness.control.on_ping(socket.addr(), &ping, now);
         let (_, reverse) = socket.drain().await;
         let pong = harness.pong(peer, reverse[0].nonce, harness.me());
-        harness.control.on_pong(socket.addr(), &pong, now);
+        harness.answer_both(socket, &pong, now).await;
         assert_eq!(harness.control.peers[&node(peer)].direct.active().map(|(addr, _)| addr), Some(socket.addr()));
+    }
+
+    #[tokio::test]
+    async fn a_large_ping_on_a_spare_address_does_not_restart_reverse_validation() {
+        let (primary, spare) = (Socket::new().await, Socket::new().await);
+        let mut harness = Harness::new(&[(2, &[primary.addr(), spare.addr()])]);
+        let start = Instant::now();
+        validate(&mut harness, 2, &primary, start).await;
+        let small = harness.ping(2, [1; 8]);
+        harness.control.on_ping(spare.addr(), &small, start);
+        let (_, reverse) = spare.drain().await;
+        assert_eq!(reverse.len(), 1);
+        assert_eq!(reverse[0].size, probe::Size::Small);
+
+        // 单程 400ms，第二阶段的大 PING 到达时已超过一秒的反向探测间隔。
+        let mut large = probe::Ping { size: probe::Size::Large, nonce: [2; 8], ..small };
+        let message = probe::Ping::signed_message(large.src, large.dst, &large.nonce);
+        large.signature = *harness.keys[&large.src].sign(large.size.ping_purpose(), &message).as_bytes();
+        harness.control.on_ping(spare.addr(), &large, start + 1200 * MS);
+        let (pongs, reverse) = spare.drain().await;
+        assert_eq!(pongs.len(), 1);
+        assert_eq!((pongs[0].nonce, pongs[0].size), (large.nonce, large.size));
+        assert!(reverse.is_empty(), "回答大包后不应再触发反向验证");
     }
 
     #[tokio::test]
@@ -1582,7 +1623,7 @@ mod tests {
         harness.control.on_pong(a.addr(), &relayed, now);
         assert_eq!(harness.control.peers[&node(2)].direct.active(), None);
         let genuine = harness.pong(2, reverse[0].nonce, harness.me());
-        harness.control.on_pong(a.addr(), &genuine, now);
+        harness.answer_both(&a, &genuine, now).await;
         assert!(harness.control.peers[&node(2)].direct.active().is_some());
     }
 
@@ -1929,10 +1970,16 @@ mod tests {
         assert_eq!(pings.len(), 1, "一次只发一个");
         let message = probe::Ping::signed_message(node(ME), node(2), &pings[0].nonce);
         assert!(
-            i3t_crypto::verify(&harness.control.key.public(), probe::Ping::PURPOSE, &message, &Signature::from_bytes(pings[0].signature))
-                .is_ok()
+            i3t_crypto::verify(
+                &harness.control.key.public(),
+                pings[0].size.ping_purpose(),
+                &message,
+                &Signature::from_bytes(pings[0].signature)
+            )
+            .is_ok()
         );
-        let pong = harness.pong(2, pings[0].nonce, addr("0.0.0.0:0"));
+        assert_eq!(pings[0].size, probe::Size::Large);
+        let pong = harness.signed_pong(node(2), pings[0].nonce, addr("0.0.0.0:0"), pings[0].size);
         harness.control.on_path_pong(node(2), &pong, start + 300 * MS);
         harness.control.update_routes(start + Duration::from_secs(1), true);
         let measured = own_relay_candidate(&harness);
@@ -1942,12 +1989,13 @@ mod tests {
         harness.control.update_routes(start + PROBE_INTERVAL + 300 * MS, false);
         let next = probes_sent(&relay);
         assert_eq!(next.len(), 1);
+        assert_eq!(next[0].size, probe::Size::Small);
 
         // 签名不对的回答不算：还在等真的那个。
         let mut forged = harness.pong(2, next[0].nonce, addr("0.0.0.0:0"));
         forged.signature[0] ^= 1;
         harness.control.on_path_pong(node(2), &forged, start + Duration::from_secs(6));
-        assert!(harness.control.peers[&node(2)].local_leg.expects(&next[0].nonce));
+        assert!(harness.control.peers[&node(2)].local_leg.expected_size(&next[0].nonce).is_some());
     }
 
     #[tokio::test]
@@ -1975,8 +2023,15 @@ mod tests {
         peer.hint = Some(RouteHint::PathProbeSilent);
         peer.probe.pending = Some((nonce, now));
 
-        let pong = harness.pong(2, nonce, addr("0.0.0.0:0"));
+        let mut small = harness.pong(2, nonce, addr("0.0.0.0:0"));
+        harness.control.on_path_pong(node(2), &small, now + 10 * MS);
+        assert!(harness.control.peers[&node(2)].probe.pending.is_some(), "小包不能回答大包");
+        small.size = probe::Size::Large;
+        harness.control.on_path_pong(node(2), &small, now + 15 * MS);
+        assert!(harness.control.peers[&node(2)].probe.pending.is_some(), "仅补齐填充不能通过验签");
+        let pong = harness.signed_pong(node(2), nonce, addr("0.0.0.0:0"), probe::Size::Large);
         harness.control.on_path_pong(node(2), &pong, now + 20 * MS);
+        assert_eq!(harness.control.peers[&node(2)].probe.size, probe::Size::Small);
         let peer = &harness.control.peers[&node(2)];
         assert_eq!(peer.probe.pending, None, "等着的那个探测有了回答");
         assert_eq!(peer.hint, None, "路径又送得到了，下一次换路不再算在探测没有回音上");
@@ -2144,7 +2199,7 @@ mod tests {
             assert_eq!(harness.control.peers[&node(2)].direct.active(), None, "{observed}");
         }
         let anything_else = harness.pong(2, reverse[0].nonce, addr("198.51.100.77:4000"));
-        harness.control.on_pong(a.addr(), &anything_else, now);
+        harness.answer_both(&a, &anything_else, now).await;
         assert!(harness.control.peers[&node(2)].direct.active().is_some());
     }
 
@@ -2174,7 +2229,7 @@ mod tests {
         // 旧的那个不再是本节点的虚拟 IP，和别的地址一样对待。网卡重装之前它还在网卡上，那一小段时间由引擎的规则兜底：
         // 节点的探测进不了覆盖网，对端看不到它。
         let old = harness.pong(2, reverse[0].nonce, addr("10.66.0.1:20330"));
-        harness.control.on_pong(a.addr(), &old, now);
+        harness.answer_both(&a, &old, now).await;
         assert!(harness.control.peers[&node(2)].direct.active().is_some());
     }
 
@@ -2189,7 +2244,7 @@ mod tests {
         harness.control.on_ping(a.addr(), &harness.ping(2, [1; 8]), now);
         let (_, reverse) = a.drain().await;
         let seen_on_the_lan = harness.pong(2, reverse[0].nonce, addr("10.66.0.1:20330"));
-        harness.control.on_pong(a.addr(), &seen_on_the_lan, now);
+        harness.answer_both(&a, &seen_on_the_lan, now).await;
         assert!(harness.control.peers[&node(2)].direct.active().is_some());
     }
 

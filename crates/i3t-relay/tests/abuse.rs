@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use common::{Client, RELAY_ID, Role, TestRelay, WAIT, node};
 use i3t_proto::addr::Query;
+use i3t_proto::probe::Size;
 use i3t_proto::session::{Auth, Frame, Init, Ping};
 use i3t_proto::{Datagram, tcp_frame};
 use i3t_relay::DropReason;
@@ -133,7 +134,7 @@ async fn a_tcp_leg_that_lost_its_session_must_handshake_again_in_time_however_ch
 
     // 它照旧每秒发一个 PING。会话没了之后的时限从 relay 发现的那一刻算起，来多少帧都不延长。
     let lost = Instant::now();
-    let ping = Ping { node: client.id, nonce: [4; 8] }.to_bytes();
+    let ping = Ping { size: Size::Small, node: client.id, nonce: [4; 8] }.to_bytes();
     let chatter = tokio::spawn(async move {
         while send_frame(&mut write_half, &ping).await.is_ok() {
             tokio::time::sleep(Duration::from_secs(1)).await;
