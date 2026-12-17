@@ -105,6 +105,9 @@ fn around_this_network(prefixes: Vec<Ipv4Net>) -> Vec<Ipv4Net> {
             routes.extend(ipnet::Ipv4Subnets::new(Ipv4Addr::new(1, 0, 0, 0), net.broadcast(), 0));
         }
     }
+    // 公司网段可能正好是其中一段。
+    routes.sort();
+    routes.dedup();
     routes
 }
 
@@ -507,7 +510,7 @@ mod tests {
         }
         assert_eq!(nets.iter().map(|net| 1_u64 << (32 - net.prefix_len())).sum::<u64>(), (1 << 32) - (1 << 24));
         // 公司网段自己盖住 0.0.0.0 时也一样；整段都在 0.0.0.0/8 里的不装。
-        let company = ["0.0.0.0/4", "0.0.0.0/8", "0.0.0.0/12"].map(|net| net.parse::<Ipv4Net>().unwrap());
+        let company = ["0.0.0.0/4", "0.0.0.0/8", "0.0.0.0/12", "8.0.0.0/5"].map(|net| net.parse::<Ipv4Net>().unwrap());
         assert_eq!(around_this_network(company.to_vec()), nets[..4]);
     }
 
