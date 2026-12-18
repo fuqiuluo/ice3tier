@@ -2,6 +2,16 @@
 
 The node, the controller, the command line and the web UI share one version number.
 
+## 0.2.4 (2026-12-18)
+
+**Direct and relay paths now verify both small and QUIC-sized UDP packets.** The path probe and relay handshake format changed incompatibly; upgrade all nodes (including relays) together.
+
+- Fixed: links that pass small probes but drop full-size QUIC packets are no longer picked or kept as working UDP paths.
+  - Direct paths require a signed 1200-byte round trip after hole punching; keep-alives alternate small and large probes.
+  - Relay links verify full-size packets during the handshake (`INIT`/`CHALLENGE` padded, `AUTH`/`OK` small), and relay and multi-hop health checks alternate probe sizes.
+- Fixed (macOS): full company exit mode no longer routes `0.0.0.0` into the virtual adapter, which previously broke the node's own controller, relay and peer connections on the primary interface and left the machine locked out.
+- The controller, the command line and the web UI have not changed; the desktop app packages include the updated node.
+
 ## 0.2.3 (2026-12-16)
 
 - **The desktop app is in the release downloads** for macOS and Windows: `i3t-desktop-macos-aarch64.zip`, `i3t-desktop-macos-x86_64.zip` and `i3t-desktop-windows-x86_64.zip`. Each has the node program inside, which the app installs as the service. They are signed into the release manifest like the other downloads.
