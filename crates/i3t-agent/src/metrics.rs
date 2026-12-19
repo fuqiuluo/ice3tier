@@ -79,10 +79,10 @@ pub(crate) fn render(runtime: &Runtime) -> String {
     }
 
     let name_of = |peer| netmap.peer(peer).map_or_else(|| format!("#{peer}"), |peer| peer.name.clone());
-    for seen in runtime.access.exit_usage() {
+    for seen in runtime.exit_observations() {
         let exit = name_of(seen.exit);
         out.counter("i3t_exit_observed_flows_total", "本节点经每个出口发起的流", &[("exit", &exit)], seen.flows);
-        let help = "本节点经每个出口搬运的字节数（发起这一侧看到的），up 是发往出口的";
+        let help = "本节点经每个出口搬运的字节数（发起这一侧看到的，含经公司出口透明上网的），up 是发往出口的";
         out.counter("i3t_exit_observed_bytes_total", help, &[("exit", &exit), ("direction", "up")], seen.bytes_up);
         out.counter("i3t_exit_observed_bytes_total", help, &[("exit", &exit), ("direction", "down")], seen.bytes_down);
         let help = "本节点经每个出口发起、没有建成的流，按归因分：unreachable 是到出口开流就失败了";

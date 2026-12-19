@@ -319,12 +319,15 @@ async fn draining_the_client_keeps_existing_flows_and_rejects_new_ones_until_can
     assert_eq!(w.flows.active(), 0, "网卡关闭不会让更新继续等旧流");
 }
 
-/// 客户端经网关收发的字节按整个 IP 包记在这个网关名下；没放行的请求、对不上流的回包不记。
+/// 客户端经网关收发的字节按整个 IP 包记在这个网关名下，只记真的交给了连接层的、真的写进了网卡的：
+/// 没放行的请求、对不上流的回包、网卡不收的回包都不记。
 #[tokio::test]
-async fn a_client_counts_what_it_sends_to_and_takes_from_its_gateway() {
+async fn a_client_counts_what_it_hands_to_and_takes_from_its_gateway() {
     let mut map = netmap(&serde_json::json!([peer(2, false, false)]), &[]);
     map.internet.gateways = vec![node(2)];
     let mut w = world_internet(map, &[2], Duration::ZERO, None, client_of(node(2)));
+    let len = |packet: &[u8]| u64::try_from(packet.len()).unwrap();
+    let counted = |w: &World| w.flows.client_traffic();
     let remote = [11, 22, 33, 44];
     let syn = tcp(ME, remote, (43000, 443), 0x02);
     w.app_sends(syn.clone());
@@ -336,11 +339,50 @@ async fn a_client_counts_what_it_sends_to_and_takes_from_its_gateway() {
     w.peer_sends(2, internet_frame(&accepted));
     assert_eq!(w.kernel_gets().await, accepted);
     w.nothing_on_wire().await;
-    let len = |packet: &[u8]| u64::try_from(packet.len()).unwrap();
-    assert_eq!(w.flows.client_traffic(), [GatewayTraffic { gateway: node(2), sent: len(&syn), received: len(&accepted) }]);
+    assert_eq!(counted(&w), [GatewayTraffic { gateway: node(2), sent: len(&syn), received: len(&accepted) }]);
+    let ack = tcp(ME, remote, (43000, 443), 0x10);
+    let refused = tcp(remote, ME, (443, 43000), 0x18);
+    w.device.unwritable.store(refused.len(), Ordering::Relaxed);
+    w.peer_sends(2, internet_frame(&refused));
+    w.nothing_to_kernel().await;
+    w.app_sends(ack.clone());
+    w.on_wire().await;
+    assert_eq!(
+        counted(&w),
+        [GatewayTraffic { gateway: node(2), sent: len(&syn) + len(&ack), received: len(&accepted) }],
+        "网卡不收的回包不算"
+    );
     w.engine.abort();
     assert!(w.engine.await.unwrap_err().is_cancelled());
     assert_eq!(w.flows.client_traffic().len(), 1, "引擎停了累计的数还在，上报的是这次运行以来的");
+}
+
+/// 网关正在建连时排队的包只有连上之后真发出去的才算：排不进队列的不算；建连失败时排着的一个也不算。
+#[tokio::test]
+async fn a_client_does_not_count_what_waited_for_its_gateway_and_never_left() {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false)]), &[]);
+    map.internet.gateways = vec![node(2)];
+    let mut w = world_internet(map.clone(), &[], Duration::from_millis(200), None, client_of(node(2)));
+    let remote = [11, 22, 33, 44];
+    let datagram = |port| udp(ME, remote, (port, 443), &[7; 100]);
+    for port in 0..u16::try_from(MAX_WAITING + 8).unwrap() {
+        w.app_sends(datagram(43000 + port));
+    }
+    for _ in 0..MAX_WAITING {
+        w.on_wire().await;
+    }
+    w.nothing_on_wire().await;
+    let one = u64::try_from(datagram(43000).len()).unwrap();
+    let waited = u64::try_from(MAX_WAITING).unwrap();
+    assert_eq!(w.flows.client_traffic(), [GatewayTraffic { gateway: node(2), sent: one * waited, received: 0 }]);
+
+    let mut w = world_internet(map, &[], Duration::from_millis(50), None, client_of(node(2)));
+    w.net.0.refuse.lock().unwrap().insert(node(2));
+    for port in 0..4 {
+        w.app_sends(datagram(43000 + port));
+    }
+    w.nothing_on_wire().await;
+    assert_eq!(w.flows.client_traffic(), [GatewayTraffic { gateway: node(2), sent: 0, received: 0 }], "建连失败，排着的包没有发出去");
 }
 
 #[tokio::test]
@@ -1453,6 +1495,35 @@ async fn queued_requests_do_not_survive_temporary_subnet_revocation() {
     assert_eq!(w.flows.recorded(), 1, "旧流也必须从表中移除");
     w.peer_sends(2, internet_frame(&udp([192, 168, 41, 7], ME, (443, 55000), b"stale")));
     w.nothing_to_kernel().await;
+    let sent = u64::try_from(current.len()).unwrap();
+    assert_eq!(w.flows.client_traffic(), [GatewayTraffic { gateway: node(2), sent, received: 0 }], "撤权时丢掉的排队请求不算");
+}
+
+/// 客户端往网卡写回包时被撤权取消了：没写进去的不算收到的流量。
+#[tokio::test]
+async fn a_client_does_not_count_replies_whose_tun_write_was_cancelled() {
+    let mut map = netmap(&serde_json::json!([peer(2, false, false)]), &[]);
+    map.internet.gateways = vec![node(2)];
+    let mut w = world_internet(map.clone(), &[2], Duration::ZERO, None, client_of(node(2)));
+    let remote = [11, 22, 33, 44];
+    let query = udp(ME, remote, (43000, 443), b"query");
+    w.app_sends(query.clone());
+    w.on_wire().await;
+    let blocked = w.device.blocked.lock().await;
+    w.peer_sends(2, internet_frame(&udp(remote, ME, (443, 43000), b"answer")));
+    tokio::time::timeout(SOON, async {
+        while w.device.batches.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    map.internet.gateways.clear();
+    w.netmap.send_replace(Arc::new(map));
+    drop(blocked);
+    w.nothing_to_kernel().await;
+    let sent = u64::try_from(query.len()).unwrap();
+    assert_eq!(w.flows.client_traffic(), [GatewayTraffic { gateway: node(2), sent, received: 0 }]);
 }
 
 #[tokio::test]

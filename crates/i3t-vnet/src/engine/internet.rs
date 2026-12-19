@@ -2,7 +2,7 @@
 //! 此处只承载公司内网和公网的三层转发，不接受从出口主动发起的连接。
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -42,9 +42,9 @@ pub enum Leg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GatewayTraffic {
     pub gateway: NodeId,
-    /// 放行发给网关的请求。
+    /// 交给了连接层的、发给网关的请求。建连时排着队、后来没有发出去的不算。
     pub sent: u64,
-    /// 收下的网关发回来的回包。
+    /// 写进了虚拟网卡的、网关发回来的回包。
     pub received: u64,
 }
 
@@ -148,11 +148,26 @@ impl Gate {
 
 /// 节点和引擎共享的透明流表。排空标志跟随节点，流表只在本次引擎运行期间有效。
 #[derive(Clone, Default)]
-pub struct InternetFlows(Arc<Mutex<Flows>>);
+pub struct InternetFlows {
+    table: Arc<Mutex<Flows>>,
+    /// 网关 → 本机作为客户端经它收发的字节。引擎重建时不清：上报的是这次运行以来的累计。
+    via: Arc<Mutex<BTreeMap<NodeId, Arc<ClientTally>>>>,
+}
+
+/// 客户端经一个网关收发的字节。引擎启动时取一份句柄，之后每个包只做一次原子加法，不拿锁。
+#[derive(Default)]
+struct ClientTally {
+    sent: AtomicU64,
+    received: AtomicU64,
+}
 
 impl InternetFlows {
     fn lock(&self) -> std::sync::MutexGuard<'_, Flows> {
-        self.0.lock().expect("internet mutex poisoned")
+        self.table.lock().expect("internet mutex poisoned")
+    }
+
+    fn tally(&self, gateway: NodeId) -> Arc<ClientTally> {
+        Arc::clone(self.via.lock().expect("internet traffic mutex poisoned").entry(gateway).or_default())
     }
 
     /// 进入排空后只继续已有的会话。拒绝新流和登记流在同一把锁下完成。
@@ -174,7 +189,14 @@ impl InternetFlows {
     /// 网关这一侧不记在这里：它的流量经 [`InternetMode::Gateway`] 的 `charge` 记在出口的计数里。
     #[must_use]
     pub fn client_traffic(&self) -> Vec<GatewayTraffic> {
-        self.lock().via.iter().map(|(&gateway, &(sent, received))| GatewayTraffic { gateway, sent, received }).collect()
+        let via = self.via.lock().expect("internet traffic mutex poisoned");
+        via.iter()
+            .map(|(&gateway, tally)| GatewayTraffic {
+                gateway,
+                sent: tally.sent.load(Ordering::Relaxed),
+                received: tally.received.load(Ordering::Relaxed),
+            })
+            .collect()
     }
 
     /// 表里有多少条记录，包括还没人应答的。
@@ -187,6 +209,8 @@ impl InternetFlows {
 pub(super) struct Internet {
     pub mode: InternetMode,
     pub flows: InternetFlows,
+    /// 客户端模式下选的网关和记它的流量的那一份。
+    client: Option<(NodeId, Arc<ClientTally>)>,
 }
 
 impl Drop for Internet {
@@ -203,8 +227,6 @@ struct Flows {
     draining: bool,
     entries: HashMap<Flow, Lifetime>,
     swept: Option<Instant>,
-    /// 网关 → 经它发出、收回的字节数。引擎重建时不清：上报的是这次运行以来的累计。
-    via: BTreeMap<NodeId, (u64, u64)>,
 }
 
 const MAX_FLOWS: usize = 65_536;
@@ -244,19 +266,6 @@ impl Flows {
 
     fn remember(&mut self, flow: Flow, flags: u8, now: Instant) -> bool {
         self.admit(flow, flags, now, || true)
-    }
-
-    /// 客户端放行了一个发给 `gateway` 的 `len` 字节的请求。
-    fn sent(&mut self, gateway: NodeId, len: usize) {
-        let (sent, _) = self.via.entry(gateway).or_default();
-        // usize 不会比 u64 宽，这里不会截断。
-        *sent = sent.saturating_add(len as u64);
-    }
-
-    /// 客户端收下了 `gateway` 发回来的一个 `len` 字节的回包。
-    fn received(&mut self, gateway: NodeId, len: usize) {
-        let (_, received) = self.via.entry(gateway).or_default();
-        *received = received.saturating_add(len as u64);
     }
 
     fn admit(&mut self, flow: Flow, flags: u8, now: Instant, allow: impl FnOnce() -> bool) -> bool {
@@ -444,6 +453,33 @@ fn destination(remote: Ipv4Addr, cidr: Ipv4Net, subnets: &[Ipv4Net], wan: bool) 
 }
 
 impl Internet {
+    pub(super) fn new(mode: InternetMode, flows: InternetFlows) -> Self {
+        let client = match &mode {
+            InternetMode::Client { gateway, .. } => Some((*gateway, flows.tally(*gateway))),
+            InternetMode::Off | InternetMode::Gateway { .. } => None,
+        };
+        Self { mode, flows, client }
+    }
+
+    /// 发往 `peer` 的一个 `len` 字节的透明上网的 IP 包交给了连接层。只记客户端发给它的网关的：
+    /// 网关发回入口的回包在 [`InternetMode::Gateway`] 的 `charge` 里记在出口的计数上。
+    pub(super) fn handed_over(&self, peer: NodeId, len: usize) {
+        if let Some((gateway, tally)) = &self.client
+            && *gateway == peer
+        {
+            // usize 不会比 u64 宽，这里不会截断。
+            tally.sent.fetch_add(len as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// 透明上网的 IP 包一共 `len` 字节写进了虚拟网卡。客户端只收它的网关发来的（见 [`Self::authorized`]），
+    /// 都记在这个网关上；网关收的是入口的请求，在 `charge` 里记过了。
+    pub(super) fn delivered(&self, len: usize) {
+        if let Some((_, tally)) = &self.client {
+            tally.received.fetch_add(len as u64, Ordering::Relaxed);
+        }
+    }
+
     /// 只看授权，不把临时掉线或等待系统规则当作撤权。
     fn permitted(&self, index: &Index, flow: &Flow) -> bool {
         let Some(peer) = index.by_id.get(&flow.peer) else { return false };
@@ -553,12 +589,7 @@ impl Internet {
                 }
                 let flow = request(ip, peer.id).filter(|flow| self.allows(index, flow))?;
                 let flags = if flow.protocol == TCP { ip.payload()[13] } else { 0 };
-                let mut flows = self.flows.lock();
-                if !flows.remember(flow, flags, now) {
-                    return None;
-                }
-                flows.sent(*gateway, ip.len());
-                Some(*gateway)
+                self.flows.lock().remember(flow, flags, now).then_some(*gateway)
             }
             InternetMode::Gateway { charge, .. } => {
                 // 暂停期间流表和内核的连接跟踪都留着，恢复后原来的连接接着用。
@@ -597,17 +628,9 @@ impl Internet {
                     charge(Leg::Request, ip.len())
                 })
             }
-            InternetMode::Client { gateway, .. } => {
+            InternetMode::Client { .. } => {
                 let Some(flow) = response(ip, index.own, peer.ip, index, peer.id) else { return false };
-                if !self.allows(index, &flow) {
-                    return false;
-                }
-                let mut flows = self.flows.lock();
-                let accepted = flows.accept(&flow, reply_kind(ip), Instant::now());
-                if accepted {
-                    flows.received(*gateway, ip.len());
-                }
-                accepted
+                self.allows(index, &flow) && self.flows.lock().accept(&flow, reply_kind(ip), Instant::now())
             }
         }
     }

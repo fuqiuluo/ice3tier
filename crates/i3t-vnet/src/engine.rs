@@ -324,7 +324,7 @@ impl<D: Device, P: Packets> Engine<D, P> {
     pub async fn run(self) -> Stopped {
         let replies = Arc::new(Mutex::new(Replies::default()));
         let underlay_port = self.packets.underlay_port();
-        let internet = Arc::new(Internet { mode: self.mode, flows: self.flows });
+        let internet = Arc::new(Internet::new(self.mode, self.flows));
         let mut outbound = Outbound {
             internet: Arc::clone(&internet),
             device: Arc::clone(&self.device),
@@ -702,7 +702,10 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
         }
         let len = frame.len() - 1;
         match self.sender.queue_packet(peer, frame.clone()) {
-            Ok(()) => self.counters.sent(len),
+            Ok(()) => {
+                self.counters.sent(len);
+                self.handed_over(peer, &frame);
+            }
             Err(DatagramSendError::NotConnected(_) | DatagramSendError::ConnectionLost { .. }) => {
                 let mut waiting = Waiting::default();
                 Self::queue(&mut waiting, frame, &self.counters, &mut self.log);
@@ -751,6 +754,16 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
             }
         }
         self.counters.sent(packet.len());
+        if extra > 0 {
+            self.internet.handed_over(peer, packet.len());
+        }
+    }
+
+    /// 一个整帧交给了连接层：透明上网的帧按里面的 IP 包长记到客户端经网关的流量上。
+    fn handed_over(&self, peer: NodeId, frame: &[u8]) {
+        if PacketHeader::is_internet(frame) {
+            self.internet.handed_over(peer, frame.len().saturating_sub(PacketHeader::WHOLE_LEN + PacketHeader::LINE_LEN));
+        }
     }
 
     /// 排队等建连的透明上网的包，连接建好时还能不能发。
@@ -775,7 +788,10 @@ impl<D: Device, S: PacketSender> Outbound<D, S> {
                     }
                     let len = frame.len() - 1;
                     match self.sender.queue_packet(peer, frame.clone()) {
-                        Ok(()) => self.counters.sent(len),
+                        Ok(()) => {
+                            self.counters.sent(len);
+                            self.handed_over(peer, &frame);
+                        }
                         Err(DatagramSendError::TooLarge { max, .. }) => self.send_pieces(peer, &frame, max),
                         Err(error) => self.log.note(&self.counters, Loss::Unreachable, &error),
                     }
@@ -848,7 +864,7 @@ impl<D: Device, P: Packets> Inbound<D, P> {
                     biased;
                     Ok(()) = snapshots.changed() => self.line_pieces = Reassembly::default(),
                     Ok(()) = signals.changed() => self.line_pieces = Reassembly::default(),
-                    () = self.deliver(&company) => {}
+                    written = self.deliver(&company) => self.internet.delivered(written),
                 }
                 company.clear();
             }
@@ -856,11 +872,11 @@ impl<D: Device, P: Packets> Inbound<D, P> {
     }
 
     /// 将本批通过校验的数据包批量写入虚拟网卡：支持分段卸载的网卡可先聚合连续流再提交内核（[`Device::send_many`]）。
-    /// 仅聚合当前已到达的数据包，不额外等待后续包。
-    async fn deliver(&mut self, admitted: &[Bytes]) {
+    /// 仅聚合当前已到达的数据包，不额外等待后续包。返回写进去的字节数。
+    async fn deliver(&mut self, admitted: &[Bytes]) -> usize {
         let (mut packets, mut bytes) = (admitted.len(), admitted.iter().map(Bytes::len).sum::<usize>());
         if packets == 0 {
-            return;
+            return 0;
         }
         if let Err(unwritten) = self.device.send_many(admitted).await {
             packets = packets.saturating_sub(unwritten.packets);
@@ -870,6 +886,7 @@ impl<D: Device, P: Packets> Inbound<D, P> {
             }
         }
         self.counters.received(packets, bytes);
+        bytes
     }
 
     /// 解码对端发来的数据帧（重组数据报分片或展开小包聚合帧），逐包校验并将允许放行的数据包追加至 `admitted`。

@@ -217,7 +217,7 @@ impl Runtime {
             update: Some(self.update.borrow().clone()),
             run: self.run,
             exit: Some(Box::new(exit_report(&stats))),
-            exits: self.exit_observations(&transparent),
+            exits: self.observations_with(&transparent),
             proxies,
             listeners,
             forwards,
@@ -237,8 +237,13 @@ impl Runtime {
         self.vnet.report()
     }
 
-    /// 本节点作为发起方，经各个出口出去的流：代理经出口的，加上 `transparent`（经公司出口透明上网的字节）。
-    pub(crate) fn exit_observations(&self, transparent: &[GatewayTraffic]) -> Vec<ExitObservation> {
+    /// 本节点作为发起方，经各个出口出去的流：代理经出口的，加上经公司出口透明上网的字节。上报和指标都用它。
+    pub(crate) fn exit_observations(&self) -> Vec<ExitObservation> {
+        self.observations_with(&self.vnet.internet.client_traffic())
+    }
+
+    /// 同 [`Self::exit_observations`]，透明上网的那一份用调用方取好的 `transparent`：上报里节点的流量也用同一份。
+    fn observations_with(&self, transparent: &[GatewayTraffic]) -> Vec<ExitObservation> {
         let observed = self.access.exit_usage().into_iter();
         let observed = observed
             .map(|seen| ExitObservation {
@@ -283,9 +288,10 @@ impl Runtime {
 }
 
 /// 经网关透明上网的字节加进对这个网关的观测：网关同时是代理出口时加在同一项上，没有的另加一项，按出口排好。
-/// 透明上网没有建流请求和失败的回复（网关不放行的包直接丢掉），只记字节。
+/// 透明上网没有建流请求和失败的回复（网关不放行的包直接丢掉），只记字节。选了网关、还没收发过的不报，
+/// 和代理经出口的一样：用过才有这一项。
 fn with_transparent(mut observed: Vec<ExitObservation>, transparent: &[GatewayTraffic]) -> Vec<ExitObservation> {
-    for via in transparent {
+    for via in transparent.iter().filter(|via| via.sent > 0 || via.received > 0) {
         match observed.iter_mut().find(|seen| seen.exit == via.gateway) {
             Some(seen) => {
                 seen.bytes_up = seen.bytes_up.saturating_add(via.sent);
@@ -424,6 +430,7 @@ mod tests {
             "同时是代理出口的网关加在同一项上，只经它透明上网的另加一项，流数不变"
         );
         assert_eq!(with_transparent(proxied.clone(), &[]), proxied);
+        assert_eq!(with_transparent(proxied.clone(), &[via(5, 0, 0)]), proxied, "还没收发过的网关不报");
     }
 
     #[tokio::test]

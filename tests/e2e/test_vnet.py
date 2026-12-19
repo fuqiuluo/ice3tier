@@ -1444,7 +1444,7 @@ def legacy(lab: Lab, work: Path, t: Checks) -> None:
 
 def internet_grant(lab: Lab, work: Path, t: Checks) -> None:
     """真实 controller 和动态 netmap。选出口要有授权，删组即时断流，down 时也可以退出公司模式。"""
-    from harness import create_groups, start_dns
+    from harness import create_groups, metric, node_metrics, start_dns
     controller = Controller(lab.host("ctl"), work)
     controller.ctl("network", "create", "lab", "--cidr", "10.66.0.0/16")
     create_groups(controller, "travel")
@@ -1493,6 +1493,17 @@ def internet_grant(lab: Lab, work: Path, t: Checks) -> None:
     view = eventually_value(exit_view, counted, timeout=30)
     t.check("controller 看得到经公司出口的流量：网关报的和客户端看到的", counted(view),
             json.dumps({"usage": view["usage"], "observed": view["observed"]}))
+    def traffic() -> dict:
+        return {node.name: {key: controller.ctl("node", "show", str(node.id))[key] for key in ("tx_bytes", "rx_bytes")} for node in (a, b)}
+
+    nodes = eventually_value(traffic, lambda seen: all(each["rx_bytes"] >= size and each["tx_bytes"] > 0 for each in seen.values()))
+    t.check("两端节点的流量也算上了经公司出口的这一份",
+            all(each["rx_bytes"] >= size and each["tx_bytes"] > 0 for each in nodes.values()), json.dumps(nodes))
+    seen_by_a, seen_by_b = node_metrics(a), node_metrics(b)
+    t.check("两端的 /metrics 里也有这份流量",
+            metric(seen_by_a, "i3t_exit_observed_bytes_total", direction="down") >= size
+            and metric(seen_by_b, "i3t_exit_bytes_total", direction="from_target") >= size,
+            "\n".join(line for line in (seen_by_a + seen_by_b).splitlines() if "exit_observed_bytes" in line or "exit_bytes" in line))
     b.stop()
     t.check("公司网关下线不恢复本地网络", not seen())
     saved = a.i3t("status", check=True).stdout
