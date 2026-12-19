@@ -774,7 +774,7 @@ pub struct ExitObservation {
     /// 发往这个出口的建流请求，成功和失败的都算。
     #[serde(default)]
     pub flows: u64,
-    /// 客户端经它发出的、收到的字节数。
+    /// 客户端经它发出的、收到的字节数。经它透明上网（公司出口）的也算，按整个 IP 包算。
     #[serde(default)]
     pub bytes_up: u64,
     #[serde(default)]

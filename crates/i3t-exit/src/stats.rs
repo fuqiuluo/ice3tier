@@ -7,7 +7,7 @@ use i3t_proto::flow::{Attribution, Status};
 
 use crate::limits::QuotaUsage;
 
-/// 出口到现在为止的计数。流的字节数在每条流结束时才加进来，数据报的随到随加。
+/// 出口到现在为止的计数。流的字节数在每条流结束时才加进来，数据报和透明上网转发的 IP 包随到随加。
 ///
 /// 配额的用量（`quota`）是例外：它是随搬随记的，并且只算出口流量（互联网和局域网目标）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -16,7 +16,7 @@ pub struct ExitStats {
     pub active: u64,
     /// 收到过的建流请求，包括建立数据报上下文的，以及没读 OPEN 就被拒绝的（访问规则不允许、同时开着的流太多）。
     pub total: u64,
-    /// 从发起方搬到目标的字节，流的数据和数据报的载荷都算。
+    /// 从发起方搬到目标的字节，流的数据和数据报的载荷都算。透明上网转发的请求按整个 IP 包算（和配额一样）。
     pub bytes_to_target: u64,
     /// 从目标搬回发起方的字节。
     pub bytes_from_target: u64,
@@ -125,6 +125,13 @@ impl Counters {
     pub(crate) fn datagram_from_target(&self, len: usize) {
         self.datagrams_from_target.fetch_add(1, Ordering::Relaxed);
         self.bytes_from_target.fetch_add(len as u64, Ordering::Relaxed);
+    }
+
+    /// 透明上网替发起方转发了一个 `len` 字节的 IP 包：`to_target` 是发往目标的请求，否则是发回发起方的回包。
+    pub(crate) fn ip_packet(&self, to_target: bool, len: usize) {
+        let counter = if to_target { &self.bytes_to_target } else { &self.bytes_from_target };
+        // usize 不会比 u64 宽，这里不会截断。
+        counter.fetch_add(len as u64, Ordering::Relaxed);
     }
 
     /// 丢掉了一个目标没有通过检查的数据报。

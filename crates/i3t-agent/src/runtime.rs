@@ -14,6 +14,7 @@ use i3t_model::control::{
 };
 use i3t_model::update::UpdateStatus;
 use i3t_proto::NodeId;
+use i3t_vnet::engine::GatewayTraffic;
 use tokio::sync::{broadcast, watch};
 
 use crate::control::LinkState;
@@ -176,18 +177,22 @@ impl Runtime {
             })
             .collect();
         let vnet = self.vnet_report();
+        // 本机经公司出口（网关）透明上网的那一份也是入口一侧的：代理那一份已经在监听的计数里，这一份不在。
+        let transparent = self.vnet.internet.client_traffic();
         let ingress_up: u64 = proxies
             .iter()
             .map(|proxy| proxy.traffic.bytes_up)
             .chain(listeners.iter().map(|listener| listener.traffic.bytes_up))
             .chain(forwards.iter().map(|forward| forward.traffic.bytes_up))
-            .sum::<u64>();
+            .chain(transparent.iter().map(|via| via.sent))
+            .fold(0, u64::saturating_add);
         let ingress_down: u64 = proxies
             .iter()
             .map(|proxy| proxy.traffic.bytes_down)
             .chain(listeners.iter().map(|listener| listener.traffic.bytes_down))
             .chain(forwards.iter().map(|forward| forward.traffic.bytes_down))
-            .sum::<u64>();
+            .chain(transparent.iter().map(|via| via.received))
+            .fold(0, u64::saturating_add);
         // 本机网卡上的地址，不管在不在网络的地址段里（controller 拿它找 relay 的地址、提醒地址段重叠）。
         // 虚拟网卡上放的是本节点自己的虚拟 IP，不算这台机器所在的网络。
         let own = self.netmap.borrow().me.virtual_ip;
@@ -204,6 +209,7 @@ impl Runtime {
             attached: self.endpoint.attached(),
             flows: u32::try_from(*self.flows.borrow()).unwrap_or(u32::MAX),
             // 入口一侧客户端发出的、出口一侧发往目标的，都算本节点经流发出的字节；反过来是收到的。
+            // 公司出口两头都算：客户端发给网关的、网关替它发往目标的（在出口的计数里）。
             tx_bytes: stats.bytes_to_target.saturating_add(ingress_up),
             rx_bytes: stats.bytes_from_target.saturating_add(ingress_down),
             routes: self.endpoint.routes(),
@@ -211,7 +217,7 @@ impl Runtime {
             update: Some(self.update.borrow().clone()),
             run: self.run,
             exit: Some(Box::new(exit_report(&stats))),
-            exits: self.exit_observations(),
+            exits: self.exit_observations(&transparent),
             proxies,
             listeners,
             forwards,
@@ -231,10 +237,10 @@ impl Runtime {
         self.vnet.report()
     }
 
-    /// 本节点作为发起方，经各个出口出去的流。
-    pub(crate) fn exit_observations(&self) -> Vec<ExitObservation> {
+    /// 本节点作为发起方，经各个出口出去的流：代理经出口的，加上 `transparent`（经公司出口透明上网的字节）。
+    pub(crate) fn exit_observations(&self, transparent: &[GatewayTraffic]) -> Vec<ExitObservation> {
         let observed = self.access.exit_usage().into_iter();
-        observed
+        let observed = observed
             .map(|seen| ExitObservation {
                 exit: seen.exit,
                 flows: seen.flows,
@@ -245,7 +251,8 @@ impl Runtime {
                 failed_by_exit: seen.failed_by_exit,
                 unreachable: seen.unreachable,
             })
-            .collect()
+            .collect();
+        with_transparent(observed, transparent)
     }
 
     /// 回答"到 `peer` 现在会怎么走"：路由层手上现成的结论，不为此去探测或者建连接。
@@ -273,6 +280,31 @@ impl Runtime {
     pub(crate) fn backbone(&self) -> Vec<BackboneRow> {
         route_detail::backbone(&self.endpoint.backbone())
     }
+}
+
+/// 经网关透明上网的字节加进对这个网关的观测：网关同时是代理出口时加在同一项上，没有的另加一项，按出口排好。
+/// 透明上网没有建流请求和失败的回复（网关不放行的包直接丢掉），只记字节。
+fn with_transparent(mut observed: Vec<ExitObservation>, transparent: &[GatewayTraffic]) -> Vec<ExitObservation> {
+    for via in transparent {
+        match observed.iter_mut().find(|seen| seen.exit == via.gateway) {
+            Some(seen) => {
+                seen.bytes_up = seen.bytes_up.saturating_add(via.sent);
+                seen.bytes_down = seen.bytes_down.saturating_add(via.received);
+            }
+            None => observed.push(ExitObservation {
+                exit: via.gateway,
+                flows: 0,
+                bytes_up: via.sent,
+                bytes_down: via.received,
+                failed_by_target: 0,
+                refused: 0,
+                failed_by_exit: 0,
+                unreachable: 0,
+            }),
+        }
+    }
+    observed.sort_by_key(|seen| seen.exit);
+    observed
 }
 
 /// 出口一侧的计数写成上报的样子。
@@ -368,6 +400,31 @@ mod tests {
     use i3t_model::control::{RouteCause, RouteHint};
 
     use super::*;
+
+    fn seen(exit: u32, flows: u64, up: u64, down: u64) -> ExitObservation {
+        ExitObservation {
+            exit: NodeId::new(exit).unwrap(),
+            flows,
+            bytes_up: up,
+            bytes_down: down,
+            failed_by_target: 0,
+            refused: 0,
+            failed_by_exit: 0,
+            unreachable: 0,
+        }
+    }
+
+    #[test]
+    fn transparent_traffic_is_added_to_the_gateway_it_went_through() {
+        let via = |gateway: u32, sent, received| GatewayTraffic { gateway: NodeId::new(gateway).unwrap(), sent, received };
+        let proxied = vec![seen(3, 4, 100, 200), seen(7, 1, 10, 20)];
+        assert_eq!(
+            with_transparent(proxied.clone(), &[via(7, 1000, 5000), via(5, 300, 600)]),
+            [seen(3, 4, 100, 200), seen(5, 0, 300, 600), seen(7, 1, 1010, 5020)],
+            "同时是代理出口的网关加在同一项上，只经它透明上网的另加一项，流数不变"
+        );
+        assert_eq!(with_transparent(proxied.clone(), &[]), proxied);
+    }
 
     #[tokio::test]
     async fn the_latest_change_per_peer_is_remembered_with_its_reason() {

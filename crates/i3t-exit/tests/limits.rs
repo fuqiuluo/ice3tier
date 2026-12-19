@@ -242,7 +242,7 @@ async fn transparent_packets_follow_new_limits_at_once() {
     let target = "11.0.0.20:443".parse().unwrap();
     assert!(world.gw.exit.admit_ip_connect(node(LAPTOP), target));
     assert!(!world.gw.exit.admit_ip_connect(node(LAPTOP), target), "每分钟只能建一次");
-    assert!(!world.gw.exit.admit_ip_packet(1024), "超过了 1000 字节的配额");
+    assert!(!world.gw.exit.admit_ip_request(1024), "超过了 1000 字节的配额");
 }
 
 #[tokio::test]
@@ -259,8 +259,28 @@ async fn draining_refuses_transparent_connections_without_spending_the_budget() 
     let target = "11.0.0.21:443".parse().unwrap();
     exit.set_draining(Some("upgrade".into()));
     assert!(!exit.admit_ip_connect(node(LAPTOP), target));
-    assert!(exit.admit_ip_packet(128), "原有连接照常计费");
+    assert!(exit.admit_ip_request(128), "原有连接照常计费");
     exit.set_draining(None);
     assert!(exit.admit_ip_connect(node(LAPTOP), target));
     assert!(!exit.admit_ip_connect(node(LAPTOP), target));
+}
+
+/// 透明上网放行的包记进出口的流量，两个方向分开记；超过配额、没有放行的不记。
+#[tokio::test]
+async fn transparent_packets_count_as_exit_traffic() {
+    let world = World::new().await;
+    world
+        .gw
+        .update(|netmap| {
+            netmap.me.exit = Some(ExitRole { quota_bytes: Some(1000), ..ExitRole::default() });
+            netmap.internet.clients.push(node(LAPTOP));
+        })
+        .await;
+    let exit = &world.gw.exit;
+    assert!(exit.admit_ip_request(300));
+    assert!(exit.admit_ip_reply(500));
+    assert!(!exit.admit_ip_request(400), "超过了 1000 字节的配额");
+    let stats = exit.stats();
+    assert_eq!((stats.bytes_to_target, stats.bytes_from_target), (300, 500), "没放行的那个包不算出口的流量");
+    assert_eq!(stats.quota.map(|quota| quota.used_bytes), Some(1200), "配额照旧记上超出的那一个");
 }

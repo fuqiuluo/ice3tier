@@ -1,6 +1,6 @@
 //! 每次只选一个出口，切换时重建引擎。物理路径切换不重建 TUN 或流表。
 //! 此处只承载公司内网和公网的三层转发，不接受从出口主动发起的连接。
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,12 +21,31 @@ pub enum InternetMode {
     /// 经 `gateway` 上网。只在 `ready` 开着时收发，两个方向都是：系统里的放行收回失败、收回到一半时，业务也不经网关出去。
     Client { gateway: NodeId, ready: Gate },
     /// 只在 `ready` 说能转发时转发，两个方向都是：暂停时请求不进内核，回包也不发回入口（包括等着建连的队列里的）。
-    /// 两个方向都扣除出口账期配额。
+    /// 两个方向都经 `charge` 扣出口的账期配额、记出口的流量，它说不行的包不转发。
     Gateway {
         ready: Readiness,
-        charge: Arc<dyn Fn(usize) -> bool + Send + Sync>,
+        charge: Arc<dyn Fn(Leg, usize) -> bool + Send + Sync>,
         connect: Arc<dyn Fn(NodeId, std::net::SocketAddr) -> bool + Send + Sync>,
     },
+}
+
+/// 网关转发的一个包是哪一程。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leg {
+    /// 入口发来、要交给内核发往公司内网或公网的请求。
+    Request,
+    /// 经内核反向 NAT 之后发回入口的回包，包括途中的 ICMP 差错。
+    Reply,
+}
+
+/// 客户端经一个网关透明上网的字节数：这次运行以来的累计，按整个 IP 包算（和网关扣配额的算法一样）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatewayTraffic {
+    pub gateway: NodeId,
+    /// 放行发给网关的请求。
+    pub sent: u64,
+    /// 收下的网关发回来的回包。
+    pub received: u64,
 }
 
 /// 同一次巡检确认的可用路径。某个网段的路由消失不影响其他网段，公网也不依赖内网。
@@ -151,6 +170,13 @@ impl InternetFlows {
         flows.entries.values().filter(|life| life.answered && life.deadline > now).count()
     }
 
+    /// 本机作为客户端经各个网关收发的字节数，上报时算进本节点的流量和对网关的观测。
+    /// 网关这一侧不记在这里：它的流量经 [`InternetMode::Gateway`] 的 `charge` 记在出口的计数里。
+    #[must_use]
+    pub fn client_traffic(&self) -> Vec<GatewayTraffic> {
+        self.lock().via.iter().map(|(&gateway, &(sent, received))| GatewayTraffic { gateway, sent, received }).collect()
+    }
+
     /// 表里有多少条记录，包括还没人应答的。
     #[cfg(test)]
     pub(super) fn recorded(&self) -> usize {
@@ -177,6 +203,8 @@ struct Flows {
     draining: bool,
     entries: HashMap<Flow, Lifetime>,
     swept: Option<Instant>,
+    /// 网关 → 经它发出、收回的字节数。引擎重建时不清：上报的是这次运行以来的累计。
+    via: BTreeMap<NodeId, (u64, u64)>,
 }
 
 const MAX_FLOWS: usize = 65_536;
@@ -216,6 +244,19 @@ impl Flows {
 
     fn remember(&mut self, flow: Flow, flags: u8, now: Instant) -> bool {
         self.admit(flow, flags, now, || true)
+    }
+
+    /// 客户端放行了一个发给 `gateway` 的 `len` 字节的请求。
+    fn sent(&mut self, gateway: NodeId, len: usize) {
+        let (sent, _) = self.via.entry(gateway).or_default();
+        // usize 不会比 u64 宽，这里不会截断。
+        *sent = sent.saturating_add(len as u64);
+    }
+
+    /// 客户端收下了 `gateway` 发回来的一个 `len` 字节的回包。
+    fn received(&mut self, gateway: NodeId, len: usize) {
+        let (_, received) = self.via.entry(gateway).or_default();
+        *received = received.saturating_add(len as u64);
     }
 
     fn admit(&mut self, flow: Flow, flags: u8, now: Instant, allow: impl FnOnce() -> bool) -> bool {
@@ -512,7 +553,12 @@ impl Internet {
                 }
                 let flow = request(ip, peer.id).filter(|flow| self.allows(index, flow))?;
                 let flags = if flow.protocol == TCP { ip.payload()[13] } else { 0 };
-                self.flows.lock().remember(flow, flags, now).then_some(*gateway)
+                let mut flows = self.flows.lock();
+                if !flows.remember(flow, flags, now) {
+                    return None;
+                }
+                flows.sent(*gateway, ip.len());
+                Some(*gateway)
             }
             InternetMode::Gateway { charge, .. } => {
                 // 暂停期间流表和内核的连接跟踪都留着，恢复后原来的连接接着用。
@@ -522,7 +568,7 @@ impl Internet {
                 }
                 let flow = response(ip, peer.ip, index.own, index, peer.id)?;
                 // 回程由内核连接跟踪决定，授权以这一刻为准：收紧端口或撤权之后，已有的流的回包也不再转发、不再计费。
-                if !self.allows(index, &flow) || !charge(ip.len()) {
+                if !self.allows(index, &flow) || !charge(Leg::Reply, ip.len()) {
                     return None;
                 }
                 // 同步寿命，尤其是只收不发的 UDP 和对端发来的 TCP RST。
@@ -548,12 +594,20 @@ impl Internet {
                     if matches!(ip.conversation(), Conversation::TcpOpen) && !connect(peer.id, (flow.remote, flow.remote_port).into()) {
                         return false;
                     }
-                    charge(ip.len())
+                    charge(Leg::Request, ip.len())
                 })
             }
-            InternetMode::Client { .. } => {
+            InternetMode::Client { gateway, .. } => {
                 let Some(flow) = response(ip, index.own, peer.ip, index, peer.id) else { return false };
-                self.allows(index, &flow) && self.flows.lock().accept(&flow, reply_kind(ip), Instant::now())
+                if !self.allows(index, &flow) {
+                    return false;
+                }
+                let mut flows = self.flows.lock();
+                let accepted = flows.accept(&flow, reply_kind(ip), Instant::now());
+                if accepted {
+                    flows.received(*gateway, ip.len());
+                }
+                accepted
             }
         }
     }

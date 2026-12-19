@@ -313,7 +313,7 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         .with_forward_health(access.forward_health())
         .with_routes(routes);
     let exit = Arc::new(exit);
-    use i3t_vnet::engine::InternetMode;
+    use i3t_vnet::engine::{InternetMode, Leg};
     let mode = if let Some(id) = config.network.exit_node {
         InternetMode::Client { gateway: id, ready: i3t_vnet::engine::Gate::new(network.exit_mode == crate::config::ExitMode::Subnets) }
     } else if gateway_capable {
@@ -321,7 +321,10 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         let budget = Arc::clone(&exit);
         InternetMode::Gateway {
             ready: i3t_vnet::engine::Readiness::default(),
-            charge: Arc::new(move |len| quota.admit_ip_packet(len)),
+            charge: Arc::new(move |leg, len| match leg {
+                Leg::Request => quota.admit_ip_request(len),
+                Leg::Reply => quota.admit_ip_reply(len),
+            }),
             connect: Arc::new(move |peer, addr| budget.admit_ip_connect(peer, addr)),
         }
     } else {

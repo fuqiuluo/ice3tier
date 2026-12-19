@@ -1477,6 +1477,22 @@ def internet_grant(lab: Lab, work: Path, t: Checks) -> None:
     t.check("本机接口报告已确认的直出保护", any("exit-guard" in line and "on" in line for line in summary.splitlines()), summary[:450])
     answer = a.host.run("dig", "@192.168.8.1", "+short", "+time=2", "+tries=1", "travel.example", check=False)
     t.check("仅选择出口即可使用控制台指定 DNS", answer.stdout.strip() == web.ip and web.ip in summary, answer.stdout)
+    # 用量：两端每 10 秒上报一次。controller 里网关自己报的和客户端看到的都要算上透明上网的这一份。
+    size = 300_000
+    a.host.run("curl", "-sS", "--max-time", "10", "-o", "/dev/null", f"http://{web.ip}/bytes/{size}", check=True)
+
+    def exit_view() -> dict:
+        return next(view for view in controller.ctl("exit", "list") if view["node"]["id"] == b.id)
+
+    def counted(view: dict) -> bool:
+        own = view["usage"] or {}
+        observed = [seen for seen in view["observed"] if seen["by"]["id"] == a.id]
+        return (own.get("bytes_from_target", 0) >= size and own.get("bytes_to_target", 0) > 0
+                and any(seen["bytes_down"] >= size and seen["bytes_up"] > 0 for seen in observed))
+
+    view = eventually_value(exit_view, counted, timeout=30)
+    t.check("controller 看得到经公司出口的流量：网关报的和客户端看到的", counted(view),
+            json.dumps({"usage": view["usage"], "observed": view["observed"]}))
     b.stop()
     t.check("公司网关下线不恢复本地网络", not seen())
     saved = a.i3t("status", check=True).stdout

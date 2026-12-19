@@ -169,11 +169,26 @@ impl<S: System, C: Connector + Datagrams> Exit<S, C> {
         self
     }
 
-    /// 透明上网的内层 IP 包与代理流量共用账期。
+    /// 透明上网发往目标的一个内层 IP 包：和代理流量共用账期配额，放行的记进出口的流量（[`ExitStats::bytes_to_target`]）。
     #[must_use]
-    pub fn admit_ip_packet(&self, bytes: usize) -> bool {
+    pub fn admit_ip_request(&self, bytes: usize) -> bool {
+        self.admit_ip_packet(true, bytes)
+    }
+
+    /// 透明上网发回发起方的一个内层 IP 包，记账同 [`admit_ip_request`](Self::admit_ip_request)，
+    /// 放行的记进 [`ExitStats::bytes_from_target`]。
+    #[must_use]
+    pub fn admit_ip_reply(&self, bytes: usize) -> bool {
+        self.admit_ip_packet(false, bytes)
+    }
+
+    fn admit_ip_packet(&self, to_target: bool, bytes: usize) -> bool {
         self.follow_limits();
-        self.limits.admit_datagram(bytes)
+        let admitted = self.limits.admit_datagram(bytes);
+        if admitted {
+            self.counters.ip_packet(to_target, bytes);
+        }
+        admitted
     }
 
     /// 与代理出口共用每个节点、每个目标地址的建连预算。透明转发以初始 SYN 计数。
