@@ -2,6 +2,12 @@
 
 The node, the controller, the command line and the web UI share one version number.
 
+## 0.2.5 (2026-12-19)
+
+- Fixed: transparent traffic forwarded through a company exit now counts toward exit usage, node `tx_bytes`/`rx_bytes`, per-exit client observations, controller traffic charts and node Prometheus `/metrics` (`i3t_exit_bytes_total` and `i3t_exit_observed_bytes_total`), rather than only charging the exit quota.
+  - Bytes are measured as whole IP packets on both ends; client counts only include packets handed to the connection layer and replies written to the virtual adapter.
+- The controller, the command line and the web UI have not changed; the desktop app packages include the updated node.
+
 ## 0.2.4 (2026-12-18)
 
 **Direct and relay paths now verify both small and QUIC-sized UDP packets.** The path probe and relay handshake format changed incompatibly; upgrade all nodes (including relays) together.
