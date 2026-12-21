@@ -8,7 +8,8 @@ use i3t_model::local::CoreState;
 use tokio::sync::mpsc;
 
 use crate::core::{Action, ExitState, Kind, Link, Node, Request, Update};
-use crate::service::Service;
+use crate::login::{self, Attempt, LoginView, Phase};
+use crate::service::{Elevated, Service};
 use crate::settings;
 use crate::texts::{self, Choice, t};
 
@@ -24,7 +25,7 @@ pub enum Notice {
     Note(String),
 }
 
-/// 加入网络成功了（Core 回答了 `join`）：窗口据此清掉输入框里的令牌。
+/// 加入网络成功了（Core 回答了 `join`，用令牌或者经浏览器授权）：窗口据此清掉输入框里的令牌。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Joined;
 
@@ -34,6 +35,10 @@ pub struct Desk {
     /// 正在做的事：它的按钮转圈，别的按钮置灰。
     pub busy: Option<Kind>,
     pub notice: Option<Notice>,
+    /// 正在等浏览器里批准的申请。
+    pub login: Option<LoginView>,
+    /// 停止等待后，只显示这次取消的回执。开始下一件事就丢弃旧回执。
+    cancelling: Option<Attempt>,
     /// 端点是系统服务的：没人在听时才谈得上安装、启动服务。
     pub system: bool,
     /// 语言菜单里选的。
@@ -59,6 +64,8 @@ impl Desk {
             last_exit: None,
             busy: None,
             notice: None,
+            login: None,
+            cancelling: None,
             system,
             language,
             settings,
@@ -95,12 +102,26 @@ impl Desk {
             }
             Update::Done(kind, done) => {
                 if self.busy == Some(kind) {
-                    self.busy = None;
+                    // 启动服务可以和等待批准同时进行，启动命令结束后继续显示原申请。
+                    self.busy = self.login.as_ref().map(|_| Kind::Login);
                 }
                 match done {
-                    Ok(()) if kind == Kind::Join => cx.emit(Joined),
+                    Ok(()) if matches!(kind, Kind::Join | Kind::Login) => cx.emit(Joined),
                     Ok(()) => {}
                     Err(said) => self.notice = Some(Notice::Error(said)),
+                }
+            }
+            Update::Login(Some(view)) if !view.attempt.open() && !matches!(view.phase, Phase::Joining { .. }) => return,
+            Update::Login(view) => self.login = view,
+            Update::Cancellation(attempt, outcome) => {
+                if self.cancelling.take_if(|last| last.same(&attempt)).is_none() {
+                    return;
+                }
+                let message = login::cancellation(outcome);
+                if matches!(outcome, i3t_login::CancelOutcome::Unknown | i3t_login::CancelOutcome::Joined) {
+                    self.notice = Some(Notice::Error(message));
+                } else {
+                    self.note(message, cx);
                 }
             }
         }
@@ -109,14 +130,33 @@ impl Desk {
 
     /// 做一件事。已经有一件在做时不做：按钮这时是灰的，菜单栏菜单里的可能还点得到。
     pub fn act(&mut self, action: Action, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        let start_during_login = self.busy == Some(Kind::Login)
+            && matches!(self.link, Link::Absent(Service::Stopped))
+            && matches!(action, Action::Elevated(Elevated::Start))
+            && self.login.as_ref().is_some_and(|view| view.attempt.open());
+        if self.busy.is_some() && !start_during_login {
             return;
         }
         self.busy = Some(action.kind());
+        self.cancelling = None;
         self.notice = None;
         if self.requests.send(Request::Act(action)).is_err() {
-            self.busy = None;
+            self.busy = self.login.as_ref().map(|_| Kind::Login);
             self.notice = Some(Notice::Error(t!("error-not-connected")));
+        }
+        cx.notify();
+    }
+
+    /// 不等浏览器里的批准了。马上不再显示申请、放开按钮，后台随后告诉 controller 申请作废；Core 已经在加入时
+    /// （批准之后）取消不了，界面上那时也没有取消的按钮。
+    pub fn cancel_login(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.login.take_if(|view| view.attempt.claim()) else { return };
+        if self.busy == Some(Kind::Login) {
+            self.busy = None;
+        }
+        self.cancelling = Some(view.attempt);
+        if self.requests.send(Request::CancelLogin).is_err() {
+            self.notice = Some(Notice::Error(t!("login-cancel-unconfirmed")));
         }
         cx.notify();
     }

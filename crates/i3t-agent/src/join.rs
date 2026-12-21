@@ -29,7 +29,7 @@ pub struct JoinOptions {
 /// 用注册令牌加入网络，把结果存进状态目录，返回 controller 给的第一份 netmap。
 ///
 /// 顺序是先写本地的东西（密钥、配置文件、声明），再去找 controller。注册成功之后才记下 controller 是谁，
-/// 所以失败了可以原样重来；令牌是一次性的，注册成功之后再跑一遍会被 controller 拒绝。
+/// 所以失败了可以原样重来；controller 认得同一公钥、同一令牌的重试。
 ///
 /// # Errors
 ///

@@ -57,6 +57,46 @@ page-retry-now = Retry now
 page-down-body = The node is stopped; devices in the network cannot reach this computer.
 page-read-only = This account can look but not change anything.
 
+## Joining through the browser: sign in with the identity provider of a self-hosted controller and approve this device.
+
+page-login-or = Or join by signing in through the browser
+page-login-address = Join address, e.g. https://join.example.com
+page-login = Sign in with browser
+page-login-starting = Contacting { $url }…
+page-login-title = Approve this device in the browser
+page-login-body = Sign in on the page that opened, check that the code, device name and key fingerprint match the ones here, then approve.
+page-login-code = Code
+page-login-device = Device
+page-login-fingerprint = Key fingerprint
+page-login-elsewhere = No browser opened? Open { $uri } on any device and enter the code.
+page-login-open = Open browser
+page-login-cancel = Cancel
+page-login-joining = Approved to join { $network }, joining…
+login-denied = Not approved: this device was denied in the browser, or the permission was withdrawn after approval.
+login-expired = The approval or enrollment window expired. Start a new request.
+login-wait-timeout = Timed out waiting for the controller to return a decision.
+login-join-unconfirmed = The result of joining is still unknown. Check the device status when the local service reconnects.
+login-cancelled = The request was cancelled on the controller.
+login-registration-finished = The controller has already registered this device. Check the device's enrollment status.
+login-cancel-unconfirmed = Stopped waiting locally. The controller has not confirmed cancellation. Check the request status.
+login-core-offline = The local service disconnected. This request will resume when it reconnects.
+page-login-wait-core = Approved to join { $network }. Waiting for the local service to reconnect. Joining will resume if approval is still valid.
+login-key-changed = The device key changed while waiting for approval. Start a new request.
+login-already-joined = This device has joined network { $network }. Leave it first. To switch networks on the same controller, ask an administrator to remove the old node as well.
+login-busy = The node is busy; try again in a moment.
+login-bad-key = The ice3tier service gave a public key that cannot be read.
+login-address-empty = Enter the join address.
+login-address-invalid = The join address is not a URL.
+login-address-not-https = The join address must use https:// (http:// only on this computer's loopback address).
+login-address-credentials = The join address must not contain a user name or password.
+login-address-query = The join address must not contain a query or #.
+login-unreachable = Could not reach { $url }: { $error }
+login-certificate = The certificate of { $url } is not trusted on this computer ({ $error }). Check the address; with your own CA, add it to the system trust store first.
+login-not-enabled = { $url } does not offer browser sign-in: the address is wrong, or this controller has browser enrollment turned off. You can use an enrollment token instead.
+login-refused = The controller refused the request: { $message }
+login-too-many = The controller has too many requests right now; try again later.
+login-bad-answer = Could not read the controller's answer: { $error }
+
 ## While the node runs: this device and the others in the network.
 
 device-this-device = This device

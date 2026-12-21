@@ -13,6 +13,7 @@ use i3t_model::local::{Link as ControllerLink, SetParams, SettingChange, Setting
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use crate::login::{self, Attempt, LoginView, Pending, Phase};
 use crate::service::{self, Elevated, Outcome, Service};
 use crate::texts::{self, t};
 
@@ -270,6 +271,8 @@ pub enum Action {
     Up,
     Down,
     Join(String),
+    /// 经浏览器授权加入：用户填的入网地址。
+    Login(String),
     ExitNode(Option<(u32, ExitOptions)>),
     Restart,
     Leave,
@@ -282,6 +285,7 @@ pub enum Kind {
     Up,
     Down,
     Join,
+    Login,
     ExitNode,
     Restart,
     Leave,
@@ -294,6 +298,7 @@ impl Action {
             Self::Up => Kind::Up,
             Self::Down => Kind::Down,
             Self::Join(_) => Kind::Join,
+            Self::Login(_) => Kind::Login,
             Self::ExitNode(_) => Kind::ExitNode,
             Self::Restart => Kind::Restart,
             Self::Leave => Kind::Leave,
@@ -310,6 +315,13 @@ pub enum Request {
     Refresh,
     /// 换了语言（写的是它的标记）：重新握手，之后 Core 回的说明是这种语言。
     Language(&'static str),
+    /// 先停止等待，再向 controller 确认取消结果。
+    CancelLogin,
+    /// 后台自己发的：本次申请有了结局。批准了的是注册令牌，没有的是按当前语言写好的原因。
+    LoginEnded {
+        attempt: Attempt,
+        ended: Result<i3t_login::Approved, String>,
+    },
 }
 
 /// 后台发给界面的。
@@ -319,6 +331,9 @@ pub enum Update {
     Recovered,
     /// 一件事做完了；没做成时是按当前语言写好的说明，用户取消了提权时是 `Ok`。
     Done(Kind, Result<(), String>),
+    /// 经浏览器授权加入的申请现在的样子；没有申请了时是 `None`。
+    Login(Option<LoginView>),
+    Cancellation(Attempt, i3t_login::CancelOutcome),
 }
 
 /// 问哪一个 Core。
@@ -342,7 +357,7 @@ impl Target {
 /// 建不了 tokio 运行时、开不了线程。
 pub fn spawn(target: Target, updates: smol::channel::Sender<Update>) -> mpsc::UnboundedSender<Request> {
     let (requests, received) = mpsc::unbounded_channel();
-    let worker = Worker { target, requests: received, again: requests.downgrade(), updates, last: None };
+    let worker = Worker { target, requests: received, again: requests.downgrade(), updates, last: None, login: None };
     std::thread::Builder::new()
         .name("i3t-rpc".into())
         .spawn(move || {
@@ -365,6 +380,8 @@ struct Worker {
     updates: smol::channel::Sender<Update>,
     /// 上次交给界面的，一样的不再交。
     last: Option<Link>,
+    /// 正在等浏览器里批准的申请。
+    login: Option<Pending>,
 }
 
 /// 界面关掉了：线程该结束了。
@@ -380,6 +397,14 @@ enum Ended {
 
 impl Worker {
     async fn run(mut self) {
+        self.connect().await;
+        // 界面退出时，尽力收回还没有交给 Core 的申请。
+        if let Some(pending) = self.login {
+            pending.withdraw().await;
+        }
+    }
+
+    async fn connect(&mut self) {
         loop {
             let link = match Client::open(&self.target.endpoint, &self.target.greeting).await {
                 Ok(client) => match self.serve(client).await {
@@ -418,6 +443,12 @@ impl Worker {
                         return Ok(Ended::Language);
                     }
                     Request::Act(Action::Elevated(elevated)) => self.elevate(elevated),
+                    Request::Act(Action::Login(address)) => self.login(&mut client, &address).await?,
+                    Request::CancelLogin => self.cancel_login(),
+                    Request::LoginEnded { attempt, ended } => {
+                        self.login_ended(Some(&mut client), &attempt, ended).await?;
+                        tick.reset_immediately();
+                    }
                     Request::Act(action) => {
                         let kind = action.kind();
                         let done = act(&mut client, action).await.map_err(explain);
@@ -444,9 +475,104 @@ impl Worker {
                     }
                     Request::Act(Action::Elevated(elevated)) => self.elevate(elevated),
                     Request::Act(action) => self.send(Update::Done(action.kind(), Err(t!("error-not-connected"))))?,
+                    Request::CancelLogin => self.cancel_login(),
+                    Request::LoginEnded { attempt, ended } => self.login_ended(None, &attempt, ended).await?,
                 },
             }
         }
+    }
+
+    /// 经浏览器授权加入：先问 Core 公钥、在哪个阶段（加入了网络的不改去别的网络），再在别的任务上申请、等批准。
+    /// 已经有一个申请时丢掉它。
+    async fn login(&mut self, client: &mut Client, address: &str) -> Result<(), Closed> {
+        self.cancel_login();
+        let (url, device) = match prepare_login(client, address).await {
+            Ok(ready) => ready,
+            Err(error) => return self.send(Update::Done(Kind::Login, Err(error.message()))),
+        };
+        // 先把"正在申请"交给界面，再开始：任务交来的短码一定在它后面。
+        let view = login::view(&url, &device);
+        self.send(Update::Login(Some(view.clone())))?;
+        self.login = Some(login::start(url, device, view, self.updates.clone(), self.again.clone()));
+        Ok(())
+    }
+
+    /// 不等了。界面那边已经不显示它了。
+    fn cancel_login(&mut self) {
+        if let Some(pending) = self.login.take() {
+            pending.cancel(self.updates.clone());
+        }
+    }
+
+    /// 只在原来的公钥和本次批准仍然有效时提交。Core 暂时断开时丢掉本次轮询的令牌，申请仍可取消。
+    async fn login_ended(
+        &mut self,
+        client: Option<&mut Client>,
+        attempt: &Attempt,
+        ended: Result<i3t_login::Approved, String>,
+    ) -> Result<(), Closed> {
+        let Some(mut pending) = self.login.take_if(|pending| pending.view.attempt.same(attempt)) else { return Ok(()) };
+        if !attempt.open() {
+            pending.cancel(self.updates.clone());
+            return Ok(());
+        }
+        let approved = ended.is_ok();
+        let ready = match ended {
+            Err(said) => Err(said),
+            Ok(approved) => {
+                let checked = match client {
+                    Some(client) => prepare_login(client, &pending.view.url).await.map(|(_, device)| (client, device)),
+                    None => Err(LoginIssue::Offline),
+                };
+                match checked {
+                    Ok((client, current)) if current.public_key == pending.device.public_key => Ok((client, approved)),
+                    Ok(_) => Err(t!("login-key-changed")),
+                    Err(LoginIssue::Offline) if attempt.open() && pending.retry() => {
+                        let phase = Phase::WaitingForCore { network: approved.network };
+                        let shown = if pending.view.phase == phase {
+                            Ok(())
+                        } else {
+                            pending.view.phase = phase;
+                            self.send(Update::Login(Some(pending.view.clone())))
+                        };
+                        self.login = Some(pending);
+                        return shown;
+                    }
+                    Err(error) => Err(error.message()),
+                }
+            }
+        };
+        // 复核本机状态时，用户仍然可以取消或换地址。
+        if !attempt.claim() {
+            pending.cancel(self.updates.clone());
+            return Ok(());
+        }
+        let done = match ready {
+            Ok((client, approved)) => {
+                let phase = Phase::Joining { network: approved.network };
+                if self.requests.is_closed() || self.send(Update::Login(Some(LoginView { phase, ..pending.view.clone() }))).is_err() {
+                    pending.withdraw().await;
+                    return Err(Closed);
+                }
+                // RPC 中断时 Core 也可能已经注册。只有 Core 明确确认没提交时才收回。
+                match act(client, Action::Join(approved.token)).await {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.code() == Some(ErrorCode::EnrollAborted) => {
+                        let status = login::cancellation(pending.withdraw().await);
+                        Err(format!("{}\n{status}", explain(error)))
+                    }
+                    Err(error @ CallError::Failed(_)) => Err(explain(error)),
+                    Err(error) => Err(format!("{}\n{}", explain(error), t!("login-join-unconfirmed"))),
+                }
+            }
+            Err(said) if approved => {
+                let status = login::cancellation(pending.withdraw().await);
+                Err(format!("{said}\n{status}"))
+            }
+            Err(said) => Err(said),
+        };
+        self.send(Update::Login(None))?;
+        self.send(Update::Done(Kind::Login, done))
     }
 
     /// 之后握手时要这种语言。
@@ -578,9 +704,53 @@ async fn act(client: &mut Client, action: Action) -> Result<(), CallError> {
             let params = JoinParams { token: token.trim().to_owned(), can_relay: false, can_exit: false };
             (method::JOIN, serde_json::to_value(params).map_err(|error| CallError::Io(std::io::Error::other(error)))?, SLOW_ANSWER)
         }
-        Action::Elevated(_) => return Ok(()),
+        Action::Elevated(_) | Action::Login(_) => return Ok(()),
     };
     client.call::<Value>(name, params, wait).await.map(drop)
+}
+
+enum LoginIssue {
+    Offline,
+    Failed(String),
+}
+
+impl From<CallError> for LoginIssue {
+    fn from(error: CallError) -> Self {
+        match error {
+            CallError::Closed | CallError::Bye(_) | CallError::Io(_) | CallError::Timeout => Self::Offline,
+            CallError::Failed(_) | CallError::Unreadable(_) => Self::Failed(explain(error)),
+        }
+    }
+}
+
+impl LoginIssue {
+    fn message(self) -> String {
+        match self {
+            Self::Offline => t!("error-not-connected"),
+            Self::Failed(said) => said,
+        }
+    }
+}
+
+/// 申请和提交之前：入网地址写得对，这台设备还没有加入网络（被吊销、被拒绝的不算），读得出 Core 的公钥。
+async fn prepare_login(client: &mut Client, address: &str) -> Result<(i3t_login::JoinUrl, i3t_login::Device), LoginIssue> {
+    let url = i3t_login::JoinUrl::parse(address).map_err(|error| LoginIssue::Failed(login::address(error)))?;
+    if !client.welcome().role.allows(Role::Operator) {
+        return Err(LoginIssue::Failed(t!("page-read-only")));
+    }
+    let state: CoreState = client.call(method::STATE, Value::Null, ANSWER).await?;
+    let identity: Identity = client.call(method::IDENTITY, Value::Null, ANSWER).await?;
+    match state {
+        CoreState::Unjoined | CoreState::Revoked | CoreState::Rejected => {}
+        CoreState::Starting | CoreState::Stopping | CoreState::Restarting { .. } => return Err(LoginIssue::Offline),
+        CoreState::Backoff { message, .. } if identity.network.is_none() => return Err(LoginIssue::Failed(message)),
+        CoreState::Running | CoreState::Down | CoreState::Backoff { .. } => {
+            return Err(LoginIssue::Failed(t!("login-already-joined", network = identity.network.unwrap_or_default())));
+        }
+        _ => return Err(LoginIssue::Failed(t!("login-busy"))),
+    }
+    let key = identity.public_key.parse().map_err(|_| LoginIssue::Failed(t!("login-bad-key")))?;
+    Ok((url, i3t_login::Device::this_machine(key, &format!("i3t-desktop/{}", env!("CARGO_PKG_VERSION")))))
 }
 
 /// 一次调用为什么没成，按当前语言说。
@@ -698,6 +868,81 @@ mod tests {
         assert_eq!(failed(ErrorCode::InvalidToken), "core says");
         assert!(failed(ErrorCode::Internal).contains("internal"));
         assert_eq!(explain(CallError::Timeout), t!("error-timeout"));
+    }
+
+    /// 在本机模拟一次断线。没有浏览器或真实的申请，若走到撤回路径必定得到“取消未确认”。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approval_survives_disconnect_and_is_checked_again_before_join() {
+        use i3t_local::frame;
+        use serde_json::json;
+        use tokio::net::UnixStream;
+
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        for scenario in ["expired", "changed", "aborted", "pending", "lost", "joined"] {
+            let target = Target::new(Endpoint::of(&std::env::temp_dir()));
+            let (updates, ui) = smol::channel::unbounded();
+            let (tx, requests) = mpsc::unbounded_channel();
+            let device = i3t_login::Device::this_machine(key.parse().unwrap(), "desk/test");
+            let view = login::view(&i3t_login::JoinUrl::parse("join.example.com").unwrap(), &device);
+            let attempt = view.attempt.clone();
+            let (pending, mut retry) = Pending::simulated(device, view);
+            let mut worker = Worker { target, requests, again: tx.downgrade(), updates, last: None, login: Some(pending) };
+            let approval = |token: &str| Ok(i3t_login::Approved { token: token.into(), network: "office".into() });
+            assert!(worker.login_ended(None, &attempt, approval("old")).await.is_ok());
+            assert!(matches!(ui.try_recv(), Ok(Update::Login(Some(LoginView { phase: Phase::WaitingForCore { .. }, .. })))));
+            assert!(attempt.open());
+            assert_eq!(retry.try_recv(), Ok(()));
+            if scenario == "expired" {
+                assert!(worker.login_ended(None, &attempt, Err(t!("login-expired"))).await.is_ok());
+                assert!(matches!(ui.try_recv(), Ok(Update::Login(None))));
+                assert!(matches!(ui.try_recv(), Ok(Update::Done(Kind::Login, Err(s))) if s == t!("login-expired")));
+                continue;
+            }
+
+            let (stream, mut core) = UnixStream::pair().unwrap();
+            let server = tokio::spawn(async move {
+                let current = if scenario == "changed" { "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA" } else { key };
+                for expected in ["hello", "state", "identity", "join"] {
+                    if expected == "join" && scenario == "changed" {
+                        return;
+                    }
+                    let data = frame::read(&mut core, 4096).await.unwrap().unwrap();
+                    let call: Value = serde_json::from_slice(&data).unwrap();
+                    assert_eq!(call.get("method").unwrap_or(&call["type"]), expected);
+                    let id = &call["id"];
+                    let reply = match expected {
+                        "hello" => json!({"type":"welcome","api":i3t_model::local::API,"role":"operator"}),
+                        "state" => json!({"type":"result","id":id,"value":{"state":"unjoined"}}),
+                        "identity" => json!({"type":"result","id":id,"value":{"public_key":current}}),
+                        _ => {
+                            assert_eq!(call["params"]["token"], "fresh");
+                            match scenario {
+                                "lost" => return,
+                                "joined" => json!({"type":"result","id":id,"value":{}}),
+                                _ => json!({"type":"error","id":id,"code":format!("enroll_{scenario}"),"message":"core says"}),
+                            }
+                        }
+                    };
+                    frame::write(&mut core, &frame::encode(&reply, 4096).unwrap()).await.unwrap();
+                }
+            });
+            let mut client = Client::handshake(stream, &worker.target.greeting).await.unwrap();
+            assert!(worker.login_ended(Some(&mut client), &attempt, approval("fresh")).await.is_ok());
+            server.await.unwrap();
+            assert!(!attempt.open() && worker.login.is_none());
+            if scenario != "changed" {
+                assert!(matches!(ui.try_recv(), Ok(Update::Login(Some(LoginView { phase: Phase::Joining { .. }, .. })))));
+            }
+            assert!(matches!(ui.try_recv(), Ok(Update::Login(None))));
+            let Update::Done(Kind::Login, done) = ui.try_recv().unwrap() else { panic!("申请尚未结束") };
+            match scenario {
+                "joined" => assert!(done.is_ok()),
+                "pending" => assert_eq!(done.unwrap_err(), "core says"),
+                "lost" => assert!(done.unwrap_err().ends_with(&t!("login-join-unconfirmed"))),
+                _ => assert!(done.unwrap_err().ends_with(&t!("login-cancel-unconfirmed"))),
+            }
+        }
     }
 
     /// 界面丢掉发请求的那一头，后台线程就结束、交更新的通道跟着关上，哪怕 Core 的样子一直没变、没有什么要交的。

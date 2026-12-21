@@ -12,6 +12,7 @@ description = "ice3tier 节点命令行的前端：经本机 RPC 问节点、请
 anyhow.workspace = true
 i3t-lang = { path = "../i3t-lang" }
 i3t-local = { path = "../i3t-local" }
+i3t-login = { path = "../i3t-login" }
 i3t-model = { path = "../i3t-model" }
 i3t-proto = { path = "../i3t-proto" }
 serde.workspace = true

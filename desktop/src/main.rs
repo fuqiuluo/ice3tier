@@ -18,6 +18,7 @@ mod desk;
 mod icon;
 #[cfg(windows)]
 mod instance;
+mod login;
 mod service;
 mod settings;
 mod texts;
