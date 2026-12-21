@@ -51,6 +51,7 @@ impl Fixture {
             admin_listen: "127.0.0.1:0".parse().unwrap(),
             webui: WebUi::NotIncluded,
             follow_releases: false,
+            login: None,
         };
         let server = Server::bind(Arc::clone(&controller), options).await.unwrap();
         let admin = server.admin_addr().unwrap();

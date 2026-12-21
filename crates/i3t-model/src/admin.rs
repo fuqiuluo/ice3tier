@@ -1157,6 +1157,86 @@ pub struct EnrollTokenInfo {
     /// 用它加入的节点；还没用、或者那个节点后来被删掉了时是 `null`。
     #[serde(default)]
     pub used_by: Option<NodeRef>,
+    /// 只有这把公钥能用它：经浏览器授权入网时发给那台设备的令牌（[`crate::login`]）。管理员生成的令牌没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_key: Option<PublicKey>,
+    /// 经浏览器授权入网发出的令牌：是哪一个申请（[`LoginRequestInfo::id`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<u32>,
+}
+
+/// 浏览器授权入网的一个申请（[`crate::login`]），`GET /logins` 列出它们。设备给的名字、平台没有经过核实，只作参考。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginRequestInfo {
+    pub id: u32,
+    /// 给人核对的短码，`BCDF-GHJK`。
+    pub user_code: String,
+    pub device: String,
+    pub platform: String,
+    /// 发申请的程序。
+    #[serde(default)]
+    pub client: String,
+    pub public_key: PublicKey,
+    /// 申请从哪个地址来的（经反向代理时是它转述的客户端地址）。
+    #[serde(default)]
+    pub remote: Option<String>,
+    pub created_at: Timestamp,
+    /// 当前阶段的截止时间。批准后改为完成入网的截止时间。
+    pub expires_at: Timestamp,
+    pub state: LoginState,
+    /// 浏览器里批准或拒绝的时间。之后收回或取消不改变它。
+    #[serde(default)]
+    pub decided_at: Option<Timestamp>,
+    /// 在浏览器里批准或拒绝的人（已核实的邮箱或身份源给的编号）。审计以 issuer、subject 为准。
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    #[serde(default)]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// 申请进入终态的时间。自然过期时取截止时间，旧记录缺失时留空。
+    #[serde(default)]
+    pub ended_at: Option<Timestamp>,
+    /// 批准加入的网络。
+    #[serde(default)]
+    pub network: Option<NetworkId>,
+    #[serde(default)]
+    pub network_name: Option<String>,
+    /// 批准时确认的分组，按当时的编号和名称记录。
+    #[serde(default)]
+    pub groups: Vec<GroupRef>,
+    #[serde(default)]
+    pub issued_at: Option<Timestamp>,
+    #[serde(default)]
+    pub joined_at: Option<Timestamp>,
+    /// 设备领走的注册令牌（[`EnrollTokenInfo::id`]）。
+    #[serde(default)]
+    pub token: Option<u32>,
+}
+
+/// 一个浏览器授权入网的申请现在的情况。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginState {
+    /// 等人在浏览器里批准。
+    #[default]
+    Pending,
+    /// 批准了。设备领走令牌之后用它加入。
+    Approved,
+    /// 注册令牌已经签发，还没有用来注册。
+    Issued,
+    /// 已注册。删除节点不改写当初入网的记录。
+    Joined,
+    /// 批准后授权失效。
+    Withdrawn,
+    /// 浏览器里拒绝了。
+    Denied,
+    /// 设备或者管理员取消了。
+    Cancelled,
+    /// 过了等待批准或完成入网的期限。
+    Expired,
+    #[serde(other)]
+    Unknown,
 }
 
 /// 一个注册令牌现在的情况。

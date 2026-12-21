@@ -32,6 +32,50 @@ impl<E: Into<Error>> From<E> for EnrollFailure {
 }
 
 impl Controller {
+    /// 设备没有拿到注册结果。和原 Enroll 共用 controller 的锁，二者中先完成的一方决定结局。
+    /// 只允许同一 TLS 公钥取回同一次注册的结果。未提交时原子结束未用的浏览器授权，
+    /// 让迟到的 Enroll 无法再建节点。手工令牌不受影响。
+    pub(crate) fn resolve_enrollment(
+        &self,
+        key: PublicKey,
+        operation: [u8; DIGEST_LEN],
+        hello: &Hello,
+        remote: IpAddr,
+        outbox: mpsc::Sender<ToNode>,
+    ) -> Result<Admitted, Rejection> {
+        let mut inner = self.lock();
+        let now = inner.clock.now();
+        let outcome = (|| -> Result<Option<Admitted>, Error> {
+            if let Some(node) = inner.store.node_by_key(&key)? {
+                if node.enrolled_with != Some(operation) {
+                    return Ok(None);
+                }
+                return inner.admit(node, Joined { hello, remote, outbox, enrolling: true }).map(Some);
+            }
+            inner.store.atomically(|store| {
+                if let Some(token) = store.token_by_hash(&operation)?
+                    && token.expected_key == Some(key)
+                    && let Some(login) = token.login
+                {
+                    super::login::cancel_token(store, login, now)?;
+                }
+                Ok::<_, Error>(())
+            })?;
+            Ok(None)
+        })();
+        self.wake_if_needed(&inner);
+        match outcome {
+            Ok(Some(admitted)) => Ok(admitted),
+            Ok(None) => Err(Rejection::BadToken),
+            Err(error) => {
+                if let Some(suppressed) = self.error_log_allowance(Handling::Enroll, &error) {
+                    tracing::error!(%remote, suppressed, "核对注册结果时出错：{}", error_chain(&error));
+                }
+                Err(Rejection::Internal)
+            }
+        }
+    }
+
     /// 一个网络里还没被用掉、也没过期的注册令牌；`all` 时还有用掉的和过期的（留 30 天）。
     ///
     /// # Errors
@@ -55,7 +99,9 @@ impl Controller {
             return Err(Error::invalid_field("virtual_ip", "with_successor", "继任的节点继承原节点的虚拟 IP，不能同时预设另一个"));
         }
         let secret = secret::generate()?;
-        let token = EnrollToken { secret: secret.clone(), controller: self.public_addr.clone(), key: self.public_key() }.to_string();
+        let token =
+            EnrollToken { expected_key: None, secret: secret.clone(), controller: self.public_addr.clone(), key: self.public_key() }
+                .to_string();
         let prefix: String = token.chars().take(EnrollToken::VISIBLE_PREFIX_LEN).collect();
         let mut inner = self.lock();
         let network = inner.require_network(network)?;
@@ -84,6 +130,8 @@ impl Controller {
                 groups,
                 virtual_ip: request.virtual_ip,
                 successor_of: request.successor_of,
+                expected_key: None,
+                login: None,
             };
             let id = store.insert_token(&new)?;
             let info = store.token(id)?.ok_or(Error::NotFound(Entity::Token))?;
@@ -119,6 +167,9 @@ impl Controller {
         inner.store.atomically(|store| {
             let token = store.token(id)?.filter(|token| token.network == network).ok_or(Error::NotFound(Entity::Token))?;
             store.delete_token(id)?;
+            if let Some(login) = token.login {
+                super::login::cancel_token(store, login, now)?;
+            }
             let params = json!({ "token": id, "prefix": token.prefix });
             store.log_refs(
                 now,
@@ -188,12 +239,23 @@ impl Inner {
             };
         }
         let token = self.store.token_by_hash(&secret_hash)?.filter(|token| token.expires_at > now);
+        // 只认一把公钥的令牌（浏览器授权入网发给那台设备的）：别的公钥拿着它和没有令牌一样，也用不掉它。
+        let token = token.filter(|token| token.expected_key.is_none_or(|expected| expected == key));
         let token = token.ok_or(EnrollFailure::Rejected(Rejection::BadToken))?;
         if token.successor_of.is_some_and(|predecessor| self.is_online(predecessor)) {
             return Err(EnrollFailure::Rejected(Rejection::PredecessorOnline));
         }
 
-        let (node, predecessor) = self.store.atomically(|store| create_node(store, &token, key, secret_hash, hello, now))?;
+        // 授权失效时先提交收回结果，再返回 BadToken。创建节点失败时整笔事务回滚，原凭证可以重试。
+        let admitted = self.store.atomically(|store| {
+            if !super::login::accept_token(store, &token, self.login_policy.as_ref(), now)? {
+                return Ok(None);
+            }
+            let created = create_node(store, &token, key, secret_hash, hello, now)?;
+            super::login::close_for_key(store, key, now)?;
+            Ok::<_, EnrollFailure>(Some(created))
+        })?;
+        let (node, predecessor) = admitted.ok_or(EnrollFailure::Rejected(Rejection::BadToken))?;
         tracing::info!(node = %node.id, name = %node.name, network = %node.network, virtual_ip = %node.virtual_ip, ?predecessor, "节点注册");
         if let Some(predecessor) = predecessor {
             self.forget_node(predecessor);
@@ -267,12 +329,20 @@ fn create_node(
     let id = store.insert_node(&new)?;
     store.set_token_user(token.id, id)?;
     let node = store.node(id)?.ok_or(Error::NotFound(Entity::Node))?;
-    let detail = match &predecessor {
-        Some(old) => {
-            inherit(store, network.id, old, &node)?;
+    // 经浏览器授权入网发出的令牌：记下是谁批准的。
+    let approver = match token.login {
+        Some(login) => store.login(login)?.and_then(|record| record.identity),
+        None => None,
+    };
+    let detail = match (&predecessor, &approver) {
+        (Some(old), _) => {
+            inherit(store, network.id, old, &node, now)?;
             format!("节点 {}（{}）用令牌 #{} 加入，继任原来的节点 #{}", node.name, node.virtual_ip, token.id, old.id)
         }
-        None => format!("节点 {}（{}）用令牌 #{} 加入", node.name, node.virtual_ip, token.id),
+        (None, Some(who)) => {
+            format!("节点 {}（{}）经浏览器授权加入（{} 批准，令牌 #{}）", node.name, node.virtual_ip, who.display(), token.id)
+        }
+        (None, None) => format!("节点 {}（{}）用令牌 #{} 加入", node.name, node.virtual_ip, token.id),
     };
     // 继任时接手了原节点所在的分组，重新读一遍。
     let node = store.node(id)?.ok_or(Error::NotFound(Entity::Node))?;
@@ -283,6 +353,10 @@ fn create_node(
         "token": token.id,
         "predecessor": predecessor.as_ref().map(|old| old.id),
         "predecessor_name": predecessor.as_ref().map(|old| &old.name),
+        "login": token.login,
+        "login_user": approver.as_ref().map(|who| who.display()),
+        "login_issuer": approver.as_ref().map(|who| &who.issuer),
+        "login_subject": approver.as_ref().map(|who| &who.subject),
     });
     store.log_refs(
         now,

@@ -277,7 +277,8 @@ async fn a_core_that_has_not_joined_waits_and_joins_when_asked() {
     // controller 不收这个令牌。
     let controller = FakeController::start().await;
     let token = |secret: &str| {
-        EnrollToken { controller: controller.info.address.clone(), key: controller.info.key, secret: secret.to_owned() }.to_string()
+        EnrollToken { expected_key: None, controller: controller.info.address.clone(), key: controller.info.key, secret: secret.to_owned() }
+            .to_string()
     };
     let (used, good) = (token("used"), token("good"));
     let serving = tokio::spawn(async move {
@@ -317,9 +318,107 @@ async fn a_core_that_has_not_joined_waits_and_joins_when_asked() {
 }
 
 #[tokio::test]
+async fn browser_enrollment_distinguishes_aborted_from_unconfirmed_and_protects_recovery() {
+    let core = Running::managed(None);
+    let mut client = core.client().await;
+    wait_for(&mut client, |state| *state == CoreState::Unjoined).await;
+    let state = core.state();
+    let device = state.key().unwrap().unwrap().public();
+    let controller = FakeController::start().await;
+    let mut token =
+        EnrollToken { controller: "127.0.0.1:0".into(), key: controller.info.key, secret: "browser".into(), expected_key: Some(device) };
+    let code = refused(&mut client, method::JOIN, json!({"token": token.to_string()})).await.0;
+    assert_eq!(code, ErrorCode::EnrollAborted);
+    assert!(state.pending_enrollment().unwrap().is_none());
+
+    token.controller.clone_from(&controller.info.address);
+    let serving = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = controller.accept().await;
+            assert!(matches!(expect(&mut stream).await, ToController::Enroll { .. }));
+        }
+        // 一直无法核实结果。
+        loop {
+            let (mut stream, _) = controller.accept().await;
+            assert!(matches!(expect(&mut stream).await, ToController::ResolveEnrollment { .. }));
+            write_message(&mut stream, &ToNode::TryLater { reason: "暂时不可用".into() }).await.unwrap();
+        }
+    });
+    let params = json!({"token": token.to_string()});
+    assert_eq!(refused(&mut client, method::JOIN, params.clone()).await.0, ErrorCode::EnrollPending);
+    wait_for(&mut client, |state| matches!(state, CoreState::Backoff { .. })).await;
+    assert_eq!(refused(&mut client, method::JOIN, params).await.0, ErrorCode::EnrollPending);
+    assert_eq!(refused(&mut client, method::LEAVE, Value::Null).await.0, ErrorCode::EnrollPending);
+    assert!(state.pending_enrollment().unwrap().is_some());
+    let identity: Identity = call(&mut client, method::IDENTITY, Value::Null).await.unwrap();
+    assert!(identity.controller.is_none() && identity.network.is_none());
+    assert_eq!(ok(&mut client, method::HOSTS, Value::Null).await, json!({"block": ""}));
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+    serving.abort();
+}
+
+#[tokio::test]
+async fn interrupted_browser_enrollment_is_resolved_after_restart_without_storing_the_token() {
+    let controller = FakeController::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), config(free_port())).unwrap();
+    let state = StateDir::open(dir.path()).unwrap();
+    let public = state.key_or_generate().unwrap().public();
+    let token = EnrollToken {
+        controller: controller.info.address.clone(),
+        key: controller.info.key,
+        secret: "only-in-memory".into(),
+        expected_key: Some(public),
+    };
+    let serving = tokio::spawn(async move {
+        // 两个请求都没有收到应答。Core 此时手上尚无快照。
+        for _ in 0..2 {
+            let (mut stream, key) = controller.accept().await;
+            assert_eq!(key, public);
+            let ToController::Enroll { token, .. } = expect(&mut stream).await else { panic!("应该先发 Enroll") };
+            assert_eq!(token, "only-in-memory");
+        }
+        controller
+    });
+    let options = JoinOptions { can_relay: true, ..Default::default() };
+    join::join(&state, &token.to_string(), options, &program()).await.expect_err("两份回包都丢了");
+    let controller = serving.await.unwrap();
+    let stored = std::fs::read_to_string(dir.path().join("enrollment.pending")).unwrap();
+    assert!(!stored.contains(&token.secret) && !stored.contains(&token.to_string()));
+    assert!(state.controller().unwrap().is_none());
+    assert!(join::join(&state, &token.to_string(), options, &program()).await.is_err(), "待确认时禁止重新加入");
+    let serving = tokio::spawn(async move {
+        let (mut stream, key) = controller.accept().await;
+        assert_eq!(key, public);
+        let ToController::ResolveEnrollment { operation, hello } = expect(&mut stream).await else { panic!("重启后只核对原操作") };
+        assert_eq!(operation.as_slice(), ring::digest::digest(&ring::digest::SHA256, b"only-in-memory").as_ref());
+        assert!(hello.declared.relay);
+        write_message(&mut stream, &ToNode::Snapshot(Box::new(netmap(4)))).await.unwrap();
+        assert_eq!(expect::<ToController>(&mut stream).await, ToController::Ack { version: 4 });
+        controller
+    });
+    let core = Running::start(dir, Source::Controller, None);
+    let mut client = core.client().await;
+    running(&mut client).await;
+    let controller = serving.await.unwrap();
+    assert_eq!(state.controller().unwrap(), Some(controller.info.clone()));
+    assert_eq!(state.netmap().unwrap().unwrap().version, 4);
+    assert!(state.pending_enrollment().unwrap().is_none());
+    assert!(Config::load(&state.config_path()).unwrap().declare.relay);
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}
+
+#[tokio::test]
 async fn the_token_file_joins_a_node_that_never_joined() {
     let controller = FakeController::start().await;
-    let token = EnrollToken { controller: controller.info.address.clone(), key: controller.info.key, secret: "from-file".into() };
+    let token = EnrollToken {
+        expected_key: None,
+        controller: controller.info.address.clone(),
+        key: controller.info.key,
+        secret: "from-file".into(),
+    };
     let serving = tokio::spawn(async move {
         let (mut stream, _) = controller.accept().await;
         let ToController::Enroll { token, .. } = expect(&mut stream).await else { panic!("第一条消息不是 enroll") };
@@ -352,7 +451,12 @@ async fn a_revoked_node_stays_up_and_can_leave() {
     // 已经加入过的节点：controller 在长连接上说它被吊销了。启动时还带着一个能用的 `--join-token-file` 令牌（同一个
     // controller 的）：加入过的节点不用它，离开之后也不拿它自己加入回来。
     let controller = FakeController::start().await;
-    let token = EnrollToken { controller: controller.info.address.clone(), key: controller.info.key, secret: "reusable".into() };
+    let token = EnrollToken {
+        expected_key: None,
+        controller: controller.info.address.clone(),
+        key: controller.info.key,
+        secret: "reusable".into(),
+    };
     let core = {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.toml"), config(free_port())).unwrap();
@@ -568,7 +672,12 @@ async fn a_second_core_on_the_same_state_directory_refuses_to_start() {
 #[tokio::test]
 async fn changing_settings_while_the_token_file_waits_to_retry_does_not_join_again_at_once() {
     let controller = FakeController::start().await;
-    let token = EnrollToken { controller: controller.info.address.clone(), key: controller.info.key, secret: "from-file".into() };
+    let token = EnrollToken {
+        expected_key: None,
+        controller: controller.info.address.clone(),
+        key: controller.info.key,
+        secret: "from-file".into(),
+    };
     // 每次加入时 controller 接到连接的时刻。
     let attempts = Arc::new(Mutex::new(Vec::<Instant>::new()));
     let counted = Arc::clone(&attempts);

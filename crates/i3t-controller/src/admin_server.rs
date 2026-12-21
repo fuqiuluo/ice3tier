@@ -1,4 +1,5 @@
-//! 管理 API 的 HTTP 服务端：接受连接，把请求交给 [`crate::admin::router`]。
+//! 管理 API 的 HTTP 服务端：接受连接，把请求交给 [`crate::admin::router`]。浏览器授权入网的入口（[`crate::login`]）
+//! 也用它（[`serve_as`]），连接的名额、读请求头的时限和停服的收尾都一样，各记各的账。
 //!
 //! 不用 `axum::serve`，因为它既不能给读请求头设时限，也不限制连接数。管理 API 默认只听回环地址，但管理员可以把它
 //! 放到别的地址上，那时任何人都能连上来。不带令牌的请求马上就被拒绝；不要令牌的 `/metrics` 同一时刻只计算一次，
@@ -36,9 +37,26 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// 接受连接失败的日志多久最多记一条。
 const ACCEPT_ERROR_LOG_EVERY: Duration = Duration::from_secs(10);
 
+/// 用这里的 HTTP 服务端的一个入口：日志里怎么称呼它。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Entrance {
+    /// 名额记账的名字（[`Gate`]）。
+    pub(crate) gate: &'static str,
+    /// 日志里的名字。
+    pub(crate) name: &'static str,
+}
+
+/// 管理 API。
+pub(crate) const ADMIN: Entrance = Entrance { gate: "管理 API 的连接", name: "管理 API" };
+
 /// 在 `listener` 上服务管理 API，直到 `shutdown` 变化。之后不再接新的连接，手上的请求答完（最多等 [`SHUTDOWN_GRACE`]）再返回。
-pub(crate) async fn serve(listener: TcpListener, router: Router, mut shutdown: watch::Receiver<bool>) {
-    let gate = Gate::new("管理 API 的连接", LIMITS);
+pub(crate) async fn serve(listener: TcpListener, router: Router, shutdown: watch::Receiver<bool>) {
+    serve_as(ADMIN, listener, router, shutdown).await;
+}
+
+/// 和 [`serve`] 一样，给别的入口用（浏览器授权入网的入口）：连接的名额、读请求头的时限、停服的收尾都一样。
+pub(crate) async fn serve_as(entrance: Entrance, listener: TcpListener, router: Router, mut shutdown: watch::Receiver<bool>) {
+    let gate = Gate::new(entrance.gate, LIMITS);
     let accept_errors = Throttle::new(ACCEPT_ERROR_LOG_EVERY);
     let mut connections = JoinSet::new();
     loop {
@@ -46,12 +64,12 @@ pub(crate) async fn serve(listener: TcpListener, router: Router, mut shutdown: w
             accepted = i3t_underlay::tcp_mss::accept(&listener) => match accepted {
                 Ok((stream, remote)) => {
                     let pass = gate.admit(remote.ip());
-                    connections.spawn(serve_connection(stream, remote, router.clone(), pass, shutdown.clone()));
+                    connections.spawn(serve_connection(entrance, stream, remote, router.clone(), pass, shutdown.clone()));
                 }
                 Err(err) => {
                     // 通常由文件描述符耗尽导致。短暂休眠后再继续接受连接，避免空转。
                     if let Some(suppressed) = accept_errors.allow() {
-                        tracing::warn!(suppressed, "管理 API 接受连接失败：{err}");
+                        tracing::warn!(suppressed, "{}接受连接失败：{err}", entrance.name);
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -63,11 +81,18 @@ pub(crate) async fn serve(listener: TcpListener, router: Router, mut shutdown: w
     drop(listener);
     // 每条连接自己也在看 shutdown：答完手上的请求就关。
     if timeout(SHUTDOWN_GRACE, async { while connections.join_next().await.is_some() {} }).await.is_err() {
-        tracing::warn!("部分管理 API 连接未在 {SHUTDOWN_GRACE:?} 内结束，放弃等待");
+        tracing::warn!("部分{}连接未在 {SHUTDOWN_GRACE:?} 内结束，放弃等待", entrance.name);
     }
 }
 
-async fn serve_connection(stream: TcpStream, remote: SocketAddr, router: Router, mut pass: Pass, mut shutdown: watch::Receiver<bool>) {
+async fn serve_connection(
+    entrance: Entrance,
+    stream: TcpStream,
+    remote: SocketAddr,
+    router: Router,
+    mut pass: Pass,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let service = service_fn(move |mut request: hyper::Request<Incoming>| {
         // 处理函数里按来源地址记日志。
         request.extensions_mut().insert(ConnectInfo(remote));
@@ -81,12 +106,12 @@ async fn serve_connection(stream: TcpStream, remote: SocketAddr, router: Router,
         tokio::select! {
             outcome = connection.as_mut() => {
                 if let Err(err) = outcome {
-                    tracing::debug!(%remote, "管理 API 的连接出错结束：{err}");
+                    tracing::debug!(%remote, "{}的连接出错结束：{err}", entrance.name);
                 }
                 return;
             }
             () = pass.evicted() => {
-                tracing::debug!(%remote, "管理 API 连接数已达上限，当前连接被淘汰");
+                tracing::debug!(%remote, "{}连接数已达上限，当前连接被淘汰", entrance.name);
                 return;
             }
             _ = shutdown.changed(), if !closing => {

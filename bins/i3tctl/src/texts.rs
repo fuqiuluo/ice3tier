@@ -729,6 +729,15 @@ mod tests {
             ("node.forward.withdrawn", json!({ "node": 2, "node_name": "laptop", "forwards": 2 })),
             ("token.create", json!({ "token": 1, "prefix": "i3t-abc" })),
             ("token.delete", json!({ "token": 1, "prefix": "i3t-abc" })),
+            ("login.approve", json!({
+                "request": 4, "device": "mac-mini", "platform": "macos-aarch64", "key": "AAAA BBBB CCCC DDDD", "network": 1, "network_name": "home",
+                "groups": [{ "group": 4, "group_name": "servers" }], "user": "alice@example.com", "issuer": "https://idp.example.com", "subject": "a-1"
+            })),
+            ("login.deny", json!({ "request": 4, "device": "mac-mini", "platform": "macos-aarch64", "key": "AAAA", "user": "alice@example.com" })),
+            ("login.cancel", json!({ "request": 4, "device": "mac-mini", "platform": "macos-aarch64", "key": "AAAA", "network": null, "network_name": null, "user": "" })),
+            ("login.withdrawn", json!({
+                "request": 4, "device": "mac-mini", "platform": "macos-aarch64", "key": "AAAA", "network": 1, "network_name": "home", "user": "alice@example.com"
+            })),
             ("rule.create", rule.clone()),
             ("rule.update", rule.clone()),
             ("rule.delete", rule),

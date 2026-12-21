@@ -12,6 +12,7 @@ mod enrollment;
 mod exit_test;
 mod forwards;
 mod groups;
+mod login;
 mod mcp;
 mod metrics;
 mod naming;
@@ -62,6 +63,7 @@ use crate::sync::NodeSync;
 use crate::{node_addresses, secret};
 use switchboard::Switchboard;
 
+pub use login::{Choice, LoginFailure, POLL_INTERVAL_SECS, ReviewFailure};
 pub use mcp::{McpGrant, McpRefusal};
 pub use protocol::{Admitted, Waits};
 pub(crate) use publish::Seeds;
@@ -178,6 +180,8 @@ pub struct Opened {
 
 pub(crate) struct Inner {
     pub(crate) store: Store,
+    /// 只有启动复核成功才接受浏览器入网。
+    login_policy: Option<crate::login::Policy>,
     pub(crate) timing: Timing,
     pub(crate) clock: Arc<Clock>,
     /// 每个节点的 netmap 下发到了哪一步。存储里有的节点这里都有。
@@ -333,6 +337,7 @@ impl Controller {
         let switchboard = Arc::new(Mutex::new(Switchboard::default()));
         let mut inner = Inner {
             store,
+            login_policy: None,
             timing,
             clock: Arc::clone(&clock),
             sync: BTreeMap::new(),
@@ -765,6 +770,9 @@ impl Inner {
             }
             if !failures.database_wide {
                 failures.keep(self.purge_mcp_tokens(wall));
+            }
+            if !failures.database_wide {
+                failures.keep(self.store.purge_logins(wall).map(drop).map_err(Error::from));
             }
         }
         // 不管是哪一样遇到的，都退避一会儿：重算也先不碰数据库。

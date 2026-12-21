@@ -6,10 +6,10 @@ use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use i3t_model::admin::{EnrollTokenInfo, GroupId, GroupRef, NetworkId, NodeRef, Timestamp, TokenState};
-use i3t_proto::NodeId;
+use i3t_proto::{NodeId, PublicKey};
 use tokio_postgres::Row;
 
-use super::codec::{Blob, Int, Json, Read, SqlGroup, SqlIp, SqlNetwork, SqlNode, Unsigned};
+use super::codec::{Blob, Int, Json, Read, SqlGroup, SqlIp, SqlKey, SqlNetwork, SqlNode, Unsigned};
 use super::group::folded;
 use super::{DIGEST_LEN, Store, StoreError};
 
@@ -56,6 +56,10 @@ pub struct NewToken {
     pub groups: BTreeSet<GroupId>,
     pub virtual_ip: Option<Ipv4Addr>,
     pub successor_of: Option<NodeId>,
+    /// 只有这把公钥能用它（浏览器授权入网发出的令牌）。
+    pub expected_key: Option<PublicKey>,
+    /// 浏览器授权入网发出的令牌：是哪一个申请。
+    pub login: Option<u32>,
 }
 
 fn from_row(row: &Row) -> Read<TokenRecord> {
@@ -78,6 +82,8 @@ fn from_row(row: &Row) -> Read<TokenRecord> {
         state: if used_at.is_some() { TokenState::Used } else { TokenState::Pending },
         used_at,
         used_by,
+        expected_key: row.try_get::<_, Option<SqlKey>>("expected_key")?.map(|key| key.0),
+        login: row.try_get::<_, Option<Int<u32>>>("login_request")?.map(|id| id.0),
     })
 }
 
@@ -87,8 +93,9 @@ impl Store {
     /// 写数据库失败。
     pub fn insert_token(&self, new: &NewToken) -> Result<u32, StoreError> {
         let id = self.insert(
-            "INSERT INTO enroll_tokens (network_id, secret_hash, prefix, created_at, expires_at, virtual_ip, successor_of)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+            "INSERT INTO enroll_tokens (network_id, secret_hash, prefix, created_at, expires_at, virtual_ip, successor_of,
+                                        expected_key, login_request)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              RETURNING id",
             &[
                 &SqlNetwork(new.network),
@@ -98,6 +105,8 @@ impl Store {
                 &Unsigned(new.expires_at),
                 &new.virtual_ip.map(SqlIp),
                 &new.successor_of.map(SqlNode),
+                &new.expected_key.map(SqlKey),
+                &new.login.map(Int),
             ],
         )?;
         for &group in &new.groups {
@@ -194,6 +203,8 @@ mod tests {
             groups: [servers].into(),
             virtual_ip: Some("10.66.0.50".parse().unwrap()),
             successor_of: Some(nodes[0]),
+            expected_key: None,
+            login: None,
         };
         let id = store.insert_token(&new).unwrap();
         let record = store.token_by_hash(&[9; DIGEST_LEN]).unwrap().unwrap();
@@ -225,6 +236,8 @@ mod tests {
             groups: BTreeSet::new(),
             virtual_ip: None,
             successor_of: Some(nodes[1]),
+            expected_key: Some(PublicKey::from_bytes([6; 32])),
+            login: None,
         };
         let id = store.insert_token(&new).unwrap();
         assert!(is_pending(&store.token(id).unwrap().unwrap(), 200));
@@ -233,6 +246,7 @@ mod tests {
         assert_eq!(store.token_by_hash(&[4; DIGEST_LEN]).unwrap(), None, "用掉的令牌不能再用");
         let used = store.token(id).unwrap().unwrap();
         assert_eq!((used.state, used.used_at, used.successor_of), (TokenState::Used, Some(200), None));
+        assert_eq!(used.expected_key, Some(PublicKey::from_bytes([6; 32])), "只认这把公钥的令牌读出来还是只认它");
         assert_eq!(used.used_by.as_ref().map(|node| node.id), Some(nodes[0]));
         assert!(!is_pending(&used, 200));
 
@@ -257,6 +271,8 @@ mod tests {
                 groups: BTreeSet::new(),
                 virtual_ip: None,
                 successor_of: None,
+                expected_key: None,
+                login: None,
             })
             .unwrap();
         let token = store.token(id).unwrap().unwrap();
@@ -276,6 +292,8 @@ mod tests {
             groups: BTreeSet::new(),
             virtual_ip: None,
             successor_of,
+            expected_key: None,
+            login: None,
         };
         store.insert_token(&token(1, 200, None)).unwrap();
         let kept = store.insert_token(&token(2, 300, None)).unwrap();

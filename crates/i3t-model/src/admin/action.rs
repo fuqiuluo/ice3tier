@@ -38,6 +38,15 @@ pub const NODE_EXIT_WITHDRAWN: &str = "node.exit.withdrawn";
 pub const TOKEN_CREATE: &str = "token.create";
 pub const TOKEN_DELETE: &str = "token.delete";
 
+/// 浏览器授权入网：有人在浏览器里批准了一台设备加入网络。
+pub const LOGIN_APPROVE: &str = "login.approve";
+/// 浏览器授权入网：有人在浏览器里拒绝了一台设备。
+pub const LOGIN_DENY: &str = "login.deny";
+/// 浏览器授权入网：管理员取消了一个申请。
+pub const LOGIN_CANCEL: &str = "login.cancel";
+/// 浏览器授权入网：批准之后、设备来领令牌时，批准的人已经没有这个网络的权限了，申请作废。
+pub const LOGIN_WITHDRAWN: &str = "login.withdrawn";
+
 pub const RULE_CREATE: &str = "rule.create";
 pub const RULE_UPDATE: &str = "rule.update";
 pub const RULE_DELETE: &str = "rule.delete";

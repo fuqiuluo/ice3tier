@@ -5,7 +5,8 @@
 //!
 //! 一条连接上的顺序：
 //!
-//! 1. 节点先发 [`ToController::Enroll`]（第一次加入）或 [`ToController::Hello`]（已经注册过）。
+//! 1. 节点先发 [`ToController::Enroll`]（第一次加入）、[`ToController::ResolveEnrollment`]（确认中断的注册）
+//!    或 [`ToController::Hello`]（已经注册过）。
 //! 2. controller 返回 [`ToNode::Snapshot`]；不识别该节点时返回 [`ToNode::Rejected`] 后断开；
 //!    自身发生错误、暂时无法接入时返回 [`ToNode::TryLater`] 后断开，节点按退避策略重连。
 //! 3. 之后节点定期发 [`ToController::Report`]，配置有变化时 controller 再发 `Snapshot`，节点应用之后回 [`ToController::Ack`]。
@@ -90,10 +91,10 @@ pub const MAX_LOCAL_ADDRESSES: usize = 32;
 /// 取更新包时一段最多多少字节。同一条连接上还有别的消息要走，所以不能大。
 pub const MAX_PACKAGE_CHUNK: u32 = 256 * 1024;
 
-/// 注册令牌：管理员在 WebUI 上生成，交给要加入的那台机器（`i3t join` 从标准输入读它）。
+/// 注册令牌由管理员生成后交给设备，或由设备在浏览器审批通过后领取。
 ///
-/// 里面有三样东西：到哪里找 controller、controller 的公钥（节点靠它确认连上的是真的 controller）、
-/// 一次性的密钥（controller 靠它确认这台机器是管理员放进来的）。文本形式是 `i3t-` 加上这三样的 base64url。
+/// 包含 controller 的地址、公钥和一次性密钥。浏览器注册还带有获批的设备公钥。
+/// 文本形式是 `i3t-` 加上这些字段的 JSON 的 base64url 编码。
 ///
 /// 一次性密钥排在 JSON 的最前面：这样令牌文本的开头一小段（[`EnrollToken::VISIBLE_PREFIX_LEN`] 个字符）随令牌而不同，
 /// 界面上可以拿它认出是哪一个令牌。字段按名字解析，先后不影响以前的版本读它。
@@ -106,6 +107,10 @@ pub struct EnrollToken {
     pub controller: String,
     #[serde(rename = "k")]
     pub key: PublicKey,
+    /// 浏览器入网时显示并绑定的设备公钥。带此字段的 controller 支持核实中断的注册。
+    /// 手工令牌沿用原来的格式。controller 始终以 TLS 认证的公钥和库里的记录为准。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_key: Option<PublicKey>,
 }
 
 impl EnrollToken {
@@ -152,6 +157,12 @@ pub enum ToController {
     /// 节点的公钥不在消息里：它来自这条连接的 TLS 握手。
     Enroll {
         token: String,
+        hello: Hello,
+    },
+    /// 核实原设备的一次浏览器注册。已提交就重发当前快照，尚未提交则收回该次未用授权。
+    /// 注册标识是一次性密钥的 SHA-256，与节点记录的 enrolled_with 相同，不能用于注册。
+    ResolveEnrollment {
+        operation: [u8; 32],
         hello: Hello,
     },
     Hello(Hello),
@@ -1361,6 +1372,7 @@ mod tests {
             controller: "ctl.example.com:20331".to_owned(),
             key: PublicKey::from_bytes([3; 32]),
             secret: "one-time-secret".to_owned(),
+            expected_key: None,
         };
         let text = token.to_string();
         assert!(text.starts_with("i3t-eyJzIjoi"), "密钥排在最前面：{text}");

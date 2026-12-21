@@ -194,6 +194,7 @@ impl Controller {
             if store.node_count(Some(id))? > 0 {
                 return Err(Error::NetworkNotEmpty(network.name));
             }
+            super::login::withdraw_target(store, id, None, now)?;
             store.delete_network(id)?;
             let params = json!({ "network": id, "network_name": network.name });
             let refs = [LogRef::new(RefKind::Network, id.0)];

@@ -639,6 +639,9 @@ fn log(entry: &LogEntry) -> Option<String> {
         action::NODE_ENROLL if p.has("predecessor") => {
             format!("Node {} joined ({}), replacing {}", node(), p.text("virtual_ip"), p.thing("predecessor_name", "predecessor"))
         }
+        action::NODE_ENROLL if p.has("login_user") => {
+            format!("Node {} joined ({}) through the browser, approved by {}", node(), p.text("virtual_ip"), p.text("login_user"))
+        }
         action::NODE_ENROLL => format!("Node {} joined ({})", node(), p.text("virtual_ip")),
         action::NODE_UPDATE => {
             let changes = p.changes().map(|changes| {
@@ -693,6 +696,21 @@ fn log(entry: &LogEntry) -> Option<String> {
         action::MCP_KEY_ROTATE => format!("MCP signing key changed, tokens issued before are void: {}", p.text("revoked")),
         action::TOKEN_CREATE => format!("Enrollment token #{} created ({}…)", p.text("token"), p.text("prefix")),
         action::TOKEN_DELETE => format!("Enrollment token #{} deleted", p.text("token")),
+        action::LOGIN_APPROVE => format!(
+            "{} approved device {} ({}) in the browser to join network {}",
+            p.text("user"),
+            p.text("device"),
+            p.text("platform"),
+            p.thing("network_name", "network")
+        ),
+        action::LOGIN_DENY => format!("{} denied device {} ({}) in the browser", p.text("user"), p.text("device"), p.text("platform")),
+        action::LOGIN_CANCEL => format!("Browser sign-in request #{} of device {} cancelled", p.text("request"), p.text("device")),
+        action::LOGIN_WITHDRAWN => format!(
+            "Approval by {} for network {} was withdrawn. Device {} must apply again",
+            p.text("user"),
+            p.thing("network_name", "network"),
+            p.text("device")
+        ),
         action::RULE_CREATE => format!("Rule #{} created: {} {} {}", p.text("rule"), src(), arrow(), dst()),
         action::RULE_UPDATE => {
             let state = if p.flag("enabled") { "enabled" } else { "disabled" };

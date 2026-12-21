@@ -4,6 +4,7 @@
 //! |---|---|
 //! | `node.key` | 节点私钥，PKCS#8 的 PEM，只有属主可读 |
 //! | `controller.json` | controller 的地址和公钥、用于核验上次快照的身份、版本及摘要、重连所需的本机信息 |
+//! | `enrollment.pending` | 等待核实的浏览器注册。只保存 controller 信息、设备公钥、注册摘要和入网选项 |
 //! | `config.toml` | 使用者手改的配置，见 [`crate::config`] |
 //! | `netmap.pending` | controller 记录不可写时用于阻止恢复旧授权的版本下限，写入成功后删除 |
 //! | `netmap.json` | 最后一份成功应用的 netmap。controller 离线时节点按该配置继续运行 |
@@ -49,6 +50,7 @@ const LOCAL_FILE: &str = "local.json";
 const PORTS_FILE: &str = "ports.json";
 const QUOTA_FILE: &str = "quota.json";
 const DOWN_FILE: &str = "down";
+const ENROLLMENT_FILE: &str = "enrollment.pending";
 
 /// 节点默认绑定的端口。
 pub const DEFAULT_PORT: u16 = 20330;
@@ -244,9 +246,21 @@ impl StateDir {
     ///
     /// 有文件删不掉。这时 controller 的记录已经先删了：节点算作没有加入。
     pub fn forget_network(&self) -> anyhow::Result<()> {
-        [CONTROLLER_FILE, NETMAP_FILE, netmap::PENDING].into_iter().try_for_each(|name| self.remove(name))?;
+        [CONTROLLER_FILE, NETMAP_FILE, netmap::PENDING, ENROLLMENT_FILE].into_iter().try_for_each(|name| self.remove(name))?;
         *self.unsaved.lock().expect("netmap stamp") = None;
         self.forget_records()
+    }
+
+    pub(crate) fn pending_enrollment(&self) -> anyhow::Result<Option<crate::join::PendingEnrollment>> {
+        self.read_json(ENROLLMENT_FILE)
+    }
+
+    pub(crate) fn save_enrollment(&self, pending: &crate::join::PendingEnrollment) -> anyhow::Result<()> {
+        self.write_json(ENROLLMENT_FILE, pending)
+    }
+
+    pub(crate) fn clear_enrollment(&self) -> anyhow::Result<()> {
+        self.remove(ENROLLMENT_FILE)
     }
 
     /// 忘掉只对上一个网络有意义的记录：给端口转发分配的端口、出口的用量。重新加入另一个网络之后用。
