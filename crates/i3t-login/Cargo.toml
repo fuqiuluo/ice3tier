@@ -1,0 +1,32 @@
+[package]
+name = "i3t-login"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "浏览器授权入网的客户端一侧：向自托管 controller 的入网地址申请、打开浏览器、等人批准，领到绑定本机公钥的注册令牌。命令行和桌面程序用它"
+
+[dependencies]
+gethostname = "1.1.0"
+i3t-model = { path = "../i3t-model" }
+i3t-proto = { path = "../i3t-proto" }
+# 只用来认出握手时证书不对的错（ureq 把它包在 I/O 的错里）。
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+# 证书按操作系统信任的那一套验：自托管的入网地址常用公司自己的 CA。
+ureq = { version = "3.5.2", default-features = false, features = ["rustls", "platform-verifier"] }
+url = "2.5.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

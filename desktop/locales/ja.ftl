@@ -57,6 +57,46 @@ page-retry-now = 今すぐ再試行
 page-down-body = ノードは停止しています。ネットワーク内のデバイスからこのコンピューターに接続できません。
 page-read-only = このアカウントは閲覧のみで、変更はできません。
 
+## ブラウザでサインインして参加：セルフホストの controller の ID プロバイダーでサインインし、このデバイスを承認します。
+
+page-login-or = またはブラウザでサインインして参加
+page-login-address = 参加用アドレス（例：https://join.example.com）
+page-login = ブラウザでサインイン
+page-login-starting = { $url } に接続しています…
+page-login-title = ブラウザでこのデバイスを承認
+page-login-body = 開いたページでサインインし、コード、デバイス名、公開鍵のフィンガープリントがここに表示されているものと同じか確かめてから承認してください。
+page-login-code = コード
+page-login-device = デバイス
+page-login-fingerprint = 公開鍵のフィンガープリント
+page-login-elsewhere = ブラウザが開きませんか？任意のデバイスで { $uri } を開き、コードを入力してください。
+page-login-open = ブラウザを開く
+page-login-cancel = キャンセル
+page-login-joining = { $network } への参加が承認されました。参加しています…
+login-denied = 承認されませんでした：ブラウザでこのデバイスが拒否されたか、承認後に権限が取り消されました。
+login-expired = 承認または登録の期限が切れました。もう一度申請してください。
+login-wait-timeout = controller からの結果を待つ間にタイムアウトしました。
+login-join-unconfirmed = 参加の結果を確認できませんでした。ローカルサービスに再接続したら、端末の状態を確認してください。
+login-cancelled = 申請は controller 側でキャンセルされました。
+login-registration-finished = controller で登録が完了したためキャンセルできません。デバイスの参加状況を確認してください。
+login-cancel-unconfirmed = 待機を停止しました。controller からキャンセルの確認が届いていません。申請の状態を確認してください。
+login-core-offline = ローカルサービスとの接続が切れました。再接続するとこの申請を再開します。
+page-login-wait-core = { $network } への参加が承認されました。ローカルサービスへの再接続時に承認が有効なら、自動的に参加を再開します。
+login-key-changed = 承認待ちの間にデバイスの公開鍵が変わりました。もう一度申請してください。
+login-already-joined = このデバイスはネットワーク { $network } に参加しています。先に退出してください。同じ controller 内でネットワークを切り替えるには、管理者に元のノードの削除も依頼してください。
+login-busy = ノードが処理中です。しばらくしてからもう一度お試しください。
+login-bad-key = ice3tier サービスが返した公開鍵を読み取れません。
+login-address-empty = 参加用アドレスを入力してください。
+login-address-invalid = 参加用アドレスが URL ではありません。
+login-address-not-https = 参加用アドレスには https:// を使ってください（http:// はこのコンピューターのループバックアドレスのみ）。
+login-address-credentials = 参加用アドレスにユーザー名やパスワードを含めることはできません。
+login-address-query = 参加用アドレスにクエリや # を含めることはできません。
+login-unreachable = { $url } に接続できません：{ $error }
+login-certificate = { $url } の証明書はこのコンピューターで信頼されていません（{ $error }）。アドレスを確認してください。独自の CA を使う場合は、先にシステムの信頼リストに追加してください。
+login-not-enabled = { $url } ではブラウザでのサインインが有効になっていません：アドレスが間違っているか、この controller でブラウザからの参加が無効です。代わりに登録トークンを使うこともできます。
+login-refused = controller が申請を拒否しました：{ $message }
+login-too-many = controller に申請が集中しています。しばらくしてからもう一度お試しください。
+login-bad-answer = controller の応答を読み取れません：{ $error }
+
 ## ノードが動いているとき：このデバイスとネットワーク内のデバイス。
 
 device-this-device = このデバイス

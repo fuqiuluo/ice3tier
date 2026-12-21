@@ -17,7 +17,10 @@ use i3t_model::local::{
 };
 use serde_json::Value;
 
+use i3t_login::{self as login, CancelOutcome, Device, JoinUrl, Outcome, Request, browser};
+use i3t_model::login::{ProblemCode, fingerprint};
 use i3t_model::update::Version;
+use i3t_proto::PublicKey;
 
 use crate::session::{SERVICE_LOGS, Session, Target, describe, explain};
 use crate::texts::texts;
@@ -143,10 +146,16 @@ pub async fn ping(target: &Target, peer: &str, count: u32) -> anyhow::Result<Exi
 ///
 /// 连不上节点程序，令牌不对，controller 拒绝或者连不上，或者这个节点已经加入了网络。
 pub async fn join(target: &Target, token: &str, can_exit: bool, can_relay: bool) -> anyhow::Result<ExitCode> {
-    let t = &texts().ui;
     let mut session = open(target).await?;
     let params = JoinParams { token: token.trim().to_owned(), can_relay, can_exit };
     let joined: Identity = session.call(method::JOIN, params, JOIN_WAIT).await?;
+    report_joined(&mut session, joined).await;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// 加入之后说加入了哪个网络、节点叫什么、虚拟 IP，和节点接下来在做什么。
+async fn report_joined(session: &mut Session, joined: Identity) {
+    let t = &texts().ui;
     println!("{}", (t.joined)(joined.network.as_deref().unwrap_or_default()));
     let mut fields = Fields::new(2);
     fields.add(t.node, joined.node.unwrap_or_default());
@@ -161,7 +170,159 @@ pub async fn join(target: &Target, token: &str, can_exit: bool, can_relay: bool)
         Ok(state @ CoreState::Down) => println!("{}", describe(&state)),
         _ => println!("{}", texts().core.joined_starting),
     }
+}
+
+/// `i3t login` 的选项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LoginOptions {
+    pub can_exit: bool,
+    pub can_relay: bool,
+    /// 打开系统浏览器。不打开时只显示网址和短码。
+    pub browser: bool,
+}
+
+/// 按了 Ctrl-C 时的退出码：和被 SIGINT 结束的一样。
+const INTERRUPTED: u8 = 130;
+
+/// `i3t login`：经浏览器授权加入网络。向 controller 的入网地址申请，用户在浏览器里登录、批准，拿到绑定这台设备公钥的
+/// 注册令牌，再请 Core 照常加入（和 `i3t join` 一样）。已经加入了网络的不会被改去别的网络。
+///
+/// # Errors
+///
+/// 入网地址不对，连不上节点程序或者入网地址，账户不是 operator，已经加入了网络，申请被拒绝、过期、在 controller 上取消，
+/// 或者加入时 Core 出了错。
+pub async fn login(target: &Target, controller: &str, options: LoginOptions) -> anyhow::Result<ExitCode> {
+    let t = &texts().login;
+    let url = JoinUrl::parse(controller).map_err(|problem| anyhow!((t.address)(problem)))?;
+    // 等待时不占用本机 RPC。交给 Core 前重新握手，重新核对身份与状态。
+    let (_, key) = login_session(target).await?;
+    let device = Device::this_machine(key, &format!("i3t/{}", env!("CARGO_PKG_VERSION")));
+
+    let mut start = {
+        let (url, device) = (url.clone(), device.clone());
+        tokio::task::spawn_blocking(move || Request::start(&url, &device))
+    };
+    let request = tokio::select! {
+        biased;
+        Ok(()) = tokio::signal::ctrl_c() => {
+            let outcome = Request::cancel_pending(async { start.await.ok()?.ok() }).await;
+            eprintln!("{}", cancellation(outcome));
+            return Ok(ExitCode::from(INTERRUPTED));
+        }
+        result = &mut start => result?.map_err(|error| login_error(&url, error))?,
+    };
+    let mut fields = Fields::new(2);
+    fields.add(t.controller, url.to_string());
+    fields.add(t.device, format!("{} ({})", device.name, device.platform));
+    fields.add(t.fingerprint, fingerprint(&device.public_key));
+    fields.print();
+    println!("\n{}\n\n    {}\n", (t.open)(&request.user_code), request.verification_uri_complete);
+    println!("{}", (t.elsewhere)(&request.verification_uri, &request.user_code));
+    let prepare = async {
+        if options.browser {
+            let address = request.verification_uri_complete.clone();
+            if let Ok(Err(error)) = tokio::task::spawn_blocking(move || browser::open(&address)).await {
+                println!("{}", (t.browser_failed)(&error.to_string()));
+            }
+        }
+        let left = request.expires_at.saturating_duration_since(tokio::time::Instant::now());
+        println!("{}", (t.waiting)(left.as_secs().div_ceil(60)));
+        let approved = match request.wait().await {
+            Ok(Outcome::Approved(approved)) => approved,
+            Ok(Outcome::Denied) => return Err(anyhow!(t.denied)),
+            Ok(Outcome::Expired) => return Err(anyhow!(t.expired)),
+            Ok(Outcome::Cancelled) => return Err(anyhow!(t.cancelled)),
+            Err(error) => return Err(withdraw(&request, login_error(&url, error)).await),
+        };
+        let session = match login_session(target).await {
+            Ok((session, current)) if current == key => session,
+            Ok(_) => return Err(withdraw(&request, anyhow!(t.key_changed)).await),
+            Err(error) => return Err(withdraw(&request, error).await),
+        };
+        Ok((session, approved))
+    };
+    let (mut session, approved) = tokio::select! {
+        biased;
+        Ok(()) = tokio::signal::ctrl_c() => {
+            eprintln!("{}", cancellation(request.cancel_bounded().await));
+            return Ok(ExitCode::from(INTERRUPTED));
+        }
+        prepared = prepare => prepared?,
+    };
+    // RPC 超时也可能已经注册。只有 Core 明确中止注册才自动收回未用的授权。
+    println!("{}", (t.approved)(&approved.network));
+    let params = JoinParams { token: approved.token, can_relay: options.can_relay, can_exit: options.can_exit };
+    let joined: Identity = tokio::select! {
+        biased;
+        result = session.try_call(method::JOIN, params, JOIN_WAIT) => match result {
+            Ok(identity) => identity,
+            Err(CallError::Failed(failure)) if failure.code == ErrorCode::EnrollAborted => {
+                return Err(withdraw(&request, explain(CallError::Failed(failure))).await);
+            }
+            Err(error @ CallError::Failed(_)) => return Err(explain(error)),
+            Err(error) => return Err(anyhow!("{}\n{}", explain(error), t.join_unconfirmed)),
+        },
+        Ok(()) = tokio::signal::ctrl_c() => {
+            eprintln!("{}", t.join_unconfirmed);
+            return Ok(ExitCode::from(INTERRUPTED));
+        }
+    };
+    report_joined(&mut session, joined).await;
     Ok(ExitCode::SUCCESS)
+}
+
+async fn login_session(target: &Target) -> anyhow::Result<(Session, PublicKey)> {
+    let t = &texts().login;
+    let mut session = open(target).await?;
+    if !session.welcome().role.allows(Role::Operator) {
+        return Err(anyhow!(t.needs_operator));
+    }
+    let state: CoreState = session.call(method::STATE, Value::Null, QUICK).await?;
+    let identity: Identity = session.call(method::IDENTITY, Value::Null, QUICK).await?;
+    match state {
+        // 被吊销、被拒绝的节点已经不在原来的网络里了，可以加入新的（和 `i3t join` 一样）。
+        CoreState::Unjoined | CoreState::Revoked | CoreState::Rejected => {}
+        CoreState::Running | CoreState::Down | CoreState::Backoff { .. } if identity.network.is_some() => {
+            return Err(anyhow!((t.already_joined)(identity.network.as_deref().unwrap_or_default())));
+        }
+        other => return Err(anyhow!(describe(&other))),
+    }
+    let key = identity.public_key.parse().map_err(|_| anyhow!(t.bad_key))?;
+    Ok((session, key))
+}
+
+/// 确定没有注册时收回批准。保留本机失败的原因，同时说明远端是否确认。
+async fn withdraw(request: &Request, error: anyhow::Error) -> anyhow::Error {
+    let result = cancellation(request.cancel_bounded().await);
+    anyhow!("{error}\n{result}")
+}
+
+fn cancellation(outcome: CancelOutcome) -> &'static str {
+    let t = &texts().login;
+    match outcome {
+        CancelOutcome::Cancelled => t.cancelled,
+        CancelOutcome::Joined => t.registration_finished,
+        CancelOutcome::Denied | CancelOutcome::Withdrawn => t.denied,
+        CancelOutcome::Expired => t.expired,
+        CancelOutcome::Unknown => t.cancel_unconfirmed,
+    }
+}
+
+/// 申请、轮询出的错，按 `i3t` 的语言说。
+fn login_error(url: &JoinUrl, error: login::Error) -> anyhow::Error {
+    let t = &texts().login;
+    let url = url.to_string();
+    anyhow!(match error {
+        login::Error::Unreachable(reason) => (t.unreachable)(&url, &reason),
+        login::Error::Certificate(reason) => (t.certificate)(&url, &reason),
+        login::Error::NotEnabled => (t.not_enabled)(&url),
+        login::Error::Refused { problem, .. } if problem.code == ProblemCode::TooMany => t.too_many.to_owned(),
+        login::Error::Refused { status, problem } => {
+            (t.refused)(&if problem.message.is_empty() { format!("HTTP {status}") } else { problem.message })
+        }
+        login::Error::BadAnswer(reason) => (t.bad_answer)(&reason),
+        login::Error::WaitTimeout => t.wait_timeout.to_owned(),
+    })
 }
 
 /// `i3t set`：改本机的一项设置。节点在运行时它自己重启，使新的设置生效。
@@ -391,7 +552,17 @@ pub async fn local_list(target: &Target) -> anyhow::Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_old;
+    use super::{CancelOutcome, cancellation, is_old, texts};
+
+    #[test]
+    fn stopping_locally_is_distinct_from_cancellation_and_registration() {
+        let t = &texts().login;
+        assert_eq!(cancellation(CancelOutcome::Cancelled), t.cancelled);
+        assert_eq!(cancellation(CancelOutcome::Unknown), t.cancel_unconfirmed);
+        assert_eq!(cancellation(CancelOutcome::Joined), t.registration_finished);
+        assert_ne!(t.cancel_unconfirmed, t.cancelled);
+        assert_ne!(t.registration_finished, t.cancelled);
+    }
 
     #[test]
     fn only_versions_before_the_local_rpc_are_old_nodes() {

@@ -770,6 +770,10 @@ pub enum ErrorCode {
     InvalidToken,
     /// controller 拒绝了注册，或者连不上它。
     EnrollFailed,
+    /// 本次浏览器注册确定没有完成。申请仍在客户端手上时，可以收回未用的授权。
+    EnrollAborted,
+    /// Core 正向原 controller 核实注册结果，客户端不能取消或发起另一次注册。
+    EnrollPending,
     /// Core 自己出错。
     Internal,
     #[serde(other)]
@@ -793,6 +797,8 @@ impl ErrorCode {
             Self::AlreadyJoined => "already_joined",
             Self::InvalidToken => "invalid_token",
             Self::EnrollFailed => "enroll_failed",
+            Self::EnrollAborted => "enroll_aborted",
+            Self::EnrollPending => "enroll_pending",
             Self::Internal => "internal",
             Self::Unknown => "unknown",
         }
@@ -960,7 +966,15 @@ mod tests {
 
     #[test]
     fn error_codes_spell_like_their_json() {
-        for code in [ErrorCode::BadFrame, ErrorCode::UnknownTopic, ErrorCode::ApiMismatch, ErrorCode::Internal, ErrorCode::EnrollFailed] {
+        for code in [
+            ErrorCode::BadFrame,
+            ErrorCode::UnknownTopic,
+            ErrorCode::ApiMismatch,
+            ErrorCode::Internal,
+            ErrorCode::EnrollFailed,
+            ErrorCode::EnrollAborted,
+            ErrorCode::EnrollPending,
+        ] {
             assert_eq!(serde_json::to_value(code).unwrap(), code.spelling());
         }
     }

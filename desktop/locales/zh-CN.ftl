@@ -64,6 +64,46 @@ page-retry-now = 立即重试
 page-down-body = 节点停下了，网络里的设备连不到这台电脑。
 page-read-only = 这个账户只能查看，不能更改。
 
+## 经浏览器登录加入网络：在自托管 controller 的身份源登录，批准这台设备。
+
+page-login-or = 或者经浏览器登录加入
+page-login-address = 入网地址，例如 https://join.example.com
+page-login = 浏览器登录
+page-login-starting = 正在联系 { $url }…
+page-login-title = 在浏览器里批准这台设备
+page-login-body = 在打开的网页上登录，核对短码、设备名和公钥指纹和这里的一样，再批准。
+page-login-code = 短码
+page-login-device = 设备
+page-login-fingerprint = 公钥指纹
+page-login-elsewhere = 浏览器没有打开？在任意设备上打开 { $uri }，输入短码。
+page-login-open = 打开浏览器
+page-login-cancel = 取消
+page-login-joining = 已获准加入 { $network }，正在加入…
+login-denied = 授权被拒绝：浏览器里拒绝了这台设备，或者批准之后权限被收回了。
+login-expired = 审批或注册超时，请重新申请。
+login-wait-timeout = 等待 controller 返回入网结果超时。
+login-cancelled = 申请在 controller 上被取消了。
+login-registration-finished = controller 已完成注册，无法取消申请。请检查设备的入网状态。
+login-join-unconfirmed = 入网结果尚未确认。请等待本机服务恢复并检查设备状态。
+login-cancel-unconfirmed = 本机已停止等待，尚未收到 controller 的取消确认。请检查申请状态。
+login-core-offline = 本机服务已断开，恢复后继续本次申请。
+page-login-wait-core = 已获准加入 { $network }。正在等待本机服务恢复，授权有效时将自动继续。
+login-key-changed = 等待批准时本机公钥发生变化，请重新申请。
+login-already-joined = 这台设备已经加入了网络 { $network }。请先离开原网络。在同一 controller 内换网还需管理员删除原节点。
+login-busy = 节点正在忙，稍后再试。
+login-bad-key = ice3tier 服务给的公钥读不懂。
+login-address-empty = 请填写入网地址。
+login-address-invalid = 入网地址不是一个网址。
+login-address-not-https = 入网地址要用 https://（只有本机的回环地址可以用 http://）。
+login-address-credentials = 入网地址里不能带用户名和密码。
+login-address-query = 入网地址里不能带查询参数和 #。
+login-unreachable = 连不上 { $url }：{ $error }
+login-certificate = { $url } 的证书不受这台电脑信任（{ $error }）。确认地址写对了；用自己的 CA 时先把它装进系统的信任列表。
+login-not-enabled = { $url } 没有启用浏览器登录：地址写错了，或者这个 controller 没有开浏览器入网。也可以改用注册令牌。
+login-refused = controller 拒绝了申请：{ $message }
+login-too-many = controller 现在的申请太多，过一会儿再试。
+login-bad-answer = controller 的回答读不懂：{ $error }
+
 ## 节点在运行时：本机和网络里的设备。
 
 device-this-device = 本机

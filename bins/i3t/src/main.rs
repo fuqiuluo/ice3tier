@@ -64,6 +64,16 @@ enum Command {
         #[arg(long, hide = true)]
         can_forward: bool,
     },
+    Login {
+        #[arg(long)]
+        controller: String,
+        #[arg(long)]
+        can_exit: bool,
+        #[arg(long)]
+        can_relay: bool,
+        #[arg(long)]
+        no_browser: bool,
+    },
     Run {
         #[arg(long)]
         r#static: Option<PathBuf>,
@@ -210,6 +220,13 @@ fn command(lang: Lang) -> clap::Command {
         .mut_subcommand("join", |sub| {
             sub.about(h.join).mut_arg("can_exit", |arg| arg.help(h.can_exit)).mut_arg("can_relay", |arg| arg.help(h.can_relay))
         })
+        .mut_subcommand("login", |sub| {
+            sub.about(h.login)
+                .mut_arg("controller", |arg| arg.help(h.login_controller).value_name(v.url))
+                .mut_arg("can_exit", |arg| arg.help(h.can_exit))
+                .mut_arg("can_relay", |arg| arg.help(h.can_relay))
+                .mut_arg("no_browser", |arg| arg.help(h.login_no_browser))
+        })
         .mut_subcommand("run", |sub| {
             sub.about(h.run)
                 .mut_arg("static", |arg| arg.help(h.run_static).value_name(v.file))
@@ -324,6 +341,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("{}", t.forward_by_admin);
             }
             ask(commands::join(&target, token, can_exit, can_relay))
+        }
+        Command::Login { controller, can_exit, can_relay, no_browser } => {
+            let options = commands::LoginOptions { can_exit, can_relay, browser: !no_browser };
+            // Ctrl-C 后只等取消确认的期限。drop 运行时会继续等待已超时的阻塞轮询和取消请求。
+            let runtime = current_thread()?;
+            let result = runtime.block_on(commands::login(&target, &controller, options));
+            runtime.shutdown_background();
+            result
         }
         Command::Set { setting, value } => ask(commands::set(&target, &setting.to_string(), &value)),
         Command::Key => ask(commands::key(&target)),

@@ -18,6 +18,7 @@ use i3t_model::local::CoreState;
 
 use crate::core::{Action, Exit, ExitOptions, ExitState, Kind, Link, Node, Path};
 use crate::desk::{Desk, Joined, Notice, Tone, headline, node_headline};
+use crate::login::{LoginView, Phase};
 use crate::service::{Elevated, Service};
 use crate::texts::{self, Choice, t};
 
@@ -84,6 +85,8 @@ fn snapshots(handle: AnyWindowHandle, cx: &mut App) {
 pub struct Panel {
     desk: Entity<Desk>,
     token: Entity<InputState>,
+    /// 经浏览器授权加入时填的入网地址。加入之后也留着，下次不用再填。
+    address: Entity<InputState>,
     exit_draft: Option<ExitOptions>,
     troubleshooting: bool,
     /// 画的时候用的语言：换了语言时输入框的提示跟着换。
@@ -96,11 +99,13 @@ pub struct Panel {
 impl Panel {
     fn new(desk: Entity<Desk>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let token = cx.new(|cx| InputState::new(window, cx).placeholder(t!("page-token")));
+        let address = cx.new(|cx| InputState::new(window, cx).placeholder(t!("page-login-address")));
         let subscriptions = vec![
             cx.observe_in(&desk, window, |this, _, window, cx| {
                 if this.language != texts::code() {
                     this.language = texts::code();
                     this.token.update(cx, |state, cx| state.set_placeholder(t!("page-token"), window, cx));
+                    this.address.update(cx, |state, cx| state.set_placeholder(t!("page-login-address"), window, cx));
                 }
                 cx.notify();
             }),
@@ -114,10 +119,16 @@ impl Panel {
                     this.join(cx);
                 }
             }),
+            cx.subscribe_in(&address, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.login(cx);
+                }
+            }),
         ];
         Self {
             desk,
             token,
+            address,
             exit_draft: None,
             troubleshooting: false,
             language: texts::code(),
@@ -136,6 +147,15 @@ impl Panel {
         let token = self.token.read(cx).value().trim().to_owned();
         if allowed && !token.is_empty() {
             self.act(Action::Join(token), cx);
+        }
+    }
+
+    /// 浏览器登录的按钮和地址框里的回车都走这里。和加入一样，只能看的账户不发。
+    fn login(&self, cx: &mut Context<Self>) {
+        let allowed = matches!(&self.desk.read(cx).link, Link::Connected(node) if node.can_operate() && !node.exit.as_ref().is_some_and(Exit::locked));
+        let address = self.address.read(cx).value().trim().to_owned();
+        if allowed && !address.is_empty() {
+            self.act(Action::Login(address), cx);
         }
     }
 
@@ -235,9 +255,13 @@ impl Panel {
                 .primary()
                 .label(label)
                 .loading(busy == Some(Kind::Elevated(elevated)))
-                .disabled(busy.is_some())
+                .disabled(busy.is_some() && !(busy == Some(Kind::Login) && elevated == Elevated::Start))
                 .on_click(cx.listener(move |this, _, _, cx| this.act(Action::Elevated(elevated), cx)))
         };
+        if let Some(login) = self.desk.read(cx).login.clone() {
+            let start = matches!(link, Link::Absent(Service::Stopped)).then(|| elevated("start", t!("page-start"), Elevated::Start, cx));
+            return self.login_pending(&login, start, cx);
+        }
         let retry = |cx: &mut Context<Self>| {
             Button::new("retry")
                 .label(t!("page-retry"))
@@ -323,19 +347,99 @@ impl Panel {
     }
 
     fn join_form(&self, title: &str, body: &str, node: &Node, busy: Option<Kind>, cx: &mut Context<Self>) -> AnyElement {
+        let blocked = !node.can_operate() || busy.is_some() || node.exit.as_ref().is_some_and(Exit::locked);
         let button = Button::new("join")
             .primary()
             .label(t!("page-join"))
             .loading(busy == Some(Kind::Join))
-            .disabled(!node.can_operate() || busy.is_some() || node.exit.as_ref().is_some_and(Exit::locked))
+            .disabled(blocked)
             .on_click(cx.listener(|this, _, _, cx| this.join(cx)));
+        let login = Button::new("login")
+            .label(t!("page-login"))
+            .loading(busy == Some(Kind::Login))
+            .disabled(blocked)
+            .on_click(cx.listener(|this, _, _, cx| this.login(cx)));
+        let muted = cx.theme().muted_foreground;
         v_flex()
             .gap_3()
             .p_4()
             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child(body.to_owned()))
+            .child(div().text_sm().text_color(muted).child(body.to_owned()))
             .child(Input::new(&self.token))
             .child(h_flex().justify_end().child(button))
+            .child(div().pt_2().text_sm().text_color(muted).child(t!("page-login-or")))
+            .child(Input::new(&self.address))
+            .child(h_flex().justify_end().child(login))
+            .into_any_element()
+    }
+
+    /// 提交给 Core 前都能取消，断开时可以启动服务，不用重新申请。
+    fn login_pending(&self, login: &LoginView, start: Option<Button>, cx: &mut Context<Self>) -> AnyElement {
+        let cancel = Button::new("login-cancel")
+            .ghost()
+            .label(t!("page-login-cancel"))
+            .on_click(cx.listener(|this, _, _, cx| this.desk.update(cx, |desk, cx| desk.cancel_login(cx))));
+        let (code, uri, complete) = match &login.phase {
+            Phase::Starting | Phase::WaitingForCore { .. } => {
+                let message = if let Phase::WaitingForCore { network } = &login.phase {
+                    t!("page-login-wait-core", network = network.as_str())
+                } else {
+                    t!("page-login-starting", url = login.url.as_str())
+                };
+                return v_flex()
+                    .child(waiting(&message))
+                    .child(h_flex().px_4().gap_2().justify_end().child(cancel).when_some(start, |this, start| this.child(start)))
+                    .into_any_element();
+            }
+            Phase::Joining { network } => return waiting(&t!("page-login-joining", network = network.as_str())),
+            Phase::Waiting { code, verification_uri, verification_uri_complete } => {
+                (code.clone(), verification_uri.clone(), verification_uri_complete.clone())
+            }
+        };
+        let muted = cx.theme().muted_foreground;
+        let field = |label: String, value: String| {
+            h_flex()
+                .gap_2()
+                .text_sm()
+                .child(div().w(px(96.)).flex_none().text_color(muted).child(label))
+                .child(div().flex_1().min_w_0().truncate().child(value))
+        };
+        let open = Button::new("login-open").label(t!("page-login-open")).on_click(cx.listener(move |this, _, _, cx| {
+            if let Err(error) = i3t_login::browser::open(&complete) {
+                this.desk.update(cx, |desk, cx| desk.note(error.to_string(), cx));
+            }
+        }));
+        let copy = uri.clone();
+        v_flex()
+            .gap_3()
+            .p_4()
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t!("page-login-title")))
+            .when(!matches!(self.desk.read(cx).link, Link::Connected(_)), |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().text_sm().flex_1().child(t!("login-core-offline")))
+                        .when_some(start, |this, start| this.child(start)),
+                )
+            })
+            .child(div().text_sm().text_color(muted).child(t!("page-login-body")))
+            .child(
+                v_flex()
+                    .child(div().text_xs().text_color(muted).child(t!("page-login-code")))
+                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(code)),
+            )
+            .child(field(t!("page-login-device"), login.device.clone()))
+            .child(field(t!("page-login-fingerprint"), login.fingerprint.clone()))
+            .child(
+                div()
+                    .id("login-uri")
+                    .text_xs()
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .child(t!("page-login-elsewhere", uri = uri.as_str()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.copy(&copy, cx))),
+            )
+            .child(h_flex().gap_2().justify_end().child(cancel).child(open))
             .into_any_element()
     }
 
@@ -931,6 +1035,146 @@ mod tests {
         let token = type_token(&panel, window, "i3t-token");
         press_enter(window, &token);
         assert_eq!(acted(&mut sent), None, "只能看的账户按回车也不发令牌");
+    }
+
+    fn waiting_for_approval() -> LoginView {
+        LoginView {
+            attempt: crate::login::Attempt::default(),
+            url: "https://join.example.com".into(),
+            device: "mac-mini (macos-aarch64)".into(),
+            fingerprint: "AAAA BBBB CCCC DDDD".into(),
+            phase: Phase::Waiting {
+                code: "BCDF-GHJK".into(),
+                verification_uri: "https://join.example.com/login".into(),
+                verification_uri_complete: "https://join.example.com/login?code=BCDF-GHJK".into(),
+            },
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_address_typed_in_is_what_browser_login_sends_and_not_for_a_reader(cx: &mut TestAppContext) {
+        let (panel, window, mut sent) = open(cx, connected(CoreState::Unjoined, Role::Operator));
+        let address = window.read(|cx| panel.read(cx).address.clone());
+        window.update(|window, cx| address.update(cx, |state, cx| state.set_value("  join.example.com ", window, cx)));
+        click(window, "login");
+        assert_eq!(acted(&mut sent), Some(Action::Login("join.example.com".into())));
+        click(window, "join");
+        assert_eq!(acted(&mut sent), None, "申请时不能同时用令牌加入");
+
+        let (panel, window, mut sent) = open(cx, connected(CoreState::Unjoined, Role::Reader));
+        let address = window.read(|cx| panel.read(cx).address.clone());
+        window.update(|window, cx| address.update(cx, |state, cx| state.set_value("join.example.com", window, cx)));
+        press_enter(window, &address);
+        assert_eq!(acted(&mut sent), None, "只能看的账户不申请");
+    }
+
+    #[gpui_kit::test]
+    fn waiting_for_approval_shows_the_code_and_can_be_cancelled(cx: &mut TestAppContext) {
+        let (panel, window, mut sent, updates) = open_live(cx, connected(CoreState::Unjoined, Role::Operator));
+        let address = window.read(|cx| panel.read(cx).address.clone());
+        window.update(|window, cx| address.update(cx, |state, cx| state.set_value("join.example.com", window, cx)));
+        click(window, "login");
+        assert_eq!(acted(&mut sent), Some(Action::Login("join.example.com".into())));
+        updates.try_send(Update::Login(Some(waiting_for_approval()))).unwrap();
+        window.run_until_parked();
+        window.update(|window, _| {
+            assert!(window.try_find("login-cancel").is_some() && window.try_find("login-open").is_some(), "等批准的那一页");
+            assert!(window.try_find("join").is_none(), "等批准时不显示令牌的输入");
+        });
+        click(window, "login-cancel");
+        assert!(matches!(sent.try_recv(), Ok(Request::CancelLogin)));
+        window.update(|window, _| assert!(window.try_find("login-cancel").is_none(), "取消了，回到加入的那一页"));
+        assert!(window.read(|cx| panel.read(cx).desk.read(cx).login.is_none()));
+        // 放开了：可以改了地址再申请。
+        window.update(|window, cx| address.update(cx, |state, cx| state.set_value("other.example.com", window, cx)));
+        click(window, "login");
+        assert_eq!(acted(&mut sent), Some(Action::Login("other.example.com".into())));
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_while_core_is_offline_releases_start_and_ignores_old_updates(cx: &mut TestAppContext) {
+        let (panel, window, mut sent, updates) = open_live(cx, connected(CoreState::Unjoined, Role::Operator));
+        let address = window.read(|cx| panel.read(cx).address.clone());
+        window.update(|window, cx| address.update(cx, |state, cx| state.set_value("join.example.com", window, cx)));
+        click(window, "login");
+        assert!(matches!(acted(&mut sent), Some(Action::Login(_))));
+        let old = waiting_for_approval();
+        updates.try_send(Update::Login(Some(old.clone()))).unwrap();
+        updates.try_send(Update::Link(Link::Absent(Service::Stopped))).unwrap();
+        window.run_until_parked();
+        click(window, "login-cancel");
+        assert!(matches!(sent.try_recv(), Ok(Request::CancelLogin)));
+        assert!(!old.attempt.claim(), "取消之后迟到的批准不能再交给 Core");
+        updates.try_send(Update::Login(Some(old.clone()))).unwrap();
+        window.run_until_parked();
+        click(window, "start");
+        assert_eq!(acted(&mut sent), Some(Action::Elevated(Elevated::Start)));
+        updates.try_send(Update::Cancellation(old.attempt, i3t_login::CancelOutcome::Unknown)).unwrap();
+        window.run_until_parked();
+        assert!(window.read(|cx| panel.read(cx).desk.read(cx).notice.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn starting_the_stopped_service_keeps_the_approval_and_allows_cancellation(cx: &mut TestAppContext) {
+        let (panel, window, mut sent, updates) = open_live(cx, connected(CoreState::Unjoined, Role::Operator));
+        let address = window.read(|cx| panel.read(cx).address.clone());
+        window.update(|window, cx| address.update(cx, |state, cx| state.set_value("join.example.com", window, cx)));
+        click(window, "login");
+        assert!(matches!(acted(&mut sent), Some(Action::Login(_))));
+        let mut view = waiting_for_approval();
+        updates.try_send(Update::Login(Some(view.clone()))).unwrap();
+        updates.try_send(Update::Link(Link::Absent(Service::Stopped))).unwrap();
+        window.run_until_parked();
+        click(window, "start");
+        assert_eq!(acted(&mut sent), Some(Action::Elevated(Elevated::Start)));
+        view.phase = Phase::WaitingForCore { network: "office".into() };
+        updates.try_send(Update::Login(Some(view.clone()))).unwrap();
+        updates.try_send(Update::Done(Kind::Elevated(Elevated::Start), Ok(()))).unwrap();
+        window.run_until_parked();
+        assert!(view.attempt.open());
+        assert_eq!(window.read(|cx| panel.read(cx).desk.read(cx).busy), Some(Kind::Login));
+        click(window, "start");
+        assert_eq!(acted(&mut sent), Some(Action::Elevated(Elevated::Start)));
+        click(window, "login-cancel");
+        assert!(matches!(sent.try_recv(), Ok(Request::CancelLogin)));
+        assert!(!view.attempt.open());
+        assert_eq!(window.read(|cx| panel.read(cx).desk.read(cx).busy), Some(Kind::Elevated(Elevated::Start)));
+    }
+
+    #[gpui_kit::test]
+    fn cannot_cancel_after_join_was_dispatched_even_if_its_view_is_delayed(cx: &mut TestAppContext) {
+        let (panel, window, mut sent, updates) = open_live(cx, connected(CoreState::Unjoined, Role::Operator));
+        let address = window.read(|cx| panel.read(cx).address.clone());
+        window.update(|window, cx| address.update(cx, |state, cx| state.set_value("join.example.com", window, cx)));
+        click(window, "login");
+        assert!(matches!(acted(&mut sent), Some(Action::Login(_))));
+        let old = waiting_for_approval();
+        updates.try_send(Update::Login(Some(old.clone()))).unwrap();
+        window.run_until_parked();
+        assert!(old.attempt.claim());
+        click(window, "login-cancel");
+        assert!(sent.try_recv().is_err());
+        assert_eq!(window.read(|cx| panel.read(cx).desk.read(cx).busy), Some(Kind::Login));
+    }
+
+    #[gpui_kit::test]
+    fn a_login_that_ends_in_a_join_clears_the_token_and_a_failure_is_shown(cx: &mut TestAppContext) {
+        let (panel, window, mut sent, updates) = open_live(cx, connected(CoreState::Unjoined, Role::Operator));
+        let token = type_token(&panel, window, "i3t-half-typed");
+        let address = window.read(|cx| panel.read(cx).address.clone());
+        window.update(|window, cx| address.update(cx, |state, cx| state.set_value("join.example.com", window, cx)));
+        click(window, "login");
+        assert_eq!(acted(&mut sent), Some(Action::Login("join.example.com".into())));
+        updates.try_send(Update::Login(None)).unwrap();
+        updates.try_send(Update::Done(Kind::Login, Err("denied".into()))).unwrap();
+        window.run_until_parked();
+        assert_eq!(window.read(|cx| panel.read(cx).desk.read(cx).notice.clone()), Some(Notice::Error("denied".into())));
+        assert_eq!(token_text(window, &token), "i3t-half-typed");
+        click(window, "login");
+        assert_eq!(acted(&mut sent), Some(Action::Login("join.example.com".into())), "没成可以再试");
+        updates.try_send(Update::Done(Kind::Login, Ok(()))).unwrap();
+        window.run_until_parked();
+        assert_eq!(token_text(window, &token), "", "加入了，令牌框也清掉");
     }
 
     #[gpui_kit::test]

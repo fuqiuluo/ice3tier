@@ -69,14 +69,29 @@ const ATTEMPT_SLACK_SECS: u64 = 2;
 /// 无法连接 controller、controller 公钥不匹配、令牌被拒绝，或应答不符合协议。
 pub async fn enroll(controller: &ControllerInfo, key: &NodeKey, secret: &str, hello: Hello) -> anyhow::Result<Netmap> {
     let said = texts();
-    let mut stream = connect(controller, key, &said.connect).await?;
-    write_message(&mut stream, &ToController::Enroll { token: secret.to_owned(), hello }).await?;
-    let first = timeout(CONNECT_TIMEOUT, read_message::<_, ToNode>(&mut stream)).await.context(said.enroll_timeout)??;
-    match first {
-        Some(ToNode::Snapshot(netmap)) => {
-            write_message(&mut stream, &ToController::Ack { version: netmap.version }).await?;
-            Ok(*netmap)
+    let request = ToController::Enroll { token: secret.to_owned(), hello };
+    // controller 可能已写入节点，首份 netmap 却丢了。浏览器入网时用户手上没有令牌，
+    // 在这一次 join 内用原公钥和令牌重试一次。握手失败、明确的拒绝和协议错误直接返回。
+    let mut retry = true;
+    let first = loop {
+        let mut stream = connect(controller, key, &said.connect).await?;
+        let exchange = async {
+            write_message(&mut stream, &request).await?;
+            let reply = read_message::<_, ToNode>(&mut stream).await?;
+            if let Some(ToNode::Snapshot(netmap)) = &reply {
+                write_message(&mut stream, &ToController::Ack { version: netmap.version }).await?;
+            }
+            Ok::<_, anyhow::Error>(reply)
+        };
+        match timeout(CONNECT_TIMEOUT, exchange).await {
+            Ok(Ok(None)) | Err(_) if retry => {}
+            Ok(Err(error)) if retry && error.is::<std::io::Error>() => {}
+            result => break result.context(said.enroll_timeout)??,
         }
+        retry = false;
+    };
+    match first {
+        Some(ToNode::Snapshot(netmap)) => Ok(*netmap),
         Some(ToNode::Rejected { reason, cause }) => {
             // controller 的原话是中文的；带了原因的代码时按这个程序的语言说。
             let reason = cause.map_or(reason, |cause| (i3t_lang::current().codes().reject_cause)(cause).to_owned());
@@ -1045,6 +1060,25 @@ mod tests {
         let hello = Hello { platform: "test".into(), ..Hello::default() };
         let received = enroll(&info, &key, "s3cret", hello).await.unwrap();
         assert_eq!(received.version, 7);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lost_enrollment_reply_retries_the_same_request_once() {
+        let controller = FakeController::start().await;
+        let info = controller.info.clone();
+        let server = tokio::spawn(async move {
+            let (mut first, key) = controller.accept().await;
+            let request = expect::<ToController>(&mut first).await;
+            drop(first);
+            let (mut second, again) = controller.accept().await;
+            assert_eq!(key, again);
+            assert_eq!(request, expect::<ToController>(&mut second).await);
+            write_message(&mut second, &ToNode::Snapshot(Box::new(netmap(7)))).await.unwrap();
+            assert_eq!(expect::<ToController>(&mut second).await, ToController::Ack { version: 7 });
+        });
+        let joined = enroll(&info, &NodeKey::generate().unwrap(), "same-token", Hello::default()).await.unwrap();
+        assert_eq!(joined.version, 7);
         server.await.unwrap();
     }
 

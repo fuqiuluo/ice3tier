@@ -11,6 +11,7 @@ pub struct Texts {
     pub ui: Ui,
     pub core: Core,
     pub local: Local,
+    pub login: Login,
     pub network: Net,
     #[cfg(target_os = "linux")]
     pub linux: Linux,
@@ -35,6 +36,9 @@ pub struct Help {
     pub join: &'static str,
     pub can_exit: &'static str,
     pub can_relay: &'static str,
+    pub login: &'static str,
+    pub login_controller: &'static str,
+    pub login_no_browser: &'static str,
     pub run: &'static str,
     pub run_static: &'static str,
     pub run_join_token_file: &'static str,
@@ -89,6 +93,7 @@ pub struct Values {
     pub count: &'static str,
     pub account: &'static str,
     pub lines: &'static str,
+    pub url: &'static str,
 }
 
 /// 和节点程序（Core）说话：连不上它的原因、它在哪个阶段、各个操作做完之后说的话。
@@ -164,6 +169,51 @@ pub struct Local {
     /// 列出的一项现在解析不了。
     pub unresolvable: &'static str,
     pub endpoint: &'static str,
+}
+
+/// `i3t login`：经浏览器授权加入网络。
+#[derive(Debug)]
+pub struct Login {
+    /// 下面几行的名字：入网地址、设备、公钥指纹。
+    pub controller: &'static str,
+    pub device: &'static str,
+    pub fingerprint: &'static str,
+    /// 打开下面的网址、核对短码：短码。
+    pub open: fn(&str) -> String,
+    /// 在别的设备上完成：不带短码的网址、短码。
+    pub elsewhere: fn(&str, &str) -> String,
+    /// 打不开浏览器：原因。
+    pub browser_failed: fn(&str) -> String,
+    /// 在等授权：申请还有几分钟有效。
+    pub waiting: fn(u64) -> String,
+    /// 批准了，正在加入：网络。
+    pub approved: fn(&str) -> String,
+    pub denied: &'static str,
+    pub expired: &'static str,
+    /// controller 那边取消了申请。
+    pub cancelled: &'static str,
+    pub cancel_unconfirmed: &'static str,
+    pub wait_timeout: &'static str,
+    pub registration_finished: &'static str,
+    pub join_unconfirmed: &'static str,
+    pub key_changed: &'static str,
+    /// 已经加入了网络：网络。
+    pub already_joined: fn(&str) -> String,
+    pub needs_operator: &'static str,
+    pub bad_key: &'static str,
+    /// 入网地址写得不对。
+    pub address: fn(i3t_login::AddressError) -> String,
+    /// 连不上：入网地址、原因。
+    pub unreachable: fn(&str, &str) -> String,
+    /// 证书不受信任：入网地址、原因。
+    pub certificate: fn(&str, &str) -> String,
+    /// 对面没有开浏览器登录：入网地址。
+    pub not_enabled: fn(&str) -> String,
+    /// controller 拒绝了：它说的原因。
+    pub refused: fn(&str) -> String,
+    pub too_many: &'static str,
+    /// controller 的回答读不懂：原因。
+    pub bad_answer: fn(&str) -> String,
 }
 
 #[derive(Debug)]
@@ -434,6 +484,9 @@ static ZH: Texts = Texts {
         join: "使用注册令牌加入网络。令牌从标准输入读取：echo <令牌> | i3t join",
         can_exit: "声明可以作为出口",
         can_relay: "声明可作为中继节点（需提供其他节点可访问的端口）",
+        login: "经浏览器授权加入网络：在自托管 controller 配置的身份源登录、批准这台设备，不用复制注册令牌",
+        login_controller: "controller 的入网地址（HTTPS），例如 https://join.example.com",
+        login_no_browser: "不打开浏览器，只显示网址和短码，在别的设备上完成授权",
         run: "运行节点",
         run_static: "测试用：从该 JSON 文件读取 netmap，不连接 controller",
         run_join_token_file: "还没有加入过网络时，用该文件里的注册令牌加入（- 表示标准输入）；已经加入过、被吊销之后都不用它",
@@ -479,7 +532,7 @@ static ZH: Texts = Texts {
         service_follow: "输出之后接着等新的日志",
         service_lines: "先输出最后这么多行",
     },
-    values: Values { dir: "目录", file: "文件", node: "节点", count: "次数", account: "账户", lines: "行数" },
+    values: Values { dir: "目录", file: "文件", node: "节点", count: "次数", account: "账户", lines: "行数", url: "网址" },
     ui: Ui {
         none: "没有",
         unknown: "未知",
@@ -638,6 +691,48 @@ static ZH: Texts = Texts {
         unresolvable: "找不到",
         endpoint: "本机接口",
     },
+    login: Login {
+        controller: "入网地址",
+        device: "设备",
+        fingerprint: "公钥指纹",
+        open: |code| format!("在浏览器中打开下面的网址，登录之后核对短码 {code}，再批准这台设备："),
+        elsewhere: |uri, code| format!("也可以在别的设备上打开 {uri}，输入短码 {code}"),
+        browser_failed: |reason| format!("没能打开浏览器（{reason}），请手动打开上面的网址"),
+        waiting: |minutes| format!("等待授权，{minutes} 分钟内有效。按 Ctrl-C 取消"),
+        approved: |network| format!("已获准加入网络 {network}，正在加入……"),
+        denied: "授权被拒绝：浏览器里拒绝了这台设备，或者批准之后权限被收回了",
+        expired: "审批或注册超时。重新执行 i3t login 再试",
+        cancelled: "申请在 controller 上被取消了",
+        cancel_unconfirmed: "本机已停止等待，尚未收到 controller 的取消确认。请检查申请状态",
+        wait_timeout: "等待 controller 返回入网结果超时",
+        registration_finished: "controller 已完成注册，无法取消申请。请用 i3t status 查看本机状态",
+        join_unconfirmed: "本机已停止等待，入网结果尚未确认。请用 i3t status 查看进度",
+        key_changed: "等待批准时本机公钥发生变化，请重新申请",
+        already_joined: |network| {
+            format!("这台设备已经加入了网络 {network}。请先执行 i3t leave。在同一 controller 内换网还需管理员删除原节点")
+        },
+        needs_operator: "经浏览器授权加入网络要 operator 权限：管理员可以执行 i3t local allow <账户> --operator 授权；或者用 sudo（管理员）执行",
+        bad_key: "节点程序给的公钥读不懂",
+        address: |problem| match problem {
+            i3t_login::AddressError::Empty => "没有填写入网地址".to_owned(),
+            i3t_login::AddressError::Invalid => "入网地址不是一个网址".to_owned(),
+            i3t_login::AddressError::NotHttps => "入网地址要用 https://（只有本机的回环地址可以用 http://）".to_owned(),
+            i3t_login::AddressError::Credentials => "入网地址里不能带用户名和密码".to_owned(),
+            i3t_login::AddressError::Query => "入网地址里不能带查询参数和 #".to_owned(),
+        },
+        unreachable: |url, reason| format!("连不上 {url}：{reason}"),
+        certificate: |url, reason| {
+            format!("{url} 的证书不受这台机器信任（{reason}）。确认地址写对了；用自己的 CA 时先把它装进系统的信任列表")
+        },
+        not_enabled: |url| {
+            format!(
+                "{url} 没有启用浏览器登录：地址写错了，或者这个 controller 没有开浏览器入网。也可以改用注册令牌：echo <令牌> | i3t join"
+            )
+        },
+        refused: |message| format!("controller 拒绝了申请：{message}"),
+        too_many: "controller 现在的申请太多，过一会儿再试",
+        bad_answer: |reason| format!("controller 的回答读不懂：{reason}"),
+    },
     network: Net {
         device: "网卡",
         guard_rule: "防冒充的规则",
@@ -765,6 +860,9 @@ static EN: Texts = Texts {
         join: "Join a network with an enrollment token read from stdin: echo <TOKEN> | i3t join",
         can_exit: "Declare it can be an exit",
         can_relay: "Declare it can be a relay (needs a port other nodes can reach)",
+        login: "Join a network through the browser: sign in with the identity provider of a self-hosted controller and approve this device, no enrollment token to copy",
+        login_controller: "The controller's join address (HTTPS), e.g. https://join.example.com",
+        login_no_browser: "Do not open a browser; only show the address and code, to approve on another device",
         run: "Run the node",
         run_static: "For tests: read the netmap from this JSON file instead of the controller",
         run_join_token_file: "If the node has never joined a network, join with the enrolment token in this file (- for standard input); unused once joined or revoked",
@@ -810,7 +908,7 @@ static EN: Texts = Texts {
         service_follow: "Keep waiting for new lines",
         service_lines: "Start with this many last lines",
     },
-    values: Values { dir: "DIR", file: "FILE", node: "NODE", count: "COUNT", account: "ACCOUNT", lines: "LINES" },
+    values: Values { dir: "DIR", file: "FILE", node: "NODE", count: "COUNT", account: "ACCOUNT", lines: "LINES", url: "URL" },
     ui: Ui {
         none: "None",
         unknown: "unknown",
@@ -988,6 +1086,54 @@ static EN: Texts = Texts {
         header: ["ACCOUNT", "ROLE", "RESOLVES TO"],
         unresolvable: "not found",
         endpoint: "Local interface",
+    },
+    login: Login {
+        controller: "Join address",
+        device: "Device",
+        fingerprint: "Key fingerprint",
+        open: |code| format!("Open the address below in a browser, sign in, check that the code is {code}, then approve this device:"),
+        elsewhere: |uri, code| format!("Or open {uri} on another device and enter the code {code}"),
+        browser_failed: |reason| format!("Could not open a browser ({reason}); open the address above yourself"),
+        waiting: |minutes| format!("Waiting for approval, valid for {minutes} minutes. Press Ctrl-C to cancel"),
+        approved: |network| format!("Approved to join network {network}, joining…"),
+        denied: "Not approved: this device was denied in the browser, or the permission was withdrawn after approval",
+        expired: "The approval or enrollment window expired. Run i3t login again",
+        cancelled: "The request was cancelled on the controller",
+        cancel_unconfirmed: "Stopped waiting locally. The controller has not confirmed cancellation. Check the request status",
+        wait_timeout: "Timed out waiting for the controller to return a decision",
+        registration_finished: "The controller has already registered this device. Check local progress with i3t status",
+        join_unconfirmed: "Stopped waiting. The result of joining is still unknown. Check progress with i3t status",
+        key_changed: "The device key changed while waiting for approval. Start a new request",
+        already_joined: |network| {
+            format!(
+                "This device has joined network {network}. Run i3t leave first. To switch networks on the same controller, ask an administrator to remove the old node as well"
+            )
+        },
+        needs_operator: "Joining through the browser needs the operator role: an administrator can grant it with i3t local allow <ACCOUNT> --operator, or run this with sudo (as administrator)",
+        bad_key: "The node program gave a public key that cannot be read",
+        address: |problem| match problem {
+            i3t_login::AddressError::Empty => "No join address given".to_owned(),
+            i3t_login::AddressError::Invalid => "The join address is not a URL".to_owned(),
+            i3t_login::AddressError::NotHttps => {
+                "The join address must use https:// (http:// only on this machine's loopback address)".to_owned()
+            }
+            i3t_login::AddressError::Credentials => "The join address must not contain a user name or password".to_owned(),
+            i3t_login::AddressError::Query => "The join address must not contain a query or #".to_owned(),
+        },
+        unreachable: |url, reason| format!("Could not reach {url}: {reason}"),
+        certificate: |url, reason| {
+            format!(
+                "The certificate of {url} is not trusted on this machine ({reason}). Check the address; with your own CA, add it to the system trust store first"
+            )
+        },
+        not_enabled: |url| {
+            format!(
+                "{url} does not offer browser sign-in: the address is wrong, or this controller has browser enrollment turned off. You can join with an enrollment token instead: echo <TOKEN> | i3t join"
+            )
+        },
+        refused: |message| format!("The controller refused the request: {message}"),
+        too_many: "The controller has too many requests right now; try again later",
+        bad_answer: |reason| format!("Could not read the controller's answer: {reason}"),
     },
     network: Net {
         device: "Adapter",
