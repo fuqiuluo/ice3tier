@@ -25,6 +25,9 @@ pub(super) const PENDING: &str = "netmap.pending";
 struct Registration {
     #[serde(flatten)]
     controller: ControllerInfo,
+    /// 首份快照可能只写完了 controller.json。核实结果为拒绝时只清理本次操作留下的记录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enrollment: Option<[u8; 32]>,
     #[serde(default)]
     snapshot: Option<Stamp>,
 }
@@ -139,7 +142,7 @@ impl Snapshot {
             received: filtered.then_some(original),
             digest: Some(digest),
         };
-        Ok(Self { registration: Registration { controller: controller.clone(), snapshot: Some(stamp) }, bytes })
+        Ok(Self { registration: Registration { controller: controller.clone(), enrollment: None, snapshot: Some(stamp) }, bytes })
     }
 
     pub(crate) fn persist(self, state: &StateDir) -> anyhow::Result<()> {
@@ -211,7 +214,7 @@ impl StateDir {
     /// 无法读取注册信息，或旧版缓存损坏且没有重连所需的身份信息。
     pub fn netmap(&self) -> anyhow::Result<Option<Netmap>> {
         let registration = self.registration()?;
-        let Some(Registration { controller, snapshot: Some(stamp) }) = registration else {
+        let Some(Registration { controller, snapshot: Some(stamp), .. }) = registration else {
             let Some(mut map) = self.read_json::<Netmap>(NETMAP_FILE)? else { return Ok(None) };
             clear_authorization(&mut map);
             map.version = 0;
@@ -245,8 +248,24 @@ impl StateDir {
     }
 
     /// 使用新令牌成功加入时建立新的身份绑定。
-    pub(crate) fn save_snapshot(&self, controller: &ControllerInfo, node_key: PublicKey, map: &mut Netmap) -> anyhow::Result<()> {
-        Snapshot::new(controller, node_key, map, None, true)?.persist(self)
+    pub(crate) fn save_snapshot(
+        &self,
+        controller: &ControllerInfo,
+        node_key: PublicKey,
+        map: &mut Netmap,
+        enrollment: Option<[u8; 32]>,
+    ) -> anyhow::Result<()> {
+        let mut snapshot = Snapshot::new(controller, node_key, map, None, true)?;
+        snapshot.registration.enrollment = enrollment;
+        snapshot.persist(self)
+    }
+
+    pub(crate) fn discard_enrollment(&self, controller: &ControllerInfo, operation: [u8; 32]) -> anyhow::Result<()> {
+        if self.read_json::<Registration>(CONTROLLER_FILE)?.is_some_and(|r| r.enrollment == Some(operation) && &r.controller == controller)
+        {
+            return self.forget_network();
+        }
+        self.clear_enrollment()
     }
 
     /// 只有通过身份验证的新连接的首帧可以重新确定普通组网的版本起点。
@@ -318,7 +337,7 @@ mod tests {
         map.internet.tag = "issued-1".to_owned();
         map.internet.clients.push(NodeId::new(2).unwrap());
         map.me.exit = Some(ExitRole { internet_interface: Some("en0".to_owned()), ..ExitRole::default() });
-        state.save_snapshot(&controller, key, &mut map).unwrap();
+        state.save_snapshot(&controller, key, &mut map, None).unwrap();
         (dir, state, controller, key, map)
     }
 
@@ -450,7 +469,7 @@ mod tests {
         let key = state.key_or_generate().unwrap().public();
         let controller = ControllerInfo { address: "control.example:443".to_owned(), key: PublicKey::from_bytes([5; 32]) };
         let mut unversioned = grant(3, 0, "");
-        state.save_snapshot(&controller, key, &mut unversioned).unwrap();
+        state.save_snapshot(&controller, key, &mut unversioned, None).unwrap();
         assert_eq!(state.netmap().unwrap().unwrap(), netmap(3));
         assert!(state.internet_tip().is_none());
     }
@@ -462,7 +481,7 @@ mod tests {
         assert!(state.internet_tip().is_none(), "没有加入网络");
         let key = state.key_or_generate().unwrap().public();
         let controller = ControllerInfo { address: "control.example:443".to_owned(), key: PublicKey::from_bytes([5; 32]) };
-        state.save_snapshot(&controller, key, &mut netmap(4)).unwrap();
+        state.save_snapshot(&controller, key, &mut netmap(4), None).unwrap();
         assert!(state.internet_tip().is_none());
         assert!(state.exit_restore_error().is_none());
     }
@@ -481,9 +500,9 @@ mod tests {
         state.write_json(NETMAP_FILE, &other).unwrap();
         check_recovery(&state, &map);
         assert!(state.save_netmap(&other).is_err());
-        state.save_snapshot(&controller, PublicKey::from_bytes([3; 32]), &mut map).unwrap();
+        state.save_snapshot(&controller, PublicKey::from_bytes([3; 32]), &mut map, None).unwrap();
         check_recovery(&state, &map);
-        state.save_snapshot(&controller, key, &mut map).unwrap();
+        state.save_snapshot(&controller, key, &mut map, None).unwrap();
         let mut record = state.read_json::<Registration>(CONTROLLER_FILE).unwrap().unwrap();
         record.controller.key = PublicKey::from_bytes([4; 32]);
         state.write_json(CONTROLLER_FILE, &record).unwrap();

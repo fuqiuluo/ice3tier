@@ -145,7 +145,7 @@ Core 发给客户端的：
 
 - `set` 不能改 `[local]`（7.3）：经 RPC 不能改 RPC 自己的权限。
 - `restart` 只在 `supervisor` 不是 `null` 时可用；否则回 `error`（`unsupervised`），因为没有人会把进程拉起来。
-- `join` 只在 `unjoined`、`revoked`、`rejected` 状态下可用（第 8 节），否则回 `error`（`already_joined`）。令牌不进日志，也不出现在任何错误说明里。
+- `join` 只在 `unjoined`、`revoked`、`rejected` 状态下可用（第 8 节）。浏览器注册结果待确认期间，`join` 和 `leave` 返回 `enroll_pending`。令牌不进日志，也不出现在任何错误说明里。
 - 这些不经 RPC，仍然是要提权的命令行：`hosts --apply`、`tune --apply`、`network cleanup`、`service install` / `uninstall`。它们改的是系统设置，不是节点自己的状态。
 
 ### 6.6 订阅主题
@@ -188,6 +188,8 @@ Core 发给客户端的：
 | `already_joined` | 已经加入了网络 |
 | `unsupervised` | 没有服务管理器，`restart` 用不了 |
 | `invalid_token` / `enroll_failed` | 入网令牌不对 / controller 拒绝或连不上 |
+| `enroll_aborted` | 浏览器注册确定未完成，客户端可收回这份申请 |
+| `enroll_pending` | Core 正在核实原注册，暂停新的加入和离开，详见[浏览器入网](browser-enrollment.md) |
 | `internal` | Core 自己出错 |
 
 ### 6.9 一次会话的例子

@@ -76,6 +76,7 @@ impl Controller {
                 return Ok(());
             }
             check_group_name(store, network, &name, Some(id))?;
+            super::login::withdraw_target(store, network, Some(id), now)?;
             store.rename_group(id, &name)?;
             let params = json!({ "group": id, "from": group.name, "to": name });
             let detail = format!("分组 {} 改名为 {name}", group.name);
@@ -116,6 +117,7 @@ impl Controller {
             for rule in &rules {
                 store.delete_rule(rule.id)?;
             }
+            super::login::withdraw_target(store, network, Some(id), now)?;
             store.delete_group(id)?;
             let refs: Vec<LogRef> = std::iter::once(group_ref(id))
                 .chain(nodes.iter().map(|node| LogRef::node(node.id)))

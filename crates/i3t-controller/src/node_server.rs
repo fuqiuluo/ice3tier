@@ -149,10 +149,16 @@ impl Connection {
             }
         };
 
+        enum Greeting {
+            Enroll(String),
+            Resolve([u8; 32]),
+            Hello,
+        }
         let ip = remote.ip();
-        let (hello, token) = match first {
-            ToController::Enroll { token, hello } => (hello, Some(token)),
-            ToController::Hello(hello) => (hello, None),
+        let (hello, greeting) = match first {
+            ToController::Enroll { token, hello } => (hello, Greeting::Enroll(token)),
+            ToController::ResolveEnrollment { operation, hello } => (hello, Greeting::Resolve(operation)),
+            ToController::Hello(hello) => (hello, Greeting::Hello),
             ToController::Report(_)
             | ToController::Ack { .. }
             | ToController::Signal { .. }
@@ -163,16 +169,17 @@ impl Connection {
             | ToController::TestReport(_)
             | ToController::ExitTestAnswer { .. } => {
                 if let Some(suppressed) = self.controller.refusal_log.allow() {
-                    tracing::warn!(key = ?key, remote = %ip, suppressed, "拒绝连接：第一条消息不是 enroll 也不是 hello");
+                    tracing::warn!(key = ?key, remote = %ip, suppressed, "拒绝连接：第一条消息不是注册、确认注册或报到");
                 }
                 AdmissionError::UnexpectedFirstMessage(pass).reply(&mut writer, remote, deadline, &mut self.shutdown).await;
                 return None;
             }
         };
         let (outbox, inbox) = mpsc::channel(OUTBOX_CAPACITY);
-        let check = move |controller: &Controller| match token {
-            Some(token) => controller.enroll(key, &token, &hello, ip, outbox),
-            None => controller.hello(key, &hello, ip, outbox),
+        let check = move |controller: &Controller| match greeting {
+            Greeting::Enroll(token) => controller.enroll(key, &token, &hello, ip, outbox),
+            Greeting::Resolve(operation) => controller.resolve_enrollment(key, operation, &hello, ip, outbox),
+            Greeting::Hello => controller.hello(key, &hello, ip, outbox),
         };
         match self.controller.verify_node(pass, check).await {
             Ok(session) => Some(Established { session, reader, writer, outbox: inbox }),

@@ -261,6 +261,7 @@ impl Controller {
             store.add_cooldown(network, CooldownKind::Address, &node.virtual_ip.to_string(), until)?;
             store.add_cooldown(network, CooldownKind::Name, &node.name, until)?;
             unpin_everywhere(store, network, id)?;
+            super::login::close_for_key(store, node.key, now)?;
             store.delete_node(id)?;
             store.log_refs(
                 now,
@@ -319,7 +320,7 @@ impl Controller {
             node.name.clone_from(&old.name);
             node.virtual_ip = old.virtual_ip;
             store.update_node(&node)?;
-            inherit(store, network.id, &old, &node)?;
+            inherit(store, network.id, &old, &node, now)?;
             let node = require_node(store, network.id, id)?;
             let detail = format!("节点 {former} 继任 {}（{}）", old.name, old.virtual_ip);
             store.log_refs(now, Some(network.id), action::NODE_SUCCEED, &detail, &[LogRef::node(id), LogRef::node(predecessor)], params)?;
@@ -408,7 +409,8 @@ pub(super) fn allocate_address(store: &Store, network: &NetworkRecord, now: Time
 
 /// 继任的后半段：`successor` 已经拿到了 `old` 的名字和虚拟 IP，这里把指向 `old` 的配置和 `old` 所在的分组转给它，
 /// 再删掉 `old`。
-pub(super) fn inherit(store: &Store, network: NetworkId, old: &NodeRecord, successor: &NodeRecord) -> Result<(), Error> {
+pub(super) fn inherit(store: &Store, network: NetworkId, old: &NodeRecord, successor: &NodeRecord, now: Timestamp) -> Result<(), Error> {
+    super::login::close_for_key(store, old.key, now)?;
     store.repoint_node(old.id, successor.id)?;
     // 已让出名称与虚拟 IP 的原节点记录此时处于占位状态无法正常读取，需先删除它，后续才可遍历该网络中的节点。
     store.delete_node(old.id)?;

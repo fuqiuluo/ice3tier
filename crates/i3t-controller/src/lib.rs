@@ -10,6 +10,7 @@
 //! | [`addr_server`] | 地址查询的应答 |
 //! | [`admin`] | 管理 API：路由和处理函数；HTTP 的服务端在 `admin_server` 里 |
 //! | `mcp` | 给 AI Agent 用的 MCP Server，挂在管理 API 的监听上；它的工具调的是管理 API 的那些操作 |
+//! | [`login`] | 浏览器授权入网：另开的一个精简入口，设备申请、人经身份源（OIDC）登录批准 |
 //! | [`release`] | 发布源：从哪里取发布清单和节点的更新包 |
 //! | [`webui`] | WebUI 的静态文件从哪里来 |
 //! | [`Server`] | 把上面这些装在一起跑 |
@@ -30,6 +31,7 @@
 //!     admin_listen: "127.0.0.1:20332".parse().expect("合法的地址"),
 //!     webui: WebUi::NotIncluded,
 //!     follow_releases: true,
+//!     login: None,
 //! };
 //! let server = Server::bind(Arc::new(opened.controller), options).await?;
 //! // 返回后关闭运行时应设定等待期限（`Runtime::shutdown_timeout`），原因见 `Server::run` 的文档。
@@ -46,6 +48,7 @@ mod error;
 pub mod frame;
 mod gate;
 mod geo;
+pub mod login;
 mod mcp;
 pub mod netmap;
 mod node_addresses;

@@ -124,7 +124,7 @@ impl Controller {
                 Ok(())
             }
             ToController::Heartbeat => Ok(()),
-            ToController::Enroll { .. } => {
+            ToController::Enroll { .. } | ToController::ResolveEnrollment { .. } => {
                 tracing::debug!(node = %session.node, "忽略已经报到的连接上的注册请求");
                 Ok(())
             }
@@ -145,7 +145,8 @@ impl Controller {
             | ToController::ExitTestAnswer { .. }
             | ToController::Signal { .. }
             | ToController::Heartbeat
-            | ToController::Enroll { .. } => Waits::Nothing,
+            | ToController::Enroll { .. }
+            | ToController::ResolveEnrollment { .. } => Waits::Nothing,
             ToController::PackageRequest { .. } => Waits::File,
             ToController::TestReport(_) | ToController::Report(_) | ToController::Ack { .. } | ToController::Hello(_) => Waits::Store,
         }

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use clap::{CommandFactory, Parser};
+use i3t_controller::login::LoginConfig;
 use i3t_controller::store::Database;
 use i3t_controller::webui::{Asset, WebUi};
 use i3t_controller::{Controller, ServeOptions, Server};
@@ -68,6 +69,9 @@ struct Args {
 
     #[arg(long, default_value_t = i3t_underlay::tcp_mss::DEFAULT, value_parser = parse_mss)]
     tcp_mss: u16,
+
+    #[arg(long, env = "I3T_LOGIN_CONFIG")]
+    login_config: Option<PathBuf>,
 }
 
 /// `--tcp-mss`：0（用系统的），或者 [`i3t_underlay::tcp_mss::RANGE`] 之内。
@@ -92,6 +96,7 @@ fn command(lang: Lang) -> clap::Command {
         .mut_arg("static_dir", |arg| arg.help(t.static_dir).value_name(t.dir))
         .mut_arg("reset_admin_token", |arg| arg.help(t.reset_admin_token))
         .mut_arg("tcp_mss", |arg| arg.help(t.tcp_mss).value_name(t.bytes))
+        .mut_arg("login_config", |arg| arg.help(t.login_config).value_name(t.file))
 }
 
 fn main() -> ExitCode {
@@ -217,6 +222,11 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         }
     }
 
+    // 配置写错了就不启动：入网的入口宁可不开，也不按一份看错了的规则放人进来。
+    let login = match &args.login_config {
+        Some(path) => Some(LoginConfig::load(path).with_context(|| (t.read_login_config)(&path.display().to_string()))?),
+        None => None,
+    };
     let database = database(&args.data_dir, args.database_url.as_deref())?;
     let opened = Controller::open(&args.data_dir, &database, public_addr.clone())
         .with_context(|| (t.open_data_dir)(&args.data_dir.display().to_string()))?;
@@ -237,7 +247,8 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         WebUi::Embedded(_) => "程序自带",
         WebUi::NotIncluded => "这次构建没有带",
     };
-    let options = ServeOptions { node_listen: args.listen, admin_listen: args.admin_listen, webui, follow_releases: true };
+    let login_listen = login.as_ref().map(|config| config.listen);
+    let options = ServeOptions { node_listen: args.listen, admin_listen: args.admin_listen, webui, follow_releases: true, login };
     let server = Server::bind(Arc::new(controller), options).await.context(t.bind)?;
     tracing::info!(
         nodes = %server.node_addr().context(t.bind)?,
@@ -248,6 +259,9 @@ async fn serve(args: Args) -> anyhow::Result<()> {
     );
     if !args.admin_listen.ip().is_loopback() {
         tracing::warn!(admin = %args.admin_listen, "管理 API 没有绑在回环地址上：它是明文 HTTP，管理令牌会在网络上明文传输");
+    }
+    if let Some(listen) = login_listen.filter(|listen| !listen.ip().is_loopback()) {
+        tracing::warn!(%listen, "浏览器入网的入口没有绑在回环地址上：它是明文 HTTP，应该只让 HTTPS 反向代理连它");
     }
     server.run(shutdown_signal()).await.context(t.run_failed)
 }

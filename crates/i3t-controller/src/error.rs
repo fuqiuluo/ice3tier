@@ -316,6 +316,8 @@ pub enum Entity {
     Group,
     /// 签给 AI Agent 的 MCP 令牌。
     McpToken,
+    /// 浏览器授权入网的申请。
+    Login,
 }
 
 impl Entity {
@@ -336,6 +338,7 @@ impl Entity {
             Self::Matrix => "matrix",
             Self::Group => "group",
             Self::McpToken => "mcp_token",
+            Self::Login => "login_request",
         }
     }
 }
@@ -356,6 +359,7 @@ impl fmt::Display for Entity {
             Self::Matrix => "全网矩阵",
             Self::Group => "分组",
             Self::McpToken => "MCP 令牌",
+            Self::Login => "浏览器入网申请",
         })
     }
 }
@@ -413,7 +417,7 @@ pub enum Rejection {
     AddressUnavailable(String),
     #[error("网络地址段中已无可用地址")]
     RangeExhausted,
-    #[error("连接的首条消息必须为 enroll 或 hello")]
+    #[error("连接的首条消息必须为 enroll、resolve_enrollment 或 hello")]
     UnexpectedFirstMessage,
     #[error("controller 内部错误，请稍后再试")]
     Internal,

@@ -1,4 +1,5 @@
-//! 把 controller 的几个入口装在一起跑：节点协议（TCP）、地址查询（同一个端口号的 UDP）、管理 API，和后台任务。
+//! 把 controller 的几个入口装在一起跑：节点协议（TCP）、地址查询（同一个端口号的 UDP）、管理 API、浏览器授权入网的入口
+//! （配置了才有），和后台任务。
 
 use std::io;
 use std::net::SocketAddr;
@@ -13,8 +14,9 @@ use tokio::sync::watch;
 use crate::controller::{Controller, TickFailed};
 use crate::error::{Error, error_chain};
 use crate::gate::Throttle;
+use crate::login::LoginConfig;
 use crate::webui::WebUi;
-use crate::{addr_server, admin, admin_server, node_server};
+use crate::{addr_server, admin, admin_server, login, node_server};
 
 /// 后台工作一直出错时，多久最多打一轮它的错误。
 const TICK_ERROR_LOG_EVERY: Duration = Duration::from_secs(60);
@@ -35,7 +37,12 @@ pub struct ServeOptions {
     /// 正常运行时是要的；测试里关掉，免得测试去连项目的发布源、结果随测试机器的域名解析而变。
     /// 关掉之后管理 API 的"立即检查"仍然可以用，只是查到的包没有人去取。
     pub follow_releases: bool,
+    /// 浏览器授权入网的入口（[`crate::login`]）。没有时不多开任何监听。
+    pub login: Option<LoginConfig>,
 }
+
+/// 浏览器授权入网的入口在日志里的名字。
+const LOGIN_ENTRANCE: admin_server::Entrance = admin_server::Entrance { gate: "入网入口的连接", name: "入网入口" };
 
 /// 已经绑好端口、还没开始服务的 controller。
 pub struct Server {
@@ -46,6 +53,7 @@ pub struct Server {
     admin: TcpListener,
     webui: WebUi,
     follow_releases: bool,
+    login: Option<(TcpListener, Arc<login::Entry>)>,
 }
 
 impl Server {
@@ -59,7 +67,34 @@ impl Server {
         let (node_tcp, node_udp) = bind_node(options.node_listen, UdpSocket::bind).await?;
         let admin =
             i3t_underlay::tcp_mss::listen(options.admin_listen).map_err(|source| Error::Bind { address: options.admin_listen, source })?;
-        Ok(Self { controller, tls, node_tcp, node_udp, admin, webui: options.webui, follow_releases: options.follow_releases })
+        let mut login = match options.login {
+            Some(config) => {
+                let address = config.listen;
+                let listener = i3t_underlay::tcp_mss::listen(address).map_err(|source| Error::Bind { address, source })?;
+                Some((listener, Arc::new(login::Entry::new(Arc::clone(&controller), config))))
+            }
+            None => None,
+        };
+        // 关闭入口也要收回未完成的授权。复核失败时只停浏览器入网，不影响手工令牌和已入网节点。
+        let policy = login.as_ref().map(|(_, entry)| entry.config().policy.clone());
+        match blocking(&controller, move |controller| controller.configure_logins(policy)).await {
+            Ok(0) => {}
+            Ok(withdrawn) => tracing::warn!(withdrawn, "浏览器入网：已收回失效的授权"),
+            Err(err) => {
+                tracing::error!("浏览器入网复核失败，已关闭入网入口：{}", error_chain(&err));
+                login = None;
+            }
+        }
+        Ok(Self { controller, tls, node_tcp, node_udp, admin, webui: options.webui, follow_releases: options.follow_releases, login })
+    }
+
+    /// 浏览器授权入网的入口实际监听的地址。没有配置它时是 `None`。
+    ///
+    /// # Errors
+    ///
+    /// 无法获取该 socket 的本地监听地址。
+    pub fn login_addr(&self) -> Result<Option<SocketAddr>, Error> {
+        self.login.as_ref().map(|(listener, _)| listener.local_addr().map_err(Error::Socket)).transpose()
     }
 
     /// 节点协议实际监听的地址。
@@ -105,6 +140,11 @@ impl Server {
         let releases = self.follow_releases.then(|| tokio::spawn(follow_releases(Arc::clone(&self.controller), stopped.clone())));
         let host = (self.follow_releases && self.controller.public_host_name().is_some())
             .then(|| tokio::spawn(resolve_public_host(Arc::clone(&self.controller))));
+        let login = self.login.map(|(listener, entry)| {
+            let callback = entry.config().callback_url();
+            tracing::info!(listen = %listener.local_addr().map_or_else(|_| "?".to_owned(), |addr| addr.to_string()), %callback, "浏览器入网的入口已打开");
+            tokio::spawn(admin_server::serve_as(LOGIN_ENTRANCE, listener, login::router(entry), stopped.clone()))
+        });
         let router = admin::router(Arc::clone(&self.controller), &self.webui);
         admin_server::serve(self.admin, router, stopped.clone()).await;
 
@@ -112,6 +152,14 @@ impl Server {
         // 关闭的信号要是没来（发送端没了），别的任务还在等一个不会来的信号，直接结束它们。
         addresses.abort();
         maintenance.abort();
+        if let Some(login) = login {
+            // 入网入口自己也在看关闭的信号，答完手上的请求就停；信号没来时直接结束它。
+            if *stopped.borrow() {
+                let _ = login.await;
+            } else {
+                login.abort();
+            }
+        }
         if let Some(host) = host {
             host.abort();
         }

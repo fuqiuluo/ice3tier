@@ -13,6 +13,7 @@
 //! 看护的循环每一轮先看该做什么（[`Core::plan`]）：
 //!
 //! - 配置读不出来或者不合法：停在 `config_error`，等人修好。
+//! - 浏览器入网的结果待确认：只向原 controller 核对这次注册，暂时连不上就退避重试。
 //! - 还没有加入网络：停在 `unjoined`，等 `join`（带了 `--join-token-file` 时自己去加入）。
 //! - 有人让它停下：停在 `down`，等 `up`。
 //! - controller 吊销或者不认识这个节点：停在 `revoked`、`rejected`，等重新加入或者离开。
@@ -280,7 +281,7 @@ impl Shared {
     /// 手上那份 netmap：加入网络之后 controller 给的，或者静态模式下文件里的。没有加入时没有。
     fn netmap(&self) -> anyhow::Result<Option<Netmap>> {
         match &self.source {
-            Source::Controller if self.state.controller()?.is_none() => Ok(None),
+            Source::Controller if self.state.pending_enrollment()?.is_some() || self.state.controller()?.is_none() => Ok(None),
             Source::Controller => self.state.netmap(),
             Source::Static(path) => node::read_static(path).map(Some),
         }
@@ -296,6 +297,10 @@ impl Shared {
             })
         }
         let public_key = readable("节点密钥", self.state.key()).map(|key| key.public().to_string()).unwrap_or_default();
+        // controller.json 和 netmap.json 分开写。恢复完成前，不能凭其中一份向客户端宣告入网。
+        if !self.fixed() && self.state.pending_enrollment()?.is_some() {
+            return Ok(Identity { public_key, ..Identity::default() });
+        }
         let controller = match self.source {
             Source::Controller => readable("controller 的记录", self.state.controller()).map(|controller| controller.address),
             Source::Static(_) => None,
@@ -414,6 +419,8 @@ struct Core {
 
 /// 这一轮做什么。
 enum Plan {
+    /// 注册请求可能已经在 controller 提交，先确认结果，不能按未入网处理。
+    Resolve(join::PendingEnrollment),
     /// 节点不运行，Core 停在这个阶段等。
     Hold(CoreState),
     /// 把节点运行起来，用这么多工作线程。
@@ -479,6 +486,7 @@ impl Core {
             let plan = self.plan();
             self.resolve_access().await;
             let step = match plan {
+                Plan::Resolve(pending) => self.resolve_enrollment(pending, shutdown.as_mut()).await,
                 Plan::Hold(held) => {
                     self.set_state(held.clone());
                     self.hold(&held, shutdown.as_mut()).await
@@ -512,6 +520,13 @@ impl Core {
         };
         (self.on_config)(&config);
         self.local = Some(config.local.clone());
+        if !self.shared.fixed() {
+            match state.pending_enrollment() {
+                Ok(Some(pending)) => return Plan::Resolve(pending),
+                Err(error) => return Plan::Hold(self.backoff(format!("{error:#}"))),
+                Ok(None) => {}
+            }
+        }
         // 节点要的三样：controller 的记录、它给的 netmap、节点密钥。缺一样就是没加入（密钥丢了的要重新加入）。
         let joined = match self.shared.source {
             Source::Controller => {
@@ -541,6 +556,44 @@ impl Core {
             Ok(performance) => Plan::Run(performance.threads),
             Err(error) => Plan::Hold(self.unusable(&error)),
         }
+    }
+
+    /// 进程重启和注册当场断线走同一条路径。核实失败保留本地记录，下轮按原有退避策略重试。
+    async fn resolve_enrollment<S: Future<Output = ()>>(&mut self, pending: join::PendingEnrollment, shutdown: Shutdown<'_, S>) -> Step {
+        self.set_state(CoreState::Joining);
+        self.join_token = None;
+        if crate::vnet::exit_lock(self.shared.state.path()).is_some() {
+            self.failure = Some((crate::texts::texts().rpc.exit_locked)(Locked::Join).to_owned());
+            return Step::Again;
+        }
+        let outcome = tokio::select! {
+            result = pending.resolve(&self.shared.state, &self.shared.program) => result,
+            () = shutdown => return Step::Exit(Outcome::Stopped),
+        };
+        match outcome {
+            Ok(netmap) => {
+                tracing::info!(network = %netmap.network.name, node = %netmap.me.name, "已恢复中断的注册");
+                self.joined();
+                self.set_state(CoreState::Restarting { reason: RestartReason::Joined });
+            }
+            Err(error) if error.is::<JoinRefusal>() => {
+                self.delay = FIRST_RETRY;
+                tracing::warn!("本次注册没有可恢复的节点：{error:#}");
+            }
+            Err(error) => {
+                self.failure = Some(format!("{} ({error:#})", crate::texts::texts().enroll_pending));
+            }
+        }
+        Step::Again
+    }
+
+    fn joined(&mut self) {
+        if let Err(error) = self.shared.state.forget_records() {
+            tracing::warn!("清理上一个网络留下的记录失败：{error:#}");
+        }
+        self.verdict = None;
+        self.join_token = None;
+        self.delay = FIRST_RETRY;
     }
 
     /// 按这一轮读到的 `[local]` 换上新的访问规则。按名字找账户可能要问目录服务（LDAP 之类），慢：放到阻塞线程上，
@@ -638,8 +691,7 @@ impl Core {
         match joined {
             Ok(netmap) => {
                 tracing::info!(network = %netmap.network.name, node = %netmap.me.name, "已用 --join-token-file 的令牌加入网络");
-                self.join_token = None;
-                self.delay = FIRST_RETRY;
+                self.joined();
                 self.set_state(CoreState::Restarting { reason: RestartReason::Joined });
                 Ok(Flow::Again)
             }
@@ -650,6 +702,10 @@ impl Core {
                 Ok(Flow::Keep)
             }
             Err(error) => {
+                if !matches!(self.shared.state.pending_enrollment(), Ok(None)) {
+                    self.failure = Some(format!("{} ({error:#})", crate::texts::texts().enroll_pending));
+                    return Ok(Flow::Again);
+                }
                 let wait = self.delay;
                 self.delay = (self.delay * 2).min(LONGEST_RETRY);
                 tracing::warn!(retry_in = ?wait, "用 --join-token-file 的令牌加入网络没有成，稍后再试：{error:#}");
@@ -822,6 +878,14 @@ impl Core {
             // 客户端等不及走了：做了的照样算数。
             let _ = reply.send(result);
         };
+        // 确认中也会退避。此时尚无入网结论，不能报“已经加入”或用 leave 丢掉唯一的恢复记录。
+        if matches!(asked.method.as_str(), method::JOIN | method::LEAVE)
+            && !self.shared.fixed()
+            && matches!(self.shared.state.pending_enrollment(), Ok(Some(_)))
+        {
+            answer(reply, Err((ErrorCode::EnrollPending, t.enroll_pending.to_owned())));
+            return Flow::Keep;
+        }
         match gate(&asked.method, &state, self.shared.fixed()) {
             Gate::Go => {}
             Gate::Nothing => {
@@ -1041,14 +1105,20 @@ impl Core {
                 return Flow::Keep;
             }
         };
+        let Ok(token) = params.token.trim().parse::<i3t_model::control::EnrollToken>() else {
+            let _ = reply.send(Err((ErrorCode::InvalidToken, t.not_a_token.to_owned())));
+            return Flow::Keep;
+        };
+        // 仅对明确未提交的浏览器注册通知客户端收回授权。旧版 EnrollFailed 无法区分丢失的回包。
+        let failed = if token.expected_key.is_some() { ErrorCode::EnrollAborted } else { ErrorCode::EnrollFailed };
         // 阻断开着时连不上 controller（桌面端只放行运行中的节点的端口，系统 DNS 也被拦着），也不该为了加入网络放开它。
         if crate::vnet::exit_lock(self.shared.state.path()).is_some() {
-            let _ = reply.send(Err((ErrorCode::EnrollFailed, (t.rpc.exit_locked)(Locked::Join).to_owned())));
+            let _ = reply.send(Err((failed, (t.rpc.exit_locked)(Locked::Join).to_owned())));
             return Flow::Keep;
         }
         self.set_state(CoreState::Joining);
         let options = JoinOptions { can_exit: params.can_exit, can_relay: params.can_relay };
-        let joining = join::join(&self.shared.state, &params.token, options, &self.shared.program);
+        let joining = join::enroll(&self.shared.state, token, options, &self.shared.program);
         let joined = tokio::select! {
             joined = joining => joined,
             () = shutdown => return Flow::Exit(Outcome::Stopped),
@@ -1056,13 +1126,7 @@ impl Core {
         match joined {
             Ok(netmap) => {
                 tracing::info!(who = %asked.who, network = %netmap.network.name, node = %netmap.me.name, "已加入网络");
-                // 上一个网络留下的记录（分配的端口、出口的用量）对这个网络没有意义。
-                if let Err(error) = self.shared.state.forget_records() {
-                    tracing::warn!("清理上一个网络留下的记录失败：{error:#}");
-                }
-                self.verdict = None;
-                self.join_token = None;
-                self.delay = FIRST_RETRY;
+                self.joined();
                 let identity = self.shared.identity().map_err(|error| internal(t, &format!("{error:#}")));
                 let _ = reply.send(identity.and_then(|identity| value(&identity, t)));
                 self.set_state(CoreState::Restarting { reason: RestartReason::Joined });
@@ -1071,12 +1135,12 @@ impl Core {
             Err(error) => {
                 // 说明里没有令牌：`join` 只说它不是令牌，或者 controller 说了什么。
                 tracing::warn!(who = %asked.who, "加入网络没有成：{error:#}");
-                // 不是令牌：按这条连接要的语言说（`join` 自己用的是 Core 的语言）。controller 的拒绝是它写的，原样转过去。
-                let refusal = match error.downcast_ref::<JoinRefusal>() {
-                    Some(JoinRefusal::NotAToken(_)) => (ErrorCode::InvalidToken, t.not_a_token.to_owned()),
-                    Some(JoinRefusal::Rejected(_)) | None => (ErrorCode::EnrollFailed, format!("{error:#}")),
-                };
-                let _ = reply.send(Err(refusal));
+                if !matches!(self.shared.state.pending_enrollment(), Ok(None)) {
+                    self.failure = Some(format!("{} ({error:#})", crate::texts::texts().enroll_pending));
+                    let _ = reply.send(Err((ErrorCode::EnrollPending, t.enroll_pending.to_owned())));
+                    return Flow::Again;
+                }
+                let _ = reply.send(Err((failed, format!("{error:#}"))));
                 self.set_state(before.clone());
                 Flow::Keep
             }

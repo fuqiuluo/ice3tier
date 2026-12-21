@@ -350,6 +350,7 @@ fn api_error(error: &ApiError) -> String {
         Some("group") => "group",
         Some("token") => "enrollment token",
         Some("mcp_token") => "MCP token",
+        Some("login_request") => "browser sign-in request",
         Some("rule") => "rule",
         Some("proxy") => "proxy",
         Some("forward") => "port forward",

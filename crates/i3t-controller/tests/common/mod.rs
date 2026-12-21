@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use i3t_controller::frame::{read_frame, write_frame};
+use i3t_controller::login::LoginConfig;
 use i3t_controller::store::Store;
 use i3t_controller::webui::WebUi;
 use i3t_controller::{ALPN, Controller, ServeOptions, Server, Timing};
@@ -42,6 +43,8 @@ pub struct Running {
     pub controller: Arc<Controller>,
     pub node_addr: SocketAddr,
     pub admin_addr: SocketAddr,
+    /// 浏览器授权入网的入口（配置了才有）。
+    pub login_addr: Option<SocketAddr>,
     pub admin_token: String,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
@@ -60,6 +63,11 @@ impl Running {
 
     /// 把一个已经建好的 controller 跑起来。后台不查发布源：测试不该去连项目的发布源。
     pub async fn serve(controller: Controller, webui: WebUi) -> Self {
+        Self::serve_with(controller, webui, None).await
+    }
+
+    /// 同 [`Running::serve`]，另外开着浏览器授权入网的入口。
+    pub async fn serve_with(controller: Controller, webui: WebUi, login: Option<LoginConfig>) -> Self {
         let admin_token = controller.issue_admin_token().unwrap();
         let controller = Arc::new(controller);
         let options = ServeOptions {
@@ -67,9 +75,10 @@ impl Running {
             admin_listen: "127.0.0.1:0".parse().unwrap(),
             webui,
             follow_releases: false,
+            login,
         };
         let server = Server::bind(Arc::clone(&controller), options).await.unwrap();
-        let (node_addr, admin_addr) = (server.node_addr().unwrap(), server.admin_addr().unwrap());
+        let (node_addr, admin_addr, login_addr) = (server.node_addr().unwrap(), server.admin_addr().unwrap(), server.login_addr().unwrap());
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             server
@@ -79,7 +88,7 @@ impl Running {
                 .await
                 .unwrap();
         });
-        Self { controller, node_addr, admin_addr, admin_token, stop: Some(stop), task }
+        Self { controller, node_addr, admin_addr, login_addr, admin_token, stop: Some(stop), task }
     }
 
     pub fn network(&self, name: &str) -> Network {

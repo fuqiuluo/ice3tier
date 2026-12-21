@@ -45,7 +45,7 @@ use crate::store::LogFilter;
 use crate::webui::WebUi;
 use crate::{mcp, reachability};
 
-/// 操作记录一次最多取多少条，和不写 `limit` 时取多少条。
+/// 操作记录与入网申请一次最多取多少条，和不写 `limit` 时取多少条。
 pub(crate) const MAX_LOG_LIMIT: u32 = 1000;
 pub(crate) const DEFAULT_LOG_LIMIT: u32 = 100;
 
@@ -60,6 +60,8 @@ pub fn router(controller: Arc<Controller>, webui: &WebUi) -> Router {
         .route("/log", get(log))
         .route(&format!("{MCP_PATH}/tokens"), get(list_mcp_tokens).post(create_mcp_token))
         .route(&format!("{MCP_PATH}/tokens/{{id}}/revoke"), post(revoke_mcp_token))
+        .route("/logins", get(list_logins))
+        .route("/logins/{id}/cancel", post(cancel_login))
         .route("/update", get(show_update).patch(set_update))
         .route("/update/check", post(check_update))
         .route("/update/resume", post(resume_update))
@@ -344,6 +346,12 @@ struct LogQuery {
 }
 
 #[derive(Deserialize)]
+struct LoginQuery {
+    limit: Option<u32>,
+    before: Option<u32>,
+}
+
+#[derive(Deserialize)]
 struct TokenQuery {
     #[serde(default)]
     all: bool,
@@ -491,6 +499,16 @@ async fn create_mcp_token(State(app): State<App>, Body(request): Body<CreateMcpT
 /// 撤销不是删除：令牌还在列表里，标成撤销的。所以是一个 POST，应答是撤销之后的样子。
 async fn revoke_mcp_token(State(app): State<App>, Path(id): Path<u32>) -> Reply {
     ok(&app, move |controller| controller.revoke_mcp_token(id)).await
+}
+
+/// 浏览器授权入网的申请，按编号倒序。翻页时 `before` 填上一页的最后一个编号。
+async fn list_logins(State(app): State<App>, Query(query): Query<LoginQuery>) -> Reply {
+    ok(&app, move |controller| controller.logins_before(query.before, query.limit.unwrap_or(DEFAULT_LOG_LIMIT))).await
+}
+
+/// 取消一个浏览器授权入网的申请。和撤销 MCP 令牌一样不是删除，应答是取消之后的样子。
+async fn cancel_login(State(app): State<App>, Path(id): Path<u32>) -> Reply {
+    ok(&app, move |controller| controller.cancel_login_request(id)).await
 }
 
 async fn node_listeners(State(app): State<App>, Path((network, node)): Path<(NetworkId, NodeId)>) -> Reply {

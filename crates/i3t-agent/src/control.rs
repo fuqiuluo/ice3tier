@@ -68,13 +68,27 @@ const ATTEMPT_SLACK_SECS: u64 = 2;
 ///
 /// 无法连接 controller、controller 公钥不匹配、令牌被拒绝，或应答不符合协议。
 pub async fn enroll(controller: &ControllerInfo, key: &NodeKey, secret: &str, hello: Hello) -> anyhow::Result<Netmap> {
-    let said = texts();
     let request = ToController::Enroll { token: secret.to_owned(), hello };
+    enrollment_exchange(controller, key, request, || Ok(())).await
+}
+
+/// 首次 TLS 握手通过后、写出任何注册数据前持久化恢复记录。重试不重写记录。
+pub(crate) async fn enrollment_exchange(
+    controller: &ControllerInfo,
+    key: &NodeKey,
+    request: ToController,
+    prepare: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<Netmap> {
+    let said = texts();
+    let mut prepare = Some(prepare);
     // controller 可能已写入节点，首份 netmap 却丢了。浏览器入网时用户手上没有令牌，
     // 在这一次 join 内用原公钥和令牌重试一次。握手失败、明确的拒绝和协议错误直接返回。
     let mut retry = true;
     let first = loop {
         let mut stream = connect(controller, key, &said.connect).await?;
+        if let Some(prepare) = prepare.take() {
+            prepare()?;
+        }
         let exchange = async {
             write_message(&mut stream, &request).await?;
             let reply = read_message::<_, ToNode>(&mut stream).await?;

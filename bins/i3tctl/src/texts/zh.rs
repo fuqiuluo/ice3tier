@@ -622,6 +622,9 @@ fn log(entry: &LogEntry) -> Option<String> {
         action::NODE_ENROLL if p.has("predecessor") => {
             format!("{} 加入（{}），继任 {}", node(), p.text("virtual_ip"), p.thing("predecessor_name", "predecessor"))
         }
+        action::NODE_ENROLL if p.has("login_user") => {
+            format!("{} 经浏览器授权加入（{}），{} 批准", node(), p.text("virtual_ip"), p.text("login_user"))
+        }
         action::NODE_ENROLL => format!("{} 加入（{}）", node(), p.text("virtual_ip")),
         action::NODE_UPDATE => {
             let changes = p.changes().map(|changes| {
@@ -676,6 +679,23 @@ fn log(entry: &LogEntry) -> Option<String> {
         action::MCP_KEY_ROTATE => format!("签 MCP 令牌的密钥换了，原来签的令牌全部作废：{} 个", p.text("revoked")),
         action::TOKEN_CREATE => format!("新建注册令牌 #{}（{}…）", p.text("token"), p.text("prefix")),
         action::TOKEN_DELETE => format!("删除注册令牌 #{}", p.text("token")),
+        action::LOGIN_APPROVE => format!(
+            "{} 在浏览器里批准设备 {}（{}）加入网络 {}",
+            p.text("user"),
+            p.text("device"),
+            p.text("platform"),
+            p.thing("network_name", "network")
+        ),
+        action::LOGIN_DENY => format!("{} 在浏览器里拒绝了设备 {}（{}）", p.text("user"), p.text("device"), p.text("platform")),
+        action::LOGIN_CANCEL => format!("取消设备 {} 的浏览器入网申请 #{}", p.text("device"), p.text("request")),
+        action::LOGIN_WITHDRAWN => {
+            format!(
+                "已收回 {} 批准加入网络 {} 的授权，设备 {} 需要重新申请",
+                p.text("user"),
+                p.thing("network_name", "network"),
+                p.text("device")
+            )
+        }
         action::RULE_CREATE => format!("新建规则 #{} {} {} {}", p.text("rule"), src(), arrow(), dst()),
         action::RULE_UPDATE => {
             let state = if p.flag("enabled") { "启用" } else { "停用" };
