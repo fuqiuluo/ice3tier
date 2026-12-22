@@ -9,7 +9,7 @@
 //! - 请求头要在 [`HEADER_TIMEOUT`] 之内读完。连接空着等下一个请求时也在计时，所以不发请求的连接会被关掉；
 //! - 请求体由 axum 的 `Json` 限制在 2 MB 以内，并且要先过了令牌的检查才会去读。
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::time::Duration;
 
@@ -51,12 +51,19 @@ pub(crate) const ADMIN: Entrance = Entrance { gate: "管理 API 的连接", name
 
 /// 在 `listener` 上服务管理 API，直到 `shutdown` 变化。之后不再接新的连接，手上的请求答完（最多等 [`SHUTDOWN_GRACE`]）再返回。
 pub(crate) async fn serve(listener: TcpListener, router: Router, shutdown: watch::Receiver<bool>) {
-    serve_as(ADMIN, listener, router, shutdown).await;
+    serve_as(ADMIN, listener, router, Vec::new(), shutdown).await;
 }
 
 /// 和 [`serve`] 一样，给别的入口用（浏览器授权入网的入口）：连接的名额、读请求头的时限、停服的收尾都一样。
-pub(crate) async fn serve_as(entrance: Entrance, listener: TcpListener, router: Router, mut shutdown: watch::Receiver<bool>) {
-    let gate = Gate::new(entrance.gate, LIMITS);
+/// `trusted_proxies` 里的反向代理不受单来源连接上限（`per_source`）限制，最多可用到总上限（`total`）。
+pub(crate) async fn serve_as(
+    entrance: Entrance,
+    listener: TcpListener,
+    router: Router,
+    trusted_proxies: Vec<IpAddr>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let gate = Gate::with_trusted_proxies(entrance.gate, LIMITS, trusted_proxies);
     let accept_errors = Throttle::new(ACCEPT_ERROR_LOG_EVERY);
     let mut connections = JoinSet::new();
     loop {

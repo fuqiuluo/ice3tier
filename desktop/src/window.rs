@@ -181,6 +181,18 @@ impl Panel {
         self.desk.update(cx, |desk, cx| desk.note(t!("device-copied", address = address), cx));
     }
 
+    /// 在后台线程打开系统浏览器，避免阻塞界面；打不开时按错误提示，不自动消失。
+    fn open_browser(&self, address: &str, cx: &mut Context<Self>) {
+        let address = address.to_owned();
+        cx.spawn(async move |this, cx| {
+            let opened = cx.background_executor().spawn(async move { i3t_login::browser::open(&address) }).await;
+            if let Err(error) = opened {
+                let _ = this.update(cx, |this, cx| this.desk.update(cx, |desk, cx| desk.error(error.to_string(), cx)));
+            }
+        })
+        .detach();
+    }
+
     /// 先问一句，确定了才做。
     fn confirm(&self, question: &str, detail: &str, yes: &str, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         let cancel = t!("menu-cancel");
@@ -404,11 +416,9 @@ impl Panel {
                 .child(div().w(px(96.)).flex_none().text_color(muted).child(label))
                 .child(div().flex_1().min_w_0().truncate().child(value))
         };
-        let open = Button::new("login-open").label(t!("page-login-open")).on_click(cx.listener(move |this, _, _, cx| {
-            if let Err(error) = i3t_login::browser::open(&complete) {
-                this.desk.update(cx, |desk, cx| desk.note(error.to_string(), cx));
-            }
-        }));
+        let open = Button::new("login-open")
+            .label(t!("page-login-open"))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_browser(&complete, cx)));
         let copy = uri.clone();
         v_flex()
             .gap_3()
@@ -1155,6 +1165,28 @@ mod tests {
         click(window, "login-cancel");
         assert!(sent.try_recv().is_err());
         assert_eq!(window.read(|cx| panel.read(cx).desk.read(cx).busy), Some(Kind::Login));
+    }
+
+    #[gpui_kit::test]
+    fn failing_to_open_the_browser_shows_a_persistent_error_notice(cx: &mut TestAppContext) {
+        let (panel, window, _, updates) = open_live(cx, connected(CoreState::Unjoined, Role::Operator));
+        let mut view = waiting_for_approval();
+        view.phase = Phase::Waiting {
+            code: "BCDF-GHJK".into(),
+            verification_uri: "https://join.example.com/login".into(),
+            verification_uri_complete: "file:///etc/passwd".into(),
+        };
+        updates.try_send(Update::Login(Some(view))).unwrap();
+        window.run_until_parked();
+
+        // 先放一条会自动消失的提示，再触发打开失败：失败提示按错误显示，且不会随定时器消失。
+        let desk = window.read(|cx| panel.read(cx).desk.clone());
+        window.update(|_, cx| desk.update(cx, |desk, cx| desk.note("copied".into(), cx)));
+        click(window, "login-open");
+        assert!(matches!(window.read(|cx| desk.read(cx).notice.clone()), Some(Notice::Error(said)) if !said.is_empty()));
+        window.executor().advance_clock(std::time::Duration::from_secs(5));
+        window.run_until_parked();
+        assert!(matches!(window.read(|cx| desk.read(cx).notice.clone()), Some(Notice::Error(_))));
     }
 
     #[gpui_kit::test]

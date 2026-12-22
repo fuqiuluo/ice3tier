@@ -16,6 +16,7 @@ use i3t_model::login::{
     BROWSER, CANCEL, MAX_LABEL_LEN, POLL, Polled, Problem, ProblemCode, START, Start, Started, display_user_code, normalize_user_code,
 };
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 
 use super::config::LoginConfig;
 use super::oidc::{OidcError, Provider};
@@ -33,9 +34,15 @@ const MAX_BODY: usize = 16 * 1024;
 const SESSION_FOR: Duration = Duration::from_secs(15 * 60);
 /// 同时最多记着这么多次进行中的登录、这么多个等着批准的确认页。
 const MAX_SESSIONS: usize = 10_000;
-/// 同一个来源每分钟最多申请这么多次、输错这么多次短码。
+/// 同一个来源每分钟最多申请、轮询、取消、输错短码这么多次。
 const STARTS_PER_MINUTE: u32 = 30;
+const POLLS_PER_MINUTE: u32 = 300;
+const CANCELS_PER_MINUTE: u32 = 60;
 const GUESSES_PER_MINUTE: u32 = 30;
+/// 同时在阻塞线程池里调 controller（读写数据库）的请求上限：避免入网入口占满阻塞线程池，拖慢节点和管理 API。
+const MAX_IN_FLIGHT_DB: usize = 16;
+/// 同时在阻塞线程池里找身份源（发现文档、换令牌、取公钥）的请求上限：身份源慢或不可达时直接拒掉多出来的，不堆积连接。
+const MAX_IN_FLIGHT_OIDC: usize = 32;
 /// 限速时最多记着这么多个来源。
 const MAX_SOURCES: usize = 100_000;
 /// 设备轮询比约定的间隔早了这么多以内不算太勤（网络的抖动）。
@@ -87,9 +94,13 @@ pub struct Entry {
     attempts: Mutex<HashMap<String, Attempt>>,
     reviews: Mutex<HashMap<String, Review>>,
     /// 每个申请上一次被轮询的时刻（按轮询秘密的哈希）。
-    polls: Mutex<HashMap<[u8; DIGEST_LEN], Instant>>,
+    last_poll: Mutex<HashMap<[u8; DIGEST_LEN], Instant>>,
     starts: Limiter,
+    polls: Limiter,
+    cancels: Limiter,
     guesses: Limiter,
+    db_slots: Arc<Semaphore>,
+    oidc_slots: Arc<Semaphore>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -106,14 +117,39 @@ impl Entry {
             provider,
             attempts: Mutex::default(),
             reviews: Mutex::default(),
-            polls: Mutex::default(),
+            last_poll: Mutex::default(),
             starts: Limiter::new(STARTS_PER_MINUTE),
+            polls: Limiter::new(POLLS_PER_MINUTE),
+            cancels: Limiter::new(CANCELS_PER_MINUTE),
             guesses: Limiter::new(GUESSES_PER_MINUTE),
+            db_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_DB)),
+            oidc_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_OIDC)),
         }
     }
 
     pub(crate) fn config(&self) -> &LoginConfig {
         &self.config
+    }
+
+    /// 在阻塞线程池里调用 controller，同时进行的次数受 `db_slots` 限制。
+    ///
+    /// 名额在异步任务里等待，连接断开时随之取消；拿到之后移进阻塞任务，算完才归还。
+    async fn controller_call<T: Send + 'static>(&self, call: impl FnOnce(&Controller) -> T + Send + 'static) -> T {
+        let permit = Arc::clone(&self.db_slots).acquire_owned().await.expect("名额从不关闭");
+        blocking(&self.controller, move |controller| {
+            let _permit = permit;
+            call(controller)
+        })
+        .await
+    }
+
+    /// 在阻塞线程池里和身份源打交道，同时进行的次数受 `oidc_slots` 限制。名额已满时直接返回 `503`，不排队。
+    async fn oidc_call<T: Send + 'static>(
+        self: &Arc<Self>,
+        call: impl FnOnce(&Provider) -> Result<T, OidcError> + Send + 'static,
+    ) -> Result<Result<T, OidcError>, (StatusCode, Said)> {
+        let entry = Arc::clone(self);
+        run_oidc(&self.oidc_slots, move || call(&entry.provider)).await
     }
 
     /// 请求从哪里来：反向代理（`trusted_proxies`）连进来的按它在 `X-Forwarded-For` 里写的最后一个地址算。
@@ -136,13 +172,13 @@ impl Entry {
     /// 这个申请上一次被轮询到现在还不到约定的间隔。
     fn too_soon(&self, poll: &[u8; DIGEST_LEN]) -> bool {
         let interval = Duration::from_secs(POLL_INTERVAL_SECS);
-        lock(&self.polls).get(poll).is_some_and(|at| at.elapsed() + POLL_TOLERANCE < interval)
+        lock(&self.last_poll).get(poll).is_some_and(|at| at.elapsed() + POLL_TOLERANCE < interval)
     }
 
     /// 记下这个申请被轮询的时刻。只记真有的申请：随便编的轮询秘密撑不大这张表。
     fn polled(&self, poll: [u8; DIGEST_LEN]) {
         let now = Instant::now();
-        let mut polls = lock(&self.polls);
+        let mut polls = lock(&self.last_poll);
         if polls.len() >= MAX_SESSIONS {
             polls.retain(|_, at| now.duration_since(*at) < Duration::from_secs(60));
         }
@@ -228,6 +264,22 @@ impl Entry {
         }
         response
     }
+}
+
+/// 在阻塞线程池里跑一次与身份源的同步调用，受 `slots` 上限保护；名额已满时直接返回 `503`，不堆积连接。
+async fn run_oidc<T: Send + 'static>(
+    slots: &Arc<Semaphore>,
+    call: impl FnOnce() -> Result<T, OidcError> + Send + 'static,
+) -> Result<Result<T, OidcError>, (StatusCode, Said)> {
+    let Ok(permit) = Arc::clone(slots).try_acquire_owned() else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, Said::TooMany));
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        call()
+    })
+    .await
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Said::Internal))
 }
 
 /// 按来源限速：每个来源每分钟最多 `limit` 次。来源按 IP 算，IPv6 按 /64（[`Source`]）。
@@ -320,7 +372,7 @@ async fn start(
     };
     let start = Start { device, platform, client, public_key: start.public_key };
     let remote = source.to_string();
-    match blocking(&entry.controller, move |controller| controller.start_login(&start, Some(remote))).await {
+    match entry.controller_call(move |controller| controller.start_login(&start, Some(remote))).await {
         Ok(started) => {
             let code = display_user_code(&started.user_code);
             let browser = entry.browser_url();
@@ -348,16 +400,20 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
     (scheme.eq_ignore_ascii_case("bearer") && !secret.is_empty() && secret.len() <= MAX_SECRET_LEN).then(|| secret.to_owned())
 }
 
-async fn poll(State(entry): State<App>, headers: HeaderMap) -> Response {
+async fn poll(State(entry): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
     let Some(secret) = bearer(&headers) else {
         return problem(StatusCode::UNAUTHORIZED, ProblemCode::BadRequest, "Authorization: Bearer <poll secret> is required");
     };
+    let source = entry.source(peer, &headers);
+    if !entry.polls.allow(source) {
+        return problem(StatusCode::TOO_MANY_REQUESTS, ProblemCode::TooMany, "too many requests from this address");
+    }
     let hash = secret::sha256(secret.as_bytes());
     if entry.too_soon(&hash) {
         entry.polled(hash);
         return Json(Polled::SlowDown { interval: POLL_INTERVAL_SECS + SLOW_DOWN_STEP_SECS }).into_response();
     }
-    match blocking(&entry.controller, move |controller| controller.poll_login(&secret)).await {
+    match entry.controller_call(move |controller| controller.poll_login(&secret)).await {
         Ok(polled) => {
             entry.polled(hash);
             Json(polled).into_response()
@@ -368,11 +424,15 @@ async fn poll(State(entry): State<App>, headers: HeaderMap) -> Response {
     }
 }
 
-async fn cancel(State(entry): State<App>, headers: HeaderMap) -> Response {
+async fn cancel(State(entry): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
     let Some(secret) = bearer(&headers) else {
         return problem(StatusCode::UNAUTHORIZED, ProblemCode::BadRequest, "Authorization: Bearer <poll secret> is required");
     };
-    match blocking(&entry.controller, move |controller| controller.cancel_login(&secret)).await {
+    let source = entry.source(peer, &headers);
+    if !entry.cancels.allow(source) {
+        return problem(StatusCode::TOO_MANY_REQUESTS, ProblemCode::TooMany, "too many requests from this address");
+    }
+    match entry.controller_call(move |controller| controller.cancel_login(&secret)).await {
         Ok(state) => Json(serde_json::json!({ "state": state })).into_response(),
         Err(LoginFailure::NotFound) => problem(StatusCode::NOT_FOUND, ProblemCode::NotFound, "no such request"),
         Err(LoginFailure::TooMany) => problem(StatusCode::TOO_MANY_REQUESTS, ProblemCode::TooMany, "try again later"),
@@ -449,7 +509,7 @@ async fn browser(
     }
     let wrong = || html(StatusCode::NOT_FOUND, pages::enter_code(lang, &action, Some(&Said::WrongCode.text(lang))));
     let Some(code) = normalize_user_code(&code) else { return wrong() };
-    let record = match blocking(&entry.controller, move |controller| controller.waiting_login(&code)).await {
+    let record = match entry.controller_call(move |controller| controller.waiting_login(&code)).await {
         Ok(Some(record)) => record,
         Ok(None) => return wrong(),
         Err(error) => {
@@ -457,14 +517,13 @@ async fn browser(
             return failure(StatusCode::INTERNAL_SERVER_ERROR, lang, &Said::Internal);
         }
     };
-    let asking = Arc::clone(&entry);
-    let authorization = match tokio::task::spawn_blocking(move || asking.provider.authorize()).await {
+    let authorization = match entry.oidc_call(Provider::authorize).await {
         Ok(Ok(authorization)) => authorization,
         Ok(Err(error)) => {
             tracing::warn!("浏览器入网：{error}");
             return failure(StatusCode::BAD_GATEWAY, lang, &Said::ProviderDown);
         }
-        Err(_) => return failure(StatusCode::INTERNAL_SERVER_ERROR, lang, &Said::Internal),
+        Err((status, said)) => return failure(status, lang, &said),
     };
     let (flow, cookie) = match (secret::generate(), secret::generate()) {
         (Ok(flow), Ok(cookie)) => (flow, cookie),
@@ -520,19 +579,18 @@ async fn callback(State(entry): State<App>, headers: HeaderMap, query: Result<Qu
 }
 
 async fn prepare_review(entry: &App, attempt: Attempt, code: String) -> Result<String, (StatusCode, Said)> {
-    let asking = Arc::clone(entry);
     let (verifier, nonce) = (attempt.verifier, attempt.nonce);
-    let identity = match tokio::task::spawn_blocking(move || asking.provider.finish(&code, &verifier, &nonce)).await {
-        Ok(Ok(identity)) => identity,
-        Ok(Err(error)) => {
+    let identity = match entry.oidc_call(move |provider| provider.finish(&code, &verifier, &nonce)).await? {
+        Ok(identity) => identity,
+        Err(error) => {
             tracing::warn!("浏览器入网：登录没有成：{error}");
             let said = if matches!(error, OidcError::Unreachable(_)) { Said::ProviderDown } else { Said::ProviderRefused };
             return Err((StatusCode::BAD_GATEWAY, said));
         }
-        Err(_) => return Err((StatusCode::INTERNAL_SERVER_ERROR, Said::Internal)),
     };
     let request = attempt.request;
-    let (record, state) = blocking(&entry.controller, move |controller| controller.login_request(request))
+    let (record, state) = entry
+        .controller_call(move |controller| controller.login_request(request))
         .await
         .map_err(|error| internal_failure("读申请时", &error))?
         .ok_or((StatusCode::GONE, Said::Settled(LoginState::Expired)))?;
@@ -540,7 +598,8 @@ async fn prepare_review(entry: &App, attempt: Attempt, code: String) -> Result<S
         return Err((StatusCode::CONFLICT, Said::Settled(state)));
     }
     let asking = identity.clone();
-    let choices = blocking(&entry.controller, move |controller| controller.login_choices(&asking))
+    let choices = entry
+        .controller_call(move |controller| controller.login_choices(&asking))
         .await
         .map_err(|error| internal_failure("找能选的网络时", &error))?;
     if choices.is_empty() {
@@ -583,7 +642,7 @@ async fn show_review(State(entry): State<App>, headers: HeaderMap, query: Result
         return failure(StatusCode::BAD_REQUEST, lang, &Said::ExpiredSession);
     };
     let request = review.request;
-    let (record, state) = match blocking(&entry.controller, move |controller| controller.login_request(request)).await {
+    let (record, state) = match entry.controller_call(move |controller| controller.login_request(request)).await {
         Ok(Some(found)) => found,
         Ok(None) => return failure(StatusCode::GONE, lang, &Said::Settled(LoginState::Expired)),
         Err(error) => return internal_page(lang, "读申请时", &error),
@@ -617,10 +676,9 @@ async fn decide(State(entry): State<App>, headers: HeaderMap, form: Result<Form<
     };
     let (request, identity) = (review.request, review.identity.clone());
     let done = match choice {
-        None => blocking(&entry.controller, move |controller| controller.deny_login(request, &identity)).await.map(|()| None),
+        None => entry.controller_call(move |controller| controller.deny_login(request, &identity)).await.map(|()| None),
         Some(choice) => {
-            blocking(&entry.controller, move |controller| controller.approve_login(request, &identity, &choice).map(|()| Some(choice)))
-                .await
+            entry.controller_call(move |controller| controller.approve_login(request, &identity, &choice).map(|()| Some(choice))).await
         }
     };
     let response = match done {
@@ -705,5 +763,116 @@ mod tests {
         assert_eq!(label("", "unknown").as_deref(), Some("unknown"));
         assert_eq!(label("a\u{7}b", "unknown"), None);
         assert_eq!(label(&"x".repeat(MAX_LABEL_LEN + 1), "unknown"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oidc_calls_return_service_unavailable_when_all_slots_are_busy() {
+        let slots = Arc::new(Semaphore::new(1));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first = {
+            let slots = Arc::clone(&slots);
+            tokio::spawn(async move {
+                run_oidc(&slots, move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok::<_, OidcError>(42u32)
+                })
+                .await
+            })
+        };
+        entered_rx.await.unwrap();
+        assert_eq!(slots.available_permits(), 0);
+        let rejected = run_oidc(&slots, || Ok::<_, OidcError>(99u32)).await;
+        assert_eq!(rejected, Err((StatusCode::SERVICE_UNAVAILABLE, Said::TooMany)));
+        release_tx.send(()).unwrap();
+        assert_eq!(first.await.unwrap().unwrap().unwrap(), 42);
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(run_oidc(&slots, || Ok::<_, OidcError>(7u32)).await.unwrap().unwrap(), 7);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn poll_cancel_and_oidc_guards_protect_controller_and_provider() {
+        use std::path::Path;
+
+        use axum::body::Body;
+        use axum::http::Request;
+        use i3t_crypto::NodeKey;
+        use tower::ServiceExt;
+
+        use crate::Timing;
+        use crate::store::Store;
+
+        let config = LoginConfig::parse(
+            "listen = \"127.0.0.1:20333\"\npublic_url = \"http://127.0.0.1:20333\"\ntrusted_proxies = [\"127.0.0.1\"]\n\
+             [oidc]\nissuer = \"http://127.0.0.1:1\"\nclient_id = \"ice3tier\"\n\
+             [[allow]]\nnetwork = \"office\"\nemails = [\"alice@example.com\"]\n",
+            Path::new("."),
+        )
+        .unwrap();
+        let controller = Arc::new(
+            Controller::new(Store::temporary(), NodeKey::generate().unwrap(), "ctl.example.com:20331".to_owned(), Timing::default())
+                .unwrap(),
+        );
+        let entry = Arc::new(Entry::new(Arc::clone(&controller), config));
+        let app = router(Arc::clone(&entry));
+
+        let send = |app: Router, mut request: Request<Body>| async move {
+            request.extensions_mut().insert(ConnectInfo("127.0.0.1:40000".parse::<SocketAddr>().unwrap()));
+            app.oneshot(request).await.unwrap().status()
+        };
+
+        // 先占满 OIDC 名额：拿到有效短码后不调身份源，直接回 503。
+        let started = controller
+            .start_login(
+                &Start {
+                    device: "box".into(),
+                    platform: "linux-x86_64".into(),
+                    client: String::new(),
+                    public_key: NodeKey::generate().unwrap().public(),
+                },
+                None,
+            )
+            .unwrap();
+        let oidc_held = Arc::clone(&entry.oidc_slots).acquire_many_owned(u32::try_from(MAX_IN_FLIGHT_OIDC).unwrap()).await.unwrap();
+        let browser_req = Request::builder().uri(format!("{BROWSER}?code={}", started.user_code)).body(Body::empty()).unwrap();
+        assert_eq!(send(app.clone(), browser_req).await, StatusCode::SERVICE_UNAVAILABLE);
+        drop(oidc_held);
+
+        // 先把同一来源的 poll 和 cancel 限速打满，再占满全部数据库名额：超限请求必须立刻回 429，不碰 controller/数据库。
+        let attacker: IpAddr = "203.0.113.50".parse().unwrap();
+        assert!((0..POLLS_PER_MINUTE).all(|_| entry.polls.allow(attacker)));
+        assert!((0..CANCELS_PER_MINUTE).all(|_| entry.cancels.allow(attacker)));
+        let db_held = Arc::clone(&entry.db_slots).acquire_many_owned(u32::try_from(MAX_IN_FLIGHT_DB).unwrap()).await.unwrap();
+        let poll_req = Request::builder()
+            .method("POST")
+            .uri(POLL)
+            .header(header::AUTHORIZATION, "Bearer bogus-token")
+            .header("x-forwarded-for", attacker.to_string())
+            .body(Body::empty())
+            .unwrap();
+        let cancel_req = Request::builder()
+            .method("POST")
+            .uri(CANCEL)
+            .header(header::AUTHORIZATION, "Bearer bogus-token")
+            .header("x-forwarded-for", attacker.to_string())
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(app.clone(), poll_req).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(send(app.clone(), cancel_req).await, StatusCode::TOO_MANY_REQUESTS);
+
+        // 另一来源的合法请求会等待数据库名额，释放后立即继续并返回结果。
+        let other_req = Request::builder()
+            .method("POST")
+            .uri(POLL)
+            .header(header::AUTHORIZATION, "Bearer bogus-token")
+            .header("x-forwarded-for", "203.0.113.51")
+            .body(Body::empty())
+            .unwrap();
+        let waiting = tokio::spawn(send(app, other_req));
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "数据库名额占满时等待，不穿透到阻塞线程池");
+        drop(db_held);
+        assert_eq!(waiting.await.unwrap(), StatusCode::NOT_FOUND);
     }
 }

@@ -142,8 +142,9 @@ impl Server {
             .then(|| tokio::spawn(resolve_public_host(Arc::clone(&self.controller))));
         let login = self.login.map(|(listener, entry)| {
             let callback = entry.config().callback_url();
+            let trusted_proxies = entry.config().trusted_proxies.clone();
             tracing::info!(listen = %listener.local_addr().map_or_else(|_| "?".to_owned(), |addr| addr.to_string()), %callback, "浏览器入网的入口已打开");
-            tokio::spawn(admin_server::serve_as(LOGIN_ENTRANCE, listener, login::router(entry), stopped.clone()))
+            tokio::spawn(admin_server::serve_as(LOGIN_ENTRANCE, listener, login::router(entry), trusted_proxies, stopped.clone()))
         });
         let router = admin::router(Arc::clone(&self.controller), &self.webui);
         admin_server::serve(self.admin, router, stopped.clone()).await;

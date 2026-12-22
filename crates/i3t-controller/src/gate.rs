@@ -9,9 +9,10 @@
 //! 正常的连接很快就交还名额（握手完了，或者请求答完了），被挤到的基本只有一直不说话的。
 //!
 //! 来源按 IP 地址算，IPv6 按 /64 算：一台机器通常握着整个 /64。几个节点在同一个家用 NAT 后面时共用一个来源，
-//! 所以 `per_source` 要比一户人家同时重连的节点数宽裕。
+//! 所以 `per_source` 要比一户人家同时重连的节点数宽裕。配置了受信任的反向代理时，来自代理精确 IP 的连接免受
+//! `per_source` 限制，最多可用到 `total`，避免所有经代理转发的用户被压到单来源上限里互相挤掉。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,8 @@ pub(crate) struct Gate {
     /// 这是哪个入口的名额，写进日志。
     what: &'static str,
     limits: Limits,
+    /// 受信任的反向代理（规范化后的精确 IP）：不受 [`Limits::per_source`] 限制，最多可用到 [`Limits::total`]。
+    trusted_proxies: HashSet<IpAddr>,
     slots: Mutex<Slots>,
     log: Throttle,
 }
@@ -43,13 +46,39 @@ struct Slots {
     /// 下一条连接的编号。编号只增不减，所以同一个来源的队列里越靠前越老。
     next: u64,
     total: usize,
-    by_source: HashMap<Source, VecDeque<Slot>>,
+    by_bucket: HashMap<Bucket, VecDeque<Slot>>,
 }
 
 struct Slot {
     id: u64,
     /// 丢掉它就是通知那条连接：你被挤掉了。
     _evict: oneshot::Sender<()>,
+}
+
+/// 记账桶：普通来源按 [`Source`]（IPv4 或 IPv6 `/64`）受 [`Limits::per_source`] 限制；
+/// 受信任的反向代理按精确 IP 单独记账，不受 `per_source` 限制，只受 [`Limits::total`] 限制。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Bucket {
+    Source(Source),
+    Proxy(IpAddr),
+}
+
+impl Bucket {
+    fn source(self) -> Source {
+        match self {
+            Self::Source(source) => source,
+            Self::Proxy(ip) => Source::from(ip),
+        }
+    }
+}
+
+impl fmt::Display for Bucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Source(source) => source.fmt(f),
+            Self::Proxy(ip) => ip.fmt(f),
+        }
+    }
 }
 
 /// 记账用的来源：IPv4 地址，或者 IPv6 地址所在的 /64。
@@ -80,7 +109,7 @@ impl fmt::Display for Source {
 /// 一条连接占着的名额。丢弃它就交还名额。
 pub(crate) struct Pass {
     gate: Arc<Gate>,
-    source: Source,
+    bucket: Bucket,
     id: u64,
     /// 名额已经交还，或者已经收到淘汰通知后是 `None`。
     evicted: Option<oneshot::Receiver<()>>,
@@ -88,13 +117,13 @@ pub(crate) struct Pass {
 
 impl Pass {
     pub(crate) fn source(&self) -> Source {
-        self.source
+        self.bucket.source()
     }
 
     /// 归还名额。返回 `false` 表示 Gate 已经将它淘汰，即使连接还没收到通知。
     pub(crate) fn finish(mut self) -> bool {
         self.evicted = None;
-        self.gate.release(self.source, self.id)
+        self.gate.release(self.bucket, self.id)
     }
 
     /// 等到这条连接被挤掉。已经被挤掉的马上返回。
@@ -110,32 +139,41 @@ impl Pass {
 impl Drop for Pass {
     fn drop(&mut self) {
         if self.evicted.is_some() {
-            self.gate.release(self.source, self.id);
+            self.gate.release(self.bucket, self.id);
         }
     }
 }
 
 impl Gate {
     pub(crate) fn new(what: &'static str, limits: Limits) -> Arc<Self> {
-        Arc::new(Self { what, limits, slots: Mutex::default(), log: Throttle::new(LOG_EVERY) })
+        Self::with_trusted_proxies(what, limits, [])
+    }
+
+    pub(crate) fn with_trusted_proxies(what: &'static str, limits: Limits, trusted_proxies: impl IntoIterator<Item = IpAddr>) -> Arc<Self> {
+        let trusted_proxies = trusted_proxies.into_iter().map(|ip| ip.to_canonical()).collect();
+        Arc::new(Self { what, limits, trusted_proxies, slots: Mutex::default(), log: Throttle::new(LOG_EVERY) })
     }
 
     /// 给从 `ip` 来的一条新连接一个名额。名额满了时挤掉一条老的连接，新来的总是能进。
     pub(crate) fn admit(self: &Arc<Self>, ip: IpAddr) -> Pass {
-        let source = Source::from(ip);
+        let canonical = ip.to_canonical();
+        let bucket =
+            if self.trusted_proxies.contains(&canonical) { Bucket::Proxy(canonical) } else { Bucket::Source(Source::from(canonical)) };
         let (evict, evicted) = oneshot::channel();
         let (id, victim) = {
             let mut slots = self.lock();
             let id = slots.next;
             slots.next += 1;
-            let victim = if slots.by_source.get(&source).is_some_and(|queue| queue.len() >= self.limits.per_source) {
-                slots.pop_oldest(source)
+            let per_source_full = matches!(bucket, Bucket::Source(_))
+                && slots.by_bucket.get(&bucket).is_some_and(|queue| queue.len() >= self.limits.per_source);
+            let victim = if per_source_full {
+                slots.pop_oldest(bucket)
             } else if slots.total >= self.limits.total {
                 slots.largest().and_then(|largest| slots.pop_oldest(largest))
             } else {
                 None
             };
-            slots.by_source.entry(source).or_default().push_back(Slot { id, _evict: evict });
+            slots.by_bucket.entry(bucket).or_default().push_back(Slot { id, _evict: evict });
             slots.total += 1;
             (id, victim)
         };
@@ -144,24 +182,24 @@ impl Gate {
                 tracing::warn!(
                     what = self.what,
                     %from,
-                    newcomer = %source,
+                    newcomer = %bucket,
                     suppressed,
                     "连接名额已满，淘汰来自同一来源（或占用最多来源）的最旧连接"
                 );
             }
             drop(victim);
         }
-        Pass { gate: Arc::clone(self), source, id, evicted: Some(evicted) }
+        Pass { gate: Arc::clone(self), bucket, id, evicted: Some(evicted) }
     }
 
-    fn release(&self, source: Source, id: u64) -> bool {
+    fn release(&self, bucket: Bucket, id: u64) -> bool {
         let mut slots = self.lock();
-        let Some(queue) = slots.by_source.get_mut(&source) else { return false };
+        let Some(queue) = slots.by_bucket.get_mut(&bucket) else { return false };
         // 被挤掉的那条已经不在队列里了。
         let Some(index) = queue.iter().position(|slot| slot.id == id) else { return false };
         queue.remove(index);
         if queue.is_empty() {
-            slots.by_source.remove(&source);
+            slots.by_bucket.remove(&bucket);
         }
         slots.total -= 1;
         true
@@ -174,26 +212,26 @@ impl Gate {
     #[cfg(test)]
     fn occupied(&self) -> (usize, usize) {
         let slots = self.lock();
-        (slots.total, slots.by_source.len())
+        (slots.total, slots.by_bucket.len())
     }
 }
 
 impl Slots {
     /// 占得最多的来源；一样多时取最老的连接所在的那个。
-    fn largest(&self) -> Option<Source> {
+    fn largest(&self) -> Option<Bucket> {
         let oldest = |queue: &VecDeque<Slot>| queue.front().map_or(u64::MAX, |slot| slot.id);
-        let ranked = self.by_source.iter().max_by(|(_, a), (_, b)| a.len().cmp(&b.len()).then_with(|| oldest(b).cmp(&oldest(a))));
-        ranked.map(|(source, _)| *source)
+        let ranked = self.by_bucket.iter().max_by(|(_, a), (_, b)| a.len().cmp(&b.len()).then_with(|| oldest(b).cmp(&oldest(a))));
+        ranked.map(|(bucket, _)| *bucket)
     }
 
-    fn pop_oldest(&mut self, source: Source) -> Option<(Source, Slot)> {
-        let queue = self.by_source.get_mut(&source)?;
+    fn pop_oldest(&mut self, bucket: Bucket) -> Option<(Bucket, Slot)> {
+        let queue = self.by_bucket.get_mut(&bucket)?;
         let slot = queue.pop_front()?;
         if queue.is_empty() {
-            self.by_source.remove(&source);
+            self.by_bucket.remove(&bucket);
         }
         self.total -= 1;
-        Some((source, slot))
+        Some((bucket, slot))
     }
 }
 
@@ -252,7 +290,7 @@ mod tests {
         let gate = Gate::new("测试", SMALL);
         let mut old = gate.admit(ip("192.0.2.1"));
         // admit 先从名额表移除旧连接，放开锁以后才丢掉通知的发送端。
-        let victim = gate.lock().pop_oldest(old.source()).unwrap();
+        let victim = gate.lock().pop_oldest(old.bucket).unwrap();
         assert!(!is_evicted(&mut old));
         assert!(!old.finish());
         drop(victim);
@@ -309,6 +347,45 @@ mod tests {
         assert_eq!(gate.occupied(), (3, 2));
         assert_eq!(Source::from(ip("::ffff:192.0.2.1")), Source::from(ip("192.0.2.1")));
         assert_eq!(Source::from(ip("2001:db8:1:2::1")).to_string(), "2001:db8:1:2::/64");
+    }
+
+    #[test]
+    fn trusted_proxies_can_use_total_capacity_while_untrusted_sources_keep_per_source_limit() {
+        let gate = Gate::with_trusted_proxies("测试", SMALL, [ip("127.0.0.1")]);
+        // 受信任代理不受 per_source (2) 限制，可用到 total (4)；IPv4 映射的 IPv6 地址也算同一个代理。
+        let mut proxy = [
+            gate.admit(ip("127.0.0.1")),
+            gate.admit(ip("::ffff:127.0.0.1")),
+            gate.admit(ip("127.0.0.1")),
+            gate.admit(ip("::ffff:127.0.0.1")),
+        ];
+        assert!(proxy.iter_mut().all(|pass| !is_evicted(pass)));
+        assert_eq!(gate.occupied(), (4, 1));
+        // 超过 total (4) 才挤掉最老的那条。
+        let mut fifth = gate.admit(ip("127.0.0.1"));
+        assert!(is_evicted(&mut proxy[0]));
+        assert!(proxy[1..].iter_mut().all(|pass| !is_evicted(pass)) && !is_evicted(&mut fifth));
+        assert_eq!(gate.occupied(), (4, 1));
+        drop((proxy, fifth));
+
+        // 反向配置（配置里写映射地址，连接用纯 IPv4）同样匹配；普通来源仍然受 per_source 限制。
+        let gate = Gate::with_trusted_proxies("测试", SMALL, [ip("::ffff:127.0.0.1")]);
+        let mut untrusted = [gate.admit(ip("192.0.2.1")), gate.admit(ip("192.0.2.1")), gate.admit(ip("192.0.2.1"))];
+        assert!(is_evicted(&mut untrusted[0]), "未信任来源超过 per_source 时挤掉自己最老的连接");
+        assert!(!is_evicted(&mut untrusted[1]) && !is_evicted(&mut untrusted[2]));
+        let mut p1 = gate.admit(ip("127.0.0.1"));
+        let mut p2 = gate.admit(ip("127.0.0.1"));
+        assert!(!is_evicted(&mut p1) && !is_evicted(&mut p2));
+        assert_eq!(gate.occupied(), (4, 2));
+
+        // 同一 IPv6 /64 里的其他地址不享受代理豁免，也不能按 per_source 挤掉代理的连接。
+        let gate = Gate::with_trusted_proxies("测试", SMALL, [ip("2001:db8:1:2::1")]);
+        let mut v6_proxy = [gate.admit(ip("2001:db8:1:2::1")), gate.admit(ip("2001:db8:1:2::1"))];
+        let mut neighbor = [gate.admit(ip("2001:db8:1:2::99")), gate.admit(ip("2001:db8:1:2::99"))];
+        let mut neighbor_third = gate.admit(ip("2001:db8:1:2::99"));
+        assert!(is_evicted(&mut neighbor[0]), "同 /64 的普通地址受 per_source 限制，只挤掉自己");
+        assert!(v6_proxy.iter_mut().all(|pass| !is_evicted(pass)));
+        assert!(!is_evicted(&mut neighbor[1]) && !is_evicted(&mut neighbor_third));
     }
 
     #[test]
