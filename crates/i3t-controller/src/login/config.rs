@@ -157,15 +157,24 @@ impl LoginConfig {
         }
         let client_secret = match (file.oidc.client_secret, file.oidc.client_secret_file) {
             (Some(_), Some(_)) => return Err(invalid("oidc.client_secret 和 oidc.client_secret_file 只能写一个")),
-            (Some(secret), None) => Some(secret.trim().to_owned()),
+            (Some(secret), None) => {
+                let secret = secret.trim().to_owned();
+                if secret.is_empty() {
+                    return Err(invalid("oidc.client_secret 不能是空的"));
+                }
+                Some(secret)
+            }
             (None, Some(file)) => {
                 let path = base.join(file);
-                let secret = std::fs::read_to_string(&path).map_err(|source| ConfigError::Read { path, source })?;
-                Some(secret.trim().to_owned())
+                let secret = std::fs::read_to_string(&path).map_err(|source| ConfigError::Read { path: path.clone(), source })?;
+                let secret = secret.trim().to_owned();
+                if secret.is_empty() {
+                    return Err(invalid(format!("oidc.client_secret_file（{}）是空的", path.display())));
+                }
+                Some(secret)
             }
             (None, None) => None,
-        }
-        .filter(|secret| !secret.is_empty());
+        };
         let mut scopes = vec!["openid".to_owned()];
         let wanted = file.oidc.scopes.unwrap_or_else(|| DEFAULT_SCOPES.iter().map(|scope| (*scope).to_owned()).collect());
         for scope in wanted {
@@ -220,7 +229,9 @@ impl LoginConfig {
                     rule.network
                 )));
             }
-            if rule.groups.iter().chain(&rule.emails).chain(&rule.email_domains).any(String::is_empty) {
+            if rule.groups.iter().chain(&rule.emails).chain(&rule.email_domains).any(String::is_empty)
+                || rule.subjects.iter().chain(&rule.claim_groups).any(|name| name.trim().is_empty())
+            {
                 return Err(invalid(format!("第 {} 条 [[allow]] 里有空的名字", index + 1)));
             }
             rules.push(rule);
@@ -374,7 +385,13 @@ emails = ["Alice@Example.com"]
             (EXAMPLE.replace("https://accounts.example.com", "http://accounts.example.com"), "oidc.issuer"),
             (EXAMPLE.replace(r#"client_id = "ice3tier""#, r#"client_id = " ""#), "client_id"),
             (EXAMPLE.replace(r#"client_secret = " s3cret ""#, "client_secret = \"a\"\nclient_secret_file = \"b\""), "只能写一个"),
+            (EXAMPLE.replace(r#"client_secret = " s3cret ""#, r#"client_secret = """#), "oidc.client_secret"),
+            (EXAMPLE.replace(r#"client_secret = " s3cret ""#, r#"client_secret = "   ""#), "oidc.client_secret"),
             (EXAMPLE.replace(r#"emails = ["Alice@Example.com"]"#, ""), "没有说哪些人可以"),
+            (EXAMPLE.replace(r#"emails = ["Alice@Example.com"]"#, r#"subjects = [""]"#), "有空的名字"),
+            (EXAMPLE.replace(r#"emails = ["Alice@Example.com"]"#, r#"subjects = ["   "]"#), "有空的名字"),
+            (EXAMPLE.replace(r#"emails = ["Alice@Example.com"]"#, r#"claim_groups = [""]"#), "有空的名字"),
+            (EXAMPLE.replace(r#"emails = ["Alice@Example.com"]"#, r#"claim_groups = [" \t "]"#), "有空的名字"),
             (EXAMPLE.replace(r#"network = "lab""#, r#"network = """#), "没有写 network"),
             (EXAMPLE.replace(r#"scopes = ["email", "groups"]"#, r#"scopes = ["email groups"]"#), "scope"),
             (EXAMPLE.replace("[[allow]]", "[[allows]]"), "unknown field"),
@@ -384,6 +401,20 @@ emails = ["Alice@Example.com"]
             let error = LoginConfig::parse(&text, Path::new(".")).unwrap_err().to_string();
             assert!(error.contains(expected), "{expected}：{error}");
         }
+    }
+
+    #[test]
+    fn a_blank_secret_file_is_rejected_and_omitting_both_makes_a_public_client() {
+        let dir = tempfile::tempdir().unwrap();
+        for blank in ["", "  \n\t "] {
+            std::fs::write(dir.path().join("empty"), blank).unwrap();
+            let text = EXAMPLE.replace(r#"client_secret = " s3cret ""#, r#"client_secret_file = "empty""#);
+            let error = LoginConfig::parse(&text, dir.path()).unwrap_err().to_string();
+            assert!(error.contains("oidc.client_secret_file"), "{error}");
+        }
+        let public = EXAMPLE.replace("client_secret = \" s3cret \"\n", "");
+        let config = LoginConfig::parse(&public, Path::new(".")).unwrap();
+        assert_eq!(config.oidc.client_secret, None);
     }
 
     #[test]

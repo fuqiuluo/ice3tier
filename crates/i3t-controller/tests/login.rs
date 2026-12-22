@@ -511,6 +511,38 @@ async fn requests_are_limited_per_address_and_a_trusted_proxy_names_the_client()
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn poll_and_cancel_are_limited_per_address() {
+    let setup = setup_with("trusted_proxies = [\"127.0.0.1\"]\n").await;
+    let poll_url = format!("{}/login/v1/poll", setup.url);
+    let cancel_url = format!("{}/login/v1/cancel", setup.url);
+    let (poll_first, poll_other, cancel_first, cancel_other) = blocking(move || {
+        let agent = ureq::Agent::config_builder().http_status_as_error(false).build().new_agent();
+        let send = |url: &str, client: &str, index: usize| {
+            agent
+                .post(url)
+                .header("Authorization", &format!("Bearer bogus-{index}"))
+                .header("X-Forwarded-For", client)
+                .send_empty()
+                .unwrap()
+                .status()
+                .as_u16()
+        };
+        let poll_first: Vec<u16> = (0..301).map(|index| send(&poll_url, "203.0.113.21", index)).collect();
+        let poll_other = send(&poll_url, "203.0.113.22", 0);
+        let cancel_first: Vec<u16> = (0..61).map(|index| send(&cancel_url, "203.0.113.31", index)).collect();
+        let cancel_other = send(&cancel_url, "203.0.113.32", 0);
+        (poll_first, poll_other, cancel_first, cancel_other)
+    })
+    .await;
+    assert!(poll_first[..300].iter().all(|status| *status == 404), "{poll_first:?}");
+    assert_eq!(poll_first[300], 429, "同一来源随机轮询秘密超限时按来源限速");
+    assert_eq!(poll_other, 404, "别的来源不受影响");
+    assert!(cancel_first[..60].iter().all(|status| *status == 404), "{cancel_first:?}");
+    assert_eq!(cancel_first[60], 429, "同一来源随机取消秘密超限时按来源限速");
+    assert_eq!(cancel_other, 404, "别的来源不受影响");
+}
+
 async fn issue_for_recovery(setup: &Setup, node: &Node) -> (EnrollToken, [u8; 32]) {
     let request = start(setup, node).await;
     let mut browser = Browser::new(&setup.url);

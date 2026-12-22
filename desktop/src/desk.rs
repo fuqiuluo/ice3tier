@@ -183,6 +183,13 @@ impl Desk {
         cx.notify();
     }
 
+    /// 显示一条出错提示，留到下一件事开始或被关掉。
+    pub fn error(&mut self, text: String, cx: &mut Context<Self>) {
+        self.fading = None;
+        self.notice = Some(Notice::Error(text));
+        cx.notify();
+    }
+
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.notice = None;
         cx.notify();
