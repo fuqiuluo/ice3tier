@@ -379,101 +379,57 @@ mod tests {
     }
 
     #[test]
-    fn upgrading_legacy_logins_keeps_completed_enrollments_and_withdraws_ambiguous_grants() {
+    fn upgrading_from_0004_preserves_manual_tokens_and_enforces_login_constraints() {
         let scratch = Scratch::new();
-        let store = Store::prepare(&scratch.database(), &schema::MIGRATIONS[..5], Missing::Create).unwrap();
+        let store = Store::prepare(&scratch.database(), &schema::MIGRATIONS[..4], Missing::Create).unwrap();
         let network = store.insert_network(&fixtures::home()).unwrap();
-        let mut ids = Vec::new();
-        for (seed, code) in [(1, "BCDFGHJK"), (2, "CDFGHJKL"), (3, "DFGHJKLM")] {
-            let id = store.insert_login(&new(seed, code)).unwrap();
-            ids.push(id);
-            store
-                .execute(
-                    "UPDATE login_requests SET state = $1, network_id = $2, decided_at = 150 WHERE id = $3",
-                    &[&Json(LoginState::Approved), &SqlNetwork(network), &Int(id)],
-                )
-                .unwrap();
-            if seed == 3 {
-                continue;
-            }
-            let token = insert_login_token(&store, network, id, seed);
-            store.execute("UPDATE login_requests SET token_id = $1 WHERE id = $2", &[&Int(token), &Int(id)]).unwrap();
-            if seed == 1 {
-                store.consume_token(token, 180).unwrap();
-            }
-        }
+        let manual: u32 = store
+            .insert(
+                "INSERT INTO enroll_tokens (network_id, secret_hash, prefix, created_at, expires_at)
+                 VALUES ($1, $2, 'i3t-manual', 100, 900)
+                 RETURNING id",
+                &[&SqlNetwork(network), &Blob([9; DIGEST_LEN])],
+            )
+            .unwrap();
         drop(store);
-        let store = Store::open(&scratch.database()).unwrap();
-        let joined = store.login(ids[0]).unwrap().unwrap();
-        assert_eq!((joined.state, joined.issued_at, joined.joined_at), (LoginState::Joined, Some(160), Some(180)));
-        assert_eq!(joined.ended_at, joined.joined_at);
-        for id in &ids[1..] {
-            let withdrawn = store.login(*id).unwrap().unwrap();
-            assert_eq!((withdrawn.state, withdrawn.token), (LoginState::Withdrawn, None));
-            assert_eq!(withdrawn.decided_at, Some(150));
-            assert_eq!((withdrawn.issued_at, withdrawn.ended_at), (None, None), "旧库里没有保留签发和收回时间");
-        }
-        assert_eq!(store.tokens(network).unwrap().len(), 1);
-    }
 
-    #[test]
-    fn upgrading_0006_separates_known_end_times_and_preserves_live_grants() {
-        use LoginState::{Approved, Cancelled, Denied, Expired, Issued, Joined, Withdrawn};
-        let scratch = Scratch::new();
-        let store = Store::prepare(&scratch.database(), &schema::MIGRATIONS[..6], Missing::Create).unwrap();
-        let network = store.insert_network(&fixtures::home()).unwrap();
+        let store = Store::open(&scratch.database()).unwrap();
+        let existing = store.token(manual).unwrap().unwrap();
+        assert_eq!((existing.state, existing.expected_key, existing.login), (TokenState::Pending, None, None));
+
+        let first = store.insert_login(&new(1, "BCDFGHJK")).unwrap();
+        let second =
+            store.insert_login(&NewLogin { poll_hash: [2; DIGEST_LEN], user_code: "CDFGHJKL".into(), ..new(1, "BCDFGHJK") }).unwrap();
         let target = LoginTarget { network, name: "office".into(), groups: vec![] };
-        let mut cases = Vec::new();
-        for (seed, state, decision, end) in [
-            (1, Joined, Some(150), Some(180)),
-            (2, Cancelled, None, Some(170)),
-            (3, Withdrawn, None, Some(170)),
-            (4, Denied, Some(150), Some(150)),
-            (5, Expired, Some(150), Some(760)),
-            (6, Approved, Some(150), None),
-            (7, Issued, Some(150), None),
-        ] {
-            let id = store.insert_login(&new(seed, "BCDFGHJK")).unwrap();
-            let scope = (state != Denied).then_some(&target);
-            // 0006 的取消、收回会把决定时间覆盖成 170；旧的批准时间 150 已经丢失。
-            let old_time = if matches!(state, Cancelled | Withdrawn) { 170_i64 } else { 150 };
-            store
-                .execute(
-                    "UPDATE login_requests SET state = $2, network_id = $3, target = $4, identity = $5, decided_at = $6, expires_at = 760
-                 WHERE id = $1",
-                    &[&Int(id), &Json(state), &scope.map(|t| SqlNetwork(t.network)), &scope.map(Json), &Json(alice()), &old_time],
-                )
-                .unwrap();
-            let token = matches!(state, Issued | Joined).then(|| insert_login_token(&store, network, id, seed));
-            if let Some(token) = token {
-                store.execute("UPDATE login_requests SET token_id = $1, issued_at = 160 WHERE id = $2", &[&Int(token), &Int(id)]).unwrap();
-                if state == Joined {
-                    store.consume_token(token, 180).unwrap();
-                    store.execute("UPDATE login_requests SET joined_at = 180 WHERE id = $1", &[&Int(id)]).unwrap();
-                }
-            }
-            cases.push((id, state, decision, end, token));
-        }
-        drop(store);
+        assert!(store.decide_login(first, 150, &alice(), Some(&target), 270).unwrap());
+        assert!(store.decide_login(second, 155, &alice(), Some(&target), 275).is_err(), "同一公钥只能有一份有效授权");
 
-        let store = Store::open(&scratch.database()).unwrap();
-        for (id, state, decision, end, token) in cases {
-            let record = store.login(id).unwrap().unwrap();
-            assert_eq!((record.state, record.decided_at, record.ended_at), (state, decision, end));
-            assert_eq!((record.token, record.issued_at, record.joined_at), (token, token.map(|_| 160), (state == Joined).then_some(180)));
-            if matches!(state, Approved | Issued) {
-                assert_eq!(record.target.as_ref(), Some(&target));
-                assert_eq!(record.identity, Some(alice()));
-                let token = token.unwrap_or_else(|| {
-                    let token = insert_login_token(&store, network, id, 6);
-                    store.issue_login(id, token, 160).unwrap();
-                    token
-                });
-                store.consume_token(token, 220).unwrap();
-                store.join_login(id, token, 220).unwrap();
-                assert_eq!(store.login(id).unwrap().unwrap().ended_at, Some(220));
-            }
-        }
+        let token = insert_login_token(&store, network, first, 1);
+        store.issue_login(first, token, 160).unwrap();
+        assert!(
+            store
+                .insert_token(&NewToken {
+                    network,
+                    secret_hash: [3; DIGEST_LEN],
+                    prefix: String::new(),
+                    created_at: 165,
+                    expires_at: 270,
+                    groups: Default::default(),
+                    virtual_ip: None,
+                    successor_of: None,
+                    expected_key: Some(fixtures::key(1)),
+                    login: Some(first),
+                })
+                .is_err(),
+            "每个申请只能关联一张令牌"
+        );
+        store.consume_token(token, 180).unwrap();
+        store.join_login(first, token, 180).unwrap();
+        let joined = store.login(first).unwrap().unwrap();
+        assert_eq!(
+            (joined.state, joined.decided_at, joined.issued_at, joined.joined_at, joined.ended_at),
+            (LoginState::Joined, Some(150), Some(160), Some(180), Some(180))
+        );
     }
 
     #[test]
