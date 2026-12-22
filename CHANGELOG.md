@@ -2,6 +2,17 @@
 
 The node, the controller, the command line and the web UI share one version number.
 
+## 0.2.6 (2026-12-22)
+
+- **New: add devices by signing in through the browser.** With a self-hosted controller connected to an OIDC identity provider (Keycloak, Authentik, Google, Microsoft Entra ID and others), a device joins a network once someone signs in and approves it in the browser. There is no enrollment token to copy.
+  - Device: run `i3t login --controller https://join.example.com`, or enter the join address in the desktop app and click "Sign in with browser". On a machine without a browser, add `--no-browser` and enter the code it shows on another computer. `--can-relay` and `--can-exit` work as with `i3t join`.
+  - Controller: off by default. Turn it on with `--login-config <file>` or `I3T_LOGIN_CONFIG`. The file names the identity provider and who may add devices to which networks and groups. The join entrance has its own port, separate from the admin API and the web UI, and speaks plain HTTP: put an HTTPS reverse proxy in front of it. Setup, rules and troubleshooting are in "Add devices by signing in through the browser" in the documentation.
+  - An approval is bound to the key of the device it was given for. Registration must finish within two minutes of the approval. Signing in grants no admin rights on the controller.
+  - If the connection drops or the node program restarts while a device is registering, the node program checks the result with the controller before it accepts another join or leave.
+  - Requests are in the operation log and in `GET /api/v1/logins`; `POST /api/v1/logins/<id>/cancel` cancels one. The web UI has no page for them yet.
+- `i3t join` tries once more with the same token when the controller's answer is lost.
+- The controller adds a table to its database when it starts, and older controllers cannot open the database after that: back it up before upgrading. Enrollment tokens and nodes on 0.2.5 keep working; browser sign-in needs this version on both the controller and the device.
+
 ## 0.2.5 (2026-12-19)
 
 - Fixed: transparent traffic forwarded through a company exit now counts toward exit usage, node `tx_bytes`/`rx_bytes`, per-exit client observations, controller traffic charts and node Prometheus `/metrics` (`i3t_exit_bytes_total` and `i3t_exit_observed_bytes_total`), rather than only charging the exit quota.
