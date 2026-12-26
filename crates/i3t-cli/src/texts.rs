@@ -235,6 +235,10 @@ pub struct Ui {
     pub start_runtime: &'static str,
     pub setting_set: fn(&str, &str) -> String,
     pub declare_hint: &'static str,
+    /// `i3t set exit-control on` 之后说的话。
+    pub exit_control_hint: &'static str,
+    /// 在本机选了出口，controller 选出口的许可跟着收回了。
+    pub exit_control_off: &'static str,
     /// `can-forward` 照收、不起作用时说的话。
     pub forward_by_admin: &'static str,
     /// 执行 `i3t set profile` 后的提示：controller 已为该节点指定其他性能档位，本地配置项当前不会生效。
@@ -550,6 +554,8 @@ static ZH: Texts = Texts {
         start_runtime: "启动运行时",
         setting_set: |setting, state| format!("{setting} 已设为 {state}"),
         declare_hint: "声明本身不会启用该角色，需由管理员在 WebUI 中启用。",
+        exit_control_hint: "网络的管理员现在可以在 controller 上替这台设备选出口，这台设备的全部流量走哪里由他决定。在本机执行 i3t set exit-node 或 exit-mode 就收回；离开或更换网络时也收回。",
+        exit_control_off: "这台设备原来由 controller 选出口，现在以本机的选择为准，exit-control 已关闭。要交还给 controller，执行 i3t set exit-control on",
         forward_by_admin: "端口转发目标无需在本机声明，由管理员启用（i3tctl node set <节点> --forward-target on）。此项未作修改。",
         profile_chosen: |profile| format!("controller 已为本节点指定性能档位 {profile}，将以该档位为准。"),
         ping_summary: |sent, received, min, avg, max| {
@@ -926,6 +932,8 @@ static EN: Texts = Texts {
         start_runtime: "Starting the runtime",
         setting_set: |setting, state| format!("{setting} set to {state}"),
         declare_hint: "Declaring enables nothing: an admin enables it in the WebUI.",
+        exit_control_hint: "The network's admin can now choose this device's exit on the controller, and with it where all of this device's traffic goes. i3t set exit-node or exit-mode on this device takes that back, and so does leaving or changing the network.",
+        exit_control_off: "The controller chose this device's exit until now. The choice made here counts instead, and exit-control is off. To let the controller choose again, run i3t set exit-control on",
         forward_by_admin: "A port forward target isn't declared here: an admin switches it on (i3tctl node set <node> --forward-target on). Nothing changed.",
         profile_chosen: |profile| format!("The controller chose {profile} for this node; that one applies."),
         ping_summary: |sent, received, min, avg, max| {

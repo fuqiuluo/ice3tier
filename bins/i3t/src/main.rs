@@ -235,7 +235,7 @@ fn command(lang: Lang) -> clap::Command {
         .mut_subcommand("set", |sub| {
             sub.about(h.set)
                 .mut_arg("setting", |arg| {
-                    arg.value_name("can-exit|can-relay|relay-address|throughput-tests|profile|network|exit-node|exit-mode|exit-allow-lan|exit-dns|firewall|mtu|offload|lane-pool")
+                    arg.value_name("can-exit|can-relay|relay-address|throughput-tests|profile|network|exit-node|exit-mode|exit-allow-lan|exit-dns|exit-control|firewall|mtu|offload|lane-pool")
                 })
                 .mut_arg("value", |arg| arg.value_name("on|off|low-footprint|balanced|high-throughput|IP:PORT|576-1500|0-64"))
         })

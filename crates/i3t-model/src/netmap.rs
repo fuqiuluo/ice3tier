@@ -73,6 +73,63 @@ pub struct Internet {
     /// 它和 controller 断开不代表数据面断开。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offline: Vec<NodeId>,
+    /// controller 替本节点定的出口，只有本机打开了 `i3t set exit-control` 才起作用。没有这一项就是 controller 不管：
+    /// 现在选着什么就还是什么，本机的命令照常。它和授权同属一个版本（`revision`、`tag`）：改它要出新版本，
+    /// 节点拒绝那一版授权时连它一起拒绝。旧版本的 controller 不发。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned: Option<ExitAssignment>,
+}
+
+/// controller 替一个节点定的出口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct ExitAssignment {
+    /// 经哪个网关。只有明确写了 null 且方式受支持时才能关闭出口。
+    pub gateway: Option<NodeId>,
+    pub mode: ExitMode,
+}
+
+impl<'de> Deserialize<'de> for ExitAssignment {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // 旧 controller 不发 assigned。发了就要写全，缺字段时保留本机配置和快照中的其他内容。
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Complete {
+                // 让 serde 区分缺少 gateway 和显式的 null。
+                #[serde(deserialize_with = "Option::deserialize")]
+                gateway: Option<NodeId>,
+                mode: ExitMode,
+            },
+            Unsupported(serde::de::IgnoredAny),
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Complete { gateway, mode } => Self { gateway, mode },
+            Wire::Unsupported(_) => Self { gateway: None, mode: ExitMode::Unknown },
+        })
+    }
+}
+
+/// 经公司出口的是全部流量，还是只有公司网段和公司域名。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitMode {
+    #[default]
+    Full,
+    Subnets,
+    /// 较新版本的 controller 定的未知方式：不能照着做，也不能因此读不出整份 netmap。
+    #[serde(other)]
+    Unknown,
+}
+
+impl ExitMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Subnets => "subnets",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,10 +164,11 @@ fn is_zero(value: &u64) -> bool {
 
 impl Internet {
     fn is_empty(&self) -> bool {
-        self.revision == 0 && !self.grants_anything()
+        self.revision == 0 && self.assigned.is_none() && !self.grants_anything()
     }
 
     /// 里面有授权：能选的网关、能用本机的客户端，或者跟着它们下发的 DNS 和网段。
+    /// `assigned` 只是从授权里挑一个，本身不授权什么，不算在内。
     #[must_use]
     pub fn grants_anything(&self) -> bool {
         !(self.gateways.is_empty() && self.clients.is_empty() && self.dns.is_empty() && self.policies.is_empty())
@@ -134,13 +192,13 @@ impl Netmap {
             && internet == &old.internet
     }
 
-    /// 只比较公司出口的有效授权。对端身份包括公钥和虚拟地址，普通 ACL、在线状态和临时端点均不参与。
+    /// 只比较公司出口的有效授权和 controller 定的出口。对端身份包括公钥和虚拟地址，普通 ACL、在线状态和临时端点均不参与。
     /// 只有 controller 算它、拿它判断内容变没变：节点手上的是 controller 签发的 [`Internet::tag`]，所以算法以后可以改。
     #[must_use]
     pub fn internet_digest(&self) -> Option<[u8; 32]> {
-        let Internet { gateways, clients, dns, policies, .. } = &self.internet;
+        let Internet { gateways, clients, dns, policies, assigned, .. } = &self.internet;
         let role = self.me.exit.as_ref().filter(|role| !clients.is_empty() || role.has_internet_policy());
-        if gateways.is_empty() && clients.is_empty() && role.is_none() && dns.is_empty() && policies.is_empty() {
+        if gateways.is_empty() && clients.is_empty() && role.is_none() && dns.is_empty() && policies.is_empty() && assigned.is_none() {
             return None;
         }
         let ids: BTreeSet<_> = gateways.iter().chain(clients).copied().collect();
@@ -156,7 +214,12 @@ impl Netmap {
             )
         });
         let policy = (self.me.id, self.me.virtual_ip, self.network.cidr, gateways, clients, dns, policies, peers, gateway);
-        let bytes = serde_json::to_vec(&policy).expect("公司出口策略只含可序列化的值");
+        // 没有定出口时算出来的和没有这一项的版本一样：controller 升级后内容没变，不用给每个节点出新版本。
+        let bytes = match assigned {
+            Some(assigned) => serde_json::to_vec(&(policy, assigned)),
+            None => serde_json::to_vec(&policy),
+        };
+        let bytes = bytes.expect("公司出口策略只含可序列化的值");
         Some(digest::digest(&digest::SHA256, &bytes).as_ref().try_into().expect("SHA-256 的输出是 32 字节"))
     }
 
@@ -1224,6 +1287,54 @@ mod tests {
         changed(&mut map, |m| m.me.exit = Some(ExitRole { internet_interface: Some("eth1".into()), ..ExitRole::default() }));
         changed(&mut map, |m| m.me.exit.as_mut().unwrap().ports = Some(vec![53]));
         changed(&mut map, |m| m.me.exit.as_mut().unwrap().internet_interface = Some("eth2".into()));
+    }
+
+    #[test]
+    fn an_assigned_exit_belongs_to_the_revision_and_is_absent_from_older_controllers() {
+        let mut map = minimal();
+        assert_eq!(map.internet.assigned, None, "旧的 controller 不发：不管");
+        let gateway = map.peers[0].id;
+        map.internet = Internet { revision: 7, tag: "issued".into(), gateways: vec![gateway], ..Internet::default() };
+        assert!(serde_json::to_value(&map).unwrap()["internet"].get("assigned").is_none(), "没有的时候不写");
+        // 0.2.6 对同一份授权算出来的值。它变了，升级后的 controller 会给所有节点出一次新版本。
+        let granted = map.internet_digest().unwrap();
+        let hex: String = granted.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, "f6795991a779c840472af52a112b19693dfaee71ebbc1316f7883c479d452068");
+
+        let parse = |assigned: serde_json::Value| {
+            let mut json = serde_json::to_value(&map).unwrap();
+            json["internet"]["assigned"] = assigned;
+            serde_json::from_value::<Netmap>(json).unwrap()
+        };
+        let full = parse(serde_json::json!({ "gateway": 2, "mode": "full" }));
+        assert_eq!(full.internet.assigned, Some(ExitAssignment { gateway: Some(gateway), mode: ExitMode::Full }));
+        let off = parse(serde_json::json!({ "gateway": null, "mode": "subnets" }));
+        assert_eq!(off.internet.assigned, Some(ExitAssignment { gateway: None, mode: ExitMode::Subnets }));
+        assert_eq!(serde_json::to_value(&off).unwrap()["internet"]["assigned"], serde_json::json!({ "gateway": null, "mode": "subnets" }));
+        let newer = parse(serde_json::json!({ "gateway": 2, "mode": "per_app", "since": 1 }));
+        assert_eq!(newer.internet.assigned.unwrap().mode, ExitMode::Unknown, "不认识的方式不让整份 netmap 读不出来");
+        for incomplete in [
+            serde_json::json!({}),
+            serde_json::json!({ "mode": "full" }),
+            serde_json::json!({ "gateway": 2 }),
+            serde_json::json!({ "gateway": null }),
+            serde_json::json!({ "gateway": null, "mode": "per_app" }),
+            serde_json::json!({ "gateway": 2, "mode": null }),
+        ] {
+            let snapshot = parse(incomplete);
+            assert_eq!(snapshot.internet.assigned.unwrap().mode, ExitMode::Unknown);
+            assert_eq!(snapshot.internet.gateways, map.internet.gateways);
+            assert_eq!(serde_json::from_slice::<Netmap>(&serde_json::to_vec(&snapshot).unwrap()).unwrap(), snapshot);
+        }
+        assert_eq!(parse(serde_json::Value::Null).internet.assigned, None);
+        let digests: BTreeSet<_> = [&map, &full, &off, &newer].iter().map(|map| map.internet_digest().unwrap()).collect();
+        assert_eq!(digests.len(), 4, "定了哪个出口也算内容");
+
+        let mut only = minimal();
+        only.internet.assigned = Some(ExitAssignment::default());
+        assert!(!only.internet.grants_anything(), "它本身不授权什么");
+        assert!(only.internet_digest().is_some(), "没有版本的不能当作没有内容");
+        assert!(serde_json::to_value(&only).unwrap().get("internet").is_some());
     }
 
     #[test]

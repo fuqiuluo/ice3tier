@@ -39,6 +39,9 @@ use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::control::ExitProblem;
+use crate::netmap::ExitAssignment;
+
 pub mod live;
 
 pub use live::{
@@ -328,6 +331,15 @@ pub struct Settings {
     /// 经出口的路由和放行已经配好。网卡装着但还没配好时为假：这时业务流量仍被阻断，巡检在接着配。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exit_routed: bool,
+    /// controller 可以替这台设备选出口。老 Core 没有这一项，读成不可以。
+    #[serde(default)]
+    pub exit_control: bool,
+    /// controller 定的出口。只有 `exit_control` 开着时才有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_assigned: Option<ExitAssignment>,
+    /// 它为什么还没有起作用；已经照着做了、或者还没来得及做时没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_problem: Option<ExitProblem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_interface: Option<String>,
     #[serde(default)]
@@ -366,6 +378,9 @@ pub struct SetResult {
     /// 节点为这次修改重启了。节点没有在运行时（停着、没加入）不用重启，下次启动就按新的来。
     #[serde(default)]
     pub restarted: bool,
+    /// 这次在本机上选了出口，controller 因此不能再替这台设备选（`exit-control` 跟着关上了）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exit_control_off: bool,
 }
 
 /// 方法 `join` 的参数。

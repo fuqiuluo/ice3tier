@@ -90,6 +90,8 @@ pub(crate) struct Rpc {
     pub(crate) already_joined: &'static str,
     /// 公司模式的直出阻断还开着（或者还在清理），这件事做不了：[`crate::vnet::Locked`] 里说了每一样为什么。
     pub(crate) exit_locked: fn(Locked) -> &'static str,
+    /// 还没有加入网络，谈不上让它的 controller 选出口。
+    pub(crate) exit_control_unjoined: &'static str,
     /// 静态模式（`i3t run --static`）下没有 controller。
     pub(crate) fixed_netmap: &'static str,
     pub(crate) no_changes: &'static str,
@@ -139,7 +141,7 @@ static ZH: Texts = Texts {
     same_proxy_address: |addr| format!("proxy.socks5 与 proxy.http 不能使用相同地址 {addr}"),
     unknown_setting: |other| {
         format!(
-            "未知设置项 {other}：支持 can-exit、can-relay、relay-address、throughput-tests、profile、network、exit-node、exit-dns、firewall、mtu、offload、lane-pool"
+            "未知设置项 {other}：支持 can-exit、can-relay、relay-address、throughput-tests、profile、network、exit-node、exit-mode、exit-allow-lan、exit-dns、exit-control、firewall、mtu、offload、lane-pool"
         )
     },
     not_a_switch: |other| format!("\"{other}\" 不是有效的开关值：请填写 on 或 off"),
@@ -223,6 +225,7 @@ static ZH: Texts = Texts {
                 "公司模式的直出阻断还开着（或者还在清理），解除它要用这个服务。先执行 i3t set exit-node off，成功之后再卸载"
             }
         },
+        exit_control_unjoined: "这台机器还没有加入网络。让 controller 选出口的许可只对一个网络算数：先加入，再执行 i3t set exit-control on",
         fixed_netmap: "这个节点用的是文件里的 netmap（i3t run --static），没有 controller，谈不上加入和离开",
         no_changes: "没有要改的设置",
         listed_role: "[local] 里只能列出 reader 和 operator",
@@ -260,7 +263,7 @@ static EN: Texts = Texts {
     same_proxy_address: |addr| format!("proxy.socks5 and proxy.http can't share the address {addr}"),
     unknown_setting: |other| {
         format!(
-            "No setting {other}: possible values: can-exit, can-relay, relay-address, throughput-tests, profile, network, exit-node, exit-dns, firewall, mtu, offload, lane-pool"
+            "No setting {other}: possible values: can-exit, can-relay, relay-address, throughput-tests, profile, network, exit-node, exit-mode, exit-allow-lan, exit-dns, exit-control, firewall, mtu, offload, lane-pool"
         )
     },
     not_a_switch: |other| format!("\"{other}\" isn't a switch value: write on or off"),
@@ -362,6 +365,7 @@ static EN: Texts = Texts {
                 "Company mode still blocks direct traffic (or is still removing the block), and lifting it needs this service. Run i3t set exit-node off successfully first"
             }
         },
+        exit_control_unjoined: "This machine has not joined a network. Letting the controller choose the exit counts for one network only: join it first, then run i3t set exit-control on",
         fixed_netmap: "This node takes its netmap from a file (i3t run --static): there is no controller to join or leave",
         no_changes: "No setting to change",
         listed_role: "Only reader and operator can be listed in [local]",
@@ -421,6 +425,9 @@ enabled = true
 # Linux、macOS 和 Windows 客户端出差办公。授权后可执行 i3t set exit-node 2，改成 off 才恢复本地出口。节点停止后仍阻断直出。
 # exit_node = 2
 # exit_dns = "1.1.1.1"  # 换成公司允许的公网 IPv4 解析器
+# 允许网络的管理员在 controller 上替这台设备选出口。默认不允许：选出口的人能决定这台设备的全部流量走哪里。
+# i3t set exit-control on 打开；在本机执行 i3t set exit-node 或 exit-mode 就收回，换网络时也收回。
+# exit_control = true
 # 防火墙：放行经虚拟网卡入站的流量，丢弃经其他网卡入站但源地址属于虚拟地址段的流量（Linux），放行虚拟地址段（Windows）。
 # 设为 false（i3t set firewall off）时程序不修改任何防火墙规则，虚拟网卡流量由本机防火墙自行管理。
 firewall = true
@@ -508,6 +515,10 @@ enabled = true
 # Company exit on Linux, macOS and Windows. Use i3t set exit-node 2 when authorized. Direct traffic stays blocked until exit-node off.
 # exit_node = 2
 # exit_dns = "1.1.1.1"  # Replace with an approved public IPv4 resolver
+# Let the network's admin choose this device's exit on the controller. Off by default: whoever chooses the exit decides where all
+# of this device's traffic goes. i3t set exit-control on allows it; i3t set exit-node or exit-mode on this device takes it back,
+# and so does changing networks.
+# exit_control = true
 # Firewall: accept what arrives on the adapter and drop packets claiming the virtual range from other interfaces (Linux),
 # accept the virtual range (Windows). false (i3t set firewall off) makes the program touch no rules at all.
 firewall = true

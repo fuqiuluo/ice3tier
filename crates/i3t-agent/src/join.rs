@@ -47,7 +47,7 @@ impl PendingEnrollment {
             return Err(JoinRefusal::Rejected(crate::texts::texts().enroll_wrong_device.to_owned()).into());
         };
         let config = join_config(state, self.options)?;
-        let request = ToController::ResolveEnrollment { operation: self.operation, hello: hello(&config, program) };
+        let request = ToController::ResolveEnrollment { operation: self.operation, hello: first_hello(&config, program) };
         let outcome = control::enrollment_exchange(&self.controller, &key, request, || Ok(())).await;
         self.finish(state, &config, outcome)
     }
@@ -89,7 +89,7 @@ pub(crate) async fn enroll(state: &StateDir, token: EnrollToken, options: JoinOp
     let key = state.key_or_generate()?;
     let controller = ControllerInfo { address: token.controller, key: token.key };
     let config = join_config(state, options)?;
-    let hello = hello(&config, program);
+    let hello = first_hello(&config, program);
     if let Some(device) = token.expected_key {
         if key.public() != device {
             return Err(JoinRefusal::Rejected(crate::texts::texts().enroll_wrong_device.to_owned()).into());
@@ -131,11 +131,13 @@ fn persist(
         Config::set_declared(&config_path, capability, true)?;
     }
     // 同一网络关闭后保留的解析器和访问偏好不能带入新网络，节点编号也仅在原 controller 内有效。
+    // 让 controller 选出口的许可是给原来那个网络的管理员的。
     let defaults = crate::config::Network::default();
     if config.network.exit_node.is_some()
         || config.network.exit_dns.is_some()
         || config.network.exit_mode != defaults.exit_mode
         || config.network.exit_allow_lan != defaults.exit_allow_lan
+        || config.network.exit_control
     {
         Config::apply(
             &config_path,
@@ -144,10 +146,18 @@ fn persist(
                 Change::ExitDns(None),
                 Change::ExitMode(defaults.exit_mode),
                 Change::ExitAllowLan(defaults.exit_allow_lan),
+                Change::ExitControl(false),
             ],
         )?;
     }
     state.save_snapshot(controller, device, netmap, operation)
+}
+
+/// 注册时的自我介绍。配置里还留着的选出口的许可是给上一个网络的（注册成功后由 [`persist`] 去掉），不能报给这一个。
+fn first_hello(config: &Config, program: &Program) -> Hello {
+    let mut hello = hello(config, program);
+    hello.declared.exit_control = false;
+    hello
 }
 
 /// 这个节点现在的自我介绍。
@@ -163,6 +173,7 @@ pub fn hello(config: &Config, program: &Program) -> Hello {
                 && config.network.exit_node.is_none()
                 && config.network.enabled
                 && config.network.firewall,
+            exit_control: config.network.exit_control,
             ..config.declare.into()
         },
         port: config.port,
@@ -241,7 +252,8 @@ mod tests {
         let token = token_for(&controller);
         let server = tokio::spawn(async move {
             let (mut stream, _) = controller.accept().await;
-            let ToController::Enroll { .. } = expect(&mut stream).await else { panic!("第一条消息不是 enroll") };
+            let ToController::Enroll { hello, .. } = expect(&mut stream).await else { panic!("第一条消息不是 enroll") };
+            assert!(!hello.declared.exit_control, "许可给的是上一个网络");
             write_message(&mut stream, &ToNode::Snapshot(Box::new(netmap(1)))).await.unwrap();
             let _: ToController = expect(&mut stream).await;
         });
@@ -250,11 +262,13 @@ mod tests {
         let state = StateDir::open(dir.path()).unwrap();
         std::fs::write(
             state.config_path(),
-            "[network]\nexit_node = 2\nexit_dns = '11.22.33.44'\nexit_mode = 'subnets'\nexit_allow_lan = false\n",
+            "[network]\nexit_node = 2\nexit_dns = '11.22.33.44'\nexit_mode = 'subnets'\nexit_allow_lan = false\nexit_control = true\n",
         )
         .unwrap();
         Config::apply(&state.config_path(), &[Change::ExitNode(None)]).unwrap();
-        assert!(Config::load(&state.config_path()).unwrap().network.exit_dns.is_some(), "exit-node off 留着解析器");
+        let kept = Config::load(&state.config_path()).unwrap();
+        assert!(kept.network.exit_dns.is_some(), "exit-node off 留着解析器");
+        assert!(super::hello(&kept, &program()).declared.exit_control, "在原来的网络里照常报给 controller");
         state.forget_network().unwrap();
         join(&state, &token, JoinOptions::default(), &program()).await.unwrap();
         server.await.unwrap();

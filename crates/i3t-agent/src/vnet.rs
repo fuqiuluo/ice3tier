@@ -24,11 +24,11 @@ use std::time::Duration;
 use i3t_access::{Claim, OwnListener, OwnListeners};
 use i3t_conn::Endpoint;
 use i3t_model::Netmap;
-use i3t_model::control::{Firewall, NameService, RuleState, VnetCause, VnetReport, VnetState};
+use i3t_model::control::{ExitProblem, Firewall, NameService, RuleState, VnetCause, VnetReport, VnetState};
 use i3t_model::netmap::ForwardProtocol;
 use i3t_vnet::device::{DeviceError, DeviceSpec, Platform, Tun};
 use i3t_vnet::engine::{Counters, Engine, Gate, InternetFlows, InternetMode, Readiness, Stopped};
-use i3t_vnet::machine::{Shell, missing_privilege};
+use i3t_vnet::machine::Shell;
 use i3t_vnet::names::Names;
 use i3t_vnet::plan::Plan;
 use i3t_vnet::{CommandError, Program, legacy, overlap, setup};
@@ -40,18 +40,27 @@ use tokio::task::JoinHandle;
 use crate::config::Network;
 
 pub(crate) mod dns;
+mod obstacle;
+#[cfg(not(test))]
 mod ownership;
 mod selection;
+pub(crate) use obstacle::{Obstacle, selectable};
 pub(crate) use selection::{begin_release, prepare_internet, resume_switch, select_client};
 pub use selection::{recover, restore_client};
 
 pub(crate) const EXIT_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(all(any(target_os = "macos", windows), not(test)))]
 mod client {
     use super::{Ipv4Addr, Plan, Shell};
+    pub(super) use i3t_underlay::set_gateway_bypass as bypass;
     pub(super) use i3t_vnet::desktop::{disable, engage, protected, residual, route, set_scope, start_node, stop_node};
     use i3t_vnet::{CommandError, desktop};
+
+    /// 桌面端的规则按固定的名字认，没有别人会占的编号要先查。
+    pub(super) fn preflight(_: &mut Shell) -> Result<(), CommandError> {
+        Ok(())
+    }
 
     /// 桌面端的阻断不按网卡认路由。
     pub(super) fn protect(shell: &mut Shell, _: Option<&Plan>) -> Result<(), CommandError> {
@@ -63,11 +72,12 @@ mod client {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, test)))]
 mod client {
     use super::{Ipv4Addr, Plan, Shell};
     pub(super) use gateway::residual;
     use i3t_underlay::BYPASS_MARK;
+    pub(super) use i3t_underlay::set_gateway_bypass as bypass;
     use i3t_vnet::CommandError;
     use i3t_vnet::gateway::{self, ClientRules};
     use std::sync::{Mutex, MutexGuard};
@@ -77,6 +87,10 @@ mod client {
 
     fn rules() -> MutexGuard<'static, ClientRules> {
         RULES.lock().expect("client rules mutex poisoned")
+    }
+
+    pub(super) fn preflight(shell: &mut Shell) -> Result<(), CommandError> {
+        gateway::preflight(shell, BYPASS_MARK)
     }
 
     pub(super) fn protected(shell: &mut Shell) -> Result<bool, CommandError> {
@@ -113,6 +127,71 @@ mod client {
     pub(super) fn stop_node(_: &mut Shell) -> Result<(), CommandError> {
         Ok(())
     }
+}
+
+/// 测试里的系统。跑测试的可能就是开发用的机器，还可能有权限：不碰它的防火墙、路由和整台机器只有一把的锁，
+/// 只记着阻断装没装。
+#[cfg(test)]
+mod client {
+    use super::{CommandError, Ipv4Addr, Plan, Program, Shell};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    static ENGAGED: AtomicBool = AtomicBool::new(false);
+    /// 撤规则一直失败：解除停在一半。
+    pub(super) static STUCK: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn bypass(_: bool) {}
+    pub(super) fn preflight(_: &mut Shell) -> Result<(), CommandError> {
+        Ok(())
+    }
+    pub(super) fn set_scope(_: &i3t_vnet::ExitScope) {}
+    pub(super) fn engage(_: &mut Shell, _: &std::path::Path) -> Result<(), CommandError> {
+        ENGAGED.store(true, SeqCst);
+        Ok(())
+    }
+    pub(super) fn protect(_: &mut Shell, _: Option<&Plan>) -> Result<(), CommandError> {
+        ENGAGED.store(true, SeqCst);
+        Ok(())
+    }
+    pub(super) fn protected(_: &mut Shell) -> Result<bool, CommandError> {
+        Ok(ENGAGED.load(SeqCst))
+    }
+    pub(super) fn route(_: &mut Shell, _: &Plan, _: Option<Ipv4Addr>) -> Result<(), CommandError> {
+        Ok(())
+    }
+    pub(super) fn permit(_: &mut Shell, _: Option<(&Plan, Option<Ipv4Addr>)>) -> Result<(), CommandError> {
+        Ok(())
+    }
+    pub(super) fn disable(_: &mut Shell, _: &std::path::Path) -> Result<(), CommandError> {
+        if STUCK.load(SeqCst) {
+            return Err(CommandError::Io { program: Program::Route, detail: "stuck".to_owned() });
+        }
+        ENGAGED.store(false, SeqCst);
+        Ok(())
+    }
+    pub(super) fn residual(_: &mut Shell) -> Result<bool, CommandError> {
+        Ok(false)
+    }
+    pub(super) fn start_node(_: u16) -> Result<(), CommandError> {
+        Ok(())
+    }
+    pub(super) fn stop_node(_: &mut Shell) -> Result<(), CommandError> {
+        Ok(())
+    }
+}
+
+/// 见上面那个 `client`。
+#[cfg(test)]
+mod ownership {
+    pub(super) struct Lease;
+    pub(super) fn acquire() -> std::io::Result<Lease> {
+        Ok(Lease)
+    }
+}
+
+/// 装虚拟网卡还缺哪样权限。测试里总是缺：不管谁在跑，测试都不建网卡。
+fn missing_privilege() -> Option<&'static str> {
+    if cfg!(test) { Some("tests never touch the machine") } else { i3t_vnet::machine::missing_privilege() }
 }
 
 /// 装着、或者因为重叠或网卡坏了没装的时候，隔多久再查一次。读一遍网卡的地址（Linux 上再加一个 `ip` 命令），几毫秒的 CPU；
@@ -252,7 +331,7 @@ struct System;
 
 impl Backend for System {
     fn bypass(&mut self, on: bool) {
-        i3t_underlay::set_gateway_bypass(on);
+        client::bypass(on);
     }
     fn engage(&mut self, root: &std::path::Path) -> Result<(), CommandError> {
         client::engage(&mut Shell, root)
@@ -398,6 +477,18 @@ impl ClientLock {
         matches!(self.state, Protection::On)
     }
 
+    /// 现在在哪个阶段。`selected`：配置里选着出口。`protected`：确认了阻断在。
+    fn phase_of(&self, marker: Option<ExitLock>, selected: bool, protected: bool) -> Phase {
+        match marker {
+            Some(ExitLock::Releasing) => Phase::Releasing,
+            _ if matches!(self.phase, Phase::Review | Phase::Preparing | Phase::Finishing) => self.phase,
+            None if !selected && !self.on() => Phase::Off,
+            None => Phase::Review,
+            _ if protected => Phase::Protected,
+            _ => Phase::Arming,
+        }
+    }
+
     fn routed(&self) -> bool {
         self.on() && self.tunnel.as_ref().is_some_and(|tunnel| tunnel.ready.is_open())
     }
@@ -444,9 +535,12 @@ impl ClientLock {
         self.retry_gateway_cleanup()?;
         if let Protection::Releasing(root) = &self.state {
             let config = root.join("config.toml");
+            // 正常的关闭在写标记的同时已经改好了配置（[`begin_release`]）。配置里还选着出口，是那一步没做完，或者管理员
+            // 离线恢复：不知道是谁要关的，按本机的人要关的算，controller 的许可一起收回，不然它马上又会锁上。
             let cleared = crate::config::Config::load(&config).and_then(|cfg| {
                 if cfg.network.exit_node.is_some() {
-                    crate::config::Config::set(&config, crate::config::Change::ExitNode(None))?;
+                    use crate::config::Change;
+                    crate::config::Config::apply(&config, &[Change::ExitNode(None), Change::ExitControl(false)])?;
                 }
                 Ok(())
             });
@@ -641,16 +735,29 @@ pub(crate) fn client_status(state: &crate::state::StateDir) -> anyhow::Result<(c
             }
         }
     };
-    let phase = match marker {
-        Some(ExitLock::Releasing) => Phase::Releasing,
-        _ if matches!(lock.phase, Phase::Review | Phase::Preparing | Phase::Finishing) => lock.phase,
-        None if config.network.exit_node.is_none() && !lock.on() => Phase::Off,
-        None => Phase::Review,
-        _ if guard == Some(true) => Phase::Protected,
-        _ => Phase::Arming,
-    };
+    let phase = lock.phase_of(marker, config.network.exit_node.is_some(), guard == Some(true));
     let routed = phase == Phase::Protected && lock.routed();
     Ok((config, ClientStatus { phase: phase.as_str().to_owned(), guard, scope: lock.scope.clone().unwrap_or_default(), failure, routed }))
+}
+
+/// 和 [`client_status`] 里的阶段一样，只是阻断在不在按最近一次巡检算，不现去问系统：上报不能等系统命令。
+/// 锁正被别人拿着（巡检在等系统命令、正在切换）时是 `None`，这时沿用上一次的。
+pub(crate) fn client_phase(state: &crate::state::StateDir, selected: bool) -> Option<&'static str> {
+    let lock = LOCK.try_lock().ok()?;
+    Some(lock.phase_of(exit_lock(state.path()), selected, lock.on() && lock.verified).as_str())
+}
+
+/// 出口正停在一件没做完的事上：还在解除、切换没提交、等管理员核对。这时照着 controller 定的改不了，也不能说已经照着做了。
+pub(crate) fn unsettled(state: &crate::state::StateDir) -> Option<ExitProblem> {
+    let lock = client_lock();
+    if exit_lock(state.path()) == Some(ExitLock::Releasing) {
+        return Some(ExitProblem::Releasing);
+    }
+    match lock.phase {
+        Phase::Preparing => Some(ExitProblem::Switching),
+        Phase::Review => Some(ExitProblem::Review),
+        _ => None,
+    }
 }
 
 /// 公司模式的直出阻断（客户端这一端的锁）在哪个阶段。
@@ -739,7 +846,7 @@ pub(crate) async fn clean_leftovers(why: &'static str) {
 
 /// 清理原透明访问（Linux）进程异常终止后残留的配置：这些残留会导致虚拟网卡不可达。
 async fn remove_legacy() {
-    if Platform::CURRENT != Platform::Linux {
+    if Platform::CURRENT != Platform::Linux || cfg!(test) {
         return;
     }
     let removed = blocking(|shell| {
@@ -1369,6 +1476,37 @@ pub fn driver_path() -> Option<PathBuf> {
     DeviceSpec::new(Platform::CURRENT, Ipv4Addr::UNSPECIFIED, Ipv4Net::default(), std::env::current_exe().ok().as_deref()).driver
 }
 
+/// 给 Core 的测试用：阻断的状态整个进程只有一份，用它的测试一个一个来，各自从没上锁开始。
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{ClientLock, client, client_lock};
+    use std::sync::atomic::Ordering::SeqCst;
+
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    pub(crate) async fn alone() -> tokio::sync::MutexGuard<'static, ()> {
+        let alone = ONE_AT_A_TIME.lock().await;
+        release_is_stuck(false);
+        reset();
+        alone
+    }
+
+    /// 像刚启动的进程那样，从没上过锁。
+    pub(crate) fn reset() {
+        *client_lock() = ClientLock::new();
+    }
+
+    /// 系统撤不掉阻断的规则：解除停在 `releasing`，直到再调用一次放开。
+    pub(crate) fn release_is_stuck(stuck: bool) {
+        client::STUCK.store(stuck, SeqCst);
+    }
+
+    /// 停在等管理员核对的阶段。
+    pub(crate) fn needs_review() {
+        client_lock().phase = super::Phase::Review;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1521,6 +1659,21 @@ mod tests {
         restarted.maintain(&mut system).unwrap();
         assert_eq!(exit_lock(root.path()), None);
         assert_eq!(system.taken(), ["disable", "disable", "disable"]);
+    }
+
+    /// 解除做到一半断了，不知道是谁要关的，按本机的人要关的算：controller 的许可一起收回，不然它马上又会锁上。
+    /// 正常的关闭已经先改好了配置，许可留不留由那一步决定，收尾不碰它。
+    #[test]
+    fn a_release_that_finds_the_exit_still_selected_withdraws_the_permission_too() {
+        for (selected, kept) in [("exit_node = 5\n", false), ("", true)] {
+            let root = tempfile::tempdir().unwrap();
+            let config = root.path().join("config.toml");
+            std::fs::write(&config, format!("[network]\nexit_control = true\n{selected}")).unwrap();
+            let mut system = Fake::default();
+            ClientLock::new().resume_release(&mut system, root.path()).unwrap();
+            let network = crate::config::Config::load(&config).unwrap().network;
+            assert_eq!((network.exit_node, network.exit_control), (None, kept));
+        }
     }
 
     /// 待核查只冻结转发和解锁，阻断照常巡检。以前这个阶段巡检直接返回，重启后没人装规则，流量从本地网卡直出。

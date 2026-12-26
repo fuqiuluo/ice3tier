@@ -274,6 +274,8 @@ export interface Declared {
   internet_gateway?: boolean
   /** Linux 网关接受控制台选卡。 */
   internet_managed?: boolean
+  /** 设备的管理员允许 controller 替它选公司出口（`i3t set exit-control on`）。 */
+  exit_control?: boolean
   /** 0.1.11 起没有了：端口转发的目标改由管理员在界面上打开（`Node.forward_target`），不用节点声明。 */
   forward?: boolean
 }

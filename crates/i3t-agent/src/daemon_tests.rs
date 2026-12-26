@@ -1,6 +1,7 @@
 use i3t_local::{CallError, Client, Greeting};
-use i3t_model::control::{EnrollToken, ToController, ToNode};
+use i3t_model::control::{EnrollToken, ExitClientReport, Hello, ToController, ToNode};
 use i3t_model::local::{PingOutcome, parse_timestamp};
+use i3t_model::netmap::{ExitAssignment, ExitMode, ExitRole, GatewayPolicy, Internet, Peer};
 use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
 
@@ -8,7 +9,9 @@ use super::*;
 use crate::control::testing::{FakeController, expect, netmap};
 use crate::control::{read_message, write_message};
 use crate::state::ControllerInfo;
+use crate::vnet::testing::{alone, needs_review, release_is_stuck};
 use i3t_crypto::NodeKey;
+use i3t_proto::{NodeId, PublicKey};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -792,6 +795,440 @@ async fn a_locked_core_keeps_what_unlocking_needs_and_its_network() {
     std::fs::remove_file(&marker).unwrap();
     assert_eq!(ok(&mut client, method::LEAVE, Value::Null).await, json!({}));
     assert_eq!(wait_for(&mut client, |state| *state == CoreState::Unjoined).await, CoreState::Unjoined);
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}
+
+/// 一直在的假 controller：节点每次连上来都给它现在这份 netmap，换了就再发一份。记着节点最近一次的自我介绍、
+/// 连上来过几次（节点每重启一次就重连一次）和最近一次上报的出口。
+struct Console {
+    info: ControllerInfo,
+    map: watch::Sender<Netmap>,
+    hello: watch::Receiver<(u32, Hello)>,
+    exit: watch::Receiver<Option<ExitClientReport>>,
+    serving: JoinHandle<()>,
+}
+
+#[test]
+fn an_in_flight_assignment_expires_when_the_decision_or_connection_changes() {
+    use crate::control::LinkState;
+    let mut map = granted();
+    let assigned = ExitAssignment { gateway: None, mode: ExitMode::Subnets };
+    map.internet.assigned = Some(assigned);
+    let (link, receiver) = watch::channel(LinkState::Online);
+    let check = AssignmentCheck { assigned, revision: map.internet.revision, tag: map.internet.tag.clone(), link: Some(receiver) };
+    assert!(check.current(&map, true));
+    map.version += 1;
+    map.split_routes_revision += 1;
+    assert!(check.current(&map, true));
+    assert!(!check.current(&map, false));
+    for change in [
+        |m: &mut Netmap| m.internet.assigned = None,
+        |m: &mut Netmap| m.internet.assigned.as_mut().unwrap().gateway = NodeId::new(5),
+        |m: &mut Netmap| m.internet.revision += 1,
+        |m: &mut Netmap| m.internet.tag.push('!'),
+    ] {
+        let mut newer = map.clone();
+        change(&mut newer);
+        assert!(!check.current(&newer, true));
+    }
+    link.send_replace(LinkState::Offline);
+    assert!(!check.current(&map, true));
+    link.send_replace(LinkState::Online);
+    assert!(!check.current(&map, true));
+}
+
+/// 授权了网关 5、6、7，都在线：5 没有公司网段，6 有，7 只有域名。
+fn granted() -> Netmap {
+    let mut map = netmap(1);
+    let peer = |raw: u8| -> Peer {
+        serde_json::from_value(json!({
+            "id": raw, "key": PublicKey::from_bytes([raw; 32]).to_string(), "name": format!("gw{raw}"),
+            "virtual_ip": format!("10.66.0.{raw}"), "inbound": false, "outbound": false
+        }))
+        .unwrap()
+    };
+    map.peers = [5, 6, 7].into_iter().map(peer).collect();
+    let policy = |raw: u32, subnets: &[&str], domains: &[&str]| GatewayPolicy {
+        gateway: NodeId::new(raw).unwrap(),
+        subnets: subnets.iter().map(|subnet| subnet.parse().unwrap()).collect(),
+        domains: domains.iter().map(|&domain| domain.to_owned()).collect(),
+    };
+    map.internet = Internet {
+        revision: 1,
+        tag: "1".into(),
+        gateways: map.peers.iter().map(|peer| peer.id).collect(),
+        policies: vec![policy(6, &["192.168.7.0/24"], &[]), policy(7, &[], &["corp.example"])],
+        ..Internet::default()
+    };
+    map
+}
+
+impl Console {
+    async fn start() -> Self {
+        let controller = FakeController::start().await;
+        let info = controller.info.clone();
+        let (map, maps) = watch::channel(granted());
+        let (hello_tx, hello) = watch::channel((0, Hello::default()));
+        let (exit_tx, exit) = watch::channel(None);
+        let serving = tokio::spawn(async move {
+            loop {
+                // 节点随时会重启，连到一半就断了的不算。
+                let (tcp, _) = controller.listener.accept().await.unwrap();
+                let Ok(mut stream) = controller.acceptor.accept(tcp).await else { continue };
+                let Ok(Some(ToController::Hello(said))) = read_message(&mut stream).await else { continue };
+                hello_tx.send_modify(|(count, hello)| (*count, *hello) = (*count + 1, said));
+                let (mut reading, mut writing) = tokio::io::split(stream);
+                let mut maps = maps.clone();
+                let sending = tokio::spawn(async move {
+                    loop {
+                        let map = maps.borrow_and_update().clone();
+                        if write_message(&mut writing, &ToNode::Snapshot(Box::new(map))).await.is_err() || maps.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                while let Ok(Some(message)) = read_message(&mut reading).await {
+                    if let ToController::Report(report) = message {
+                        exit_tx.send_replace(report.exit_client.map(|exit| *exit));
+                    }
+                }
+                sending.abort();
+            }
+        });
+        Self { info, map, hello, exit, serving }
+    }
+
+    /// 改 netmap，出新版本，和真的 controller 一样连同授权的版本一起往上走。
+    fn change(&self, change: impl FnOnce(&mut Netmap)) {
+        self.map.send_modify(|map| {
+            change(map);
+            map.version += 1;
+            map.internet.revision += 1;
+            map.internet.tag = map.internet.revision.to_string();
+        });
+    }
+
+    fn assign(&self, assigned: impl Into<Option<Value>>) {
+        let assigned: Option<ExitAssignment> = assigned.into().map(|value| serde_json::from_value(value).unwrap());
+        self.change(|map| map.internet.assigned = assigned);
+    }
+
+    /// 加入过它的网络、能用公司出口的节点。测试里虚拟网卡总是装不上（没有权限），出口的保护装在假的系统上。
+    fn node(&self, network: &str) -> Running {
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!("port = {}\n\n[metrics]\nlisten = \"off\"\n\n[network]\n{network}", free_port());
+        std::fs::write(dir.path().join("config.toml"), config).unwrap();
+        let state = StateDir::open(dir.path()).unwrap();
+        state.key_or_generate().unwrap();
+        state.save_controller(&self.info).unwrap();
+        state.save_netmap(&self.map.borrow()).unwrap();
+        Running::start(dir, Source::Controller, None)
+    }
+
+    /// 等到上报的出口是 `wanted` 说的样子。
+    async fn reports(&mut self, wanted: impl Fn(&ExitClientReport) -> bool) -> ExitClientReport {
+        let found = tokio::time::timeout(WAIT, self.exit.wait_for(|exit| exit.as_ref().is_some_and(&wanted))).await;
+        let last = found.map(|found| found.unwrap().clone().unwrap());
+        last.unwrap_or_else(|_| panic!("等不到要的上报，最后一次是 {:?}", self.exit.borrow()))
+    }
+
+    /// 选着 `gateway`（0 是没选），`problem` 是没照着做的原因。
+    async fn settles(&mut self, gateway: u32, mode: ExitMode, phase: &str, problem: Option<ExitProblem>) {
+        let wanted = ExitClientReport { gateway: NodeId::new(gateway), mode, phase: phase.to_owned(), problem };
+        self.reports(|exit| *exit == wanted).await;
+    }
+}
+
+impl Running {
+    fn network(&self) -> crate::config::Network {
+        Config::load(&self.state().config_path()).unwrap().network
+    }
+
+    fn config_text(&self) -> String {
+        std::fs::read_to_string(self.state().config_path()).unwrap()
+    }
+}
+
+async fn settings(client: &mut Client) -> Settings {
+    call(client, method::SETTINGS, Value::Null).await.unwrap()
+}
+
+/// 不允许就什么也不做，也不说自己允许；允许之后照 controller 定的选、换、关，都不用本机的人动手。已经是那样的，不重启、不写文件。
+#[tokio::test]
+async fn the_controller_chooses_the_exit_once_the_device_allows_it() {
+    let _alone = alone().await;
+    let mut console = Console::start().await;
+    console.assign(json!({"gateway": 5, "mode": "full"}));
+    let core = console.node("");
+    let mut client = core.client().await;
+    running(&mut client).await;
+    console.settles(0, ExitMode::Full, "off", None).await;
+    let before = settings(&mut client).await;
+    assert_eq!((before.exit_control, before.exit_assigned, before.exit_problem), (false, None, None), "默认不允许，也不显示它定了什么");
+    assert!(!console.hello.borrow().1.declared.exit_control);
+    // 不是没来得及：再来一份还是一样。
+    console.assign(json!({"gateway": 6, "mode": "subnets"}));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(core.network(), crate::config::Network::default());
+    console.assign(json!({"gateway": 5, "mode": "full"}));
+
+    assert_eq!(ok(&mut client, method::SET, set("exit-control", "on")).await, json!({"restarted": true}));
+    console.settles(5, ExitMode::Full, "protected", None).await;
+    assert!(console.hello.borrow().1.declared.exit_control, "重连时告诉 controller");
+    let network = core.network();
+    assert_eq!((network.exit_node, network.exit_mode, network.exit_control), (NodeId::new(5), crate::config::ExitMode::Full, true));
+    running(&mut client).await;
+    let shown = settings(&mut client).await;
+    assert_eq!((shown.exit_node, shown.exit_phase.as_str(), shown.exit_control), (Some(5), "protected", true));
+    assert_eq!(shown.exit_assigned, Some(ExitAssignment { gateway: NodeId::new(5), mode: ExitMode::Full }));
+
+    // 换网关、换方式，一次改完。
+    console.assign(json!({"gateway": 6, "mode": "subnets"}));
+    console.settles(6, ExitMode::Subnets, "protected", None).await;
+    let network = core.network();
+    assert_eq!((network.exit_node, network.exit_mode), (NodeId::new(6), crate::config::ExitMode::Subnets));
+
+    // 已经是那样的：新版本照收，节点不重启，配置文件不动。
+    let (hellos, text) = (console.hello.borrow().0, core.config_text());
+    let touched = std::fs::metadata(core.state().config_path()).unwrap().modified().unwrap();
+    console.assign(json!({"gateway": 6, "mode": "subnets"}));
+    console.assign(None);
+    console.assign(json!({"gateway": 6, "mode": "subnets"}));
+    let version = console.map.borrow().version;
+    let deadline = Instant::now() + WAIT;
+    while core.state().netmap().unwrap().unwrap().version != version {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((console.hello.borrow().0, core.config_text()), (hellos, text));
+    assert_eq!(std::fs::metadata(core.state().config_path()).unwrap().modified().unwrap(), touched);
+
+    // 不经公司出口：阻断也一起解除，许可留着。
+    console.assign(json!({"gateway": null, "mode": "subnets"}));
+    console.settles(0, ExitMode::Subnets, "off", None).await;
+    assert!(!core.dir.path().join("internet.active").exists());
+    assert!(core.network().exit_control && core.network().exit_node.is_none());
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}
+
+/// 现在做不到的保持现状、说明原因，条件好了自己照着做。
+#[tokio::test]
+async fn an_assignment_that_cannot_be_followed_yet_says_why_and_is_followed_later() {
+    let _alone = alone().await;
+    let mut console = Console::start().await;
+    let gateway = |raw: u32| NodeId::new(raw).unwrap();
+    console.change(|map| map.internet.offline = vec![gateway(5)]);
+    console.assign(json!({"gateway": 5, "mode": "full"}));
+    let core = console.node("exit_control = true\n");
+    let mut client = core.client().await;
+    running(&mut client).await;
+    let off = |problem| (0, ExitMode::Full, "off", Some(problem));
+    let settles = async |console: &mut Console, (gateway, mode, phase, problem)| console.settles(gateway, mode, phase, problem).await;
+    settles(&mut console, off(ExitProblem::GatewayOffline)).await;
+    assert_eq!(settings(&mut client).await.exit_problem, Some(ExitProblem::GatewayOffline));
+    let (hellos, text) = (console.hello.borrow().0, core.config_text());
+
+    console.change(|map| map.no_vnet = vec![gateway(5)]);
+    settles(&mut console, off(ExitProblem::GatewayNoVnet)).await;
+    console.change(|map| map.internet.gateways.retain(|&id| id != gateway(5)));
+    settles(&mut console, off(ExitProblem::NotGranted)).await;
+    console.assign(json!({"gateway": 6, "mode": "per_app"}));
+    settles(&mut console, off(ExitProblem::Unsupported)).await;
+    console.change(|map| map.internet.gateways.push(gateway(5)));
+    console.assign(json!({"gateway": 5, "mode": "subnets"}));
+    console.change(|map| map.no_vnet.clear());
+    console.change(|map| map.internet.offline.clear());
+    settles(&mut console, off(ExitProblem::NoSubnets)).await;
+    console.change(|map| map.me.exit = Some(ExitRole { internet_interface: Some("eth0".into()), ..ExitRole::default() }));
+    console.assign(json!({"gateway": 5, "mode": "full"}));
+    settles(&mut console, off(ExitProblem::IsGateway)).await;
+    needs_review();
+    console.change(|map| map.me.exit = None);
+    console.settles(0, ExitMode::Full, "review", Some(ExitProblem::Review)).await;
+    assert_eq!((console.hello.borrow().0, core.config_text()), (hellos, text), "一样也没做成：没有重启，没有写");
+    assert!(!core.dir.path().join("internet.active").exists());
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+
+    // 网关上线了：不用人动手。
+    crate::vnet::testing::reset();
+    console.change(|map| map.internet.offline = vec![gateway(5)]);
+    let core = console.node("exit_control = true\n");
+    settles(&mut console, off(ExitProblem::GatewayOffline)).await;
+    console.change(|map| map.internet.offline.clear());
+    console.settles(5, ExitMode::Full, "protected", None).await;
+    // 已经选中的，离线只是提示；授权没了，出口照样锁着，说清楚原因。
+    console.change(|map| map.internet.offline = vec![gateway(5)]);
+    console.change(|map| map.internet.gateways.clear());
+    console.settles(5, ExitMode::Full, "protected", Some(ExitProblem::NotGranted)).await;
+    assert_eq!(core.network().exit_node, NodeId::new(5));
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}
+
+/// 虚拟网卡或者防火墙管理关着：选不了出口，也不替本机的人打开。
+#[tokio::test]
+async fn an_assignment_does_not_switch_on_what_the_device_switched_off() {
+    let _alone = alone().await;
+    for (network, problem) in
+        [("enabled = false\nfirewall = false\n", ExitProblem::AdapterOff), ("firewall = false\n", ExitProblem::FirewallOff)]
+    {
+        let mut console = Console::start().await;
+        console.assign(json!({"gateway": 5, "mode": "full"}));
+        let core = console.node(&format!("exit_control = true\n{network}"));
+        console.settles(0, ExitMode::Full, "off", Some(problem)).await;
+        assert_eq!(core.network().exit_node, None);
+        assert_eq!(core.shut_down().await, Outcome::Stopped);
+    }
+}
+
+/// 本机的人说了算：他选了出口，controller 的许可在同一次写入里收回，之后定什么都不改回去，重新允许才接着听它的。
+#[tokio::test]
+async fn a_local_choice_takes_the_control_back_until_it_is_given_again() {
+    let _alone = alone().await;
+    let mut console = Console::start().await;
+    console.assign(json!({"gateway": 5, "mode": "full"}));
+    let core = console.node("exit_control = true\n");
+    let mut client = core.client().await;
+    console.settles(5, ExitMode::Full, "protected", None).await;
+    running(&mut client).await;
+
+    let answer = ok(&mut client, method::SET, set("exit-node", "off")).await;
+    assert_eq!(answer, json!({"restarted": true, "exit_control_off": true}), "应答里说许可收回了");
+    let network = core.network();
+    assert_eq!((network.exit_node, network.exit_control), (None, false));
+    console.settles(0, ExitMode::Full, "off", None).await;
+    assert!(!console.hello.borrow().1.declared.exit_control);
+    for assigned in [json!({"gateway": 5, "mode": "full"}), json!({"gateway": 6, "mode": "subnets"})] {
+        console.assign(assigned);
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(core.network(), network, "下一份快照不改回去");
+    running(&mut client).await;
+    let answer = ok(&mut client, method::SET, set("exit-mode", "full")).await;
+    assert_eq!(answer, json!({"restarted": true}), "本来就没有许可可收");
+
+    // 重新允许：现在定的是哪个就是哪个。
+    running(&mut client).await;
+    ok(&mut client, method::SET, set("exit-control", "on")).await;
+    console.settles(6, ExitMode::Subnets, "protected", None).await;
+    // 只收回许可：出口照旧。
+    running(&mut client).await;
+    assert_eq!(ok(&mut client, method::SET, set("exit-control", "off")).await, json!({"restarted": true}));
+    console.assign(json!({"gateway": null, "mode": "subnets"}));
+    console.settles(6, ExitMode::Subnets, "protected", None).await;
+    running(&mut client).await;
+    assert_eq!((core.network().exit_node, core.network().exit_control), (NodeId::new(6), false));
+
+    // 换网关、换方式也是本机的人选的。
+    ok(&mut client, method::SET, set("exit-control", "on")).await;
+    console.settles(0, ExitMode::Subnets, "off", None).await;
+    running(&mut client).await;
+    let answer = ok(&mut client, method::SET, set("exit-node", "7")).await;
+    assert_eq!(answer, json!({"restarted": true, "exit_control_off": true}));
+    console.settles(7, ExitMode::Subnets, "protected", None).await;
+    assert!(!core.network().exit_control);
+    running(&mut client).await;
+
+    // controller 没了也关得掉。
+    console.serving.abort();
+    ok(&mut client, method::SET, set("exit-control", "on")).await;
+    running(&mut client).await;
+    let answer = ok(&mut client, method::SET, set("exit-node", "off")).await;
+    assert_eq!(answer, json!({"restarted": true, "exit_control_off": true}));
+    running(&mut client).await;
+    let shown = settings(&mut client).await;
+    assert_eq!((shown.exit_node, shown.exit_control, shown.exit_phase.as_str()), (None, false, "off"));
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}
+
+/// 没连着 controller 时不照旧快照动手：它可能已经改了主意。
+#[tokio::test]
+async fn a_stored_assignment_waits_for_the_controller() {
+    let _alone = alone().await;
+    let mut console = Console::start().await;
+    console.assign(json!({"gateway": 5, "mode": "full"}));
+    let core = console.node("exit_control = true\n");
+    console.serving.abort();
+    let mut client = core.client().await;
+    running(&mut client).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let shown = settings(&mut client).await;
+    assert_eq!((shown.exit_node, shown.exit_problem), (None, None));
+    assert_eq!(shown.exit_assigned.unwrap().gateway, NodeId::new(5), "看得到它上次定了什么");
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+    let _ = &mut console;
+}
+
+/// 授权被拒绝的快照（版本更旧、没有版本、同版换了凭据）里定的出口也不算数。
+#[tokio::test]
+async fn an_assignment_in_a_refused_revision_has_no_effect() {
+    let _alone = alone().await;
+    let mut console = Console::start().await;
+    console.change(|map| map.internet.revision = 10);
+    let core = console.node("exit_control = true\n");
+    console.settles(0, ExitMode::Full, "off", None).await;
+    let assigned = Some(ExitAssignment { gateway: NodeId::new(5), mode: ExitMode::Full });
+    for (revision, tag) in [(9, "9"), (0, ""), (11, "other"), (12, "12")] {
+        console.map.send_modify(|map| {
+            map.version += 1;
+            map.internet = Internet { revision, tag: tag.into(), assigned, ..granted().internet };
+        });
+        let version = console.map.borrow().version;
+        let deadline = Instant::now() + WAIT;
+        while core.state().netmap().unwrap().unwrap().version != version {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if revision == 12 {
+            break;
+        }
+        assert_eq!(core.state().netmap().unwrap().unwrap().internet.assigned, None, "{revision}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(core.network().exit_node, None, "{revision}");
+    }
+    console.settles(5, ExitMode::Full, "protected", None).await;
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}
+
+/// 上一个出口没解除完，节点起不来（清理靠它自己接着做），controller 新定的等着；解除完了自己照着做。
+#[tokio::test]
+async fn an_assignment_waits_for_a_release_that_is_still_running() {
+    let _alone = alone().await;
+    let mut console = Console::start().await;
+    console.assign(json!({"gateway": 5, "mode": "full"}));
+    let core = console.node("exit_control = true\n");
+    let mut client = core.client().await;
+    console.settles(5, ExitMode::Full, "protected", None).await;
+    release_is_stuck(true);
+    console.assign(json!({"gateway": null, "mode": "full"}));
+    wait_for(&mut client, |state| matches!(state, CoreState::Backoff { .. })).await;
+    let shown = settings(&mut client).await;
+    assert_eq!((shown.exit_node, shown.exit_phase.as_str(), shown.exit_control), (None, "releasing", true));
+    console.assign(json!({"gateway": 6, "mode": "full"}));
+    release_is_stuck(false);
+    console.settles(6, ExitMode::Full, "protected", None).await;
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}
+
+/// 许可只对一个网络算数：没加入时给不了，离开时收回。
+#[tokio::test]
+async fn the_control_belongs_to_one_network() {
+    let _alone = alone().await;
+    let console = Console::start().await;
+    let core = console.node("exit_control = true\n");
+    let mut client = core.client().await;
+    running(&mut client).await;
+    assert_eq!(ok(&mut client, method::LEAVE, Value::Null).await, json!({}));
+    wait_for(&mut client, |state| *state == CoreState::Unjoined).await;
+    assert!(!core.network().exit_control);
+    assert_eq!(refused(&mut client, method::SET, set("exit-control", "on")).await.0, ErrorCode::BadRequest);
+    assert_eq!(ok(&mut client, method::SET, set("exit-control", "off")).await, json!({"restarted": false}));
     drop(client);
     assert_eq!(core.shut_down().await, Outcome::Stopped);
 }

@@ -34,7 +34,8 @@ const REMOTE: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
 const ENDPOINT: &str = "/api/v1/mcp";
 const MODERN: &str = "2026-07-28";
 const LEGACY: &str = "2025-06-18";
-const CAN_DO_ALL: Declared = Declared { exit: true, relay: true, relay_address: None, internet_gateway: false, internet_managed: false };
+const CAN_DO_ALL: Declared =
+    Declared { exit: true, relay: true, relay_address: None, internet_gateway: false, internet_managed: false, exit_control: false };
 
 /// 一个开着 MCP 端点的 controller。
 struct Server {

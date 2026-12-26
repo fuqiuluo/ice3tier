@@ -42,7 +42,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use i3t_proto::{NodeId, PublicKey};
 use serde::{Deserialize, Serialize};
 
-use crate::netmap::{Attachment, ForwardProtocol, ListenerProtocol, Netmap, Profile, RoutingMode};
+use crate::netmap::{Attachment, ExitMode, ForwardProtocol, ListenerProtocol, Netmap, Profile, RoutingMode};
 use crate::update::{Platform, SelfUpdateBlocker, SignedManifest, UpdateStatus, UpdateTiming, Version};
 
 pub mod diag;
@@ -394,6 +394,10 @@ pub struct Declared {
     /// Linux 节点声明了出口能力，支持控制台选卡。只有管理员选好网卡并授权后才能作为公司网关。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub internet_managed: bool,
+    /// 本机的管理员允许 controller 替这台设备选出口（`i3t set exit-control on`）。没有它，
+    /// [`Internet::assigned`](crate::netmap::Internet::assigned) 不起作用。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exit_control: bool,
 }
 
 impl Declared {
@@ -519,6 +523,80 @@ pub struct Report {
     /// 上一次上报之后的换路，最多 [`MAX_REPORTED_SWITCHES`] 条，早的在前。报过就不再报。旧版本的节点不报。
     #[serde(default)]
     pub switches: Vec<RouteSwitch>,
+    /// 本机现在选着哪个公司出口、保护到了哪一步，没选也报。旧版本的节点不报。装在 `Box` 里，同上。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_client: Option<Box<ExitClientReport>>,
+}
+
+/// 本机作为公司出口的客户端的状况。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ExitClientReport {
+    /// 配置里选着的网关，不管是本机选的还是 controller 定的。
+    #[serde(default)]
+    pub gateway: Option<NodeId>,
+    #[serde(default)]
+    pub mode: ExitMode,
+    /// 保护阶段，和 `i3t status` 里的一样：`off`、`arming`、`protected`、`preparing`、`finishing`、`releasing`、`review`。
+    #[serde(default)]
+    pub phase: String,
+    /// controller 定的出口为什么没有照着做。没有定、不归 controller 定、已经照着做了的都没有这一项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<ExitProblem>,
+}
+
+/// controller 定的出口没有照着做的原因。名字是协议的一部分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitProblem {
+    /// 网关此刻没有连着 controller，本机也还没有选它。
+    GatewayOffline,
+    /// 网关给了授权，但它的虚拟网卡没有装上。
+    GatewayNoVnet,
+    /// 网关不在给本机的授权里。
+    NotGranted,
+    /// 只走公司网段的方式，而这个网关没有配公司网段和域名。
+    NoSubnets,
+    /// 本机的虚拟网卡关着。
+    AdapterOff,
+    /// 本机不让节点管理系统防火墙。
+    FirewallOff,
+    /// 上一个出口还在解除。
+    Releasing,
+    /// 上一次切换还没有完成。
+    Switching,
+    /// 本机有一份需要人核对的出口记录。
+    Review,
+    /// 这个平台或者这个版本做不到。
+    Unsupported,
+    /// 本机自己是公司网关。
+    IsGateway,
+    /// 别的原因，节点的日志里有。
+    Failed,
+    /// 较新版本上报的未知原因。
+    #[serde(other)]
+    Unknown,
+}
+
+impl ExitProblem {
+    /// 协议里的名字，`i3t status` 也用它。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GatewayOffline => "gateway_offline",
+            Self::GatewayNoVnet => "gateway_no_vnet",
+            Self::NotGranted => "not_granted",
+            Self::NoSubnets => "no_subnets",
+            Self::AdapterOff => "adapter_off",
+            Self::FirewallOff => "firewall_off",
+            Self::Releasing => "releasing",
+            Self::Switching => "switching",
+            Self::Review => "review",
+            Self::Unsupported => "unsupported",
+            Self::IsGateway => "is_gateway",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// [`Report::peer_use`] 最多报几个对端。
@@ -1481,6 +1559,55 @@ mod tests {
         assert_eq!(wire["update"], serde_json::json!({ "state": "waiting_for_idle", "version": "0.2.0" }));
         assert_eq!(wire["routes_full"], true);
         assert_eq!(serde_json::from_value::<Report>(wire).unwrap(), report);
+    }
+
+    #[test]
+    fn letting_the_controller_choose_the_exit_is_declared_only_when_it_is_allowed() {
+        let older: Declared = serde_json::from_value(serde_json::json!({ "exit": true })).unwrap();
+        assert!(!older.exit_control, "旧的节点不报：没有允许");
+        assert!(serde_json::to_value(older).unwrap().get("exit_control").is_none(), "没允许时不写");
+        let allowed = Declared { exit_control: true, ..Declared::default() };
+        let wire = serde_json::to_value(allowed).unwrap();
+        assert_eq!(wire["exit_control"], true);
+        assert_eq!(serde_json::from_value::<Declared>(wire).unwrap(), allowed);
+    }
+
+    #[test]
+    fn the_exit_in_effect_is_reported_with_stable_names() {
+        let old: Report = serde_json::from_value(serde_json::json!({ "flows": 3 })).unwrap();
+        assert_eq!(old.exit_client, None, "旧的节点不报");
+        assert!(serde_json::to_value(&old).unwrap().get("exit_client").is_none());
+
+        let report = |exit: ExitClientReport| Report { exit_client: Some(Box::new(exit)), ..Report::default() };
+        let using = ExitClientReport { gateway: NodeId::new(5), mode: ExitMode::Full, phase: "protected".into(), problem: None };
+        let wire = serde_json::to_value(report(using.clone())).unwrap();
+        assert_eq!(wire["exit_client"], serde_json::json!({ "gateway": 5, "mode": "full", "phase": "protected" }));
+        assert_eq!(serde_json::from_value::<Report>(wire).unwrap(), report(using));
+        let waiting =
+            ExitClientReport { gateway: None, mode: ExitMode::Subnets, phase: "off".into(), problem: Some(ExitProblem::GatewayOffline) };
+        assert_eq!(
+            serde_json::to_value(report(waiting)).unwrap()["exit_client"],
+            serde_json::json!({ "gateway": null, "mode": "subnets", "phase": "off", "problem": "gateway_offline" })
+        );
+        for problem in [
+            ExitProblem::GatewayOffline,
+            ExitProblem::GatewayNoVnet,
+            ExitProblem::NotGranted,
+            ExitProblem::NoSubnets,
+            ExitProblem::AdapterOff,
+            ExitProblem::FirewallOff,
+            ExitProblem::Releasing,
+            ExitProblem::Switching,
+            ExitProblem::Review,
+            ExitProblem::Unsupported,
+            ExitProblem::IsGateway,
+            ExitProblem::Failed,
+        ] {
+            assert_eq!(serde_json::to_value(problem).unwrap(), problem.as_str());
+            assert_eq!(serde_json::from_value::<ExitProblem>(problem.as_str().into()).unwrap(), problem);
+        }
+        let newer: ExitProblem = serde_json::from_value("sunspots".into()).unwrap();
+        assert_eq!(newer, ExitProblem::Unknown, "较新的节点报的原因不让整条上报读不出来");
     }
 
     #[test]

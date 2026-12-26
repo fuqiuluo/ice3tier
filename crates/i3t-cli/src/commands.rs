@@ -338,11 +338,31 @@ pub async fn set(target: &Target, setting: &str, value: &str) -> anyhow::Result<
         return Ok(ExitCode::SUCCESS);
     }
     let mut session = open(target).await?;
-    let changes = vec![SettingChange { setting: setting.to_owned(), value: value.to_owned() }];
-    let result: SetResult = session.call(method::SET, SetParams { changes }, CHANGE_WAIT).await?;
+    let params = SetParams { changes: vec![SettingChange { setting: setting.to_owned(), value: value.to_owned() }] };
+    let deadline = Instant::now() + SETTLE_WAIT;
+    let result: SetResult = loop {
+        match session.try_call(method::SET, &params, CHANGE_WAIT).await {
+            Ok(result) => break result,
+            // 节点正在重启，可能是照 controller 定的换出口：等它起来再改。`exit-node off` 不能因为撞上这一下就不成。
+            Err(CallError::Failed(failure))
+                if failure.code == ErrorCode::WrongState
+                    && matches!(failure.state, Some(CoreState::Starting | CoreState::Restarting { .. }))
+                    && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(explain(error)),
+        }
+    };
     println!("{}", (t.setting_set)(setting, value));
     if setting.starts_with("can-") && value == "on" {
         println!("{}", t.declare_hint);
+    }
+    if setting == "exit-control" && value == "on" {
+        println!("{}", t.exit_control_hint);
+    }
+    if result.exit_control_off {
+        println!("{}", t.exit_control_off);
     }
     if !result.restarted {
         println!("{}", core.set_later);

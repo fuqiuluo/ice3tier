@@ -9,8 +9,9 @@ use i3t_conn::{Endpoint, RouteChange};
 use i3t_exit::{Exit, ExitStats, Os};
 use i3t_model::Netmap;
 use i3t_model::control::{
-    BackboneRow, ExitObservation, ExitReport, ForwardReport, ListenTraffic, ListenerReport, MAX_LOCAL_ADDRESSES, MAX_REPORTED_SWITCHES,
-    PerformanceReport, ProxyReport, QuotaUsage, Report, Route, RouteAnswer, RouteSince, RouteSwitch, SelfUpdate, VnetReport,
+    BackboneRow, ExitClientReport, ExitObservation, ExitReport, ForwardReport, ListenTraffic, ListenerReport, MAX_LOCAL_ADDRESSES,
+    MAX_REPORTED_SWITCHES, PerformanceReport, ProxyReport, QuotaUsage, Report, Route, RouteAnswer, RouteSince, RouteSwitch, SelfUpdate,
+    VnetReport,
 };
 use i3t_model::update::UpdateStatus;
 use i3t_proto::NodeId;
@@ -56,6 +57,8 @@ pub(crate) struct Runtime {
     pub(crate) performance: watch::Receiver<PerformanceReport>,
     /// 虚拟网卡。
     pub(crate) vnet: Arc<Vnet>,
+    /// 本机选着哪个公司出口、保护到了哪一步。
+    pub(crate) exit_client: watch::Receiver<ExitClientReport>,
     pub(crate) history: RouteHistory,
     relay_activity: Mutex<RelayActivity>,
 }
@@ -75,12 +78,27 @@ pub(crate) struct Parts {
     pub(crate) flows: watch::Receiver<usize>,
     pub(crate) performance: watch::Receiver<PerformanceReport>,
     pub(crate) vnet: Arc<Vnet>,
+    pub(crate) exit_client: watch::Receiver<ExitClientReport>,
 }
 
 impl Runtime {
     pub(crate) fn new(parts: Parts) -> Self {
-        let Parts { program, self_update, controller, endpoint, lanes, exit, access, netmap, link, update, flows, performance, vnet } =
-            parts;
+        let Parts {
+            program,
+            self_update,
+            controller,
+            endpoint,
+            lanes,
+            exit,
+            access,
+            netmap,
+            link,
+            update,
+            flows,
+            performance,
+            vnet,
+            exit_client,
+        } = parts;
         Self {
             program,
             self_update,
@@ -98,6 +116,7 @@ impl Runtime {
             flows,
             performance,
             vnet,
+            exit_client,
             history: RouteHistory::default(),
             relay_activity: Mutex::default(),
         }
@@ -229,6 +248,7 @@ impl Runtime {
             peer_use: self.endpoint.peer_use(),
             relay_use: self.endpoint.relay_use(),
             switches: self.history.take_unreported(),
+            exit_client: Some(Box::new(self.exit_client.borrow().clone())),
         }
     }
 
