@@ -539,6 +539,9 @@ pub struct ExitClientReport {
     /// 保护阶段，和 `i3t status` 里的一样：`off`、`arming`、`protected`、`preparing`、`finishing`、`releasing`、`review`。
     #[serde(default)]
     pub phase: String,
+    /// 本机已经允许经网卡向网关收发，和本机的 `exit_routed` 一致。仅确认直出阻断（`protected`）时仍可能为 false。
+    #[serde(default)]
+    pub routed: bool,
     /// controller 定的出口为什么没有照着做。没有定、不归 controller 定、已经照着做了的都没有这一项。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<ExitProblem>,
@@ -1579,15 +1582,24 @@ mod tests {
         assert!(serde_json::to_value(&old).unwrap().get("exit_client").is_none());
 
         let report = |exit: ExitClientReport| Report { exit_client: Some(Box::new(exit)), ..Report::default() };
-        let using = ExitClientReport { gateway: NodeId::new(5), mode: ExitMode::Full, phase: "protected".into(), problem: None };
+        let using =
+            ExitClientReport { gateway: NodeId::new(5), mode: ExitMode::Full, phase: "protected".into(), routed: true, problem: None };
         let wire = serde_json::to_value(report(using.clone())).unwrap();
-        assert_eq!(wire["exit_client"], serde_json::json!({ "gateway": 5, "mode": "full", "phase": "protected" }));
+        assert_eq!(wire["exit_client"], serde_json::json!({ "gateway": 5, "mode": "full", "phase": "protected", "routed": true }));
         assert_eq!(serde_json::from_value::<Report>(wire).unwrap(), report(using));
-        let waiting =
-            ExitClientReport { gateway: None, mode: ExitMode::Subnets, phase: "off".into(), problem: Some(ExitProblem::GatewayOffline) };
+        let older: ExitClientReport =
+            serde_json::from_value(serde_json::json!({ "gateway": 5, "mode": "full", "phase": "protected" })).unwrap();
+        assert!(!older.routed, "只上报了保护阶段，不能推断网卡已放行");
+        let waiting = ExitClientReport {
+            gateway: None,
+            mode: ExitMode::Subnets,
+            phase: "off".into(),
+            routed: false,
+            problem: Some(ExitProblem::GatewayOffline),
+        };
         assert_eq!(
             serde_json::to_value(report(waiting)).unwrap()["exit_client"],
-            serde_json::json!({ "gateway": null, "mode": "subnets", "phase": "off", "problem": "gateway_offline" })
+            serde_json::json!({ "gateway": null, "mode": "subnets", "phase": "off", "routed": false, "problem": "gateway_offline" })
         );
         for problem in [
             ExitProblem::GatewayOffline,

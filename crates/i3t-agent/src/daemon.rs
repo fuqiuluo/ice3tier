@@ -422,14 +422,17 @@ impl Shared {
         if !network.exit_control {
             return Ok(None);
         }
-        let mut link = lock(&self.live).as_ref().context("node stopped")?.runtime.link.clone();
+        let runtime = Arc::clone(&lock(&self.live).as_ref().context("node stopped")?.runtime);
+        let mut link = runtime.link.clone();
         if let Some(link) = &mut link {
             anyhow::ensure!(*link.borrow_and_update() == crate::control::LinkState::Online, "controller offline");
         }
-        let Some(map) = self.netmap()? else { return Ok(None) };
+        // 和 Follower 看同一条快照流。磁盘的戳和正文分两次写，中间读到的重连占位不能当成撤销。
+        // 真正改配置前还要由 exit_map 核对磁盘上的最新授权。
+        let map = Arc::clone(&runtime.netmap.borrow());
         let Some(assigned) = map.internet.assigned else { return Ok(None) };
         let verdict = assigned::judge(assigned, &network, &map, crate::vnet::unsettled(&self.state));
-        let check = AssignmentCheck { assigned, revision: map.internet.revision, tag: map.internet.tag, link };
+        let check = AssignmentCheck { assigned, revision: map.internet.revision, tag: map.internet.tag.clone(), link };
         Ok(Some((verdict, check)))
     }
 
@@ -464,6 +467,14 @@ impl Shared {
             })
             .collect())
     }
+}
+
+/// 其他消息打断等待时，仍在原定时间重试。错过多轮时只补一次。
+fn switch_retries() -> tokio::time::Interval {
+    let period = Duration::from_secs(5);
+    let mut retry = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    retry
 }
 
 /// 看护节点的循环。
@@ -717,10 +728,11 @@ impl Core {
             }
             _ => None,
         };
+        let mut retry = switch_retries();
         loop {
             tokio::select! {
                 () = shutdown.as_mut() => return Step::Exit(Outcome::Stopped),
-                () = tokio::time::sleep(Duration::from_secs(5)) => {
+                _ = retry.tick() => {
                     if self.retry_switch().await { return Step::Again; }
                 }
                 Some(command) = self.asked.recv() => match self.command(command, None, shutdown.as_mut()).await {
@@ -850,6 +862,7 @@ impl Core {
         let mut node = Node { stop: Some(stop), done, ended: false };
         let mut since = None;
         let mut follower: Option<Follower> = None;
+        let mut retry = switch_retries();
         loop {
             tokio::select! {
                 () = shutdown.as_mut() => {
@@ -878,7 +891,7 @@ impl Core {
                     }
                     return self.ended(result.unwrap_or_else(|_| Err(anyhow::anyhow!("节点的线程没有交代结果就结束了"))));
                 }
-                () = tokio::time::sleep(Duration::from_secs(5)) => {
+                _ = retry.tick() => {
                     if self.retry_switch().await {
                         return match self.restart(Some(&mut node), RestartReason::Settings).await {
                             Flow::Exit(outcome) => Step::Exit(outcome),
@@ -946,6 +959,7 @@ impl Core {
             }
             Ok(Some((Verdict::Change(changes), check))) => {
                 if let Some(wait) = self.followed.and_then(|at| assigned::PACE.checked_sub(at.elapsed())) {
+                    self.note_exit_problem(None);
                     follower.look_again_in(wait);
                     return None;
                 }

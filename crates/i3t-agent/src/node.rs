@@ -60,7 +60,7 @@ const FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// 多久看一次别的节点找到本节点要用的东西（候选端点、挂靠的 relay）变了没有。
 const REACHABILITY_CHECK: Duration = Duration::from_millis(100);
-/// 多久看一次本机公司出口的阶段变了没有：只读一个小文件和内存里的状态。
+/// 多久看一次本机公司出口的保护和放行状态变了没有：只读一个小文件和内存里的状态。
 const EXIT_CHECK: Duration = Duration::from_secs(1);
 
 /// netmap 从哪里来。
@@ -367,10 +367,12 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     let (flows_tx, flows_rx) = watch::channel(0);
 
     let selected = network.exit_node.is_some();
+    let (phase, routed) = crate::vnet::client_progress(&state, selected).unwrap_or((if selected { "arming" } else { "off" }, false));
     let (exit_client_tx, exit_client) = watch::channel(ExitClientReport {
         gateway: network.exit_node,
         mode: network.exit_mode.into(),
-        phase: crate::vnet::client_phase(&state, selected).unwrap_or(if selected { "arming" } else { "off" }).to_owned(),
+        phase: phase.to_owned(),
+        routed,
         problem: *exit_problem.borrow(),
     });
 
@@ -726,7 +728,7 @@ async fn report_when_reachability_changes(endpoint: Arc<Endpoint>, report_now: A
 }
 
 /// 本机公司出口的状况一有变化就马上上报：controller 上的人在等他定的出口起作用，或者看它为什么没起作用。
-/// 选着哪个出口这次运行里不会变（改它要重启节点），变的是保护的阶段和 Core 记下的原因。
+/// 选着哪个出口这次运行里不会变（改它要重启节点），变的是保护阶段、网卡放行状态和 Core 记下的原因。
 async fn report_when_the_exit_changes(
     state: StateDir,
     mut problem: watch::Receiver<Option<ExitProblem>>,
@@ -742,17 +744,23 @@ async fn report_when_the_exit_changes(
         }
         let problem = *problem.borrow_and_update();
         let selected = exit.borrow().gateway.is_some();
-        let phase = crate::vnet::client_phase(&state, selected);
-        let changed = exit.send_if_modified(|exit| {
-            let phase = phase.unwrap_or(&exit.phase).to_owned();
-            let changed = exit.phase != phase || exit.problem != problem;
-            (exit.phase, exit.problem) = (phase, problem);
-            changed
-        });
-        if changed {
+        let progress = crate::vnet::client_progress(&state, selected);
+        if exit.send_if_modified(|exit| update_exit_report(exit, progress, problem)) {
             report_now.notify_one();
         }
     }
+}
+
+fn update_exit_report(exit: &mut ExitClientReport, progress: Option<(&str, bool)>, problem: Option<ExitProblem>) -> bool {
+    let changed = std::mem::replace(&mut exit.problem, problem) != problem;
+    if let Some((phase, routed)) = progress
+        && (exit.phase != phase || exit.routed != routed)
+    {
+        phase.clone_into(&mut exit.phase);
+        exit.routed = routed;
+        return true;
+    }
+    changed
 }
 
 /// 本机配置文件中的组网入口（`[proxy]`，默认关闭）：不鉴权、不经出口，仅通往组网内节点。
@@ -812,6 +820,18 @@ mod tests {
 
     use super::*;
     use crate::control::testing::netmap;
+
+    #[test]
+    fn a_change_in_tunnel_permission_alone_triggers_a_report() {
+        let mut exit = ExitClientReport { phase: "protected".into(), ..ExitClientReport::default() };
+        assert!(!update_exit_report(&mut exit, Some(("protected", false)), None));
+        assert!(update_exit_report(&mut exit, Some(("protected", true)), None));
+        assert!(exit.routed);
+        assert!(!update_exit_report(&mut exit, None, None), "巡检占着锁，沿用上一次的状态");
+        assert!(exit.routed);
+        assert!(update_exit_report(&mut exit, Some(("protected", false)), None));
+        assert!(!exit.routed);
+    }
 
     fn enabled_everything() -> Netmap {
         let mut netmap = netmap(1);
