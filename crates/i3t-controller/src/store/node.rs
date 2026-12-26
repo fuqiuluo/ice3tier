@@ -565,6 +565,7 @@ mod tests {
             relay_address: Some("203.0.113.9:40330".parse().unwrap()),
             internet_gateway: true,
             internet_managed: true,
+            exit_control: true,
         };
         node.protocol = i3t_model::control::PROTOCOL_REVISION;
         node.forward_target = true;

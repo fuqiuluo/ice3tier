@@ -388,6 +388,8 @@ impl NetworkView {
                     .collect(),
                 gateways: relations.iter().filter_map(|(&id, r)| r.gateway.then_some(id)).collect(),
                 offline: relations.iter().filter_map(|(&id, r)| (r.gateway && r.gateway_offline).then_some(id)).collect(),
+                // 这个 controller 不替节点选出口。
+                assigned: None,
             },
         })
     }

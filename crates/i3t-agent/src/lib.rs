@@ -10,6 +10,7 @@
 //! | [`daemon`] | Core：一直在的节点进程。开着本机 RPC，看护节点，对节点的操作都由它做 |
 //! | [`node`] | 把各层装成一个运行着的节点 |
 //! | [`performance`] | 性能档位：预设加上本机的覆盖，落实成线程数、缓冲、窗口和空闲回收的时间 |
+//! | `assigned` | controller 定的出口：本机允许时，什么时候照着改 |
 //! | `lanes` | ice3proxy（lane）：和共用的连接装成一个连接层，跟着 netmap 拨谁、接谁 |
 //! | [`drain`] | 排空：更新之前不再接新的流 |
 //! | `exit_test` | 出口测试：按本节点的出站策略试着连 controller 给的目标，一次一个 |
@@ -21,6 +22,7 @@
 //!
 //! 节点更新的验签、取包、替换和回退在 `i3t-update` 里，这里只是把它接到长连接和数据面上。
 
+mod assigned;
 pub mod config;
 pub mod control;
 pub mod daemon;

@@ -29,7 +29,7 @@ use i3t_access::{Access, LocalEntry, SharedRoutes};
 use i3t_conn::{Endpoint, EndpointConfig};
 use i3t_exit::{Exit, Os, Outbound, QuotaState};
 use i3t_model::Netmap;
-use i3t_model::control::{Hello, PerformanceReport, SelfUpdate};
+use i3t_model::control::{ExitClientReport, ExitProblem, Hello, PerformanceReport, SelfUpdate};
 use i3t_model::netmap::ListenerProtocol;
 use i3t_model::update::UpdateStatus;
 use i3t_update::{RolledBack, Startup, UpdateError, Updater, UpdaterConfig};
@@ -60,6 +60,8 @@ const FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// 多久看一次别的节点找到本节点要用的东西（候选端点、挂靠的 relay）变了没有。
 const REACHABILITY_CHECK: Duration = Duration::from_millis(100);
+/// 多久看一次本机公司出口的阶段变了没有：只读一个小文件和内存里的状态。
+const EXIT_CHECK: Duration = Duration::from_secs(1);
 
 /// netmap 从哪里来。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +106,8 @@ pub(crate) struct Start {
     pub(crate) ending: Ending,
     /// 这个进程的更新启动检查：进程里每次运行节点都用同一个。
     pub(crate) updates: Arc<UpdateStartup>,
+    /// controller 定的出口为什么没有起作用（Core 记着），和本机出口的状况一起上报。
+    pub(crate) exit_problem: watch::Receiver<Option<ExitProblem>>,
 }
 
 /// 更新的启动检查（[`Updater::startup`]），一个进程只做一次。
@@ -169,7 +173,7 @@ pub(crate) fn read_static(path: &Path) -> anyhow::Result<Netmap> {
 ///
 /// 配置文件有误、尚未加入网络、端口绑定失败，或运行期间被 controller 吊销、拒绝。
 pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> anyhow::Result<Outcome> {
-    let Start { state, source, program, threads, ready, ending, updates } = start;
+    let Start { state, source, program, threads, ready, ending, updates, exit_problem } = start;
     let config = Config::load(&state.config_path())?;
     for section in config.retired() {
         tracing::info!(section, "配置文件中的该节已废弃（透明访问已由虚拟网卡取代，见 [network]），将忽略该配置，可安全删除");
@@ -362,6 +366,14 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     let report_now = Arc::new(Notify::new());
     let (flows_tx, flows_rx) = watch::channel(0);
 
+    let selected = network.exit_node.is_some();
+    let (exit_client_tx, exit_client) = watch::channel(ExitClientReport {
+        gateway: network.exit_node,
+        mode: network.exit_mode.into(),
+        phase: crate::vnet::client_phase(&state, selected).unwrap_or(if selected { "arming" } else { "off" }).to_owned(),
+        problem: *exit_problem.borrow(),
+    });
+
     // 长连接要调用运行时（取上报的内容、回答路由查询），运行时又要看长连接的状态。先建一个空的状态，连上之后再接过去。
     let (link_state_tx, link_state_rx) = watch::channel(LinkState::Offline);
     let runtime = Arc::new(Runtime::new(Parts {
@@ -378,6 +390,7 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         flows: flows_rx.clone(),
         performance: performance_rx,
         vnet: Arc::clone(&vnet),
+        exit_client,
     }));
     let count_flows = tokio::spawn({
         let runtime = Arc::clone(&runtime);
@@ -389,6 +402,8 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
 
     let outcome = match controller {
         Some(controller) => {
+            let watch_exit =
+                tokio::spawn(report_when_the_exit_changes(state.clone(), exit_problem, exit_client_tx, Arc::clone(&report_now)));
             let mut link = ControlLink::spawn(LinkSetup {
                 controller,
                 key,
@@ -458,6 +473,7 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
                 tracing::info!(sent, "程序文件已替换，节点即将退出以等待守护进程重启");
             }
             watch_reachability.abort();
+            watch_exit.abort();
             outcome
         }
         None => {
@@ -709,6 +725,36 @@ async fn report_when_reachability_changes(endpoint: Arc<Endpoint>, report_now: A
     }
 }
 
+/// 本机公司出口的状况一有变化就马上上报：controller 上的人在等他定的出口起作用，或者看它为什么没起作用。
+/// 选着哪个出口这次运行里不会变（改它要重启节点），变的是保护的阶段和 Core 记下的原因。
+async fn report_when_the_exit_changes(
+    state: StateDir,
+    mut problem: watch::Receiver<Option<ExitProblem>>,
+    exit: watch::Sender<ExitClientReport>,
+    report_now: Arc<Notify>,
+) {
+    let mut tick = tokio::time::interval(EXIT_CHECK);
+    loop {
+        // Core 没了，进程也就要停了。
+        tokio::select! {
+            _ = tick.tick() => {}
+            Ok(()) = problem.changed() => {}
+        }
+        let problem = *problem.borrow_and_update();
+        let selected = exit.borrow().gateway.is_some();
+        let phase = crate::vnet::client_phase(&state, selected);
+        let changed = exit.send_if_modified(|exit| {
+            let phase = phase.unwrap_or(&exit.phase).to_owned();
+            let changed = exit.phase != phase || exit.problem != problem;
+            (exit.phase, exit.problem) = (phase, problem);
+            changed
+        });
+        if changed {
+            report_now.notify_one();
+        }
+    }
+}
+
 /// 本机配置文件中的组网入口（`[proxy]`，默认关闭）：不鉴权、不经出口，仅通往组网内节点。
 ///
 /// controller 在同一地址上配置代理时让位于 controller（由入口模块处理，见 [`Access`]）。
@@ -875,6 +921,7 @@ mod tests {
             ready: Box::new(|_| panic!("没加入的节点起不来")),
             ending: Box::new(|_| panic!("没起来的节点没有什么要收拾的")),
             updates: Arc::default(),
+            exit_problem: watch::channel(None).1,
         };
         let error = run(start, std::future::pending()).await.unwrap_err();
         assert_eq!(error.downcast_ref::<StopError>(), Some(&StopError::NotJoined), "{error:#}");

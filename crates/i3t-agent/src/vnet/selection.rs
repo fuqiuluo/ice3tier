@@ -1,10 +1,11 @@
 //! 用户选择、持久化的保护范围和本轮实况分别管理。旧版 client 标记按全局阻断恢复。
 //! 切换时先记下两份范围。config.toml 的原子替换是提交点，断电后比较目标即可确定方向。
-use super::{ClientLock, ExitLock, Phase, Platform, Protection, Shell, System, client, client_lock, exit_lock};
+use super::{ClientLock, ExitLock, Obstacle, Phase, Platform, Protection, Shell, System, client, client_lock, exit_lock, selectable};
 use crate::config::{Change, Config, ExitMode, Network};
 use crate::state::{StateDir, ensure_not_reparse_or_symlink, replace_config_file};
 use anyhow::{Context, ensure};
 use i3t_model::Netmap;
+use i3t_model::control::ExitProblem;
 use i3t_proto::NodeId;
 use i3t_vnet::ExitScope;
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,16 @@ fn union(old: &ExitScope, target: &ExitScope) -> ExitScope {
     result
 }
 
+/// 只在切换还没提交时使用。没有这一项的旧记录都是本机发起的切换。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OnRetry {
+    /// 本机接管出口：提交切换的同时收回 controller 的许可。
+    WithdrawControl,
+    /// controller 的要求可能已过时。保留本机已提交的选择，等在线后重新判断。
+    KeepCurrent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -83,11 +94,17 @@ struct Record {
     initial: bool,
     #[serde(default)]
     confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on_retry: Option<OnRetry>,
     target: Selection,
     previous: Option<Selection>,
 }
 
 impl Record {
+    fn committed(target: Selection) -> Self {
+        Self { target, previous: None, initial: false, confirmed: true, on_retry: None }
+    }
+
     fn save(&self, root: &Path) -> anyhow::Result<()> {
         replace_config_file(&root.join("internet.active"), &serde_json::to_vec(self)?)?;
         Ok(())
@@ -189,82 +206,108 @@ pub(crate) fn select_client(
     state: &StateDir,
     network: Network,
     updated: &str,
+    automatic: bool,
     latest: impl Fn() -> anyhow::Result<Option<Netmap>>,
 ) -> anyhow::Result<()> {
     let root = state.path();
     let mut lock = client_lock();
     let selected = Choice::of(network).context("missing exit selection")?;
     let path = state.config_path();
-    let current = Choice::of(Config::load(&path)?.network);
+    let configured = Config::load(&path)?.network;
+    ensure!(!automatic || (configured.exit_control && network.exit_control), "exit control is no longer enabled");
+    let current = Choice::of(configured);
     let candidate = || -> anyhow::Result<Selection> {
         let map = latest()?.context("missing exit authorization")?;
         ensure!(
             network.exit_node.is_some() && (current.is_some() || map.me.exit.as_ref().is_none_or(|e| e.internet_interface.is_none())),
-            "disable this node's gateway before selecting an exit"
+            Obstacle::new(ExitProblem::IsGateway, "disable this node's gateway before selecting an exit")
         );
-        let id = selected.gateway;
-        ensure!(map.exit_candidates().any(|peer| peer == id), "exit-node {id} is not authorized");
-        ensure!(!map.exit_offline(id) || current.as_ref().is_some_and(|s| s.gateway == id), "exit-node {id} is offline");
+        selectable(&map, selected.gateway, configured.exit_node)?;
         let target = Selection::new(state, selected.clone(), &map)?;
         ensure!(
             !target.scope.subnets_only || !target.scope.subnets.is_empty() || !target.scope.domains.is_empty(),
-            "no company subnets or domains configured"
+            Obstacle::new(ExitProblem::NoSubnets, "no company subnets or domains configured")
         );
         Ok(target)
     };
     let target = candidate()?;
     let existing = record(root)?;
-    ensure!(exit_lock(root) != Some(ExitLock::Releasing), "exit cleanup is in progress");
-    ensure!(lock.phase != Phase::Review, "check the exit recovery record first");
+    ensure!(exit_lock(root) != Some(ExitLock::Releasing), Obstacle::new(ExitProblem::Releasing, "exit cleanup is in progress"));
+    ensure!(lock.phase != Phase::Review, Obstacle::new(ExitProblem::Review, "check the exit recovery record first"));
     if let Some(r) = &existing {
         ensure!(r.target.same_network(&target), "network identity changed");
-        ensure!(r.previous.is_none() || r.target.choice == selected, "a different switch is in progress");
-        ensure!(r.phase(current.as_ref()) != Phase::Review, "inconsistent exit selection");
+        let phase = r.phase(current.as_ref());
+        ensure!(phase != Phase::Review, "inconsistent exit selection");
+        // 未提交的代选可以由新的选择替代。本机待提交的选择不能被代选覆盖，即使碰巧选了同一个网关。
+        ensure!(
+            r.previous.is_none()
+                || (phase == Phase::Preparing && r.on_retry == Some(OnRetry::KeepCurrent))
+                || (!automatic && r.target.choice == selected),
+            Obstacle::new(ExitProblem::Switching, "a different switch is in progress")
+        );
     } else {
         ensure!(exit_lock(root).is_none(), "previous protection requires verification");
         ensure!(!root.join("internet.active").try_exists()?, "stop the gateway before selecting an exit");
     }
-    #[cfg(target_os = "linux")]
     if existing.is_none() {
-        i3t_vnet::gateway::preflight(&mut Shell, i3t_underlay::BYPASS_MARK)?;
+        client::preflight(&mut Shell)?;
     }
     lock.claim()?;
     let previous = existing.and_then(|r| r.previous.or(Some(r.target)));
     let switching = previous.is_some();
-    let mut r = Record { target, previous, initial: !switching, confirmed: false };
+    let on_retry = if !switching {
+        None
+    } else if automatic {
+        Some(OnRetry::KeepCurrent)
+    } else if configured.exit_control && !network.exit_control {
+        Some(OnRetry::WithdrawControl)
+    } else {
+        None
+    };
+    let mut r = Record { target, previous, initial: !switching, confirmed: false, on_retry };
     r.save(root)?;
-    if !switching {
-        if let Err(error) = replace_config_file(&path, updated.as_bytes()) {
-            match Config::load(&path).map(|c| Choice::of(c.network)) {
-                Ok(None) => {
-                    fs::remove_file(root.join("internet.active"))?;
-                    return Err(error.into());
-                }
-                Ok(Some(choice)) if choice == selected => {}
-                _ => return lock.review(root, "unknown result of saving exit selection"),
-            }
-        }
-        r.initial = false;
-        r.confirmed = true;
+    if switching {
+        lock.install(root, r.scope(), Phase::Preparing)?;
     }
-    if let Err(error) = lock.install(root, r.scope(), if switching { Phase::Preparing } else { Phase::Arming }) {
-        if switching {
+    // 预检和安装可能很慢。初选尚未碰系统，失败时把临时记录一起撤掉。切换时旧范围仍要保护。
+    let abandon = |lock: &mut ClientLock| -> anyhow::Result<()> {
+        if !switching {
+            fs::remove_file(root.join("internet.active"))?;
+            lock.owner = None;
+        }
+        Ok(())
+    };
+    if switching || automatic {
+        let check = candidate().and_then(|now| {
+            ensure!(now == r.target, "exit authorization or policy changed during switch");
+            Ok(())
+        });
+        if let Err(error) = check {
+            abandon(&mut lock)?;
             return Err(error);
         }
-        // 选择已提交。仍须重建节点，避免旧的 Off 实例在修复阻断后一直没有客户端引擎。
-        tracing::error!(%error, "已记住公司出口选择，保护尚未就绪");
-        return Ok(());
     }
-    if switching {
-        ensure!(candidate()? == r.target, "exit authorization or policy changed during switch");
-        if let Err(error) = replace_config_file(&path, updated.as_bytes()) {
-            match Config::load(&path).map(|c| Choice::of(c.network)) {
-                Ok(Some(choice)) if choice == selected => {}
-                Ok(choice) if choice == current => return Err(error.into()),
-                _ => return lock.review(root, "unknown result of switching exit selection"),
+    if let Err(error) = replace_config_file(&path, updated.as_bytes()) {
+        // 改名成功后目录同步仍可能失败。重选同一网关时必须核对整份配置，尤其是收回许可有没有写进去。
+        match Config::load(&path) {
+            Ok(config) if config.network == network => {}
+            Ok(config) if config.network == configured => {
+                abandon(&mut lock)?;
+                return Err(error.into());
             }
+            _ => return lock.review(root, "unknown result of saving exit selection"),
         }
-        r.confirmed = true;
+    }
+    r.initial = false;
+    r.confirmed = true;
+    r.on_retry = None;
+    if !switching {
+        if let Err(error) = lock.install(root, r.scope(), Phase::Arming) {
+            // 选择已提交。仍须重建节点，避免旧的 Off 实例在修复阻断后一直没有客户端引擎。
+            tracing::error!(%error, "已记住公司出口选择，保护尚未就绪");
+            return Ok(());
+        }
+    } else {
         if let Err(error) = r.save(root) {
             if current.as_ref() == Some(&selected) {
                 return Err(error);
@@ -312,7 +355,7 @@ pub(super) fn refresh(state: &StateDir, network: Network, map: &Netmap) -> anyho
             "unknown company scope"
         );
     }
-    let r = Record { target, previous: None, initial: false, confirmed: true };
+    let r = Record::committed(target);
     r.save(root)?;
     lock.install(root, r.target.scope, Phase::Arming)?;
     Ok(lock.generation)
@@ -365,7 +408,7 @@ pub fn restore_client(state: &StateDir) -> anyhow::Result<()> {
             lock.install(root, r.scope(), phase)?;
             if phase == Phase::Finishing {
                 lock.install(root, r.target.scope.clone(), Phase::Finishing)?;
-                Record { target: r.target, previous: None, initial: false, confirmed: true }.save(root)?;
+                Record::committed(r.target).save(root)?;
                 lock.phase = Phase::Arming;
             }
             Ok(())
@@ -423,19 +466,51 @@ pub(crate) fn resume_switch(state: &StateDir, latest: impl Fn() -> anyhow::Resul
     let path = state.config_path();
     let current = Choice::of(Config::load(&path)?.network);
     if r.phase(current.as_ref()) == Phase::Preparing {
-        let updated = Config::edited(&path, &r.target.choice.changes())?;
-        select_client(state, Config::parse(&updated)?.network, &updated, latest)?;
+        if r.on_retry == Some(OnRetry::KeepCurrent) {
+            // 不能用本机缓存确认代选。保留已提交的出口，等待 Core 收到 controller 确认的选择。
+            let mut lock = client_lock();
+            ensure!(lock.phase != Phase::Review, "check the exit recovery record first");
+            let previous = r.previous.context("missing previous exit selection")?;
+            let controller = state.controller()?.map(|c| c.key.to_string());
+            ensure!(controller == previous.controller, "controller identity changed");
+            lock.install(state.path(), previous.scope.clone(), Phase::Preparing)?;
+            Record::committed(previous).save(state.path())?;
+            lock.phase = Phase::Arming;
+            return Ok(());
+        }
+        let mut changes = r.target.choice.changes().to_vec();
+        if r.on_retry == Some(OnRetry::WithdrawControl) {
+            changes.push(Change::ExitControl(false));
+        }
+        let updated = Config::edited(&path, &changes)?;
+        select_client(state, Config::parse(&updated)?.network, &updated, false, latest)?;
     }
     Ok(())
 }
 
-pub(crate) fn begin_release(state: &StateDir, updated: &str) -> anyhow::Result<()> {
+pub(crate) fn begin_release(
+    state: &StateDir,
+    updated: &str,
+    automatic: bool,
+    verify: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let mut lock = client_lock();
     let root = state.path();
-    ensure!(lock.phase != Phase::Review, "stop Core and use i3t network recover to resolve ambiguous protection");
-    if exit_lock(root).is_some() {
+    ensure!(
+        lock.phase != Phase::Review,
+        Obstacle::new(ExitProblem::Review, "stop Core and use i3t network recover to resolve ambiguous protection")
+    );
+    let locked = exit_lock(root).is_some();
+    if locked {
         lock.claim()?;
-        record(root)?;
+        let pending = record(root)?;
+        ensure!(
+            !automatic || pending.is_none_or(|r| r.previous.is_none() || r.on_retry == Some(OnRetry::KeepCurrent)),
+            Obstacle::new(ExitProblem::Switching, "a different switch is in progress")
+        );
+    }
+    verify()?;
+    if locked {
         replace_config_file(&root.join("internet.active"), b"releasing")?;
         lock.tunnel = None;
         lock.state = Protection::Releasing(root.to_owned());
@@ -532,13 +607,20 @@ pub fn recover(state: &StateDir) -> anyhow::Result<()> {
     let marker = root.join("internet.active");
     ensure_not_reparse_or_symlink(&marker)?;
     ensure!(!fs::read(&marker).is_ok_and(|s| s == b"server"), "gateway cleanup must complete first");
-    if exit_lock(root).is_some() || client::residual(&mut Shell)? || Config::load(&state.config_path())?.network.exit_node.is_some() {
+    let path = state.config_path();
+    let cleanup = exit_lock(root).is_some() || client::residual(&mut Shell)? || Config::load(&path)?.network.exit_node.is_some();
+    if cleanup {
         replace_config_file(&marker, b"releasing")?;
+    }
+    // 即使本机没选出口，也可能允许 controller 下次上线后选择。写不进配置也先解除阻断，最后再报。
+    let withdrawn = Config::load(&path)
+        .and_then(|config| if config.network.exit_control { Config::set(&path, Change::ExitControl(false)) } else { Ok(()) });
+    if cleanup {
         lock.resume_release(&mut System, root)?;
     } else if Platform::CURRENT == Platform::Windows {
         lock.release(&mut System, root, Platform::CURRENT)?;
     }
-    Ok(())
+    withdrawn
 }
 
 #[cfg(test)]
@@ -564,8 +646,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let previous = selection(2, ExitMode::Full, false, "10.1.0.0/16", "sh.example");
         let target = selection(3, ExitMode::Subnets, true, "10.2.0.0/16", "bj.example");
-        let mut r = Record { target: target.clone(), initial: true, confirmed: false, previous: None };
+        let mut r = Record { target: target.clone(), initial: true, confirmed: false, previous: None, on_retry: None };
         r.save(dir.path()).unwrap();
+        let text = fs::read_to_string(dir.path().join("internet.active")).unwrap();
+        assert!(!text.contains("on_retry"), "没有待重试的就不写，和以前的记录一样：{text}");
         let saved = record(dir.path()).unwrap().unwrap();
         assert_eq!(saved.phase(None), Phase::Off);
         assert_eq!(saved.phase(Some(&target.choice)), Phase::Arming);
@@ -591,7 +675,7 @@ mod tests {
     fn reselecting_the_same_gateway_does_not_commit_a_range_reduction_early() {
         let old = selection(2, ExitMode::Subnets, true, "192.168.1.0/24", "old.example");
         let target = selection(2, ExitMode::Subnets, true, "192.168.2.0/24", "new.example");
-        let mut r = Record { target, previous: Some(old.clone()), initial: false, confirmed: false };
+        let mut r = Record { target, previous: Some(old.clone()), initial: false, confirmed: false, on_retry: None };
         assert_eq!(r.phase(Some(&old.choice)), Phase::Preparing);
         assert!(r.scope().domains.contains(&"old.example".to_owned()));
         r.confirmed = true;
@@ -603,10 +687,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut old = selection(2, ExitMode::Full, true, "10.1.0.0/16", "sh.example");
         let target = selection(3, ExitMode::Full, true, "10.2.0.0/16", "bj.example");
-        Record { target: target.clone(), previous: Some(old.clone()), initial: true, confirmed: false }.save(dir.path()).unwrap();
+        Record { target: target.clone(), previous: Some(old.clone()), initial: true, confirmed: false, on_retry: None }
+            .save(dir.path())
+            .unwrap();
         assert!(record(dir.path()).is_err());
         old.controller = Some("other".to_owned());
-        Record { target, previous: Some(old), initial: false, confirmed: false }.save(dir.path()).unwrap();
+        Record { target, previous: Some(old), initial: false, confirmed: false, on_retry: None }.save(dir.path()).unwrap();
         assert!(record(dir.path()).is_err());
         fs::write(dir.path().join("internet.active"), b"{").unwrap();
         assert!(record(dir.path()).is_err());
@@ -619,9 +705,10 @@ mod tests {
     fn every_cold_start_verdict_installs_protection_unless_nothing_was_ever_committed() {
         let target = selection(3, ExitMode::Subnets, true, "10.2.0.0/16", "bj.example");
         let previous = selection(2, ExitMode::Full, false, "10.1.0.0/16", "sh.example");
-        let armed = Record { target: target.clone(), previous: None, initial: false, confirmed: true };
-        let switching = Record { target: target.clone(), previous: Some(previous.clone()), initial: false, confirmed: false };
-        let fresh = Record { target: target.clone(), previous: None, initial: true, confirmed: false };
+        let armed = Record { target: target.clone(), previous: None, initial: false, confirmed: true, on_retry: None };
+        let switching =
+            Record { target: target.clone(), previous: Some(previous.clone()), initial: false, confirmed: false, on_retry: None };
+        let fresh = Record { target: target.clone(), previous: None, initial: true, confirmed: false, on_retry: None };
         let controller = || Ok(Some("controller".to_owned()));
         let chosen = |selection: &Selection| Ok(Some(selection.choice.clone()));
         fn broken<T>() -> anyhow::Result<T> {
@@ -658,6 +745,146 @@ mod tests {
         assert!(!widest.subnets_only && !widest.allow_lan);
         let narrowed = union(&switching.scope(), &widest);
         assert!(!narrowed.subnets_only && !narrowed.allow_lan);
+    }
+
+    fn gateways(ids: &[u8]) -> Netmap {
+        let mut map = crate::control::testing::netmap(1);
+        let peer = |&id: &u8| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "key": i3t_proto::PublicKey::from_bytes([id; 32]).to_string(), "name": format!("gw{id}"),
+                "virtual_ip": format!("10.66.0.{id}"), "inbound": false, "outbound": false
+            }))
+            .unwrap()
+        };
+        map.peers = ids.iter().map(peer).collect();
+        map.internet.gateways = ids.iter().map(|&id| NodeId::new(id.into()).unwrap()).collect();
+        map
+    }
+
+    fn choose(
+        state: &StateDir,
+        changes: &[Change],
+        automatic: bool,
+        latest: impl Fn() -> anyhow::Result<Option<Netmap>>,
+    ) -> anyhow::Result<()> {
+        let updated = Config::edited(&state.config_path(), changes)?;
+        select_client(state, Config::parse(&updated)?.network, &updated, automatic, latest)
+    }
+
+    /// 切换写好记录、还没提交时断了，只能接着提交本机的决定。controller 的选择等上线再看。
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn a_switch_that_was_cut_short_remembers_who_chose_it() {
+        for local in [true, false] {
+            let _alone = super::super::testing::alone().await;
+            let dir = tempfile::tempdir().unwrap();
+            let state = StateDir::open(dir.path()).unwrap();
+            let gateway = |id: u32| Change::ExitNode(NodeId::new(id));
+            let network = || Config::load(&state.config_path()).unwrap().network;
+            choose(&state, &[Change::ExitControl(true), gateway(5)], false, || Ok(Some(gateways(&[5, 6])))).unwrap();
+            assert_eq!((network().exit_node, network().exit_control), (NodeId::new(5), true));
+
+            let mut changes = vec![gateway(6)];
+            changes.extend(local.then_some(Change::ExitControl(false)));
+            // 装规则期间撤掉了授权：不提交，记录留着。
+            let asked = std::cell::Cell::new(0);
+            let latest = || {
+                asked.set(asked.get() + 1);
+                Ok(Some(gateways(if asked.get() == 1 { &[5, 6] } else { &[5] })))
+            };
+            choose(&state, &changes, !local, latest).unwrap_err();
+            assert_eq!((network().exit_node, network().exit_control), (NodeId::new(5), true), "什么都没提交");
+
+            super::super::testing::reset();
+            restore_client(&state).unwrap();
+            resume_switch(&state, || Ok(Some(gateways(&[5, 6])))).unwrap();
+            assert_eq!((network().exit_node, network().exit_control), (NodeId::new(if local { 6 } else { 5 }), !local));
+            assert!(!super::super::switch_pending());
+            if !local {
+                // 6 重新获得授权，不代表 controller 还选它。新的选择仍能提交。
+                choose(&state, &[gateway(7)], true, || Ok(Some(gateways(&[5, 7])))).unwrap();
+                assert_eq!(network().exit_node, NodeId::new(7));
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn a_pending_assignment_cannot_outlive_consent_or_be_replayed_offline() {
+        let _alone = super::super::testing::alone().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::open(dir.path()).unwrap();
+        let path = state.config_path();
+        let gateway = |id| Change::ExitNode(NodeId::new(id));
+        Config::set(&path, Change::ExitControl(true)).unwrap();
+        let stale = || {
+            let first = std::cell::Cell::new(true);
+            move || {
+                ensure!(first.replace(false), "assignment changed");
+                Ok(Some(gateways(&[5, 6])))
+            }
+        };
+        choose(&state, &[gateway(5)], true, stale()).unwrap_err();
+        assert!(record(dir.path()).unwrap().is_none());
+        assert!(Config::load(&path).unwrap().network.exit_node.is_none());
+
+        choose(&state, &[gateway(5)], true, || Ok(Some(gateways(&[5, 6])))).unwrap();
+        let previous = record(dir.path()).unwrap().unwrap();
+        let off = Config::edited(&path, &[Change::ExitNode(None)]).unwrap();
+        begin_release(&state, &off, true, || anyhow::bail!("assignment changed")).unwrap_err();
+        assert_eq!(record(dir.path()).unwrap().unwrap(), previous);
+
+        choose(&state, &[gateway(6)], true, stale()).unwrap_err();
+        Config::set(&path, Change::ExitControl(false)).unwrap();
+        super::super::testing::reset();
+        restore_client(&state).unwrap();
+        resume_switch(&state, || panic!("不使用缓存代选")).unwrap();
+        assert_eq!(record(dir.path()).unwrap().unwrap(), previous);
+        let current = Config::load(&path).unwrap().network;
+        assert_eq!((current.exit_node, current.exit_control), (NodeId::new(5), false));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn choosing_the_same_gateway_still_has_to_persist_the_withdrawal() {
+        let _alone = super::super::testing::alone().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::open(dir.path()).unwrap();
+        let network = || Config::load(&state.config_path()).unwrap().network;
+        let gateway = Change::ExitNode(NodeId::new(5));
+        let latest = || Ok(Some(gateways(&[5])));
+        choose(&state, &[gateway, Change::ExitControl(true)], false, latest).unwrap();
+        let blocked = dir.path().join("config.toml.tmp");
+        fs::create_dir(&blocked).unwrap();
+        choose(&state, &[gateway, Change::ExitControl(false)], false, latest).unwrap_err();
+        assert!(network().exit_control);
+        fs::remove_dir(blocked).unwrap();
+
+        // 还没提交的本机决定不能被控制台覆盖。
+        choose(&state, &[gateway], true, latest).unwrap_err();
+        let off = Config::edited(&state.config_path(), &[Change::ExitNode(None)]).unwrap();
+        begin_release(&state, &off, true, || Ok(())).unwrap_err();
+        resume_switch(&state, latest).unwrap();
+        assert_eq!((network().exit_node, network().exit_control), (NodeId::new(5), false));
+    }
+
+    /// 管理员在本机离线恢复直连，controller 不能等 Core 起来又替他选回去。
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn an_offline_recovery_also_withdraws_the_permission() {
+        let _alone = super::super::testing::alone().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::open(dir.path()).unwrap();
+        let network = || Config::load(&state.config_path()).unwrap().network;
+        choose(&state, &[Change::ExitControl(true), Change::ExitNode(NodeId::new(5))], false, || Ok(Some(gateways(&[5])))).unwrap();
+        recover(&state).unwrap();
+        assert_eq!((network().exit_node, network().exit_control), (None, false));
+        assert_eq!(exit_lock(dir.path()), None);
+        // 当前没有保护记录，也要撤回许可。
+        Config::set(&state.config_path(), Change::ExitControl(true)).unwrap();
+        recover(&state).unwrap();
+        assert!(!network().exit_control);
+        assert_eq!(exit_lock(dir.path()), None);
     }
 
     #[test]

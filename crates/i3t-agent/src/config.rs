@@ -13,17 +13,28 @@ use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::{Context, bail};
-use i3t_model::control::Declared;
+use i3t_model::control::{Declared, ExitProblem};
 use i3t_model::netmap::Profile;
 use serde::Deserialize;
 
 use crate::local::{Account, Role};
 use crate::texts::{Texts, texts};
+use crate::vnet::Obstacle;
 
 /// 配置文件内容有误（语法错误、存在未识别的配置项或取值无效）。与读取文件失败区分处理：内容有误时重复重启也无法恢复。
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct InvalidConfig(String);
+#[error("{message}")]
+pub struct InvalidConfig {
+    message: String,
+    /// 不合法是因为这台机器现在不能选公司出口（虚拟网卡关着之类）。
+    pub(crate) obstacle: Option<Obstacle>,
+}
+
+impl InvalidConfig {
+    fn new(message: String) -> Self {
+        Self { message, obstacle: None }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,8 +89,8 @@ impl Config {
     /// 同 [`load`](Self::load)，只是没有文件名。
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         // toml 的错误信息自带行号、列号和出错的那一行，原样给使用者看。
-        let config: Self = toml::from_str(text).map_err(|err| InvalidConfig(err.to_string()))?;
-        config.validate().map_err(|err| InvalidConfig(err.to_string()))?;
+        let config: Self = toml::from_str(text).map_err(|err| InvalidConfig::new(err.to_string()))?;
+        config.validate().map_err(|err| InvalidConfig { message: err.to_string(), obstacle: err.downcast_ref::<Obstacle>().cloned() })?;
         Ok(config)
     }
 
@@ -137,12 +148,19 @@ impl Config {
         Self::write_template_if_missing(path)?;
         let text = fs::read_to_string(path).with_context(|| (texts().read_config)(path))?;
         let mut document: toml_edit::DocumentMut =
-            text.parse().map_err(|err| InvalidConfig(format!("{err}"))).with_context(|| (texts().config_error)(path))?;
+            text.parse().map_err(|err| InvalidConfig::new(format!("{err}"))).with_context(|| (texts().config_error)(path))?;
         for &change in changes {
             let (section, key) = change.setting().key();
             // 文件里还没有这一节（更早的版本写的、手写的）：加成一节。直接按下标写会写成一行 `节 = { 键 = 值 }`。
             if document.get(section).is_none()
-                && !matches!(change, Change::ExitNode(None) | Change::ExitDns(None) | Change::RelayAddress(None) | Change::CanForward(_))
+                && !matches!(
+                    change,
+                    Change::ExitNode(None)
+                        | Change::ExitDns(None)
+                        | Change::ExitControl(false)
+                        | Change::RelayAddress(None)
+                        | Change::CanForward(_)
+                )
             {
                 document[section] = toml_edit::table();
             }
@@ -156,9 +174,11 @@ impl Config {
                 Change::RelayAddress(Some(address)) => document[section][key] = toml_edit::value(address.to_string()),
                 Change::ExitMode(mode) => document[section][key] = toml_edit::value(mode.as_str()),
                 Change::ExitAllowLan(enabled) => document[section][key] = toml_edit::value(enabled),
+                Change::ExitControl(true) => document[section][key] = toml_edit::value(true),
                 Change::ExitNode(Some(id)) => document[section][key] = toml_edit::value(i64::from(id.get())),
                 Change::ExitDns(Some(ip)) => document[section][key] = toml_edit::value(ip.to_string()),
-                Change::ExitDns(None) | Change::ExitNode(None) | Change::RelayAddress(None) => {
+                // 不允许就是没有这一行：不认识它的旧版本照样读得了这个文件。
+                Change::ExitDns(None) | Change::ExitNode(None) | Change::ExitControl(false) | Change::RelayAddress(None) => {
                     if let Some(table) = document.get_mut(section).and_then(toml_edit::Item::as_table_like_mut) {
                         table.remove(key);
                     }
@@ -246,10 +266,11 @@ impl Config {
     fn validate(&self) -> anyhow::Result<()> {
         if self.network.exit_node.is_some() || self.gateway.is_some() {
             if !crate::vnet::EXIT_SUPPORTED {
-                bail!("Company exit requires Linux, macOS or Windows");
+                bail!(Obstacle::new(ExitProblem::Unsupported, "Company exit requires Linux, macOS or Windows"));
             }
             if !self.network.enabled || !self.network.firewall {
-                bail!("Global IPv4 routing requires network and firewall");
+                let problem = if self.network.enabled { ExitProblem::FirewallOff } else { ExitProblem::AdapterOff };
+                bail!(Obstacle::new(problem, "Global IPv4 routing requires network and firewall"));
             }
         }
         if let Some(gateway) = &self.gateway {
@@ -257,7 +278,7 @@ impl Config {
                 bail!("Serving as a company gateway requires Linux");
             }
             if !self.declare.exit || self.network.exit_node.is_some() {
-                bail!("A gateway requires can-exit and cannot use another gateway");
+                bail!(Obstacle::new(ExitProblem::IsGateway, "A gateway requires can-exit and cannot use another gateway"));
             }
             if !i3t_vnet::gateway::valid_interface(&gateway.interface) {
                 bail!("Invalid gateway interface");
@@ -369,6 +390,7 @@ impl From<Declare> for Declared {
             relay_address: declare.relay_address,
             internet_gateway: false,
             internet_managed: false,
+            exit_control: false,
         }
     }
 }
@@ -405,6 +427,8 @@ pub enum Setting {
     ExitAllowLan,
     ExitNode,
     ExitDns,
+    /// 让 controller 替这台设备选出口（`[network] exit_control`）。
+    ExitControl,
     Declare(Capability),
     /// 以前的"声明可以作为端口转发的目标"。现在由管理员在 controller 上打开，这一项照收、什么也不改，
     /// 照着旧的说明和脚本执行也不出错。
@@ -435,6 +459,7 @@ impl Setting {
             Self::ExitAllowLan => ("network", "exit_allow_lan"),
             Self::ExitNode => ("network", "exit_node"),
             Self::ExitDns => ("network", "exit_dns"),
+            Self::ExitControl => ("network", "exit_control"),
             Self::Declare(capability) => ("declare", capability.key()),
             // 以前写在这里；现在不写（见 `Config::set`）。
             Self::CanForward => ("declare", "forward"),
@@ -473,6 +498,7 @@ impl Setting {
                 _ => anyhow::bail!("exit-mode expects full or subnets"),
             }),
             Self::ExitAllowLan => Change::ExitAllowLan(switch()?),
+            Self::ExitControl => Change::ExitControl(switch()?),
             Self::ExitDns => Change::ExitDns(if value == "off" {
                 None
             } else {
@@ -513,7 +539,7 @@ impl Setting {
 }
 
 /// 命令行上的写法：`can-exit`、`can-relay`、`can-forward`、`relay-address`、`throughput-tests`、`profile`、`network`、`firewall`、`mtu`、
-/// `offload`、`lane-pool`、`exit-node`、`exit-dns`。
+/// `offload`、`lane-pool`、`exit-node`、`exit-mode`、`exit-allow-lan`、`exit-dns`、`exit-control`。
 impl FromStr for Setting {
     type Err = anyhow::Error;
 
@@ -530,6 +556,7 @@ impl Setting {
             "exit-allow-lan" => Ok(Self::ExitAllowLan),
             "exit-node" => Ok(Self::ExitNode),
             "exit-dns" => Ok(Self::ExitDns),
+            "exit-control" => Ok(Self::ExitControl),
             "can-exit" => Ok(Self::Declare(Capability::Exit)),
             "can-relay" => Ok(Self::Declare(Capability::Relay)),
             "can-forward" => Ok(Self::CanForward),
@@ -553,6 +580,7 @@ impl fmt::Display for Setting {
             Self::ExitAllowLan => f.write_str("exit-allow-lan"),
             Self::ExitNode => f.write_str("exit-node"),
             Self::ExitDns => f.write_str("exit-dns"),
+            Self::ExitControl => f.write_str("exit-control"),
             Self::Declare(capability) => capability.fmt(f),
             Self::CanForward => f.write_str("can-forward"),
             Self::RelayAddress => f.write_str("relay-address"),
@@ -574,6 +602,7 @@ pub enum Change {
     ExitAllowLan(bool),
     ExitNode(Option<i3t_proto::NodeId>),
     ExitDns(Option<std::net::Ipv4Addr>),
+    ExitControl(bool),
     Declare(Capability, bool),
     /// 什么也不改，见 [`Setting::CanForward`]。
     CanForward(bool),
@@ -596,6 +625,7 @@ impl Change {
             Self::ExitAllowLan(_) => Setting::ExitAllowLan,
             Self::ExitNode(_) => Setting::ExitNode,
             Self::ExitDns(_) => Setting::ExitDns,
+            Self::ExitControl(_) => Setting::ExitControl,
             Self::Declare(capability, _) => Setting::Declare(capability),
             Self::CanForward(_) => Setting::CanForward,
             Self::RelayAddress(_) => Setting::RelayAddress,
@@ -619,6 +649,7 @@ impl fmt::Display for Change {
             | Self::ThroughputTests(on)
             | Self::Network(on)
             | Self::Firewall(on)
+            | Self::ExitControl(on)
             | Self::Offload(on) => f.write_str(if *on { "on" } else { "off" }),
             Self::Profile(profile) => f.write_str(profile.spelling()),
             Self::Mtu(mtu) => mtu.fmt(f),
@@ -826,7 +857,7 @@ pub struct Gateway {
     pub interface: String,
 }
 
-/// 客户端手动选择的转发范围，兼容只有 exit_node 的旧配置。
+/// 经出口的转发范围，兼容只有 exit_node 的旧配置。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExitMode {
@@ -840,6 +871,15 @@ impl ExitMode {
         match self {
             Self::Full => "full",
             Self::Subnets => "subnets",
+        }
+    }
+}
+
+impl From<ExitMode> for i3t_model::netmap::ExitMode {
+    fn from(mode: ExitMode) -> Self {
+        match mode {
+            ExitMode::Full => Self::Full,
+            ExitMode::Subnets => Self::Subnets,
         }
     }
 }
@@ -859,6 +899,10 @@ pub struct Network {
     pub exit_allow_lan: bool,
     #[serde(default)]
     pub exit_dns: Option<std::net::Ipv4Addr>,
+    /// controller 可以替这台设备选出口（`i3t set exit-control on`）。默认不可以：谁定出口，谁就能把这台设备的全部流量
+    /// 引到别处。只对现在这个网络算数，加入别的网络、离开网络时去掉；本机自己选了出口也去掉。
+    #[serde(default)]
+    pub exit_control: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// 是否由程序添加两条防火墙规则（类似 Tailscale 的 `--netfilter-mode`）。关闭时不修改任何防火墙规则。
@@ -889,6 +933,7 @@ impl Default for Network {
             exit_mode: ExitMode::Full,
             exit_allow_lan: true,
             exit_dns: None,
+            exit_control: false,
         }
     }
 }
@@ -1171,6 +1216,40 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), texts().template);
         assert!(error_of("[network]\nenable = true\n").contains("enable"));
         assert!("intercept".parse::<Setting>().is_err(), "透明访问的开关没有了");
+    }
+
+    /// 能选出口的人就能把整台机器的流量引走，所以没写就是不许，只有本机明确打开才算数。
+    #[test]
+    fn the_controller_may_choose_the_exit_only_after_it_was_switched_on_here() {
+        assert!(!Config::default().network.exit_control);
+        assert!(!Config::parse("[network]\nexit_node = 5\n").unwrap().network.exit_control, "以前的配置文件没有这一项");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let control: Setting = "exit-control".parse().unwrap();
+        assert_eq!((control, control.to_string()), (Setting::ExitControl, "exit-control".to_owned()));
+        Config::set(&path, control.change("on").unwrap()).unwrap();
+        assert!(Config::load(&path).unwrap().network.exit_control);
+        Config::set(&path, control.change("off").unwrap()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap().network, Network::default());
+        assert!(!text.lines().any(|line| line.starts_with("exit_control")), "关掉就去掉这一行，更早的版本也读得了：{text}");
+        assert!(control.change("yes").is_err());
+        assert!(error_of("[network]\nexit_control = 1\n").contains("exit_control"));
+    }
+
+    /// 配置不许开出口的几种情况各有代号，报给 controller 和 `i3t status` 的就是它。
+    #[test]
+    fn what_stands_in_the_way_of_an_exit_has_a_code() {
+        let problem = |text: &str| Obstacle::problem_of(&Config::parse(text).unwrap_err());
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            assert_eq!(problem("[network]\nexit_node = 5\nenabled = false\n"), ExitProblem::AdapterOff);
+            assert_eq!(problem("[network]\nexit_node = 5\nfirewall = false\n"), ExitProblem::FirewallOff);
+        }
+        if cfg!(target_os = "linux") {
+            let gateway = "[declare]\nexit = true\n[gateway]\ninterface = 'eth0'\n[network]\nexit_node = 5\n";
+            assert_eq!(problem(gateway), ExitProblem::IsGateway);
+        }
+        assert_eq!(problem("port = 0\n"), ExitProblem::Failed, "和出口无关的错误没有代号");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use i3t_model::control::{BindCause, LaneReport, Route, VnetReport, VnetState};
 use i3t_model::local::{
     DEFAULT_LANE_POOL, Identity, Link, ListenerState, LiveListener, LiveStatus, PingOutcome, PingReport, RelayName, Settings,
 };
+use i3t_model::netmap::ExitMode;
 use i3t_model::update::UpdateStatus;
 use i3t_proto::NodeId;
 
@@ -61,6 +62,9 @@ pub fn local(state_dir: &Path, identity: &Identity, settings: Option<&Settings>)
         if !settings.exit_candidates.is_empty() {
             let listed = |id: &u32| if settings.exit_offline.contains(id) { format!("{id} (offline)") } else { id.to_string() };
             fields.add("exit-nodes", settings.exit_candidates.iter().map(listed).collect::<Vec<_>>().join(", "));
+        }
+        for (key, value) in exit_control(settings) {
+            fields.add(key, value);
         }
         if let Some(name) = &settings.gateway_interface {
             fields.add("gateway", name.clone());
@@ -343,10 +347,36 @@ fn update(live: &LiveStatus) -> String {
     }
 }
 
+/// controller 能不能替这台设备选出口、它选了什么、为什么还没有起作用。没有出口可选、也没允许过的不显示。
+fn exit_control(settings: &Settings) -> Vec<(&'static str, String)> {
+    if !settings.exit_control {
+        let relevant = settings.exit_node.is_some() || !settings.exit_candidates.is_empty();
+        return relevant.then(|| ("exit-control", "off".to_owned())).into_iter().collect();
+    }
+    let mut lines = vec![("exit-control", "on".to_owned())];
+    if let Some(assigned) = settings.exit_assigned {
+        let gateway = assigned.gateway.map(NodeId::get);
+        let target = match gateway {
+            Some(id) => format!("{id} ({})", assigned.mode.as_str()),
+            None if assigned.mode == ExitMode::Unknown => "unknown".to_owned(),
+            None => "off".to_owned(),
+        };
+        lines.push(("exit-assigned", target));
+        let followed = settings.exit_node == gateway && (gateway.is_none() || settings.exit_mode == assigned.mode.as_str());
+        if let Some(problem) = settings.exit_problem {
+            lines.push(("exit-problem", problem.as_str().to_owned()));
+        } else if assigned.mode != ExitMode::Unknown && !followed {
+            lines.push(("exit-problem", "pending".to_owned()));
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
-    use i3t_model::control::SelfUpdate;
+    use i3t_model::control::{ExitProblem, SelfUpdate};
     use i3t_model::local::LiveUpdate;
+    use i3t_model::netmap::ExitAssignment;
     use i3t_model::update::SelfUpdateBlocker;
 
     use super::*;
@@ -362,6 +392,36 @@ mod tests {
         assert!(blocked.contains(t.cannot_self_update) && blocked.contains((codes.blocker)(SelfUpdateBlocker::Container)), "{blocked}");
         let waiting = update(&with(UpdateStatus::WaitingForIdle { version: "0.2.0".parse().unwrap() }, None));
         assert!(waiting.contains("0.2.0"), "{waiting}");
+    }
+
+    #[test]
+    fn the_exit_lines_say_who_chooses_and_what_is_in_the_way() {
+        let lines =
+            |settings: &Settings| exit_control(settings).into_iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>();
+        let mut settings = Settings { exit_mode: "full".into(), ..Settings::default() };
+        assert!(lines(&settings).is_empty(), "和出口没有关系的机器");
+        settings.exit_candidates = vec![5];
+        assert_eq!(lines(&settings), ["exit-control=off"]);
+        settings.exit_control = true;
+        assert_eq!(lines(&settings), ["exit-control=on"], "controller 还没有选");
+        settings.exit_assigned = Some(ExitAssignment { gateway: NodeId::new(5), mode: ExitMode::Full });
+        assert_eq!(lines(&settings), ["exit-control=on", "exit-assigned=5 (full)", "exit-problem=pending"]);
+        settings.exit_problem = Some(ExitProblem::GatewayOffline);
+        assert_eq!(lines(&settings), ["exit-control=on", "exit-assigned=5 (full)", "exit-problem=gateway_offline"]);
+        (settings.exit_problem, settings.exit_node) = (None, Some(5));
+        assert_eq!(lines(&settings), ["exit-control=on", "exit-assigned=5 (full)"]);
+        settings.exit_assigned = Some(ExitAssignment { gateway: None, mode: ExitMode::Subnets });
+        assert_eq!(lines(&settings), ["exit-control=on", "exit-assigned=off", "exit-problem=pending"]);
+        settings.exit_node = None;
+        assert_eq!(lines(&settings), ["exit-control=on", "exit-assigned=off"], "没有出口时方式不起作用");
+
+        settings.exit_node = Some(5);
+        settings.exit_assigned = Some(ExitAssignment { gateway: None, mode: ExitMode::Unknown });
+        assert_eq!(lines(&settings), ["exit-control=on", "exit-assigned=unknown"], "不能把缺字段的指令显示成即将关闭出口");
+        settings.exit_problem = Some(ExitProblem::Unsupported);
+        assert_eq!(lines(&settings), ["exit-control=on", "exit-assigned=unknown", "exit-problem=unsupported"]);
+        settings.exit_assigned = Some(ExitAssignment { gateway: NodeId::new(6), mode: ExitMode::Unknown });
+        assert_eq!(lines(&settings), ["exit-control=on", "exit-assigned=6 (unknown)", "exit-problem=unsupported"]);
     }
 
     #[test]

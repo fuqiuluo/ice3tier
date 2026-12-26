@@ -29,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Context;
 use i3t_local::Endpoint;
 use i3t_model::Netmap;
+use i3t_model::control::ExitProblem;
 use i3t_model::local::{
     CoreState, ErrorCode, Hosts, Identity, JoinParams, LiveStatus, LocalAllowParams, LocalDenyParams, LocalDenyResult, LocalEntry,
     NetmapSummary, PingReport, RestartReason, Role, SetParams, SetResult, Settings, Supervisor, method, timestamp,
@@ -37,6 +38,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::assigned::{self, Follower, Verdict};
 use crate::config::{Change, Config, InvalidConfig, LocalAccess, Setting};
 use crate::join::{self, JoinOptions, JoinRefusal};
 use crate::local::{self, Access, Account, Asked, Backend, LogHub, Refusal, Rpc};
@@ -47,7 +49,7 @@ use crate::runtime::Runtime;
 use crate::state::StateDir;
 use crate::status::live_status;
 use crate::texts::Texts;
-use crate::vnet::{ExitLock, Locked};
+use crate::vnet::{ExitLock, Locked, Obstacle, selectable};
 
 /// 节点没能起来时，第一次隔多久再试；之后每次翻倍。
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -92,7 +94,16 @@ pub async fn run(setup: Setup, shutdown: impl Future<Output = ()>) -> anyhow::Re
     let (core, states) = watch::channel(CoreState::Starting);
     let (commands, asked) = mpsc::channel(16);
     let version = program.version.to_string();
-    let shared = Arc::new(Shared { state, source, program, core, live: Mutex::default(), commands, updates: Arc::default() });
+    let shared = Arc::new(Shared {
+        state,
+        source,
+        program,
+        core,
+        live: Mutex::default(),
+        commands,
+        updates: Arc::default(),
+        exit_problem: watch::Sender::default(),
+    });
     let rpc = match Rpc::start(&Endpoint::of(shared.state.path()), Front(Arc::clone(&shared)), version, supervisor, states, logs) {
         Ok(rpc) => Some(rpc),
         Err(error) if error.is::<local::AlreadyServed>() => return Err(error),
@@ -124,6 +135,8 @@ pub async fn run(setup: Setup, shutdown: impl Future<Output = ()>) -> anyhow::Re
         local: None,
         failure: None,
         delay: FIRST_RETRY,
+        exit_control: false,
+        followed: None,
     };
     tokio::pin!(shutdown);
     let outcome = keeper.keep(shutdown).await;
@@ -152,6 +165,8 @@ struct Shared {
     commands: mpsc::Sender<Command>,
     /// 更新的启动检查：一个进程做一次，节点在进程内重启时沿用。
     updates: Arc<UpdateStartup>,
+    /// controller 定的出口为什么没有照着做（[`Core::follow`]）。节点上报它，`settings` 里也有。
+    exit_problem: watch::Sender<Option<ExitProblem>>,
 }
 
 /// 运行着的节点：它自己，和它的运行时。问它的事在它的运行时上做，运行时没了就算没问到。
@@ -159,6 +174,28 @@ struct Shared {
 struct Live {
     runtime: Arc<Runtime>,
     handle: tokio::runtime::Handle,
+}
+
+/// 在预检和安装保护期间，控制连接、授权或管理员的选择都可能变化。
+/// 只要求原来的指令仍然有效，普通节点上下线和分流表更新不影响它。
+struct AssignmentCheck {
+    assigned: i3t_model::netmap::ExitAssignment,
+    revision: u64,
+    tag: String,
+    link: Option<watch::Receiver<crate::control::LinkState>>,
+}
+
+impl AssignmentCheck {
+    fn current(&self, map: &Netmap, consent: bool) -> bool {
+        consent
+            && self
+                .link
+                .as_ref()
+                .is_none_or(|link| *link.borrow() == crate::control::LinkState::Online && matches!(link.has_changed(), Ok(false)))
+            && map.internet.assigned == Some(self.assigned)
+            && map.internet.revision == self.revision
+            && map.internet.tag == self.tag
+    }
 }
 
 /// 一次要改东西的调用，和把结果送回去的地方。
@@ -327,6 +364,7 @@ impl Shared {
             _ => config.network.exit_dns,
         };
         let gateway = crate::vnet::gateway_status();
+        let assigned = map.as_ref().filter(|_| config.network.exit_control).and_then(|map| map.internet.assigned);
         let authorization = match (map.as_ref(), config.network.exit_node) {
             (Some(m), Some(id)) if m.internet.gateways.contains(&id) => "granted",
             (Some(m), Some(_)) if m.version != 0 || self.fixed() => "revoked",
@@ -362,6 +400,9 @@ impl Shared {
                 .as_ref()
                 .map(|map| map.exit_candidates().filter(|id| map.exit_offline(*id)).map(i3t_proto::NodeId::get).collect())
                 .unwrap_or_default(),
+            exit_control: config.network.exit_control,
+            exit_assigned: assigned,
+            exit_problem: assigned.and_then(|_| *self.exit_problem.borrow()),
             gateway_interface: map
                 .as_ref()
                 .and_then(|m| m.me.exit.as_ref()?.internet_interface.clone())
@@ -373,6 +414,35 @@ impl Shared {
             down: self.state.is_down()?,
             config_path: path.display().to_string(),
         })
+    }
+
+    /// controller 定的出口和本机现在的样子比，该怎么办。
+    fn judge(&self) -> anyhow::Result<Option<(Verdict, AssignmentCheck)>> {
+        let network = Config::load(&self.state.config_path())?.network;
+        if !network.exit_control {
+            return Ok(None);
+        }
+        let mut link = lock(&self.live).as_ref().context("node stopped")?.runtime.link.clone();
+        if let Some(link) = &mut link {
+            anyhow::ensure!(*link.borrow_and_update() == crate::control::LinkState::Online, "controller offline");
+        }
+        let Some(map) = self.netmap()? else { return Ok(None) };
+        let Some(assigned) = map.internet.assigned else { return Ok(None) };
+        let verdict = assigned::judge(assigned, &network, &map, crate::vnet::unsettled(&self.state));
+        let check = AssignmentCheck { assigned, revision: map.internet.revision, tag: map.internet.tag, link };
+        Ok(Some((verdict, check)))
+    }
+
+    fn exit_map(&self, check: Option<&AssignmentCheck>) -> anyhow::Result<Option<Netmap>> {
+        let map = self.netmap()?;
+        if let Some(check) = check {
+            let consent = Config::load(&self.state.config_path())?.network.exit_control;
+            anyhow::ensure!(
+                map.as_ref().is_some_and(|map| check.current(map, consent)),
+                "controller exit assignment changed before commit"
+            );
+        }
+        Ok(map)
     }
 
     fn hosts(&self) -> anyhow::Result<Hosts> {
@@ -415,6 +485,10 @@ struct Core {
     failure: Option<String>,
     /// 下一次没起来时隔多久再试。
     delay: Duration,
+    /// 这一轮读到的配置允许 controller 选出口。
+    exit_control: bool,
+    /// 上一次照着 controller 定的改了出口是什么时候。
+    followed: Option<Instant>,
 }
 
 /// 这一轮做什么。
@@ -449,8 +523,8 @@ enum Flow {
 enum Applied {
     /// 什么也没改（只有不再起作用的 `can-forward`）。
     Nothing,
-    /// 写进了配置文件。`switched_off`：其中关掉了虚拟网卡或者防火墙。
-    Changed { switched_off: bool, exit_off: bool },
+    /// 写进了配置文件。`switched_off`：其中关掉了虚拟网卡或者防火墙。`control_off`：controller 本来可以选出口，这次收回了。
+    Changed { switched_off: bool, exit_off: bool, control_off: bool },
 }
 
 /// 一个正在运行（或者正在起来）的节点。
@@ -520,6 +594,10 @@ impl Core {
         };
         (self.on_config)(&config);
         self.local = Some(config.local.clone());
+        self.exit_control = config.network.exit_control;
+        if !self.exit_control {
+            self.note_exit_problem(None);
+        }
         if !self.shared.fixed() {
             match state.pending_enrollment() {
                 Ok(Some(pending)) => return Plan::Resolve(pending),
@@ -748,6 +826,7 @@ impl Core {
                 drop(finishing);
             }),
             updates: Arc::clone(&self.shared.updates),
+            exit_problem: self.shared.exit_problem.subscribe(),
         };
         let spawned = std::thread::Builder::new().name("i3t-node".to_owned()).spawn(move || {
             let result = match build(threads) {
@@ -770,6 +849,7 @@ impl Core {
         }
         let mut node = Node { stop: Some(stop), done, ended: false };
         let mut since = None;
+        let mut follower: Option<Follower> = None;
         loop {
             tokio::select! {
                 () = shutdown.as_mut() => {
@@ -783,6 +863,7 @@ impl Core {
                     if let Some(live) = live
                         && !*finishing
                     {
+                        follower = self.exit_control.then(|| Follower::new(&live.runtime));
                         *lock(&self.shared.live) = Some(live);
                         since = Some(Instant::now());
                         self.set_state(CoreState::Running);
@@ -805,6 +886,21 @@ impl Core {
                         };
                     }
                 }
+                Some(follower) = async { match follower.as_mut() {
+                    Some(follower) => { follower.due().await; Some(follower) }
+                    None => std::future::pending().await,
+                } } => {
+                    if let Some(exit_off) = self.follow(follower).await {
+                        let (flow, released) = self.enact(Some(&mut node), exit_off).await;
+                        if let Err(error) = released {
+                            tracing::error!("照 controller 定的关了出口，直出阻断还没有解除完，将继续重试：{error:#}");
+                        }
+                        return match flow {
+                            Flow::Exit(outcome) => Step::Exit(outcome),
+                            _ => Step::Again,
+                        };
+                    }
+                }
                 Some(command) = self.asked.recv() => match self.command(command, Some(&mut node), shutdown.as_mut()).await {
                     Flow::Keep => {}
                     Flow::Again => {
@@ -820,6 +916,64 @@ impl Core {
                 },
             }
         }
+    }
+
+    /// 照 controller 定的出口看一次，该改就改，和本机的 `set` 走同一条路（[`Core::commit`]）。改了的话返回是不是关掉了出口，
+    /// 节点接着要按新的配置重新起来（[`Core::enact`]）。
+    async fn follow(&mut self, follower: &mut Follower) -> Option<bool> {
+        // 本机有人在等着改东西：先做他的。他要是自己选了出口，controller 定的就不算了。
+        if !self.asked.is_empty() {
+            follower.look_again_in(Duration::from_millis(100));
+            return None;
+        }
+        let shared = Arc::clone(&self.shared);
+        let verdict = tokio::task::spawn_blocking(move || shared.judge()).await.unwrap_or_else(|error| Err(error.into()));
+        let failed = match verdict {
+            Ok(None) => {
+                self.note_exit_problem(None);
+                follower.looked(None);
+                return None;
+            }
+            Ok(Some((Verdict::Rest(problem), _))) => {
+                if self.note_exit_problem(problem) {
+                    match problem {
+                        Some(problem) => tracing::warn!(problem = problem.as_str(), "选的就是 controller 定的公司出口，现在还用不了"),
+                        None => tracing::info!("公司出口和 controller 定的一致"),
+                    }
+                }
+                follower.looked(problem);
+                return None;
+            }
+            Ok(Some((Verdict::Change(changes), check))) => {
+                if let Some(wait) = self.followed.and_then(|at| assigned::PACE.checked_sub(at.elapsed())) {
+                    follower.look_again_in(wait);
+                    return None;
+                }
+                let said: Vec<_> = changes.iter().map(|change| format!("{} {change}", change.setting())).collect();
+                match self.commit(&changes, Some(check)).await {
+                    Ok(exit_off) => {
+                        tracing::info!(changes = said.join("，"), "已照 controller 定的改了公司出口");
+                        self.followed = Some(Instant::now());
+                        self.note_exit_problem(None);
+                        return Some(exit_off);
+                    }
+                    Err(error) => error,
+                }
+            }
+            Err(error) => error,
+        };
+        let problem = Obstacle::problem_of(&failed);
+        // 原因变了才记，不然每次重试一条。
+        if self.note_exit_problem(Some(problem)) {
+            tracing::warn!(problem = problem.as_str(), "controller 定的公司出口现在用不了，保持现状，过一会儿再试：{failed:#}");
+        }
+        follower.looked(Some(problem));
+        None
+    }
+
+    /// 记下 controller 定的出口为什么没有起作用，返回和原来的是不是不一样。
+    fn note_exit_problem(&self, problem: Option<ExitProblem>) -> bool {
+        self.shared.exit_problem.send_if_modified(|noted| std::mem::replace(noted, problem) != problem)
     }
 
     /// 节点自己停下了：看是为什么。
@@ -921,22 +1075,18 @@ impl Core {
                     Flow::Keep
                 }
                 Ok(Applied::Nothing) => {
-                    answer(reply, value(&SetResult { restarted: false }, t));
+                    answer(reply, value(&SetResult::default(), t));
                     Flow::Keep
                 }
-                Ok(Applied::Changed { switched_off, exit_off }) => {
+                Ok(Applied::Changed { switched_off, exit_off, control_off }) => {
                     // 节点在运行的要重启；配置有误、退避着的这就按新的配置起来。别的阶段（没加入、停着……）下次起来时生效。
                     let restarted = node.is_some() || matches!(state, CoreState::ConfigError { .. } | CoreState::Backoff { .. });
-                    let flow = self.restart(node, RestartReason::Settings).await;
-                    // 退出公司模式是明确解除阻断的操作。即便节点处于 down，也不能等下次启动。
-                    if exit_off {
-                        let root = self.shared.state.path().to_owned();
-                        if let Err(error) = crate::vnet::release_client(root).await {
-                            answer(reply, Err(internal(t, &format!("{error:#}"))));
-                            return flow;
-                        }
+                    let (flow, released) = self.enact(node, exit_off).await;
+                    if let Err(error) = released {
+                        answer(reply, Err(internal(t, &format!("{error:#}"))));
+                        return flow;
                     }
-                    answer(reply, value(&SetResult { restarted }, t));
+                    answer(reply, value(&SetResult { restarted, exit_control_off: control_off }, t));
                     // 关了虚拟网卡或者防火墙：节点（有的话）已经停下、拆了自己的规则，被杀掉的进程留下的这时拆掉。
                     // 节点没在运行（停着、没加入、退避着）时也拆，不用等它下次起来。
                     if switched_off {
@@ -964,6 +1114,7 @@ impl Core {
                 let done = if leaving { self.shared.state.forget_network() } else { self.shared.state.set_down(true) };
                 if leaving && done.is_ok() {
                     self.verdict = None;
+                    self.withdraw_exit_control();
                 }
                 answer(reply, done.map(|()| json!({})).map_err(|error| internal(t, &format!("{error:#}"))));
                 flow
@@ -1002,12 +1153,30 @@ impl Core {
         }
     }
 
+    /// 配置提交之后：节点按新的配置重新起来；关了公司出口的，接着解除阻断。这是明确要解除，即便节点处于 down，
+    /// 也不能等下次启动。
+    async fn enact(&mut self, node: Option<&mut Node>, exit_off: bool) -> (Flow, anyhow::Result<()>) {
+        let flow = self.restart(node, RestartReason::Settings).await;
+        let released = if exit_off { crate::vnet::release_client(self.shared.state.path().to_owned()).await } else { Ok(()) };
+        (flow, released)
+    }
+
+    /// 离开网络了：让 controller 选出口的许可是给那个网络的。这时去不掉也不要紧，加入下一个网络时还会去（`join`）。
+    fn withdraw_exit_control(&self) {
+        let path = self.shared.state.config_path();
+        let withdrawn = Config::load(&path)
+            .and_then(|config| if config.network.exit_control { Config::set(&path, Change::ExitControl(false)) } else { Ok(()) });
+        if let Err(error) = withdrawn {
+            tracing::warn!("离开网络后没能收回 controller 选出口的许可：{error:#}");
+        }
+    }
+
     /// `set`：全部校验过才写，写一次。返回有没有真的改了什么。
     async fn set(&self, asked: &Asked) -> Result<Applied, Refusal> {
         let t = asked.t;
         let params: SetParams = serde_json::from_value(asked.params.clone()).map_err(|error| bad_request(t, &error))?;
         // 名字、值写得不对：说明本身就是给人看的，不再套一层"请求有误"。
-        let changes = params
+        let mut changes = params
             .changes
             .iter()
             .map(|change| Setting::parse_in(&change.setting, t)?.change_in(&change.value, t))
@@ -1020,73 +1189,101 @@ impl Core {
         if changes.iter().all(|change| matches!(change, Change::CanForward(_))) {
             return Ok(Applied::Nothing);
         }
-        let selection = changes.iter().rev().find_map(|change| match change {
-            Change::ExitNode(id) => Some(*id),
-            _ => None,
-        });
-        let lock = crate::vnet::exit_lock(self.shared.state.path());
-        // 解锁要用虚拟网卡的权限和防火墙管理：锁着（包括还在清理）时不能关。看的是最后写进配置的值。
         let last = |pick: fn(&Change) -> Option<bool>| changes.iter().rev().find_map(pick);
+        // 解锁要用虚拟网卡的权限和防火墙管理：锁着（包括还在清理）时不能关。看的是最后写进配置的值。
         let off = [
             (last(|change| if let Change::Network(on) = change { Some(*on) } else { None }), Locked::NetworkOff),
             (last(|change| if let Change::Firewall(on) = change { Some(*on) } else { None }), Locked::FirewallOff),
         ];
-        if lock.is_some()
+        if crate::vnet::exit_lock(self.shared.state.path()).is_some()
             && let Some((_, action)) = off.into_iter().find(|(on, _)| *on == Some(false))
         {
             return Err((ErrorCode::BadRequest, (t.rpc.exit_locked)(action).to_owned()));
         }
-        if let Some(Some(id)) = selection {
-            if lock == Some(ExitLock::Releasing) {
-                return Err((
-                    ErrorCode::BadRequest,
-                    "Finish removing the previous exit protection with i3t set exit-node off first".to_owned(),
-                ));
-            }
-            let map = self.shared.netmap().map_err(|error| internal(t, &format!("{error:#}")))?;
-            let Some(map) = map.filter(|map| map.exit_candidates().any(|candidate| candidate == id)) else {
-                return Err((ErrorCode::BadRequest, format!("exit-node {id} is not an available authorized gateway")));
-            };
-            // 离线只是 controller 的提示，已经选中的不受影响；新选一个离线的网关会让本机马上断网，先拦下。
-            let current = Config::load(&self.shared.state.config_path()).ok().and_then(|config| config.network.exit_node);
-            if map.exit_offline(id) && current != Some(id) {
-                return Err((ErrorCode::BadRequest, format!("exit-node {id} is offline")));
-            }
+        // 许可只对现在这个网络算数，加入时会去掉：还没加入就给，等于没给。
+        let control = last(|change| if let Change::ExitControl(on) = change { Some(*on) } else { None });
+        if control == Some(true) && self.shared.netmap().map_err(|error| internal(t, &format!("{error:#}")))?.is_none() {
+            return Err((ErrorCode::BadRequest, t.rpc.exit_control_unjoined.to_owned()));
         }
-        let exit_off = selection == Some(None);
+        // 本机的人选了出口，就以他的为准：同一次写入里收回 controller 的许可，它不会再改回去。
+        let chosen = changes.iter().any(|change| matches!(change, Change::ExitNode(_) | Change::ExitMode(_)));
+        let mut control_off = false;
+        if chosen && control.is_none() {
+            control_off = Config::load(&self.shared.state.config_path()).is_ok_and(|config| config.network.exit_control);
+            changes.push(Change::ExitControl(false));
+        }
         let switched_off = changes.iter().any(|change| matches!(change, Change::Network(false) | Change::Firewall(false)));
-        let state = &self.shared.state;
-        let commit = async {
-            let path = state.config_path();
-            let scope_change = changes.iter().any(|c| matches!(c, Change::ExitNode(_) | Change::ExitMode(_) | Change::ExitAllowLan(_)));
-            if !scope_change {
-                return Config::apply(&path, &changes);
-            }
-            let updated = Config::edited(&path, &changes)?;
-            let shared = self.shared.clone();
-            if exit_off {
-                return tokio::task::spawn_blocking(move || crate::vnet::begin_release(&shared.state, &updated)).await?;
-            }
-            let config = Config::parse(&updated)?;
-            if config.network.exit_node.is_none() {
-                return Config::apply(&path, &changes);
-            }
-            if lock.is_none() && matches!(self.shared.source, Source::Controller) {
-                let info = state.controller()?.context("missing controller")?;
-                crate::control::cache_controller(state, &info.address).await?;
-            }
-            tokio::task::spawn_blocking(move || crate::vnet::select_client(&shared.state, config.network, &updated, || shared.netmap()))
-                .await??;
-            Ok(())
-        };
-        commit.await.map_err(|error| {
-            if error.chain().any(|cause| cause.is::<InvalidConfig>()) {
+        let exit_off = self.commit(&changes, None).await.map_err(|error| {
+            if error.is::<Obstacle>() || error.chain().any(|cause| cause.is::<InvalidConfig>()) {
                 (ErrorCode::BadRequest, format!("{error:#}"))
             } else {
                 internal(t, &format!("{error:#}"))
             }
         })?;
-        Ok(Applied::Changed { switched_off, exit_off })
+        Ok(Applied::Changed { switched_off, exit_off, control_off })
+    }
+
+    /// 把几项改动写进配置，只写一次，返回其中是不是关掉了公司出口。本机的 `set` 和 controller 定的出口（[`Core::follow`]）
+    /// 都从这里走：能不能选、先上锁还是先写配置、哪一步算提交，只有这一份。不能选的原因是 [`Obstacle`]。
+    async fn commit(&self, changes: &[Change], check: Option<AssignmentCheck>) -> anyhow::Result<bool> {
+        let state = &self.shared.state;
+        let path = state.config_path();
+        let selection = changes.iter().rev().find_map(|change| match change {
+            Change::ExitNode(id) => Some(*id),
+            _ => None,
+        });
+        let lock = crate::vnet::exit_lock(state.path());
+        if let Some(Some(id)) = selection {
+            if lock == Some(ExitLock::Releasing) {
+                return Err(Obstacle::new(
+                    ExitProblem::Releasing,
+                    "Finish removing the previous exit protection with i3t set exit-node off first",
+                )
+                .into());
+            }
+            let current = Config::load(&path).ok().and_then(|config| config.network.exit_node);
+            match self.shared.exit_map(check.as_ref())? {
+                Some(map) => selectable(&map, id, current)?,
+                None => {
+                    let message = format!("exit-node {id} is not an available authorized gateway");
+                    return Err(Obstacle::new(ExitProblem::NotGranted, message).into());
+                }
+            }
+        }
+        let exit_off = selection == Some(None);
+        let scope_change = changes.iter().any(|c| matches!(c, Change::ExitNode(_) | Change::ExitMode(_) | Change::ExitAllowLan(_)));
+        if !scope_change {
+            Config::apply(&path, changes)?;
+            return Ok(exit_off);
+        }
+        let updated = Config::edited(&path, changes)?;
+        let shared = self.shared.clone();
+        if exit_off {
+            tokio::task::spawn_blocking(move || {
+                crate::vnet::begin_release(&shared.state, &updated, check.is_some(), || {
+                    if let Some(check) = &check {
+                        shared.exit_map(Some(check))?;
+                    }
+                    Ok(())
+                })
+            })
+            .await??;
+            return Ok(exit_off);
+        }
+        let config = Config::parse(&updated)?;
+        if config.network.exit_node.is_none() {
+            Config::apply(&path, changes)?;
+            return Ok(exit_off);
+        }
+        if lock.is_none() && matches!(self.shared.source, Source::Controller) {
+            let info = state.controller()?.context("missing controller")?;
+            crate::control::cache_controller(state, &info.address).await?;
+        }
+        tokio::task::spawn_blocking(move || {
+            crate::vnet::select_client(&shared.state, config.network, &updated, check.is_some(), || shared.exit_map(check.as_ref()))
+        })
+        .await??;
+        Ok(exit_off)
     }
 
     /// `join`：注册，记下 controller 和它给的 netmap，然后把节点运行起来。
