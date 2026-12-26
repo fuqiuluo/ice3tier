@@ -935,7 +935,7 @@ impl Console {
 
     /// 选着 `gateway`（0 是没选），`problem` 是没照着做的原因。
     async fn settles(&mut self, gateway: u32, mode: ExitMode, phase: &str, problem: Option<ExitProblem>) {
-        let wanted = ExitClientReport { gateway: NodeId::new(gateway), mode, phase: phase.to_owned(), problem };
+        let wanted = ExitClientReport { gateway: NodeId::new(gateway), mode, phase: phase.to_owned(), routed: false, problem };
         self.reports(|exit| *exit == wanted).await;
     }
 }
@@ -952,6 +952,50 @@ impl Running {
 
 async fn settings(client: &mut Client) -> Settings {
     call(client, method::SETTINGS, Value::Null).await.unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn unrelated_events_do_not_postpone_switch_retries() {
+    let start = tokio::time::Instant::now();
+    let mut retry = switch_retries();
+    for _ in 0..4 {
+        tokio::select! {
+            _ = retry.tick() => panic!("还没到重试时间"),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+    assert_eq!(retry.tick().await - start, Duration::from_secs(5));
+    tokio::time::advance(Duration::from_secs(20)).await;
+    retry.tick().await;
+    let resumed = tokio::time::Instant::now();
+    assert_eq!(retry.tick().await - resumed, Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn a_partial_cache_write_does_not_cancel_the_live_assignment() {
+    let _alone = alone().await;
+    let mut console = Console::start().await;
+    console.change(|map| map.internet.offline.push(NodeId::new(5).unwrap()));
+    console.assign(json!({"gateway": 5, "mode": "full"}));
+    let core = console.node("exit_control = true\n");
+    console.settles(0, ExitMode::Full, "off", Some(ExitProblem::GatewayOffline)).await;
+
+    // 戳和正文暂时不匹配。提交必须失败，但仍应重试同一条指令。
+    let path = core.dir.path().join("netmap.json");
+    let body = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(core.state().netmap().unwrap().unwrap().version, 0);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    console.settles(0, ExitMode::Full, "off", Some(ExitProblem::Failed)).await;
+    std::fs::write(path, body).unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    console.settles(0, ExitMode::Full, "off", Some(ExitProblem::GatewayOffline)).await;
+    assert!(core.network().exit_node.is_none());
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
 }
 
 /// 不允许就什么也不做，也不说自己允许；允许之后照 controller 定的选、换、关，都不用本机的人动手。已经是那样的，不重启、不写文件。
@@ -981,6 +1025,7 @@ async fn the_controller_chooses_the_exit_once_the_device_allows_it() {
     running(&mut client).await;
     let shown = settings(&mut client).await;
     assert_eq!((shown.exit_node, shown.exit_phase.as_str(), shown.exit_control), (Some(5), "protected", true));
+    assert!(!shown.exit_routed, "测试节点没有网卡，保护在也不能说已放行");
     assert_eq!(shown.exit_assigned, Some(ExitAssignment { gateway: NodeId::new(5), mode: ExitMode::Full }));
 
     // 换网关、换方式，一次改完。

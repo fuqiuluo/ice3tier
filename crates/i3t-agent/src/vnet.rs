@@ -477,16 +477,17 @@ impl ClientLock {
         matches!(self.state, Protection::On)
     }
 
-    /// 现在在哪个阶段。`selected`：配置里选着出口。`protected`：确认了阻断在。
-    fn phase_of(&self, marker: Option<ExitLock>, selected: bool, protected: bool) -> Phase {
-        match marker {
+    /// 本机状态和上报共用同一次判定。保护阶段只反映阻断，是否已经放行还取决于隧道。
+    fn phase_and_route(&self, marker: Option<ExitLock>, selected: bool, protected: bool) -> (&'static str, bool) {
+        let phase = match marker {
             Some(ExitLock::Releasing) => Phase::Releasing,
             _ if matches!(self.phase, Phase::Review | Phase::Preparing | Phase::Finishing) => self.phase,
             None if !selected && !self.on() => Phase::Off,
             None => Phase::Review,
             _ if protected => Phase::Protected,
             _ => Phase::Arming,
-        }
+        };
+        (phase.as_str(), phase == Phase::Protected && self.routed())
     }
 
     fn routed(&self) -> bool {
@@ -735,16 +736,15 @@ pub(crate) fn client_status(state: &crate::state::StateDir) -> anyhow::Result<(c
             }
         }
     };
-    let phase = lock.phase_of(marker, config.network.exit_node.is_some(), guard == Some(true));
-    let routed = phase == Phase::Protected && lock.routed();
-    Ok((config, ClientStatus { phase: phase.as_str().to_owned(), guard, scope: lock.scope.clone().unwrap_or_default(), failure, routed }))
+    let (phase, routed) = lock.phase_and_route(marker, config.network.exit_node.is_some(), guard == Some(true));
+    Ok((config, ClientStatus { phase: phase.to_owned(), guard, scope: lock.scope.clone().unwrap_or_default(), failure, routed }))
 }
 
-/// 和 [`client_status`] 里的阶段一样，只是阻断在不在按最近一次巡检算，不现去问系统：上报不能等系统命令。
+/// 和 [`client_status`] 里的阶段和放行状态一样，只是阻断在不在按最近一次巡检算，不现去问系统：上报不能等系统命令。
 /// 锁正被别人拿着（巡检在等系统命令、正在切换）时是 `None`，这时沿用上一次的。
-pub(crate) fn client_phase(state: &crate::state::StateDir, selected: bool) -> Option<&'static str> {
+pub(crate) fn client_progress(state: &crate::state::StateDir, selected: bool) -> Option<(&'static str, bool)> {
     let lock = LOCK.try_lock().ok()?;
-    Some(lock.phase_of(exit_lock(state.path()), selected, lock.on() && lock.verified).as_str())
+    Some(lock.phase_and_route(exit_lock(state.path()), selected, lock.on() && lock.verified))
 }
 
 /// 出口正停在一件没做完的事上：还在解除、切换没提交、等管理员核对。这时照着 controller 定的改不了，也不能说已经照着做了。
@@ -1707,6 +1707,22 @@ mod tests {
         lock.reconcile(&mut system).unwrap();
         assert!(lock.attach(&mut system, tunnel(), None, Antispoof::Exempt, Gate::default()).is_err());
         assert!(system.taken().is_empty() && !system.bypass);
+    }
+
+    #[test]
+    fn a_protected_exit_reports_whether_the_tunnel_is_permitted() {
+        let (mut lock, mut system) = engaged();
+        let progress = |lock: &ClientLock| lock.phase_and_route(Some(ExitLock::Engaged), true, lock.on() && lock.verified);
+        lock.reconcile(&mut system).unwrap();
+        assert_eq!(progress(&lock), ("protected", false), "尚未建立网卡");
+        lock.attach(&mut system, tunnel(), None, Antispoof::Exempt, Gate::default()).unwrap();
+        assert_eq!(progress(&lock), ("protected", true));
+        system.failing = vec!["permit"];
+        assert!(lock.reconcile(&mut system).is_err());
+        assert_eq!(progress(&lock), ("protected", false), "直出仍被阻断，但经网卡的放行已失效");
+        system.failing.clear();
+        lock.reconcile(&mut system).unwrap();
+        assert_eq!(progress(&lock), ("protected", true));
     }
 
     /// 放行只给这一轮全部确认过的网卡。第一次没配好不丢网卡，巡检接着配；放行之后哪一步没了（路由被删了又装不回去），

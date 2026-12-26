@@ -98,12 +98,20 @@ impl<'de> Deserialize<'de> for ExitAssignment {
                 // 让 serde 区分缺少 gateway 和显式的 null。
                 #[serde(deserialize_with = "Option::deserialize")]
                 gateway: Option<NodeId>,
-                mode: ExitMode,
+                // 协议只接受字符串。直接反序列化枚举还会把 {"full": null} 当成 "full"。
+                mode: String,
             },
             Unsupported(serde::de::IgnoredAny),
         }
         Ok(match Wire::deserialize(deserializer)? {
-            Wire::Complete { gateway, mode } => Self { gateway, mode },
+            Wire::Complete { gateway, mode } => {
+                let mode = match mode.as_str() {
+                    "full" => ExitMode::Full,
+                    "subnets" => ExitMode::Subnets,
+                    _ => ExitMode::Unknown,
+                };
+                Self { gateway, mode }
+            }
             Wire::Unsupported(_) => Self { gateway: None, mode: ExitMode::Unknown },
         })
     }
@@ -1312,8 +1320,18 @@ mod tests {
         assert_eq!(off.internet.assigned, Some(ExitAssignment { gateway: None, mode: ExitMode::Subnets }));
         assert_eq!(serde_json::to_value(&off).unwrap()["internet"]["assigned"], serde_json::json!({ "gateway": null, "mode": "subnets" }));
         let newer = parse(serde_json::json!({ "gateway": 2, "mode": "per_app", "since": 1 }));
-        assert_eq!(newer.internet.assigned.unwrap().mode, ExitMode::Unknown, "不认识的方式不让整份 netmap 读不出来");
+        assert_eq!(newer.internet.assigned, Some(ExitAssignment { gateway: Some(gateway), mode: ExitMode::Unknown }));
         for incomplete in [
+            serde_json::json!([null, "full"]),
+            serde_json::json!([2, "subnets"]),
+            serde_json::json!("full"),
+            serde_json::json!(false),
+            serde_json::json!(2),
+            serde_json::json!({ "gateway": null, "mode": { "full": null } }),
+            serde_json::json!({ "gateway": 2, "mode": { "subnets": null } }),
+            serde_json::json!({ "gateway": null, "mode": ["full"] }),
+            serde_json::json!({ "gateway": null, "mode": 0 }),
+            serde_json::json!({ "gateway": null, "mode": true }),
             serde_json::json!({}),
             serde_json::json!({ "mode": "full" }),
             serde_json::json!({ "gateway": 2 }),
@@ -1321,8 +1339,8 @@ mod tests {
             serde_json::json!({ "gateway": null, "mode": "per_app" }),
             serde_json::json!({ "gateway": 2, "mode": null }),
         ] {
-            let snapshot = parse(incomplete);
-            assert_eq!(snapshot.internet.assigned.unwrap().mode, ExitMode::Unknown);
+            let snapshot = parse(incomplete.clone());
+            assert_eq!(snapshot.internet.assigned.unwrap().mode, ExitMode::Unknown, "{incomplete}");
             assert_eq!(snapshot.internet.gateways, map.internet.gateways);
             assert_eq!(serde_json::from_slice::<Netmap>(&serde_json::to_vec(&snapshot).unwrap()).unwrap(), snapshot);
         }
