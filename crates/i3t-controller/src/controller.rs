@@ -26,6 +26,7 @@ mod publish;
 mod rollout;
 mod routes;
 mod rules;
+mod split_routes;
 mod stats;
 mod switchboard;
 #[cfg(test)]

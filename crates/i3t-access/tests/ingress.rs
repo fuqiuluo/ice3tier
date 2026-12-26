@@ -91,6 +91,8 @@ fn netmap() -> Netmap {
         relay_clients: Vec::new(),
         no_vnet: Vec::new(),
         internet: Default::default(),
+        split_routes: Default::default(),
+        split_routes_revision: 0,
     }
 }
 

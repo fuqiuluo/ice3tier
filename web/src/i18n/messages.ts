@@ -1167,6 +1167,51 @@ export interface Messages {
       resumeConfirm: string
       resumed: string
     }
+    split: {
+      title: string
+      notice: string
+      loadFailed: string
+      revision: (args: { n: Arg }) => string
+      baseRevision: (args: { n: Arg }) => string
+      conflict: string
+      reload: string
+      discardAndReload: string
+      previewChanged: string
+      nodesChanged: string
+      order: string
+      empty: string
+      add: string
+      clear: string
+      rule: (args: { n: Arg }) => string
+      up: string
+      down: string
+      match: string
+      cidr: string
+      domain: string
+      application: string
+      otherwise: string
+      action: string
+      gateways: string
+      direct: string
+      block: string
+      gateway: string
+      mesh: string
+      legacy: string
+      reason: {
+        unavailable: string
+        unauthorized: string
+        offline: string
+        no_vnet: string
+      }
+      preview: string
+      beforePreview: string
+      source: string
+      via: string
+      vnet: string
+      proxy: string
+      target: string
+      check: string
+    }
   }
   forwards: {
     title: string
@@ -1495,6 +1540,7 @@ export interface Messages {
         network_delete: string
         network_exit_hold: string
         network_exit_confirm: string
+        network_split_routes_update: string
         node_enroll: string
         node_update: string
         node_delete: string
@@ -2826,6 +2872,9 @@ export const PARAMETERIZED: ReadonlySet<string> = new Set([
   'exits-hold-body',
   'exits-hold-detected',
   'exits-hold-resumeTitle',
+  'exits-split-revision',
+  'exits-split-baseRevision',
+  'exits-split-rule',
   'forwards-picked',
   'forwards-focusMissing',
   'forwards-toggle',

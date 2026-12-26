@@ -641,3 +641,33 @@ async fn a_peer_may_hold_only_so_many_contexts_at_once() {
     replacement.send(PUBLIC_IP, 443, b"fits again").await;
     assert_eq!(replacement.recv().await.1, b"fits again");
 }
+
+#[tokio::test]
+async fn changing_only_the_split_table_keeps_pending_udp_replies_from_other_destinations() {
+    use i3t_model::split::{SplitAction, SplitMatch, SplitRule};
+
+    let world = World::new().await;
+    let (first, second) = (UdpTarget::bind("127.0.0.1").await, UdpTarget::bind("127.0.0.1").await);
+    world.gw.system.redirect(&public(443), first.addr());
+    world.gw.system.redirect(&format!("{OTHER_PUBLIC_IP}:443"), second.addr());
+    let client = udp_associate(world.socks().await, None).await;
+
+    client.send(PUBLIC_IP, 443, b"to the first").await;
+    let (_, a) = first.recv().await;
+    // 只更新出口收到的分流表，现有 UDP 关联的出站配置与授权均未变化。
+    world
+        .gw
+        .update(|map| {
+            map.split_routes_revision += 1;
+            map.split_routes.rules.push(SplitRule { matcher: SplitMatch::Default, action: SplitAction::Direct });
+        })
+        .await;
+    client.send(OTHER_PUBLIC_IP, 443, b"to the second").await;
+    let (_, b) = second.recv().await;
+    assert_eq!(a, b);
+
+    second.send(b"second", b).await;
+    assert_eq!(client.recv().await.1, b"second");
+    first.send(b"first", a).await;
+    assert_eq!(client.recv().await.1, b"first");
+}

@@ -111,6 +111,17 @@ pub struct Help {
     pub exit_test: &'static str,
     pub exit_test_target: &'static str,
     pub exit_confirm: &'static str,
+    pub split_group: &'static str,
+    pub split_show: &'static str,
+    pub split_set: &'static str,
+    pub split_file: &'static str,
+    pub split_revision: &'static str,
+    pub split_etag: &'static str,
+    pub split_clear: &'static str,
+    pub split_preview: &'static str,
+    pub split_target: &'static str,
+    pub split_via: &'static str,
+    pub split_application: &'static str,
     pub group_group: &'static str,
     pub group_list: &'static str,
     pub group_show: &'static str,
@@ -255,7 +266,8 @@ pub struct Values {
     pub relays: &'static str,
     pub version: &'static str,
     pub source: &'static str,
-    /// 出口测试的目标。
+    pub file: &'static str,
+    /// 出口测试或分流预览的目标。
     pub target: &'static str,
 }
 
@@ -350,6 +362,23 @@ pub struct Ui {
     pub exit_hold: fn(&str) -> String,
     pub exit_confirmed: &'static str,
     pub exit_not_held: &'static str,
+
+    pub split_read_error: &'static str,
+    pub split_incomplete_version: &'static str,
+    pub split_notice: &'static str,
+    pub split_revision: &'static str,
+    pub split_header: [&'static str; 4],
+    pub split_domain: &'static str,
+    pub split_application: &'static str,
+    pub split_gateway: &'static str,
+    pub split_direct: &'static str,
+    pub split_block: &'static str,
+    pub split_result: &'static str,
+    pub split_mesh: &'static str,
+    pub split_legacy: &'static str,
+    pub split_unavailable: &'static str,
+    pub split_unauthorized: &'static str,
+    pub split_no_vnet: &'static str,
 
     pub nodes_header: [&'static str; 8],
     pub no_nodes: &'static str,
@@ -781,6 +810,7 @@ mod tests {
             ("mcp.key.rotate", json!({ "revoked": 2 })),
             ("network.exit.hold", json!({ "network": 1, "network_name": "home", "node": 2, "node_name": "laptop" })),
             ("network.exit.confirm", json!({ "network": 1, "network_name": "home" })),
+            ("network.split_routes.update", json!({ "network": 1, "network_name": "home", "count": 2 })),
         ]
         .into_iter()
         .map(|(action, params)| entry(action, params))

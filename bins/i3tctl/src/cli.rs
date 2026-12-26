@@ -4,6 +4,7 @@
 //! 所以这里的类型不写文档注释：clap 会把它们当成说明。
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use i3t_lang::Lang;
@@ -56,6 +57,8 @@ pub enum Command {
     Relay(RelayCommand),
     #[command(subcommand)]
     Exit(ExitCommand),
+    #[command(subcommand)]
+    SplitRoutes(SplitRoutesCommand),
     #[command(subcommand)]
     Group(GroupCommand),
     #[command(subcommand)]
@@ -327,6 +330,47 @@ pub enum ExitCommand {
         target: String,
     },
     Confirm,
+}
+
+#[derive(Subcommand)]
+pub enum SplitRoutesCommand {
+    Show,
+    Set {
+        file: PathBuf,
+        #[arg(long, requires = "etag")]
+        revision: Option<u64>,
+        #[arg(long, requires = "revision")]
+        etag: Option<String>,
+    },
+    Clear {
+        #[arg(long, requires = "etag")]
+        revision: Option<u64>,
+        #[arg(long, requires = "revision")]
+        etag: Option<String>,
+    },
+    Preview {
+        node: String,
+        target: String,
+        #[arg(long, default_value = "vnet")]
+        via: SplitViaArg,
+        #[arg(long)]
+        application: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum SplitViaArg {
+    Vnet,
+    Proxy,
+}
+
+impl From<SplitViaArg> for i3t_model::admin::SplitVia {
+    fn from(arg: SplitViaArg) -> Self {
+        match arg {
+            SplitViaArg::Vnet => Self::Vnet,
+            SplitViaArg::Proxy => Self::Proxy,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -938,6 +982,26 @@ fn describe(command: clap::Command, h: &Help, v: &Values) -> clap::Command {
                 })
                 .mut_subcommand("confirm", |sub| sub.about(h.exit_confirm))
         })
+        .mut_subcommand("split-routes", |sub| {
+            let revision = |arg: clap::Arg| arg.help(h.split_revision).value_name("N");
+            let etag = |arg: clap::Arg| arg.help(h.split_etag).value_name("ETAG");
+            sub.about(h.split_group)
+                .mut_subcommand("show", |sub| sub.about(h.split_show))
+                .mut_subcommand("set", |sub| {
+                    sub.about(h.split_set)
+                        .mut_arg("file", |arg| arg.help(h.split_file).value_name(v.file))
+                        .mut_arg("revision", revision)
+                        .mut_arg("etag", etag)
+                })
+                .mut_subcommand("clear", |sub| sub.about(h.split_clear).mut_arg("revision", revision).mut_arg("etag", etag))
+                .mut_subcommand("preview", |sub| {
+                    sub.about(h.split_preview)
+                        .mut_arg("node", node)
+                        .mut_arg("target", |arg| arg.help(h.split_target).value_name(v.target))
+                        .mut_arg("via", |arg| arg.help(h.split_via).value_name("vnet|proxy"))
+                        .mut_arg("application", |arg| arg.help(h.split_application).value_name(v.name))
+                })
+        })
         .mut_subcommand("group", |sub| {
             sub.about(h.group_group)
                 .mut_subcommand("list", |sub| sub.about(h.group_list))
@@ -1162,7 +1226,11 @@ mod tests {
         }
         for (path, help) in all_help(command(Lang::English), Lang::English) {
             assert!(!has_chinese(&help), "{path} 的英文帮助里有中文：\n{help}");
-            assert!(!help.to_lowercase().contains("tag"), "{path}：分组不叫 tag 了\n{help}");
+            // 只检查分组的旧称，避免把规则表的 --etag 也算进去。
+            let old_group_name = help
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word.eq_ignore_ascii_case("tag") || word.eq_ignore_ascii_case("tags"));
+            assert!(!old_group_name, "{path}：分组不叫 tag 了\n{help}");
         }
         for (path, help) in all_help(command(Lang::ZhCn), Lang::ZhCn) {
             for english in CLAP_ENGLISH {
@@ -1220,6 +1288,34 @@ mod tests {
             Command::Node(NodeCommand::Set { auto_update: Some(OnOff(false)), forward_target: None, .. })
         ));
         assert!(fails(&["node", "set", "nas", "--auto-update", "maybe"]));
+    }
+
+    #[test]
+    fn split_routes_accepts_stdin_and_optional_preview_context() {
+        assert!(matches!(
+            parse(&["split-routes", "set", "-"]).command,
+            Command::SplitRoutes(SplitRoutesCommand::Set { file, revision: None, etag: None }) if file.as_os_str() == "-"
+        ));
+        assert!(matches!(
+            parse(&["split-routes", "set", "-", "--revision", "0", "--etag", "abc"]).command,
+            Command::SplitRoutes(SplitRoutesCommand::Set { revision: Some(0), etag: Some(tag), .. }) if tag == "abc"
+        ));
+        assert!(matches!(
+            parse(&["split-routes", "clear", "--revision", "7", "--etag", "def"]).command,
+            Command::SplitRoutes(SplitRoutesCommand::Clear { revision: Some(7), etag: Some(tag) }) if tag == "def"
+        ));
+        assert!(fails(&["split-routes", "clear", "--revision", "7"]));
+        assert!(fails(&["split-routes", "set", "-", "--etag", "abc"]));
+        assert!(matches!(
+            parse(&["split-routes", "preview", "nas", "10.1.0.1"]).command,
+            Command::SplitRoutes(SplitRoutesCommand::Preview { via: SplitViaArg::Vnet, application: None, .. })
+        ));
+        assert!(matches!(
+            parse(&["split-routes", "preview", "nas", "corp.example", "--via", "proxy", "--application", "app"]).command,
+            Command::SplitRoutes(SplitRoutesCommand::Preview { via: SplitViaArg::Proxy, application: Some(app), .. }) if app == "app"
+        ));
+        assert!(fails(&["split-routes", "preview", "nas", "10.1.0.1", "--via", "unknown"]));
+        assert!(fails(&["split-routes", "set"]));
     }
 
     #[test]

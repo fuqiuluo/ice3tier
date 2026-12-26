@@ -4,7 +4,7 @@
 //! 所以不同的目标看到的来源端口是同一个（与目的地址无关的映射）；目标发回来的报文带着来源送回发起节点。
 //!
 //! 每个目标第一次出现时按和流一样的规则检查一遍（出口有没有启用、端口、解析之后的地址、局域网开关、端口转发有没有下发），
-//! 结果记一分钟：通过的直接发，没通过的直接丢。netmap 一变，记着的结果全部作废；
+//! 结果记一分钟：通过的直接发，没通过的直接丢。netmap 里只有入口分流表变化时保留缓存，其他配置变化时重新检查。
 //! 放行它们的能力被收回了的（出口、局域网开关、端口转发，见 `grant` 模块）当场作废，从它们回来的报文也不再收。
 //! 检查是在上下文自己的任务里做的：目标是一个还没解析过的域名时，这个上下文后面的报文要等它解析完，
 //! 等的时候排在上下文的队列里，队列满了丢新来的。别的上下文不受影响。
@@ -148,8 +148,8 @@ struct Verdict {
 /// 一个上下文记着的目标：检查的结论，以及哪些地址发回来的报文可以收。
 #[derive(Debug, Default)]
 struct Destinations {
-    /// 这些结论是按哪一版 netmap 得出的。
-    netmap_version: u64,
+    /// 这些结论仍适用的快照。没有快照时，下次发送前重新检查。
+    netmap: Option<Arc<Netmap>>,
     /// 这些结论是按程序自己的 UDP 监听的哪一版得出的（`i3t_access::OwnListeners::generation`）。
     listeners_generation: u64,
     verdicts: HashMap<Target, Verdict>,
@@ -158,14 +158,27 @@ struct Destinations {
 }
 
 impl Destinations {
-    /// netmap 换了一版：出口的能力、端口、访问关系都可能变了，之前的结论全部作废。
+    /// 收到快照和发包时都跟进。仅入口的分流表变化不会影响出口的判定，也不能丢掉途中其他目标的回包。
+    /// 若 watch 合并过多版快照，中间可能收回过权限，仍按原来的方式重新检查。
+    fn observe(&mut self, netmap: &Arc<Netmap>) {
+        let Some(old) = &self.netmap else { return };
+        if Arc::ptr_eq(old, netmap) {
+            return;
+        }
+        let unchanged = netmap == old || netmap.is_split_only_update_of(old);
+        self.netmap = unchanged.then(|| Arc::clone(netmap));
+    }
+
+    /// 出口的能力、端口、访问关系等可能变了，之前的结论全部作废。
     ///
     /// 程序自己的 UDP 监听变了（`listeners` 是那张表的版本）：和它有关的只有"本节点的端口"和局域网目标，
     /// 这两种的结论下次重新得出；记着的来源只去掉现在成了程序自己的监听的那些（`held`）。别的都不动：
     /// 一个上下文往好几个目标发报文，全清掉的话，别的目标在路上的回包就送不回去了。
-    fn follow(&mut self, netmap: &Netmap, listeners: u64, held: impl Fn(SocketAddr) -> bool) {
-        if self.netmap_version != netmap.version {
-            (self.netmap_version, self.listeners_generation) = (netmap.version, listeners);
+    fn follow(&mut self, netmap: &Arc<Netmap>, listeners: u64, held: impl Fn(SocketAddr) -> bool) {
+        self.observe(netmap);
+        if self.netmap.is_none() {
+            self.netmap = Some(Arc::clone(netmap));
+            self.listeners_generation = listeners;
             self.verdicts.clear();
             self.sources.clear();
         } else if self.listeners_generation != listeners {
@@ -189,7 +202,8 @@ impl Destinations {
 
     /// 按新的 netmap 去掉放行凭据已经不成立的结论和来源：发往它们的报文下次重新检查（会被拒绝），
     /// 从它们回来的报文不再送回发起节点。返回去掉了几项。
-    fn withdraw(&mut self, netmap: &Netmap, peer: NodeId) -> usize {
+    fn withdraw(&mut self, netmap: &Arc<Netmap>, peer: NodeId) -> usize {
+        self.observe(netmap);
         let holds = |grant: &Grant| grant.withdrawn(netmap, peer, ForwardProtocol::Udp, None).is_none();
         let before = self.verdicts.len() + self.sources.len();
         self.verdicts.retain(|_, verdict| verdict.outcome.grant().is_none_or(holds));
@@ -321,7 +335,7 @@ impl<S: System, C: Connector + Datagrams> Session<'_, S, C> {
     }
 
     /// netmap 变了：放行凭据不再成立的目标当场作废，接力到端口转发目标节点的上下文跟着关掉。
-    fn withdraw(&self, netmap: &Netmap, destinations: &mut Destinations, legs: &mut HashMap<u32, OnwardLeg<C::Sender>>) {
+    fn withdraw(&self, netmap: &Arc<Netmap>, destinations: &mut Destinations, legs: &mut HashMap<u32, OnwardLeg<C::Sender>>) {
         let legs_before = legs.len();
         legs.retain(|_, leg| leg.grant.withdrawn(netmap, self.peer, ForwardProtocol::Udp, None).is_none());
         let removed = destinations.withdraw(netmap, self.peer) + (legs_before - legs.len());
@@ -614,14 +628,14 @@ mod tests {
         // netmap 换了一版：结论和可以收的来源都作废。
         destinations.remember(target(53), allowed, now);
         destinations.sources.insert(real, source());
-        let mut netmap = netmap();
+        let mut netmap = Arc::new(netmap());
         let nothing_held = |_: SocketAddr| false;
         destinations.follow(&netmap, 0, nothing_held);
         assert!(destinations.verdicts.is_empty() && destinations.sources.is_empty());
         destinations.remember(target(53), allowed, now);
         destinations.follow(&netmap, 0, nothing_held);
         assert_eq!(destinations.verdicts.len(), 1, "同一版 netmap 不清");
-        netmap.version += 1;
+        Arc::make_mut(&mut netmap).version += 1;
         destinations.follow(&netmap, 0, nothing_held);
         assert!(destinations.verdicts.is_empty());
     }
@@ -637,7 +651,7 @@ mod tests {
             (lan.clone(), at("192.168.77.20:161"), Grant::Lan),
             (forward.clone(), at("127.0.0.1:5353"), Grant::Forward { id: 7, addr: at("127.0.0.1:5353") }),
         ];
-        let netmap = netmap();
+        let netmap = Arc::new(netmap());
         let now = Instant::now();
         let filled = || {
             let mut destinations = Destinations::default();
@@ -667,9 +681,68 @@ mod tests {
         destinations.follow(&netmap, 1, |_| true);
         let kept: Vec<bool> = grants.iter().map(|(_, addr, _)| destinations.sources.contains_key(addr)).collect();
         assert_eq!(kept, [true, false, false, true]);
+
+        // 同时下发分流表时，仍须单独核对程序自己的监听。
+        let mut destinations = filled();
+        let next = Arc::new(Netmap { version: netmap.version + 1, split_routes_revision: 1, ..(*netmap).clone() });
+        destinations.follow(&next, 1, |addr| addr == at("192.168.77.20:161"));
+        let kept: Vec<bool> = grants.iter().map(|(_, addr, _)| destinations.sources.contains_key(addr)).collect();
+        assert_eq!(kept, [true, true, false, true]);
+        assert!(destinations.verdict(&lan, now).is_none());
     }
 
-    /// 一份最小的 netmap，只用到它的版本号。
+    #[test]
+    fn split_updates_preserve_unaffected_datagrams_but_never_mask_other_changes() {
+        let mut netmap = Arc::new(crate::grant::tests::netmap());
+        let mut destinations = Destinations::default();
+        let addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let target = Target::Internet { host: Host::Ip(addr.ip()), port: addr.port() };
+        let grant = Grant::Internet { port: addr.port() };
+        let now = Instant::now();
+        destinations.follow(&netmap, 0, |_| false);
+        destinations.remember(target.clone(), Outcome::Allowed { real: addr, exit_traffic: true, grant }, now);
+        destinations.sources.insert(addr, Source { addr, target: target.clone(), exit_traffic: true, grant });
+
+        // 两次发送之间可以收到多次分流更新。已跟进每版时保留原结论和来源，并及时释放旧快照。
+        for _ in 0..2 {
+            let old = Arc::downgrade(&netmap);
+            let next = Arc::make_mut(&mut netmap);
+            next.version += 1;
+            next.split_routes_revision += 1;
+            assert_eq!(destinations.withdraw(&netmap, node(1)), 0);
+            assert!(old.upgrade().is_none());
+        }
+        destinations.follow(&netmap, 0, |_| false);
+        assert!(destinations.verdict(&target, now).is_some() && destinations.sources.contains_key(&addr));
+
+        // 与分流表同时下发的撤权要立即生效，无须等待发下一个报文。
+        let next = Arc::make_mut(&mut netmap);
+        next.version += 1;
+        next.split_routes_revision += 1;
+        next.me.exit.as_mut().unwrap().ports = Some(vec![80]);
+        assert_eq!(destinations.withdraw(&netmap, node(1)), 2);
+        assert!(destinations.verdicts.is_empty() && destinations.sources.is_empty());
+
+        // 授权恢复时，缓存的拒绝也必须重新检查，即使先收到待发报文再收到变更通知。
+        destinations.follow(&netmap, 0, |_| false);
+        destinations.remember(target.clone(), Outcome::Refused, now);
+        let next = Arc::make_mut(&mut netmap);
+        next.version += 1;
+        next.split_routes_revision += 1;
+        next.me.exit.as_mut().unwrap().ports = None;
+        destinations.follow(&netmap, 0, |_| false);
+        assert!(destinations.verdict(&target, now).is_none());
+
+        // 跳过中间版本时，即使当前配置相同也不能复用旧结论。
+        destinations.remember(target.clone(), Outcome::Allowed { real: addr, exit_traffic: true, grant }, now);
+        let next = Arc::make_mut(&mut netmap);
+        next.version += 2;
+        next.split_routes_revision += 2;
+        destinations.follow(&netmap, 0, |_| false);
+        assert!(destinations.verdict(&target, now).is_none());
+    }
+
+    /// 一份最小的 netmap。
     fn netmap() -> Netmap {
         use i3t_model::netmap::{LocalNode, Network};
         Netmap {
@@ -709,6 +782,8 @@ mod tests {
             relay_clients: Vec::new(),
             no_vnet: Vec::new(),
             internet: Default::default(),
+            split_routes: Default::default(),
+            split_routes_revision: 0,
         }
     }
 }

@@ -1754,3 +1754,123 @@ async fn a_node_whose_interface_is_inside_the_range_carries_a_warning() {
     assert_eq!(overview["warnings"][0]["code"], json!("range_overlap"));
     assert_eq!(overview["warnings"][0]["node"]["id"], json!(a.id));
 }
+
+#[tokio::test]
+async fn split_routes_are_network_scoped_ordered_and_replaced_atomically() {
+    let mut api = Api::new();
+    let home = api.network("home").await.id;
+    let other = api.network("other").await.id;
+    let source = api.join(home, Declared::default()).await;
+    let gateway = api.join(home, CAN_DO_ALL).await;
+    let foreign = api.join(other, CAN_DO_ALL).await;
+    for (network, id) in [(home, gateway.id), (other, foreign.id)] {
+        api.ok::<model::Node>(Method::PUT, &format!("/networks/{network}/nodes/{id}/exit"), Some(json!({}))).await;
+    }
+    let path = format!("/networks/{home}/split-routes");
+    let preview = format!("{path}/preview");
+    let empty: Value = api.ok(Method::GET, &path, None).await;
+    assert_eq!(empty["revision"], 0);
+    assert!(empty["etag"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(empty["rules"], json!([]));
+    let other_empty: Value = api.ok(Method::GET, &format!("/networks/{other}/split-routes"), None).await;
+    assert_ne!(empty["etag"], other_empty["etag"]);
+    api.fails(Method::PUT, &path, Some(other_empty.clone()), StatusCode::CONFLICT).await;
+    let default = json!({"match":{"type":"default"}, "action":{"type":"direct"}});
+    let via = |id| json!({"match":{"type":"domain","value":"*.Corp.Example."}, "action":{"type":"gateway","node":id}});
+    let app = json!({"match":{"type":"application","value":"Editor"}, "action":{"type":"block"}});
+    let mut table = empty.clone();
+    table["rules"] = json!([via(gateway.id), app, default]);
+    let saved: Value = api.ok(Method::PUT, &path, Some(table.clone())).await;
+    assert_ne!(saved["etag"], empty["etag"]);
+    let etag = saved["etag"].as_str().unwrap();
+    table["etag"] = json!(etag);
+    table["revision"] = json!(1);
+    table["rules"][0]["match"]["value"] = json!("*.corp.example");
+    assert_eq!(saved, table);
+    let mut same = table.clone();
+    same["rules"][0]["match"]["value"] = json!("*.CORP.example.");
+    assert_eq!(api.ok::<Value>(Method::PUT, &path, Some(same)).await, table);
+    for stale in [
+        empty.clone(),
+        json!({"revision":0,"etag":etag,"rules":table["rules"]}),
+        json!({"revision":1,"etag":empty["etag"],"rules":table["rules"]}),
+    ] {
+        let err = api.fails(Method::PUT, &path, Some(stale), StatusCode::CONFLICT).await;
+        assert_eq!(err.code, model::ErrorCode::Conflict);
+        assert_eq!(err.field.as_deref(), Some("revision"));
+        assert_eq!(err.what.as_deref(), Some("network"));
+    }
+    assert_eq!(api.ok::<Value>(Method::GET, &format!("/networks/{other}/split-routes"), None).await, other_empty);
+
+    let query = |node, target| json!({"node":node, "via":"proxy", "target":target, "application":"Editor"});
+    let selected: Value = api.ok(Method::POST, &preview, Some(query(source.id, "a.corp.example"))).await;
+    assert_eq!(selected, json!({"revision":1,"etag":etag,"rule":1, "result":"gateway", "gateway":gateway.id, "reason":null}));
+    let blocked: Value = api.ok(Method::POST, &preview, Some(query(source.id, "corp.example"))).await;
+    assert_eq!(blocked, json!({"revision":1,"etag":etag,"rule":2, "result":"block", "gateway":null, "reason":null}));
+    for target in ["::ffff:10.66.0.99", "BOX.Home.i3t."] {
+        let mesh: Value = api.ok(Method::POST, &preview, Some(query(source.id, target))).await;
+        assert_eq!(mesh, json!({"revision":1,"etag":etag,"rule":null, "result":"mesh", "gateway":null, "reason":null}));
+    }
+    for target in [
+        "",
+        "bad..name",
+        "*.example",
+        "https://example.org",
+        "123",
+        "1.2.3.999",
+        "1.2.3.4:80",
+        "10.66.0.2.",
+        "192.0.2.3.",
+        "::ffff:10.66.0.99.",
+        "2001:db8::1",
+    ] {
+        let rejected = api.fails(Method::POST, &preview, Some(query(source.id, target)), StatusCode::BAD_REQUEST).await;
+        assert_eq!(rejected.field.as_deref(), Some("target"));
+    }
+    api.fails(Method::POST, &preview, Some(query(foreign.id, "example.org")), StatusCode::NOT_FOUND).await;
+    for (id, status) in [(foreign.id, StatusCode::NOT_FOUND), (source.id, StatusCode::CONFLICT)] {
+        api.fails(Method::PUT, &path, Some(json!({"revision":1,"etag":etag,"rules":[via(id), default]})), status).await;
+    }
+    for rules in [vec![app.clone()], vec![default.clone(), default.clone()], vec![app.clone(); 257]] {
+        api.fails(Method::PUT, &path, Some(json!({"revision":1,"etag":etag,"rules":rules})), StatusCode::BAD_REQUEST).await;
+    }
+    for (kind, value) in [
+        ("cidr", "10.1.2.3/16"),
+        ("cidr", "10.0.0.0/33"),
+        ("cidr", "2001:db8::/32"),
+        ("domain", "foo.*.example"),
+        ("domain", "10.1.0.1"),
+        ("domain", "*.home.i3t"),
+        ("application", ""),
+        ("application", "bad\nname"),
+        ("unknown", "x"),
+    ] {
+        let rule = json!({"match":{"type":kind,"value":value},"action":{"type":"direct"}});
+        api.fails(Method::PUT, &path, Some(json!({"revision":1,"etag":etag,"rules":[rule, default]})), StatusCode::BAD_REQUEST).await;
+    }
+    for invalid in [
+        json!({}),
+        json!({"rules":[]}),
+        json!({"revision":1,"rules":[]}),
+        json!({"etag":etag,"rules":[]}),
+        json!({"revision":1,"etag":null,"rules":[]}),
+        json!({"revision":null,"etag":etag,"rules":[]}),
+        json!({"revision":-1,"etag":etag,"rules":[]}),
+    ] {
+        api.fails(Method::PUT, &path, Some(invalid), StatusCode::BAD_REQUEST).await;
+    }
+    assert_eq!(api.ok::<Value>(Method::GET, &path, None).await, table, "拒绝写入后原表保持不变");
+    let log: Vec<model::LogEntry> = api.ok(Method::GET, "/log?action=network.split_routes.update", None).await;
+    assert_eq!(log.len(), 1, "预览、校验失败和重复保存都不增加操作记录");
+    assert_eq!(log[0].params["revision"], 1);
+    let cleared: Value = api.ok(Method::PUT, &path, Some(json!({"revision":1,"etag":etag,"rules":[]}))).await;
+    assert_eq!(cleared["revision"], 2);
+    assert_ne!(cleared["etag"], etag);
+    assert_eq!(cleared["rules"], json!([]));
+    api.fails(Method::PUT, &path, Some(table), StatusCode::CONFLICT).await;
+    assert_eq!(api.ok::<Value>(Method::GET, &path, None).await, cleared);
+    let legacy: Value = api.ok(Method::POST, &preview, Some(query(source.id, "a.corp.example"))).await;
+    assert_eq!(legacy["result"], "legacy");
+    assert_eq!(legacy["revision"], 2);
+    assert_eq!(legacy["etag"], cleared["etag"]);
+}

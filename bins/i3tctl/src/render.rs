@@ -11,13 +11,14 @@ use i3t_model::admin::{
     AccessCheck, AccessGraph, BackboneView, CreatedEnrollToken, DeletedGroup, Direction, EnrollTokenInfo, ExitTestView, ExitView,
     ForcedUpdates, Forward, Group, GroupRef, LaneSide, ListenStatus, LogEntry, Network, Node, NodeAccess, NodeDetail, NodeListeners,
     NodeRef, NodeUpdate, Overview, PairView, PathLeg, PathSource, PathView, Proxy, RelayEnabled, RelayReach, RouteMatrix, RouteTable, Rule,
-    Status, UpdateOverview,
+    SplitPreview, SplitReason, SplitResult, SplitRouteTable, Status, UpdateOverview,
 };
 use i3t_model::control::exit_test::ExitTestCause;
 use i3t_model::control::{
     DirectKind, DirectStatus, LaneCounts, LaneReport, LegTransport, PathSegment, PeerLanes, PerformanceReport, Route, VnetReport, VnetState,
 };
 use i3t_model::netmap::{IpFamily, ListenerProtocol, Profile};
+use i3t_model::split::{SplitAction, SplitMatch};
 use i3t_model::update::UpdateTiming;
 use i3t_proto::NodeId;
 use i3t_proto::flow::Class;
@@ -365,6 +366,64 @@ fn exit_hold_text(network: &Network) -> Option<String> {
 pub fn exits_confirmed(held: bool) {
     let (t, _, _) = context();
     println!("{}", if held { t.exit_confirmed } else { t.exit_not_held });
+}
+
+pub fn split_routes(routes: &SplitRouteTable) {
+    let (t, _, _) = context();
+    let mut table = Table::new(&t.split_header);
+    for (index, rule) in routes.rules.iter().enumerate() {
+        let (kind, value) = match &rule.matcher {
+            SplitMatch::Cidr(cidr) => ("CIDR", cidr.to_string()),
+            SplitMatch::Domain(domain) => (t.split_domain, domain.clone()),
+            SplitMatch::Application(app) => (t.split_application, app.clone()),
+            SplitMatch::Default => (t.default, NONE.to_owned()),
+        };
+        let action = match rule.action {
+            SplitAction::Gateway(node) => format!("{} #{node}", t.split_gateway),
+            SplitAction::Direct => t.split_direct.to_owned(),
+            SplitAction::Block => t.split_block.to_owned(),
+        };
+        table.row(vec![(index + 1).to_string(), kind.to_owned(), value, action]);
+    }
+    println!("{}", t.split_notice);
+    println!("{} {}", t.split_revision, routes.revision);
+    println!("ETag {}", routes.etag);
+    print_table(&table, t.split_legacy);
+}
+
+pub fn split_preview(preview: &SplitPreview) {
+    let (t, _, _) = context();
+    let mut fields = Fields::new(0);
+    fields.add("ETag", preview.etag.clone());
+    let preview = &preview.decision;
+    fields.add(t.split_revision, preview.revision.to_string());
+    fields.add(t.rule, optional(preview.rule));
+    fields.add(
+        t.split_result,
+        match preview.result {
+            SplitResult::Mesh => t.split_mesh,
+            SplitResult::Legacy => t.split_legacy,
+            SplitResult::Gateway => t.split_gateway,
+            SplitResult::Direct => t.split_direct,
+            SplitResult::Block => t.split_block,
+        },
+    );
+    if let Some(id) = preview.gateway {
+        fields.add(t.split_gateway, format!("#{id}"));
+    }
+    if let Some(reason) = preview.reason {
+        fields.add(
+            t.reason,
+            match reason {
+                SplitReason::Unavailable => t.split_unavailable,
+                SplitReason::Unauthorized => t.split_unauthorized,
+                SplitReason::Offline => t.offline,
+                SplitReason::NoVnet => t.split_no_vnet,
+            },
+        );
+    }
+    println!("{}", t.split_notice);
+    fields.print();
 }
 
 pub fn nodes(nodes: &[Node]) {

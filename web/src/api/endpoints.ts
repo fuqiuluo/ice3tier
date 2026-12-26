@@ -44,6 +44,9 @@ import {
   type RouteMatrix,
   type RouteTable,
   type Rule,
+  type SplitPreview,
+  type SplitPreviewInput,
+  type SplitRoutes,
   type Status,
   type Succeed,
   type UpdateGroup,
@@ -147,6 +150,11 @@ export const api = {
   exit: (network: NetworkId, node: NodeId) => request<ExitView>('GET', `${net(network)}/exits/${node}`),
   /** 核对之后确认，停发的公司出口授权照当前的配置重新下发。没有停发时什么也不做，照样应答这个网络。 */
   confirmExits: (network: NetworkId) => request<Network>('POST', `${net(network)}/exits/confirm`),
+  splitRoutes: (network: NetworkId) => request<SplitRoutes>('GET', `${net(network)}/split-routes`),
+  setSplitRoutes: (network: NetworkId, body: SplitRoutes) =>
+    request<SplitRoutes>('PUT', `${net(network)}/split-routes`, { body }),
+  previewSplitRoutes: (network: NetworkId, body: SplitPreviewInput) =>
+    request<SplitPreview>('POST', `${net(network)}/split-routes/preview`, { body }),
 
   /** `All` 在最前面，其余按名字排（不分大小写）。每个带着成员和用到它的规则。 */
   groups: (network: NetworkId) => request<Group[]>('GET', `${net(network)}/groups`),

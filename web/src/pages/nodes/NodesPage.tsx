@@ -9,6 +9,7 @@ import {
   Pencil,
   Plus,
   RadioTower,
+  Route,
   Server,
   Trash2,
   X,
@@ -59,6 +60,7 @@ import { useNetwork } from '@/pages/networks/context'
 import { NodeGroupsDialog, RenameNodeDialog } from './actions'
 import { useDeleteNode } from './hooks'
 import { AddNodeDialog } from './AddNodeDialog'
+import { SplitRoutesDialog } from './SplitRoutesDialog'
 import {
   DEFAULT_SORT,
   hasActiveFilters,
@@ -266,6 +268,7 @@ export function NodesPage() {
   const [sort, setSort] = useState<Sort>(() => readStored(SORT_KEY, DEFAULT_SORT, isSort))
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set())
   const [adding, setAdding] = useState(false)
+  const [splitting, setSplitting] = useState(false)
   const [dialog, setDialog] = useState<RowDialog>(null)
   const [batchGroup, setBatchGroup] = useState<'add' | 'remove' | null>(null)
 
@@ -420,13 +423,18 @@ export function NodesPage() {
         title={t.nodes.title}
         description={t.nodes.subtitle}
         actions={
-          // 没有任何节点时，页面上只留空状态卡片里那一个入口，不放两个一样的按钮。
-          empty ? undefined : (
-            <Button variant="primary" onClick={() => setAdding(true)}>
-              <Plus aria-hidden />
-              {t.nodes.add}
+          <>
+            <Button onClick={() => setSplitting(true)} disabled={!nodes.isSuccess}>
+              <Route aria-hidden />
+              {t.exits.split.title}
             </Button>
-          )
+            {!empty ? (
+              <Button variant="primary" onClick={() => setAdding(true)}>
+                <Plus aria-hidden />
+                {t.nodes.add}
+              </Button>
+            ) : null}
+          </>
         }
       />
 
@@ -752,6 +760,9 @@ export function NodesPage() {
       ) : null}
 
       <AddNodeDialog network={network} open={adding} onClose={() => setAdding(false)} />
+      {splitting ? (
+        <SplitRoutesDialog key={network.id} network={network.id} nodes={all} onClose={() => setSplitting(false)} />
+      ) : null}
       {dialog?.kind === 'rename' ? (
         <RenameNodeDialog
           key={dialog.node.id}

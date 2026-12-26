@@ -29,7 +29,7 @@ use i3t_model::admin::stats::SeriesQuery;
 use i3t_model::admin::{
     API_PREFIX, ApiError, CreateEnrollToken, CreateGroup, CreateNetwork, CreateProxy, CreateRule, ErrorBody, ErrorCode, ExitTestInput,
     ForceUpdate, ForwardInput, GroupId, GroupMembers, LogRef, NetworkId, Node, PairInput, RelayEnabled, RelaySettings, ResumeUpdate,
-    Succeed, UpdateGroup, UpdateNetwork, UpdateNode, UpdateProxy, UpdateRule, UpdateSettings,
+    SplitPreviewInput, SplitRouteTable, Succeed, UpdateGroup, UpdateNetwork, UpdateNode, UpdateProxy, UpdateRule, UpdateSettings,
 };
 use i3t_model::netmap::ExitRole;
 use i3t_proto::NodeId;
@@ -82,6 +82,8 @@ pub fn router(controller: Arc<Controller>, webui: &WebUi) -> Router {
         .route(&format!("{network}/exits/confirm"), post(confirm_exits))
         .route(&format!("{network}/exits/{{node}}"), get(show_exit))
         .route(&format!("{network}/exits/{{node}}/test"), post(test_exit))
+        .route(&format!("{network}/split-routes"), get(split_routes).put(set_split_routes))
+        .route(&format!("{network}/split-routes/preview"), post(preview_split_routes))
         .route(&format!("{network}/routes"), get(route_matrix))
         .route(&format!("{network}/path"), get(path))
         .route(&format!("{network}/backbone"), get(backbone))
@@ -513,6 +515,18 @@ async fn cancel_login(State(app): State<App>, Path(id): Path<u32>) -> Reply {
 
 async fn node_listeners(State(app): State<App>, Path((network, node)): Path<(NetworkId, NodeId)>) -> Reply {
     ok(&app, move |controller| controller.node_listeners(network, node)).await
+}
+
+async fn split_routes(State(app): State<App>, Path(network): Path<NetworkId>) -> Reply {
+    ok(&app, move |controller| controller.split_routes(network)).await
+}
+
+async fn set_split_routes(State(app): State<App>, Path(network): Path<NetworkId>, Body(routes): Body<SplitRouteTable>) -> Reply {
+    ok(&app, move |controller| controller.set_split_routes(network, routes)).await
+}
+
+async fn preview_split_routes(State(app): State<App>, Path(network): Path<NetworkId>, Body(input): Body<SplitPreviewInput>) -> Reply {
+    ok(&app, move |controller| controller.preview_split_routes(network, &input)).await
 }
 
 async fn list_exits(State(app): State<App>, Path(network): Path<NetworkId>) -> Reply {

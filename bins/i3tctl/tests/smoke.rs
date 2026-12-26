@@ -143,6 +143,110 @@ fn text(bytes: &[u8]) -> String {
 }
 
 #[tokio::test]
+async fn split_routes_round_trip_and_preview_through_the_controller() {
+    let fixture = Fixture::start().await;
+    fixture.ok(&["network", "create", "home"]).await;
+    let client = fixture.join(1, Declared::default()).await;
+    let exit = fixture.join(2, Declared { exit: true, ..Declared::default() }).await;
+    let gateway = exit.session.node;
+    fixture.ok(&["exit", "enable", &gateway.to_string()]).await;
+    fixture.ok(&["node", "rename", &client.session.node.to_string(), "laptop"]).await;
+    let mut routes = json!({ "rules": [
+        { "match": { "type": "application", "value": "browser" }, "action": { "type": "gateway", "node": gateway } },
+        { "match": { "type": "domain", "value": "*.corp.example" }, "action": { "type": "block" } },
+        { "match": { "type": "default" }, "action": { "type": "direct" } }
+    ] });
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("rules.json");
+    std::fs::write(&file, routes.to_string()).unwrap();
+    let set = fixture.ok(&["split-routes", "set", file.to_str().unwrap()]).await;
+    assert!(set.contains("节点尚未执行") && Fixture::has_line(&set, &["browser", "网关", &format!("#{gateway}")]), "{set}");
+    assert!(Fixture::has_line(&set, &["规则表版本", "1"]), "{set}");
+    routes["revision"] = json!(1);
+    let first = fixture.json(&["split-routes", "show"]).await;
+    routes["etag"] = first["etag"].clone();
+    assert!(set.contains(first["etag"].as_str().unwrap()));
+    assert_eq!(first, routes);
+    let preview = fixture.english(&["split-routes", "preview", "laptop", "db.corp.example"]).await;
+    assert!(preview.contains("Block") && Fixture::has_line(&preview, &["Rule", "2"]), "{preview}");
+    assert!(Fixture::has_line(&preview, &["Revision", "1"]), "{preview}");
+    let blocked = fixture.ok(&["split-routes", "preview", "laptop", "db.corp.example", "--application", "browser"]).await;
+    assert!(blocked.contains("阻断") && blocked.contains("未授权") && blocked.contains(&format!("#{gateway}")), "{blocked}");
+    let via_proxy =
+        fixture.json(&["split-routes", "preview", "laptop", "db.corp.example", "--via", "proxy", "--application", "browser"]).await;
+    assert_eq!(via_proxy["result"], "gateway");
+    assert_eq!(via_proxy["gateway"], json!(gateway));
+    assert_eq!(via_proxy["rule"], 1);
+    assert_eq!(via_proxy["revision"], 1);
+    assert_eq!(via_proxy["etag"], first["etag"]);
+    let clear = fixture.json(&["split-routes", "clear"]).await;
+    assert_eq!(clear["revision"], 2);
+    assert_eq!(clear["rules"], json!([]));
+    assert_ne!(clear["etag"], first["etag"]);
+    let output = fixture
+        .command()
+        .args(["--url", &format!("http://{}", fixture.admin), "--token", &fixture.token, "--json", "split-routes", "set", "-"])
+        .stdin(std::fs::File::open(&file).unwrap())
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    routes["revision"] = json!(3);
+    let restored = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+    routes["etag"] = restored["etag"].clone();
+    assert_ne!(restored["etag"], clear["etag"]);
+    assert_eq!(restored, routes);
+    for invalid in [
+        "{}",
+        r#"{"revision":null,"rules":[]}"#,
+        r#"{"revison":1,"rules":[]}"#,
+        r#"{"revision":3,"rules":[]}"#,
+        r#"{"etag":"old","rules":[]}"#,
+        r#"{"etag":null,"rules":[]}"#,
+    ] {
+        std::fs::write(&file, invalid).unwrap();
+        assert!(fixture.fails(&["split-routes", "set", file.to_str().unwrap()]).await.contains("rules.json"));
+    }
+    assert_eq!(fixture.json(&["split-routes", "show"]).await, routes);
+}
+
+#[tokio::test]
+async fn split_routes_reject_stale_edits_and_clears_until_the_current_revision_is_given() {
+    let fixture = Fixture::start().await;
+    fixture.ok(&["network", "create", "home"]).await;
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("rules.json");
+    let path = file.to_str().unwrap();
+    let set = ["split-routes", "set", path];
+    let mut draft = fixture.json(&["split-routes", "show"]).await;
+    draft["rules"] = json!([{ "match": { "type": "default" }, "action": { "type": "block" } }]);
+    std::fs::write(&file, draft.to_string()).unwrap();
+    let saved = fixture.json(&set).await;
+    assert_eq!(saved["revision"], 1);
+    let old_tag = draft["etag"].as_str().unwrap().to_owned();
+    let tag = saved["etag"].as_str().unwrap();
+    assert_ne!(tag, old_tag);
+
+    draft["rules"][0]["action"]["type"] = json!("direct");
+    std::fs::write(&file, draft.to_string()).unwrap();
+    assert!(fixture.fails(&set).await.contains("conflict"));
+    assert!(fixture.fails(&["split-routes", "clear", "--revision", "0", "--etag", tag]).await.contains("conflict"));
+    assert!(fixture.fails(&["split-routes", "clear", "--revision", "1", "--etag", &old_tag]).await.contains("conflict"));
+    draft["revision"] = saved["revision"].clone();
+    std::fs::write(&file, draft.to_string()).unwrap();
+    assert!(fixture.fails(&set).await.contains("conflict"), "同号不同标识时不能自动替换文件中的标识");
+    assert_eq!(fixture.json(&["split-routes", "show"]).await, saved);
+
+    let replaced = fixture.json(&["split-routes", "set", path, "--revision", "1", "--etag", tag]).await;
+    assert_eq!(replaced["revision"], 2);
+    assert_eq!(replaced["rules"], draft["rules"]);
+    let cleared = fixture.json(&["split-routes", "clear", "--revision", "2", "--etag", replaced["etag"].as_str().unwrap()]).await;
+    assert_eq!(cleared["revision"], 3);
+    assert_eq!(cleared["rules"], json!([]));
+    assert_ne!(cleared["etag"], replaced["etag"]);
+}
+
+#[tokio::test]
 async fn the_command_line_drives_a_running_controller() {
     let fixture = Fixture::start().await;
 

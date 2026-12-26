@@ -14,6 +14,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use i3t_model::Netmap;
 use i3t_model::netmap::Peer;
+use i3t_model::split::{MeshTarget, mesh_target};
 use i3t_proto::flow::{Class, Host, Target};
 use i3t_proto::{NodeId, PublicKey};
 
@@ -89,24 +90,14 @@ pub(crate) fn optimistic_for(netmap: &Netmap, configured: Option<bool>, route: &
 
 /// 目标指的是不是组网里的一个节点。不是组网目标时返回 `None`；是的话给出那个对端，或者不能访问它的原因。
 pub(crate) fn mesh_node<'a>(netmap: &'a Netmap, host: &Host) -> Option<Result<&'a Peer, Denied>> {
-    let peer = match host {
-        Host::Ip(ip) => {
-            let IpAddr::V4(ip) = ip.to_canonical() else { return None };
-            if !netmap.network.is_overlay_address(IpAddr::V4(ip)) {
-                return None;
-            }
+    let peer = match mesh_target(netmap.network.cidr, &netmap.network.domain, host)? {
+        MeshTarget::Ip(ip) => {
             if ip == netmap.me.virtual_ip {
                 return Some(Err(Denied::Myself));
             }
             netmap.peer_by_ip(ip)
         }
-        Host::Name(name) => {
-            // 只有带着网络域名后缀的才是节点名。单独一个 `nas-01` 可能是局域网里的主机名，不能抢过来。
-            let full = name.as_str().strip_suffix('.').unwrap_or(name.as_str());
-            let short = netmap.network.short_name(full);
-            if short.len() == full.len() {
-                return None;
-            }
+        MeshTarget::Name(short) => {
             if short.eq_ignore_ascii_case(&netmap.me.name) {
                 return Some(Err(Denied::Myself));
             }
@@ -204,6 +195,8 @@ pub(crate) mod tests {
             relay_clients: Vec::new(),
             no_vnet: Vec::new(),
             internet: Default::default(),
+            split_routes: Default::default(),
+            split_routes_revision: 0,
         }
     }
 

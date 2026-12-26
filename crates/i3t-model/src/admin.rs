@@ -1932,6 +1932,37 @@ pub enum Transport {
     Tcp,
 }
 
+pub use crate::split::{SplitReason, SplitResult, SplitVia};
+
+/// 管理员读取和提交的整表。提交时必须带上编辑所依据的版本，避免并发修改互相覆盖。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitRouteTable {
+    pub revision: u64,
+    /// 和版本号一起原样提交。恢复备份后，相同的版本号可能对应不同的规则表。
+    pub etag: String,
+    pub rules: Vec<crate::split::SplitRule>,
+}
+
+/// 预览对应的管理端版本标识。节点按实际收到的规则判断，无需持有编辑标识。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitPreview {
+    pub etag: String,
+    #[serde(flatten)]
+    pub decision: crate::split::SplitDecision,
+}
+
+/// 让 controller 按已保存的规则预览一次选路，不解析域名、不连接目标。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitPreviewInput {
+    pub node: NodeId,
+    pub via: SplitVia,
+    pub target: String,
+    #[serde(default)]
+    pub application: Option<String>,
+}
+
 /// 让一个出口试着连一个目标（`POST …/exits/{node}/test`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitTestInput {

@@ -36,6 +36,7 @@ export const keys = {
   pairs: (network: NetworkId) => ['n', network, 'pairs'] as const,
   pair: (network: NetworkId, a: NodeId, b: NodeId) => ['n', network, 'pair', a, b] as const,
   exits: (network: NetworkId) => ['n', network, 'exits'] as const,
+  splitRoutes: (network: NetworkId) => ['n', network, 'split-routes'] as const,
   matrix: (network: NetworkId) => ['n', network, 'matrix'] as const,
   path: (network: NetworkId, from: NodeId, to: NodeId) => ['n', network, 'path', from, to] as const,
   backbone: (network: NetworkId) => ['n', network, 'backbone'] as const,
@@ -141,6 +142,8 @@ export const q = {
   /** 出口的设置、用量、健康，和用它的节点看到的。 */
   exits: (network: NetworkId) =>
     queryOptions({ queryKey: keys.exits(network), queryFn: () => api.exits(network), refetchInterval: LIVE_INTERVAL }),
+  splitRoutes: (network: NetworkId) =>
+    queryOptions({ queryKey: keys.splitRoutes(network), queryFn: () => api.splitRoutes(network), staleTime: 0 }),
   matrix: (network: NetworkId) =>
     queryOptions({
       queryKey: keys.matrix(network),
