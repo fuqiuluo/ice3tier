@@ -1252,6 +1252,38 @@ export interface ExitView {
   proxies?: Proxy[]
 }
 
+export interface SplitRoute {
+  match: { type: 'cidr' | 'domain' | 'application'; value: string } | { type: 'default' }
+  action: { type: 'gateway'; node: NodeId } | { type: 'direct' | 'block' }
+}
+
+/** 从备份恢复后版本号可能重复。比较和提交时都要带上原表的 etag。 */
+export interface SplitVersion {
+  revision: number
+  etag: string
+}
+
+/** 按数组顺序匹配，非空时最后一条是默认规则。 */
+export interface SplitRoutes extends SplitVersion {
+  rules: SplitRoute[]
+}
+
+export interface SplitPreviewInput {
+  node: NodeId
+  via: 'vnet' | 'proxy'
+  target: string
+  application?: string
+}
+
+/** 命中行号只适用于这个版本的规则表。 */
+export interface SplitPreview extends SplitVersion {
+  /** 从 1 起的规则序号。组网目标和没有配置规则时为 null。 */
+  rule: number | null
+  result: 'mesh' | 'legacy' | 'gateway' | 'direct' | 'block'
+  gateway: NodeId | null
+  reason: 'unavailable' | 'unauthorized' | 'offline' | 'no_vnet' | null
+}
+
 /* 分组。 */
 
 /** 列表、单个分组、新建、改名和每次增减成员的应答都是它；访问关系图的 `groups` 也是。 */

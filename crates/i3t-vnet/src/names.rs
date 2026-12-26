@@ -346,6 +346,36 @@ mod tests {
     }
 
     #[test]
+    fn split_decisions_follow_the_vnet_dns_namespace() {
+        use i3t_model::split::{SplitAction, SplitMatch, SplitResult, SplitRule, SplitVia};
+        let mut map: i3t_model::Netmap = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "network": { "name": "home", "domain": "home.i3t", "cidr": "10.66.0.0/16" },
+            "me": { "id": 2, "name": "laptop", "virtual_ip": "10.66.0.2" },
+            "peers": [{
+                "id": 5, "key": i3t_proto::PublicKey::from_bytes([5; 32]).to_string(), "name": "nas",
+                "virtual_ip": "10.66.0.5", "inbound": true, "outbound": true
+            }]
+        }))
+        .unwrap();
+        let lookup = |map: &i3t_model::Netmap, name: &str| {
+            map.split_decision(SplitVia::Vnet, &name.parse().unwrap(), None, true, |_| panic!("不需要网关"))
+        };
+        let names = names();
+        assert_eq!(names.lookup("nas.home.i3t"), Some(map.peers[0].virtual_ip));
+        assert_eq!(lookup(&map, "nas.home.i3t").result, SplitResult::Mesh);
+        assert_eq!(code(&names.answer(&query("nas", TYPE_A)).unwrap()), REFUSED);
+        let empty = lookup(&map, "nas");
+        map.split_routes_revision = 1;
+        map.split_routes.rules = vec![
+            SplitRule { matcher: SplitMatch::Domain("nas".into()), action: SplitAction::Block },
+            SplitRule { matcher: SplitMatch::Default, action: SplitAction::Direct },
+        ];
+        let matched = lookup(&map, "NAS.");
+        assert_eq!((empty.result, matched.result, matched.rule), (SplitResult::Legacy, SplitResult::Block, Some(1)));
+    }
+
+    #[test]
     fn lookups_need_the_full_name() {
         assert_eq!(names().lookup("nas.home.i3t."), Some([10, 66, 0, 5].into()));
         assert_eq!(names().lookup("laptop.HOME.i3t"), Some([10, 66, 0, 2].into()));

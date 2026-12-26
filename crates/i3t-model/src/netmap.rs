@@ -39,6 +39,12 @@ pub struct Netmap {
     /// 透明上网的双向授权和普通节点互访分开计算。
     #[serde(default, skip_serializing_if = "Internet::is_empty")]
     pub internet: Internet,
+    /// 管理员配置的出口选择，和代理、透明上网各自的授权分开。空表沿用原有选路。
+    #[serde(default, skip_serializing_if = "crate::split::SplitRoutes::is_empty")]
+    pub split_routes: crate::split::SplitRoutes,
+    /// 网络分流表的配置版本。清空后仍然保留，与本节点的快照版本、公司出口授权版本相互独立。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub split_routes_revision: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +118,22 @@ impl Internet {
 }
 
 impl Netmap {
+    /// 是否从上一版快照只更新了一次分流表。跳过中间快照时，不能排除曾经撤权。
+    /// 即使授权过滤后该节点看到的规则内容没变，分流版本也会递增。
+    #[must_use]
+    pub fn is_split_only_update_of(&self, old: &Self) -> bool {
+        let Self { version, network, me, peers, relays, relay_clients, no_vnet, internet, split_routes: _, split_routes_revision } = self;
+        old.version.checked_add(1) == Some(*version)
+            && old.split_routes_revision.checked_add(1) == Some(*split_routes_revision)
+            && network == &old.network
+            && me == &old.me
+            && peers == &old.peers
+            && relays == &old.relays
+            && relay_clients == &old.relay_clients
+            && no_vnet == &old.no_vnet
+            && internet == &old.internet
+    }
+
     /// 只比较公司出口的有效授权。对端身份包括公钥和虚拟地址，普通 ACL、在线状态和临时端点均不参与。
     /// 只有 controller 算它、拿它判断内容变没变：节点手上的是 controller 签发的 [`Internet::tag`]，所以算法以后可以改。
     #[must_use]
@@ -266,11 +288,7 @@ impl Network {
     #[must_use]
     pub fn short_name<'a>(&self, name: &'a str) -> &'a str {
         let name = name.strip_suffix('.').unwrap_or(name);
-        let Some(split) = name.len().checked_sub(self.domain.len() + 1) else { return name };
-        match name.split_at_checked(split) {
-            Some((short, rest)) if rest.strip_prefix('.').is_some_and(|domain| domain.eq_ignore_ascii_case(&self.domain)) => short,
-            _ => name,
-        }
+        short_in_domain(name, &self.domain).unwrap_or(name)
     }
 
     /// 一个地址是不是落在网络的虚拟地址段里。
@@ -281,6 +299,12 @@ impl Network {
             IpAddr::V6(_) => false,
         }
     }
+}
+
+/// 仅去掉完整的 `.<网络域名>` 后缀。调用者已去掉末尾的根标签。
+pub(crate) fn short_in_domain<'a>(name: &'a str, domain: &str) -> Option<&'a str> {
+    let (short, rest) = name.split_at_checked(name.len().checked_sub(domain.len() + 1)?)?;
+    rest.strip_prefix('.')?.eq_ignore_ascii_case(domain).then_some(short)
 }
 
 /// 各家云平台的实例元数据地址，和同样发凭据的容器凭据地址。
@@ -1121,6 +1145,35 @@ mod tests {
             }]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn only_a_consecutive_split_change_can_leave_other_netmap_consumers_untouched() {
+        use crate::split::{SplitAction, SplitMatch, SplitRule};
+
+        let old = minimal();
+        let mut next = old.clone();
+        next.version += 1;
+        next.split_routes_revision += 1;
+        assert!(next.is_split_only_update_of(&old));
+        next.split_routes.rules.push(SplitRule { matcher: SplitMatch::Default, action: SplitAction::Block });
+        assert!(next.is_split_only_update_of(&old));
+        assert!(!next.is_split_only_update_of(&next));
+        assert!(!old.is_split_only_update_of(&next));
+        let also = |change: fn(&mut Netmap)| {
+            let mut other = next.clone();
+            change(&mut other);
+            assert!(!other.is_split_only_update_of(&old));
+        };
+        also(|m| m.version -= 1);
+        also(|m| m.version += 1);
+        also(|m| m.split_routes_revision += 1);
+        also(|m| m.split_routes_revision -= 1);
+        also(|m| m.network.cidr = "10.67.0.0/16".parse().unwrap());
+        also(|m| m.me.exit = Some(ExitRole::default()));
+        also(|m| m.peers[0].inbound = false);
+        also(|m| m.internet.gateways.push(m.peers[0].id));
+        also(|m| m.no_vnet.push(m.peers[0].id));
     }
 
     #[test]

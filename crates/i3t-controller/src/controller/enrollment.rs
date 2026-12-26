@@ -1,6 +1,7 @@
 //! 注册令牌，和节点拿着令牌加入网络。
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 
 use i3t_model::admin::{CreateEnrollToken, CreatedEnrollToken, EnrollTokenInfo, LogRef, NetworkId, RefKind, Timestamp, action};
 use i3t_model::control::{EnrollToken, Hello, ToNode};
@@ -259,6 +260,10 @@ impl Inner {
         tracing::info!(node = %node.id, name = %node.name, network = %node.network, virtual_ip = %node.virtual_ip, ?predecessor, "节点注册");
         if let Some(predecessor) = predecessor {
             self.forget_node(predecessor);
+            // 继任已提交。新节点没有继承出口角色，单靠它上线无法触发原网关客户端的重算。
+            // 即使后续报到失败，在线节点也要收到新版本；离线节点在重连时重算。
+            let online: Vec<_> = self.live.iter().filter_map(|(&id, live)| (live.network == node.network).then_some(id)).collect();
+            self.defer(node.network, online, Duration::ZERO);
         }
         Ok(self.admit(node, Joined { hello, remote, outbox, enrolling: true })?)
     }

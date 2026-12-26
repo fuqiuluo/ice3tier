@@ -2,6 +2,7 @@
 
 use i3t_model::admin::{NetworkId, Timestamp};
 use i3t_model::netmap::{Reach, RoutingMode};
+use i3t_model::split::SplitRoutes;
 use i3t_proto::NodeId;
 use i3t_proto::flow::Class;
 use ipnet::Ipv4Net;
@@ -34,6 +35,12 @@ pub struct NetworkRecord {
     pub exit_epoch: u64,
     /// 公司出口授权停发着，等管理员核对。见 [`ExitHold`]。
     pub exit_hold: Option<ExitHold>,
+    /// 有序的分流表，独立于网络的组网选路设置和出口授权。
+    pub split_routes: SplitRoutes,
+    /// 每次替换分流表递增，清空时也保留版本。
+    pub split_routes_revision: u64,
+    /// 管理端整表写入时用来区分不同数据库历史中的同号版本。
+    pub split_routes_etag: String,
 }
 
 /// 有节点报来一个本 controller 签发过、数据库里却没有记录的出口授权版本：数据库比节点见过的旧（多半是恢复了备份）。
@@ -72,6 +79,9 @@ impl NetworkRecord {
             vnet_mtu: row.try_get::<_, Int<u16>>("vnet_mtu")?.0,
             exit_epoch: row.try_get::<_, Unsigned>("exit_epoch")?.0,
             exit_hold: row.try_get::<_, Option<Json<ExitHold>>>("exit_hold")?.map(|json| json.0),
+            split_routes: row.try_get::<_, Json<SplitRoutes>>("split_routes")?.0,
+            split_routes_revision: row.try_get::<_, Unsigned>("split_routes_revision")?.0,
+            split_routes_etag: row.try_get("split_routes_etag")?,
         })
     }
 }
@@ -175,6 +185,24 @@ impl Store {
         Ok(())
     }
 
+    /// 版本相符时替换整张分流表并返回新版本。网络不存在或版本已变时返回 `None`。
+    pub(crate) fn set_split_routes(
+        &self,
+        id: NetworkId,
+        expected_revision: u64,
+        expected_etag: &str,
+        routes: &SplitRoutes,
+    ) -> Result<Option<(u64, String)>, StoreError> {
+        self.query_opt(
+            "UPDATE networks SET split_routes = $4, split_routes_revision = split_routes_revision + 1,
+                                 split_routes_etag = DEFAULT
+             WHERE id = $1 AND split_routes_revision = $2 AND split_routes_etag = $3
+             RETURNING split_routes_revision, split_routes_etag",
+            &[&SqlNetwork(id), &Unsigned(expected_revision), &expected_etag, &Json(routes)],
+            |row| Ok((row.try_get::<_, Unsigned>(0)?.0, row.try_get(1)?)),
+        )
+    }
+
     /// 停发（`Some`）或者恢复发（`None`）这个网络的公司出口授权，同时写下授权的代数。不走 [`Store::update_network`]：
     /// 那是管理员改设置用的，不能顺手带上这两样。
     ///
@@ -200,8 +228,84 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use i3t_model::split::{SplitAction, SplitMatch, SplitRule};
+
     use super::*;
     use crate::store::fixtures::home;
+    use crate::store::{Missing, Scratch, schema};
+
+    #[test]
+    fn upgrading_existing_networks_leaves_split_routes_empty_until_explicitly_set() {
+        let scratch = Scratch::new();
+        let store = Store::prepare(&scratch.database(), &schema::MIGRATIONS[..5], Missing::Create).unwrap();
+        let id = store.insert_network(&home()).unwrap();
+        drop(store);
+
+        let store = Store::open(&scratch.database()).unwrap();
+        let mut network = store.network(id).unwrap().unwrap();
+        assert!(network.split_routes.is_empty());
+        assert_eq!(network.split_routes_revision, 0);
+        let routes = SplitRoutes { rules: vec![SplitRule { matcher: SplitMatch::Default, action: SplitAction::Block }] };
+        let (revision, etag) = store.set_split_routes(id, 0, &network.split_routes_etag, &routes).unwrap().unwrap();
+        assert_eq!(revision, 1);
+        assert_ne!(etag, network.split_routes_etag);
+        assert_eq!(store.set_split_routes(id, 0, &etag, &SplitRoutes::default()).unwrap(), None);
+        assert_eq!(store.set_split_routes(id, 1, &network.split_routes_etag, &SplitRoutes::default()).unwrap(), None);
+        network.vnet_mtu = 1300;
+        store.update_network(&network).unwrap();
+        drop(store);
+
+        let store = Store::open(&scratch.database()).unwrap();
+        let saved = store.network(id).unwrap().unwrap();
+        assert_eq!((saved.split_routes, saved.split_routes_revision), (routes, 1));
+        assert_eq!(saved.split_routes_etag, etag);
+    }
+
+    #[test]
+    fn upgrading_from_0006_preserves_split_routes_and_clearing_does_not_reset_the_revision() {
+        let scratch = Scratch::new();
+        let store = Store::prepare(&scratch.database(), &schema::MIGRATIONS[..6], Missing::Create).unwrap();
+        let id = store.insert_network(&home()).unwrap();
+        let empty = store.insert_network(&NewNetwork { name: "office".into(), ..home() }).unwrap();
+        let routes = SplitRoutes { rules: vec![SplitRule { matcher: SplitMatch::Default, action: SplitAction::Direct }] };
+        store.execute("UPDATE networks SET split_routes = $2 WHERE id = $1", &[&SqlNetwork(id), &Json(&routes)]).unwrap();
+        drop(store);
+
+        let store = Store::open(&scratch.database()).unwrap();
+        assert_eq!(store.network(empty).unwrap().unwrap().split_routes_revision, 0);
+        let existing = store.network(id).unwrap().unwrap();
+        assert_eq!(existing.split_routes, routes);
+        assert_eq!(existing.split_routes_revision, 1);
+        let (revision, etag) = store.set_split_routes(id, 1, &existing.split_routes_etag, &SplitRoutes::default()).unwrap().unwrap();
+        assert_eq!(revision, 2);
+        assert_ne!(etag, existing.split_routes_etag);
+        assert_eq!(store.set_split_routes(id, 1, &existing.split_routes_etag, &routes).unwrap(), None);
+        drop(store);
+
+        let store = Store::open(&scratch.database()).unwrap();
+        let cleared = store.network(id).unwrap().unwrap();
+        assert!(cleared.split_routes.is_empty());
+        assert_eq!(cleared.split_routes_revision, 2);
+        assert_eq!(cleared.split_routes_etag, etag);
+    }
+
+    #[test]
+    fn upgrading_from_0007_assigns_distinct_tags_without_renumbering_the_tables() {
+        let scratch = Scratch::new();
+        let store = Store::prepare(&scratch.database(), &schema::MIGRATIONS[..7], Missing::Create).unwrap();
+        let id = store.insert_network(&home()).unwrap();
+        let other = store.insert_network(&NewNetwork { name: "office".into(), ..home() }).unwrap();
+        let routes = SplitRoutes { rules: vec![SplitRule { matcher: SplitMatch::Default, action: SplitAction::Block }] };
+        store.execute("UPDATE networks SET split_routes = $1, split_routes_revision = 5", &[&Json(&routes)]).unwrap();
+        drop(store);
+
+        let store = Store::open(&scratch.database()).unwrap();
+        let a = store.network(id).unwrap().unwrap();
+        let b = store.network(other).unwrap().unwrap();
+        assert_eq!((a.split_routes_revision, a.split_routes), (5, routes));
+        assert!(!a.split_routes_etag.is_empty());
+        assert_ne!(a.split_routes_etag, b.split_routes_etag);
+    }
 
     #[test]
     fn the_exit_hold_and_epoch_are_kept_apart_from_the_settings() {

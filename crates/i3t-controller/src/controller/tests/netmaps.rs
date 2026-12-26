@@ -705,7 +705,7 @@ fn reconnect(lab: &mut Lab, member: &Member, hello: &Hello) -> Member {
 }
 
 /// 把整个数据库原样留一份，像 `pg_dump` 那样。
-fn backup(lab: &Lab) {
+pub(super) fn backup(lab: &Lab) {
     lab.controller.lock().store.execute_batch(
         "DO $$ DECLARE t text; BEGIN
              FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename NOT LIKE 'backup\\_%' LOOP
@@ -718,7 +718,7 @@ fn backup(lab: &Lab) {
 
 /// 把数据库换回 [`backup`] 留下的那一份，controller 照重启那样重新读一遍。之后的一切（授权的改动、签发记录、
 /// 停发和确认本身）都没有了。调用之前节点都要先断开：重启之后没有谁还连着。
-fn restore(lab: &Lab) {
+pub(super) fn restore(lab: &Lab) {
     let mut inner = lab.controller.lock();
     assert!(inner.live.is_empty(), "恢复备份等于重启，节点都要先断开");
     inner.store.execute_batch(

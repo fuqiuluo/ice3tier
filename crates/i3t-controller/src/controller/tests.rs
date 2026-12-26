@@ -11,6 +11,7 @@ mod netmaps;
 mod ordering;
 mod proxies;
 mod routes;
+mod split_routes;
 mod stats;
 mod store_failures;
 mod switchboard;

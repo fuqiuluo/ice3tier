@@ -20,6 +20,7 @@ pub const NETWORK_DELETE: &str = "network.delete";
 pub const NETWORK_EXIT_HOLD: &str = "network.exit.hold";
 /// 管理员核对之后确认，出口授权照当前的配置重新下发。
 pub const NETWORK_EXIT_CONFIRM: &str = "network.exit.confirm";
+pub const NETWORK_SPLIT_ROUTES_UPDATE: &str = "network.split_routes.update";
 
 pub const NODE_ENROLL: &str = "node.enroll";
 pub const NODE_UPDATE: &str = "node.update";

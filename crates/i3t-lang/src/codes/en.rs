@@ -415,6 +415,9 @@ fn api_error(error: &ApiError) -> String {
             "Target node isn't switched on as a forward target (i3tctl node set <node> --forward-target on)".to_owned()
         }
         ErrorCode::PredecessorOnline => "Node to replace is still online".to_owned(),
+        ErrorCode::Conflict if what == Some("network") && error.field.as_deref() == Some("revision") => {
+            "Split routing rules have changed. Read the latest revision before saving again.".into()
+        }
         ErrorCode::Conflict => format!("Conflicts with an existing {}{field}", thing(what)),
         ErrorCode::NodeOffline => "Node offline".to_owned(),
         ErrorCode::CannotSelfUpdate => {

@@ -83,6 +83,17 @@ const HELP: Help = Help {
     exit_test: "让出口节点按其策略测试访问指定目标：执行解析、连接及 443 端口 TLS 握手",
     exit_test_target: "主机[:端口]，端口默认 443",
     exit_confirm: "核对出口的分组、网段、端口和 DNS 之后，确认按当前配置恢复下发公司出口授权（数据库恢复到旧备份后授权会暂停）",
+    split_group: "分流规则（仅在 controller 上预览，节点尚未执行）",
+    split_show: "显示规则表版本和按匹配顺序排列的规则，可用 --json 导出",
+    split_set: "替换整张分流规则表，非空时最后一条必须是默认规则",
+    split_file: "用 show --json 导出，或用 - 从标准输入读取。仅含 rules 时自动读取当前版本。可同时指定 --revision 和 --etag 覆盖文件中的版本",
+    split_revision: "仅当规则表仍是第 N 版时才提交，须与 --etag 一起使用",
+    split_etag: "与 --revision 同时读到的规则表标识",
+    split_clear: "清空当前网络的分流规则。未指定版本时自动读取当前版本",
+    split_preview: "在 controller 上预览从指定节点访问目标时首条命中的规则及出口",
+    split_target: "目标 IPv4 地址或域名，不带端口",
+    split_via: "按虚拟网卡或代理的授权预览",
+    split_application: "用于匹配的应用标识",
     group_group: "分组",
     group_list: "分组列表",
     group_show: "分组详情：成员和用到它的规则",
@@ -223,6 +234,7 @@ const VALUES: Values = Values {
     relays: "中继,…",
     version: "版本",
     source: "发布源",
+    file: "文件",
     target: "目标",
 };
 
@@ -313,6 +325,23 @@ const UI: Ui = Ui {
     },
     exit_confirmed: "已确认，公司出口授权按当前配置恢复下发",
     exit_not_held: "公司出口授权没有暂停，无需确认",
+
+    split_read_error: "无法读取分流规则 JSON",
+    split_incomplete_version: "分流表缺少 revision 或 etag，请重新用 show --json 导出后合入改动。文件",
+    split_notice: "仅供 controller 预览，节点尚未执行分流规则。",
+    split_revision: "规则表版本",
+    split_header: ["序号", "条件", "匹配值", "动作"],
+    split_domain: "域名",
+    split_application: "应用",
+    split_gateway: "网关",
+    split_direct: "本地直连",
+    split_block: "阻断",
+    split_result: "预览结果",
+    split_mesh: "按组网规则处理",
+    split_legacy: "未配置分流规则，沿用现有选路",
+    split_unavailable: "网关不可用",
+    split_unauthorized: "未授权使用该网关",
+    split_no_vnet: "源节点或网关的虚拟网卡不可用",
 
     nodes_header: ["编号", "名字", "虚拟 IP", "状态", "角色", "版本", "平台", "分组"],
     no_nodes: "还没有节点",
@@ -619,6 +648,9 @@ fn log(entry: &LogEntry) -> Option<String> {
             p.thing("network_name", "network")
         ),
         action::NETWORK_EXIT_CONFIRM => format!("确认网络 {} 的公司出口授权，恢复下发", p.thing("network_name", "network")),
+        action::NETWORK_SPLIT_ROUTES_UPDATE => {
+            format!("更新网络 {} 的分流规则（{} 条）", p.thing("network_name", "network"), p.text("count"))
+        }
         action::NODE_ENROLL if p.has("predecessor") => {
             format!("{} 加入（{}），继任 {}", node(), p.text("virtual_ip"), p.thing("predecessor_name", "predecessor"))
         }

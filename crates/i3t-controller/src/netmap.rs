@@ -15,6 +15,7 @@ use i3t_model::netmap::{
     ExitRole, Forward, ForwardTarget, LaneMode, LocalNode, Network, Peer, PeerExit, Proxy, Reach, Relay, RelayClient, RelayRole,
     is_cloud_metadata,
 };
+use i3t_model::split::{SplitAction, SplitRoutes};
 use i3t_proto::NodeId;
 use ipnet::Ipv4Net;
 
@@ -358,6 +359,8 @@ impl NetworkView {
             relays: relay_list,
             relay_clients,
             no_vnet,
+            split_routes: self.split_routes(relations),
+            split_routes_revision: self.network.split_routes_revision,
             internet: i3t_model::netmap::Internet {
                 // 版本和凭据在定下这一版时填（`NetmapState::stamp_internet`）。
                 revision: 0,
@@ -387,6 +390,21 @@ impl NetworkView {
                 offline: relations.iter().filter_map(|(&id, r)| (r.gateway && r.gateway_offline).then_some(id)).collect(),
             },
         })
+    }
+
+    /// 不为分流增加对端。两个入口都不能用的出口只下发阻断，保留原来的匹配顺序，
+    /// 也不暴露隐藏节点的编号。只要有一个入口能用，节点仍须按实际入口单独核对授权。
+    fn split_routes(&self, relations: &BTreeMap<NodeId, Relation>) -> SplitRoutes {
+        let mut routes = self.network.split_routes.clone();
+        for rule in &mut routes.rules {
+            if let SplitAction::Gateway(node) = rule.action {
+                let visible = relations.get(&node).is_some_and(|r| r.gateway || r.outbound);
+                if !visible || self.nodes.get(&node).is_none_or(|peer| peer.exit.is_none()) {
+                    rule.action = SplitAction::Block;
+                }
+            }
+        }
+        routes
     }
 
     fn peer(

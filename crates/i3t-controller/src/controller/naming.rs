@@ -1,5 +1,7 @@
 //! 名字的写法。
 
+use i3t_proto::flow::MAX_DOMAIN_LEN;
+
 use crate::error::Error;
 
 const MAX_LABEL_LEN: usize = 63;
@@ -24,12 +26,30 @@ pub(super) fn label(what: &str, raw: &str) -> Result<String, Error> {
 }
 
 /// 已转为小写的 DNS 标签，允许纯数字标签。
-pub(super) fn valid_label(name: &str) -> bool {
+fn valid_label(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_LABEL_LEN
         && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         && !name.starts_with('-')
         && !name.ends_with('-')
+}
+
+pub(super) fn canonical_domain(raw: &str) -> String {
+    let name = raw.trim();
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
+fn valid_domain(domain: &str) -> bool {
+    domain.len() <= MAX_DOMAIN_LEN && domain.bytes().any(|b| b.is_ascii_alphabetic()) && domain.split('.').all(valid_label)
+}
+
+/// 预览还可以用节点短名，例如 `1-2`。纯数字和不合法的 IPv4 都不能当名字。
+pub(super) fn valid_target_name(name: &str) -> bool {
+    if name.contains('.') { valid_domain(name) } else { valid_label(name) && !name.bytes().all(|b| b.is_ascii_digit()) }
+}
+
+pub(super) fn valid_external_domain(domain: &str) -> bool {
+    domain != "i3t" && !domain.ends_with(".i3t") && valid_domain(domain)
 }
 
 /// 从节点上报的主机名中提取合法的节点名称；无法提取时返回 `None`，节点将命名为 `node-<编号>`。

@@ -103,17 +103,45 @@ async fn resolve(query: &[u8], server: Option<Ipv4Addr>, local: bool, overlay: i
     None
 }
 
-/// 从读取首个字节到写回结果都受同一轮策略约束。即使撤销后又恢复，旧请求也不能继续。
-async fn while_current<T>(
-    mut snapshots: watch::Receiver<Arc<Netmap>>,
-    mut changes: watch::Receiver<()>,
-    request: impl Future<Output = Option<T>>,
-) -> Option<T> {
-    tokio::select! {
-        biased;
-        _ = snapshots.changed() => None,
-        _ = changes.changed() => None,
-        result = request => result,
+/// 一次查询的各阶段共享同一份策略。只有连续的分流表更新可以保留在途查询。
+struct QueryPolicy {
+    map: Arc<Netmap>,
+    snapshots: watch::Receiver<Arc<Netmap>>,
+    changes: watch::Receiver<()>,
+}
+
+impl QueryPolicy {
+    fn follow(&mut self) -> Option<()> {
+        if self.changes.has_changed().ok()? {
+            return None;
+        }
+        let next = self.snapshots.borrow_and_update();
+        if !Arc::ptr_eq(&self.map, &next) {
+            if !next.is_split_only_update_of(&self.map) {
+                return None;
+            }
+            self.map = Arc::clone(&next);
+        }
+        Some(())
+    }
+
+    /// 变更优先于请求完成。即使撤销后又恢复，旧请求也不能继续。
+    async fn while_current<T>(&mut self, request: impl Future<Output = Option<T>>) -> Option<T> {
+        tokio::pin!(request);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.changes.changed() => return None,
+                changed = self.snapshots.changed() => {
+                    changed.ok()?;
+                    self.follow()?;
+                }
+                result = &mut request => {
+                    self.follow()?;
+                    return result;
+                }
+            }
+        }
     }
 }
 
@@ -149,21 +177,26 @@ impl Gateway {
         if !self.admits(peer) {
             return;
         }
+        let mut policy = QueryPolicy { map, snapshots, changes };
         let request = async {
-            let query = read_frame(&mut recv, MAX_QUERY).await.ok()?;
+            let query = policy.while_current(async { read_frame(&mut recv, MAX_QUERY).await.ok() }).await?;
             query_name(&query)?;
-            let server = map.me.exit.as_ref()?.internet_dns;
-            if !self.admits(peer) || !Arc::ptr_eq(&map, &self.netmap.borrow()) {
+            let server = policy.map.me.exit.as_ref()?.internet_dns;
+            if !self.admits(peer) {
                 return None;
             }
-            let reply = resolve(&query, server, false, map.network.cidr).await?;
-            if !self.admits(peer) || !Arc::ptr_eq(&map, &self.netmap.borrow()) {
+            let reply = policy.while_current(resolve(&query, server, false, policy.map.network.cidr)).await?;
+            if !self.admits(peer) {
                 return None;
             }
-            write_frame(&mut send, &reply).await.ok()?;
-            send.shutdown().await.ok()
+            policy
+                .while_current(async {
+                    write_frame(&mut send, &reply).await.ok()?;
+                    send.shutdown().await.ok()
+                })
+                .await
         };
-        let _ = timeout(DEADLINE, while_current(snapshots, changes, request)).await;
+        let _ = timeout(DEADLINE, request).await;
     }
 }
 
@@ -192,31 +225,33 @@ impl Resolver {
         let changes = ready.changes();
         let current = map.exit_domains(*gateway).iter().any(|suffix| matches(&name, suffix));
         let retained = scope.domains.iter().any(|suffix| matches(&name, suffix));
+        let mut policy = QueryPolicy { map, snapshots, changes };
         if scope.subnets_only && !current && !retained {
             #[cfg(target_os = "linux")]
             if !scope.domains.is_empty() {
-                return while_current(snapshots, changes, resolve(query, None, true, map.network.cidr)).await;
+                return policy.while_current(resolve(query, None, true, policy.map.network.cidr)).await;
             }
             return None;
         }
-        if !ready.is_open() || !map.internet.gateways.contains(gateway) || (scope.subnets_only && !current) {
+        if !ready.is_open() || !policy.map.internet.gateways.contains(gateway) || (scope.subnets_only && !current) {
             return None;
         }
         // 建流可能等待路径恢复。撤权或切换后不能把排队的查询交给旧网关。
-        while_current(snapshots, changes, async {
-            let (mut send, mut recv) = self.endpoint.open(*gateway).await.ok()?;
-            if !ready.is_open() || !Arc::ptr_eq(&map, &self.netmap.borrow()) {
-                return None;
-            }
-            let mut open = Vec::new();
-            OpenDns.encode(&mut open);
-            send.write_all(&open).await.ok()?;
-            write_frame(&mut send, query).await.ok()?;
-            send.shutdown().await.ok()?;
-            let reply = read_frame(&mut recv, MAX_REPLY).await.ok()?;
-            (ready.is_open() && Arc::ptr_eq(&map, &self.netmap.borrow()) && valid_reply(&reply, query)).then_some(reply)
-        })
-        .await
+        let (mut send, mut recv) = policy.while_current(async { self.endpoint.open(*gateway).await.ok() }).await?;
+        if !ready.is_open() {
+            return None;
+        }
+        let reply = policy
+            .while_current(async {
+                let mut open = Vec::new();
+                OpenDns.encode(&mut open);
+                send.write_all(&open).await.ok()?;
+                write_frame(&mut send, query).await.ok()?;
+                send.shutdown().await.ok()?;
+                read_frame(&mut recv, MAX_REPLY).await.ok()
+            })
+            .await?;
+        (ready.is_open() && valid_reply(&reply, query)).then_some(reply)
     }
 
     async fn reply(&self, query: &[u8]) -> Option<Vec<u8>> {
@@ -285,12 +320,14 @@ mod tests {
         use crate::control::testing::netmap;
         use i3t_vnet::engine::Gate;
         for change_policy in [false, true] {
-            let (tx, rx) = watch::channel(Arc::new(netmap(1)));
+            let map = Arc::new(netmap(1));
+            let (tx, snapshots) = watch::channel(map.clone());
             let gate = Gate::new(true);
             gate.set(true);
             let (mut writer, mut reader) = tokio::io::duplex(64);
             writer.write_u16(12).await.unwrap();
-            let pending = while_current(rx, gate.changes(), async { read_frame(&mut reader, MAX_QUERY).await.ok() });
+            let mut policy = QueryPolicy { map, snapshots, changes: gate.changes() };
+            let pending = policy.while_current(async { read_frame(&mut reader, MAX_QUERY).await.ok() });
             tokio::pin!(pending);
             tokio::select! {
                 biased;
@@ -307,6 +344,43 @@ mod tests {
             writer.write_all(&[0; 12]).await.unwrap();
             assert!(pending.await.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn only_split_updates_can_continue_a_partial_query() {
+        use crate::control::testing::netmap;
+        use i3t_vnet::engine::Gate;
+        let map = Arc::new(netmap(1));
+        let (tx, snapshots) = watch::channel(map.clone());
+        let gate = Gate::new(true);
+        gate.set(true);
+        let mut policy = QueryPolicy { map, snapshots, changes: gate.changes() };
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_u16(12).await.unwrap();
+        {
+            let pending = policy.while_current(async { read_frame(&mut reader, MAX_QUERY).await.ok() });
+            tokio::pin!(pending);
+            for version in 1..=3 {
+                if version > 1 {
+                    tx.send_replace(Arc::new(Netmap { split_routes_revision: version - 1, ..netmap(version) }));
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut pending => panic!("分流表更新不能打断部分读完的帧"),
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+            writer.write_all(&[7; 12]).await.unwrap();
+            drop(writer);
+            assert_eq!(pending.await.unwrap(), [7; 12]);
+        }
+        // 同一查询的下个阶段也要以最后跟进的快照为准。
+        tx.send_replace(Arc::new(Netmap { split_routes_revision: 3, ..netmap(4) }));
+        assert_eq!(policy.while_current(async { Some(1) }).await, Some(1));
+        let mut changed = Netmap { split_routes_revision: 4, ..netmap(5) };
+        changed.internet.revision = 1;
+        tx.send_replace(Arc::new(changed));
+        assert_eq!(policy.while_current(async { Some(2) }).await, None);
     }
 
     #[test]

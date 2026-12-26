@@ -286,7 +286,7 @@ impl Controller {
     }
 
     /// 把 `id` 指定为已下线节点 `predecessor` 的继任：继承它的虚拟 IP、名字、所在的分组（和自己的合并），
-    /// 以及指向它的端口转发、监听器和节点对设置；然后删掉 `predecessor`。
+    /// 以及指向它的端口转发、监听器、分流规则和节点对设置；然后删掉 `predecessor`。
     ///
     /// relay 和出口不继承：要在新机器上重新声明，再重新启用。管理员的两个开关跟着身份走：可以作为端口转发的目标（打开的），
     /// 和关掉的自动更新（管理员不让自动更新的是这个身份，换了机器也一样）。
@@ -412,6 +412,7 @@ pub(super) fn allocate_address(store: &Store, network: &NetworkRecord, now: Time
 pub(super) fn inherit(store: &Store, network: NetworkId, old: &NodeRecord, successor: &NodeRecord, now: Timestamp) -> Result<(), Error> {
     super::login::close_for_key(store, old.key, now)?;
     store.repoint_node(old.id, successor.id)?;
+    super::split_routes::repoint(store, network, old.id, successor.id)?;
     // 已让出名称与虚拟 IP 的原节点记录此时处于占位状态无法正常读取，需先删除它，后续才可遍历该网络中的节点。
     store.delete_node(old.id)?;
     unpin_everywhere(store, network, old.id)?;
@@ -464,14 +465,8 @@ fn check_exit_settings(mut settings: ExitRole) -> Result<ExitRole, Error> {
     settings.internet_subnets.sort_unstable();
     settings.internet_subnets.dedup();
     for suffix in &mut settings.internet_domains {
-        let name = suffix.trim();
-        *suffix = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
-        let valid = suffix.len() <= 253
-            && suffix != "i3t"
-            && !suffix.ends_with(".i3t")
-            && suffix.bytes().any(|b| b.is_ascii_alphabetic())
-            && suffix.split('.').all(naming::valid_label);
-        if !valid {
+        *suffix = naming::canonical_domain(suffix);
+        if !naming::valid_external_domain(suffix) {
             return Err(Error::invalid_field("internet_domains", "malformed", "公司域名后缀须为有效域名，不能使用通配符或 i3t 组网域名"));
         }
     }

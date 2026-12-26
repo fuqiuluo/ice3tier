@@ -83,6 +83,17 @@ const HELP: Help = Help {
     exit_test: "Have an exit try a target under its own policy: resolve, connect, TLS handshake on port 443",
     exit_test_target: "host[:port], port defaults to 443",
     exit_confirm: "After reviewing each exit's groups, subnets, ports and DNS, resume company exit grants with the current settings (grants pause when the database was restored from an older backup)",
+    split_group: "Split routing (controller preview only, nodes do not enforce these rules yet)",
+    split_show: "Show the revision and split routes in match order. Use --json to export",
+    split_set: "Replace all split routes. A nonempty list must end with a default rule",
+    split_file: "JSON from show --json. Use - for standard input. A rules-only file uses the current version. Use --revision and --etag together to override the file's version",
+    split_revision: "Apply only at revision N. Requires --etag",
+    split_etag: "Table identifier read alongside --revision",
+    split_clear: "Clear the split routes for this network. Defaults to the current revision",
+    split_preview: "Preview the first matching rule and exit for a node and target on the controller",
+    split_target: "Destination IPv4 address or domain without a port",
+    split_via: "Check permissions for a virtual adapter or a proxy",
+    split_application: "Application identifier to match",
     group_group: "Groups",
     group_list: "List groups",
     group_show: "Show a group's members and rules",
@@ -223,6 +234,7 @@ const VALUES: Values = Values {
     relays: "RELAY,…",
     version: "VERSION",
     source: "SOURCE",
+    file: "FILE",
     target: "TARGET",
 };
 
@@ -314,6 +326,23 @@ const UI: Ui = Ui {
     },
     exit_confirmed: "Confirmed. Company exit grants resume with the current settings",
     exit_not_held: "Company exit grants are not paused; nothing to confirm",
+
+    split_read_error: "Cannot read split routes JSON from",
+    split_incomplete_version: "Missing revision or etag. Export with show --json and reapply your edits to",
+    split_notice: "Controller preview only. Nodes do not enforce these rules yet.",
+    split_revision: "Revision",
+    split_header: ["ORDER", "MATCH", "VALUE", "ACTION"],
+    split_domain: "Domain",
+    split_application: "Application",
+    split_gateway: "Gateway",
+    split_direct: "Direct connection",
+    split_block: "Block",
+    split_result: "Preview",
+    split_mesh: "Use mesh routing",
+    split_legacy: "No split routes configured. Use existing routing",
+    split_unavailable: "Gateway unavailable",
+    split_unauthorized: "No permission to use this gateway",
+    split_no_vnet: "Virtual adapter unavailable on the source node or gateway",
 
     nodes_header: ["ID", "NAME", "VIRTUAL-IP", "STATE", "ROLES", "VERSION", "PLATFORM", "GROUPS"],
     no_nodes: "No nodes yet",
@@ -635,6 +664,9 @@ fn log(entry: &LogEntry) -> Option<String> {
         ),
         action::NETWORK_EXIT_CONFIRM => {
             format!("Company exit grants of network {} confirmed and resumed", p.thing("network_name", "network"))
+        }
+        action::NETWORK_SPLIT_ROUTES_UPDATE => {
+            format!("Split routes updated for network {} ({} total)", p.thing("network_name", "network"), p.text("count"))
         }
         action::NODE_ENROLL if p.has("predecessor") => {
             format!("Node {} joined ({}), replacing {}", node(), p.text("virtual_ip"), p.thing("predecessor_name", "predecessor"))

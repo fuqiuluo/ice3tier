@@ -2,26 +2,29 @@
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::Ipv4Addr;
+use std::path::Path;
 
 use anyhow::{Context, anyhow, bail};
 use i3t_model::admin::diag::{CreateTest, MatrixRun, MatrixState, TestState, TestView};
 use i3t_model::admin::mcp::{CreateMcpToken, MCP_PATH, McpTokenInfo};
 use i3t_model::admin::{
     CreateEnrollToken, CreateGroup, CreateNetwork, CreateProxy, CreateRule, Direction, ExitTestInput, ForceUpdate, Forward, ForwardInput,
-    Group, GroupId, GroupMembers, Network, NetworkId, Node, PairInput, RelaySettings, ResumeUpdate, Succeed, UpdateGroup, UpdateNetwork,
-    UpdateNode, UpdateProxy, UpdateRule, UpdateSettings,
+    Group, GroupId, GroupMembers, Network, NetworkId, Node, PairInput, RelaySettings, ResumeUpdate, SplitPreviewInput, SplitRouteTable,
+    Succeed, UpdateGroup, UpdateNetwork, UpdateNode, UpdateProxy, UpdateRule, UpdateSettings,
 };
 use i3t_model::netmap::{ExitRole, ForwardProtocol};
+use i3t_model::split::SplitRule;
 use i3t_model::update::UpdateTiming;
 use i3t_proto::NodeId;
 use reqwest::Method;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cli::{
     AccessCommand, Cli, Command, ExitCommand, ForwardCommand, GroupCommand, McpCommand, McpTokenCommand, NetworkCommand, NetworkSettings,
-    NodeCommand, PairCommand, ProxyCommand, RelayCommand, RuleCommand, TestItemArg, TestsCommand, TokenCommand, UpdateCommand,
+    NodeCommand, PairCommand, ProxyCommand, RelayCommand, RuleCommand, SplitRoutesCommand, TestItemArg, TestsCommand, TokenCommand,
+    UpdateCommand,
 };
 use crate::client::{Client, decode};
 use crate::render;
@@ -49,6 +52,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Node(command) => session.node_command(command).await,
         Command::Relay(command) => session.relay_command(command).await,
         Command::Exit(command) => session.exit_command(command).await,
+        Command::SplitRoutes(command) => session.split_routes_command(command).await,
         Command::Group(command) => session.group_command(command).await,
         Command::Token(command) => session.token_command(command).await,
         Command::Mcp(McpCommand::Token(command)) => session.mcp_token_command(command).await,
@@ -126,6 +130,31 @@ fn ask_ice3proxy(input: &mut impl BufRead, output: &mut impl Write) -> io::Resul
     let mut answer = String::new();
     input.read_line(&mut answer)?;
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "要" | "是"))
+}
+
+/// 兼容只写了 rules 的文件。显式传入 null 时不能当成无版本文件自动读取最新版本。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SplitRoutesFile {
+    #[serde(default, deserialize_with = "present")]
+    revision: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    etag: Option<String>,
+    rules: Vec<SplitRule>,
+}
+
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+fn read_split_routes(file: &Path) -> anyhow::Result<SplitRoutesFile> {
+    let context = || format!("{} {}", texts().ui.split_read_error, file.display());
+    let routes = if file.as_os_str() == "-" {
+        serde_json::from_reader(io::stdin().lock())
+    } else {
+        serde_json::from_reader(io::BufReader::new(std::fs::File::open(file).with_context(context)?))
+    };
+    routes.with_context(context)
 }
 
 impl Session {
@@ -573,6 +602,42 @@ impl Session {
                 self.show(confirmed, |_: &Network| render::exits_confirmed(held))
             }
         }
+    }
+
+    async fn split_routes_command(&self, command: SplitRoutesCommand) -> anyhow::Result<()> {
+        let network = self.network().await?.id;
+        let path = format!("/networks/{network}/split-routes");
+        let routes = match command {
+            SplitRoutesCommand::Show => self.get(&path).await?,
+            SplitRoutesCommand::Set { file, revision, etag } => {
+                let input = read_split_routes(&file)?;
+                let base = match (revision.zip(etag), input.revision, input.etag) {
+                    (Some(base), _, _) => Some(base),
+                    (None, Some(number), Some(tag)) => Some((number, tag)),
+                    (None, None, None) => None,
+                    _ => bail!("{} {}", texts().ui.split_incomplete_version, file.display()),
+                };
+                self.replace_split_routes(&path, base, input.rules).await?
+            }
+            SplitRoutesCommand::Clear { revision, etag } => self.replace_split_routes(&path, revision.zip(etag), Vec::new()).await?,
+            SplitRoutesCommand::Preview { node, target, via, application } => {
+                let node = self.node(network, &node).await?.id;
+                let input = SplitPreviewInput { node, target, via: via.into(), application };
+                return self.show(self.send(Method::POST, &format!("{path}/preview"), &input).await?, render::split_preview);
+            }
+        };
+        self.show(routes, render::split_routes)
+    }
+
+    async fn replace_split_routes(&self, path: &str, base: Option<(u64, String)>, rules: Vec<SplitRule>) -> anyhow::Result<Value> {
+        let (revision, etag) = match base {
+            Some(base) => base,
+            None => {
+                let current = self.client.get::<SplitRouteTable>(path).await?;
+                (current.revision, current.etag)
+            }
+        };
+        self.send(Method::PUT, path, &SplitRouteTable { revision, etag, rules }).await
     }
 
     async fn token_command(&self, command: TokenCommand) -> anyhow::Result<()> {
