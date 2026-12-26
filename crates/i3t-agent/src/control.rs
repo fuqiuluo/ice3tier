@@ -479,7 +479,6 @@ impl Worker {
             tokio::select! {
                 message = inbound.messages.recv() => {
                     let message = message.ok_or_else(|| anyhow!("读取任务意外结束"))??;
-                    last_heard = Instant::now();
                     match message {
                         ToNode::Snapshot(netmap) => {
                             let version = netmap.version;
@@ -516,6 +515,9 @@ impl Worker {
                         ToNode::TestEnd { test } => (self.setup.tests)(TestMessage::End(test)),
                         ToNode::ExitTest { request, host, port } => (self.setup.exit_tests)(request, host, port),
                     }
+                    // 处理完才开始算空闲。处理本身可能很久（netmap 要落盘），这期间 controller 发来的消息已经在队列里等着：
+                    // 从收到那一刻算的话，磁盘一慢就会把自己耽搁的时间当成 controller 没有消息，断开一条好好的连接。
+                    last_heard = Instant::now();
                 }
                 Some(report) = self.setup.test_reports.recv() => {
                     write_message(&mut writer, &ToController::TestReport(Box::new(report))).await?;
