@@ -67,10 +67,12 @@ impl Measured {
     #[must_use]
     pub fn bits_per_second(&self) -> Option<f64> {
         let (bytes, elapsed) = self.steady.map_or((self.bytes, self.elapsed), |steady| (steady.bytes, steady.elapsed));
-        let seconds = elapsed.as_secs_f64();
+        if elapsed < Duration::from_millis(1) {
+            return None;
+        }
         // 单次测量最多几十 MB，通常在 u32 范围内；若超出则饱和到最大值，结果只会偏低。
         let bits = f64::from(u32::try_from(bytes).unwrap_or(u32::MAX)) * 8.0;
-        (seconds >= 0.001).then(|| bits / seconds)
+        Some(bits / elapsed.as_secs_f64())
     }
 }
 
@@ -415,6 +417,14 @@ mod tests {
 
     fn at(start: Instant, millis: u64) -> Instant {
         start + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn the_rate_requires_at_least_one_millisecond() {
+        let rate = |elapsed| Measured { bytes: 125, elapsed, end: MeasureEnd::Finished, steady: None }.bits_per_second();
+        assert_eq!(rate(Duration::ZERO), None);
+        assert_eq!(rate(Duration::from_nanos(999_999)), None);
+        assert_eq!(rate(Duration::from_millis(1)), Some(1_000_000.0));
     }
 
     #[test]

@@ -216,7 +216,7 @@ impl Config {
         for list in [LocalAccess::READERS, LocalAccess::OPERATORS] {
             if let Some(array) = local.get_mut(list).and_then(toml_edit::Item::as_array_mut) {
                 let before = array.len();
-                array.retain(|entry| !entry.as_str().is_some_and(&same));
+                array.retain(|entry| !entry.as_str().is_some_and(same));
                 removed |= array.len() != before;
             }
         }
