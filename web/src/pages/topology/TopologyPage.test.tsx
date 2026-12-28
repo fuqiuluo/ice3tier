@@ -1,9 +1,10 @@
-import { screen, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { type RouteMatrix } from '@/api/types'
 import { t } from '@/i18n'
+import { countryName } from '@/lib/region'
 import { direct, makeEntry, makeNode, makeOverview, noRoute, viaRelays } from '@/test/fixtures'
 import { fakeApi, NETWORK, renderWithApp, type Routes } from '@/test/harness'
 
@@ -28,6 +29,8 @@ const MATRIX: RouteMatrix = {
     makeEntry(1, 2, noRoute, { rtt_ms: null }),
   ],
 }
+
+afterEach(() => vi.restoreAllMocks())
 
 function setup(extra: Routes = {}) {
   return fakeApi({
@@ -118,6 +121,216 @@ describe('拓扑的路由矩阵', () => {
     renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
     expect(await screen.findByText(g.emptyTitle)).toBeVisible()
     expect(screen.getByRole('button', { name: g.addNode })).toBeVisible()
+  })
+})
+
+describe('按地区合并', () => {
+  /** 六个节点：n1 到 n3 在美国，n4 到 n6 在中国，n6 离线。n1 和 n2 不通，n1 到 n4 经 n3，别的都是直连。 */
+  const names = Array.from({ length: 6 }, (_, index) => ({ id: index + 1, name: `n${index + 1}` }))
+  const routeOf = (a: number, b: number) => {
+    const key = [a, b].sort().join()
+    if (key === '1,2') return makeEntry(a, b, noRoute, { rtt_ms: null })
+    return makeEntry(a, b, key === '1,4' ? viaRelays(3) : direct(), { rtt_ms: key === '1,4' ? 170 : 10 })
+  }
+  const NETWORK_OF_SIX: Routes = {
+    'GET /networks/1/routes': {
+      nodes: names.map(({ id, name }) => ({ id, name, virtual_ip: `10.66.0.${id}`, online: id !== 6 })),
+      entries: names.flatMap((a) => names.filter((b) => b.id !== a.id && a.id !== 6).map((b) => routeOf(a.id, b.id))),
+    },
+    'GET /networks/1/nodes': names.map(({ id, name }) => makeNode(id, name, { country: id <= 3 ? 'US' : 'CN' })),
+  }
+  const country = (code: string) => countryName(code, 'zh-CN')
+  const us = () => screen.findByLabelText(g.regionLabel({ name: country('US'), total: 3, online: 3, unreachable: 1 }))
+  const cn = () => screen.findByLabelText(g.regionLabel({ name: country('CN'), total: 3, online: 2, unreachable: 0 }))
+  const card = (id: number) => screen.queryByLabelText(g.nodeLabelOnline({ name: `n${id}` }))
+  // jsdom 的鼠标事件没有 `view`，画图库的拖动会读它：只发一个点击。
+  const click = (card: HTMLElement, code: string) => fireEvent.click(within(card).getByText(country(code)))
+  const row = (name: string) =>
+    within(screen.getByTestId('region-nodes')).getByRole('button', { name: new RegExp(name) })
+
+  it('默认一个地区一张卡片，里面有不可达的写在卡片上；关掉之后每个节点一张，下次打开还是关的', async () => {
+    const user = userEvent.setup()
+    setup(NETWORK_OF_SIX)
+    const { unmount } = renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
+    expect(await us()).toHaveTextContent(g.bundleUnreachable({ n: 1 }))
+    expect(await cn()).toHaveTextContent(g.regionInside({ ms: 10 }))
+    expect(card(1)).toBeNull()
+
+    await user.click(screen.getByTestId('topology-regions'))
+    expect(card(1)).toBeInTheDocument()
+    expect(screen.queryByText(country('US'))).toBeNull()
+    unmount()
+
+    renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
+    await waitFor(() => expect(card(1)).toBeInTheDocument())
+    expect(screen.getByTestId('topology-regions')).not.toBeChecked()
+  })
+
+  it('节点列表比路由矩阵晚到时先不画，不先画一张网再合并；取不到时照样画，只是不合并', async () => {
+    setup(NETWORK_OF_SIX)
+    const reply = globalThis.fetch.bind(globalThis)
+    let arrive: () => void = () => undefined
+    const late = new Promise<void>((resolve) => (arrive = resolve))
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      if (input.endsWith('/networks/1/nodes')) await late
+      return reply(input, init)
+    })
+    const { unmount } = renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
+    const graph = await screen.findByTestId('topology-graph')
+    expect(graph.querySelector('.react-flow__node')).toBeNull()
+    arrive()
+    expect(await us()).toBeInTheDocument()
+    unmount()
+
+    setup({ ...NETWORK_OF_SIX, 'GET /networks/1/nodes': () => new Response('{}', { status: 500 }) })
+    renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
+    await waitFor(() => expect(card(1)).toBeInTheDocument())
+  })
+
+  it('点一张卡片：图不变，旁边列出里面的节点和不可达的是哪一对；再点一下、点关闭都收起', async () => {
+    const user = userEvent.setup()
+    // 新的浏览器里滚动的方法返回 Promise。
+    vi.spyOn(Element.prototype, 'scrollIntoView').mockReturnValue(Promise.resolve() as never)
+    setup(NETWORK_OF_SIX)
+    renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
+    click(await us(), 'US')
+    const panel = screen.getByRole('complementary', { name: country('US') })
+    expect(within(panel).getAllByRole('listitem')).toHaveLength(4)
+    expect(within(panel).getByTestId('region-unreachable')).toHaveTextContent(g.bundleTitle({ a: 'n1', b: 'n2' }))
+    expect(card(1)).toBeNull()
+    expect(await cn()).toBeInTheDocument()
+
+    // 同一下点击画图的库会报两次，300 毫秒里的算一次。
+    await new Promise((resolve) => setTimeout(resolve, 320))
+    click(await us(), 'US')
+    expect(screen.queryByTestId('region-panel')).toBeNull()
+    click(await cn(), 'CN')
+    expect(screen.queryByTestId('region-unreachable')).toBeNull()
+    await user.click(screen.getByRole('button', { name: g.regionClose }))
+    expect(screen.queryByTestId('region-panel')).toBeNull()
+
+    // 点不可达的那一对就去看它。
+    click(await us(), 'US')
+    await user.click(within(screen.getByTestId('region-unreachable')).getByRole('button'))
+    expect(screen.getByTestId('pair-forward')).toHaveTextContent(g.forward({ a: 'n1', b: 'n2' }))
+    expect(screen.queryByTestId('region-panel')).toBeNull()
+  })
+
+  it('在旁边选一个节点：写在它的卡片上，每一行写那个节点到它怎么走；再选一个就是一对', async () => {
+    const user = userEvent.setup()
+    setup(NETWORK_OF_SIX)
+    renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
+    click(await us(), 'US')
+    expect(row('n2')).toHaveTextContent('10.66.0.2')
+    await user.click(row('n1'))
+    expect(row('n1')).toHaveAttribute('aria-pressed', 'true')
+    expect(await us()).toHaveTextContent('n1')
+    expect(row('n2')).toHaveTextContent(r.none)
+    expect(row('n3')).toHaveTextContent(`${r.direct} ${r.rtt({ ms: 10 })}`)
+
+    click(await cn(), 'CN')
+    expect(row('n4')).toHaveTextContent(`${r.via({ hops: 'n3' })} ${r.rtt({ ms: 170 })}`)
+    await user.click(row('n4'))
+    expect(screen.getByTestId('pair-forward')).toHaveTextContent(g.forward({ a: 'n1', b: 'n4' }))
+    expect(screen.queryByTestId('region-panel')).toBeNull()
+  })
+
+  it('选着一对时点一个地区：旁边列这个地区，关掉又是那一对；换一对也收起', async () => {
+    const user = userEvent.setup()
+    setup(NETWORK_OF_SIX)
+    renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology?a=1&b=4' })
+    expect(await screen.findByTestId('pair-panel')).toBeInTheDocument()
+    click(await us(), 'US')
+    expect(screen.getByTestId('region-panel')).toBeInTheDocument()
+    expect(screen.queryByTestId('pair-panel')).toBeNull()
+    expect(row('n1')).toHaveAttribute('aria-pressed', 'true')
+    await user.click(screen.getByRole('button', { name: g.regionClose }))
+    expect(screen.getByTestId('pair-forward')).toHaveTextContent(g.forward({ a: 'n1', b: 'n4' }))
+
+    // 列着的地区只属于实时图：换到矩阵看到的是那一对。
+    click(await cn(), 'CN')
+    expect(screen.queryByTestId('pair-panel')).toBeNull()
+    await user.click(screen.getByRole('radio', { name: g.viewMatrix }))
+    expect(screen.getByTestId('pair-panel')).toBeInTheDocument()
+  })
+
+  it('地址里的节点已经不在了：当作没有选它，另一个照旧', async () => {
+    const user = userEvent.setup()
+    setup(NETWORK_OF_SIX)
+    renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology?a=1&b=77' })
+    click(await us(), 'US')
+    expect(row('n3')).toHaveTextContent(`${r.direct} ${r.rtt({ ms: 10 })}`)
+    // 再点一个就是一对，不是重新开始选。
+    await user.click(row('n3'))
+    expect(screen.getByTestId('pair-forward')).toHaveTextContent(g.forward({ a: 'n1', b: 'n3' }))
+  })
+
+  it('两个方向经不同的中继：写的是同一个方向的中继和延迟', async () => {
+    const user = userEvent.setup()
+    const network = NETWORK_OF_SIX['GET /networks/1/routes'] as RouteMatrix
+    const entries = network.entries.filter((entry) => ![entry.from, entry.to].every((id) => id === 1 || id === 4))
+    const both = [makeEntry(1, 4, viaRelays(3), { rtt_ms: 170 }), makeEntry(4, 1, viaRelays(5), { rtt_ms: 60 })]
+    setup({ ...NETWORK_OF_SIX, 'GET /networks/1/routes': { ...network, entries: [...entries, ...both] } })
+    renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
+    click(await us(), 'US')
+    await user.click(row('n1'))
+    click(await cn(), 'CN')
+    expect(row('n4')).toHaveTextContent(`${r.via({ hops: 'n5' })} ${r.rtt({ ms: 60 })}`)
+  })
+
+  it('停在一张卡片上的时候它没有了（浏览器不报移开）：别的不再淡着', async () => {
+    const api = setup(NETWORK_OF_SIX)
+    const { client } = renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
+    fireEvent.mouseEnter(await us())
+    const nodes = names.map(({ id, name }) => makeNode(id, name, { country: id <= 3 ? 'JP' : 'CN' }))
+    api.use({ 'GET /networks/1/nodes': nodes })
+    await act(() => client.invalidateQueries())
+    const jp = g.regionLabel({ name: country('JP'), total: 3, online: 3, unreachable: 1 })
+    expect(await screen.findByLabelText(jp)).toBeInTheDocument()
+    expect(screen.getByTestId('topology-graph').querySelector('.opacity-35')).toBeNull()
+  })
+
+  it('合并时图例不提离线节点留下的线要悬停才看得见：那时悬停也没有', async () => {
+    const network = NETWORK_OF_SIX['GET /networks/1/routes'] as RouteMatrix
+    const stale = network.entries.map((entry) => ({ ...entry, stale: true, age_secs: 600 }))
+    setup({ ...NETWORK_OF_SIX, 'GET /networks/1/routes': { ...network, entries: stale } })
+    const user = userEvent.setup()
+    renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
+    const legend = await screen.findByRole('list', { name: r.legendLabel })
+    expect(legend).toHaveTextContent(g.legendStale)
+    expect(legend).not.toHaveTextContent(g.legendLeftover)
+    await user.click(screen.getByTestId('topology-regions'))
+    expect(legend).toHaveTextContent(g.legendLeftover)
+  })
+
+  it('都在一个地区时没有这个开关', async () => {
+    setup()
+    renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
+    expect(await screen.findByTestId('topology-latency')).toBeInTheDocument()
+    expect(screen.queryByTestId('topology-regions')).toBeNull()
+  })
+})
+
+describe('地球视图', () => {
+  it('浏览器没有 WebGL 时说清楚，别的视图照常；写明位置是怎么来的', async () => {
+    const user = userEvent.setup()
+    setup()
+    renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
+    await user.click(await screen.findByRole('radio', { name: g.viewGlobe }))
+    expect(await screen.findByText(g.globe.noWebGl)).toBeVisible()
+    expect(screen.getByText(g.globe.source)).toBeVisible()
+    await user.click(screen.getByRole('radio', { name: g.viewGraph }))
+    expect(await screen.findByTestId('topology-graph')).toBeInTheDocument()
+  })
+
+  it('节点列表取不到：说取不到、能重试，不是空着一块', async () => {
+    const user = userEvent.setup()
+    const api = setup({ 'GET /networks/1/nodes': () => new Response('{}', { status: 500 }) })
+    renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology?view=globe' })
+    expect(await screen.findByText(t.nodes.loadFailed)).toBeVisible()
+    api.use({ 'GET /networks/1/nodes': [makeNode(1, 'hk')] })
+    await user.click(screen.getByRole('button', { name: t.common.retry }))
+    expect(await screen.findByText(g.globe.noWebGl)).toBeVisible()
   })
 })
 

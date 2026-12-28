@@ -15,15 +15,22 @@ export interface LabelItem {
 }
 
 /**
- * 线上写多少字：线不多时写全（协议、经谁、延迟）；多了只写延迟，悬停时亮着的线再写全；
- * 再多（几十个节点的大网）就不写了，精确的数看矩阵。六个节点、两头走法不一样再加上 ice3proxy，就有二十五条线。
+ * 线上写多少字：线不多时写全（协议、经谁、延迟）。多了就不写，悬停时亮着的线再写全：几十个数叠在一起，哪个是哪条线的都看不出来。
+ * 六个节点、两头走法不一样再加上 ice3proxy，就有二十五条线。
+ *
+ * `wanted` 是人在图上拨过的开关，没有拨过是 `null`，按线的多少来。线多时硬要写，只写延迟；再多（几十个节点的大网）写了也没法看，不写。
  */
 export type LabelMode = 'full' | 'brief' | 'none'
 export const FULL_LABELS_UP_TO = 40
 export const LABELS_UP_TO = 120
 
-export function labelMode(lines: number): LabelMode {
-  return lines > LABELS_UP_TO ? 'none' : lines > FULL_LABELS_UP_TO ? 'brief' : 'full'
+/** 线多到要收着画：默认不写字，直连的线调淡，经中继和不可达的才看得见。 */
+export const isBusy = (lines: number): boolean => lines > FULL_LABELS_UP_TO
+
+export function labelMode(lines: number, wanted: boolean | null = null): LabelMode {
+  if (wanted === false) return 'none'
+  if (!isBusy(lines)) return 'full'
+  return wanted === true && lines <= LABELS_UP_TO ? 'brief' : 'none'
 }
 
 /** 胶囊的高度。 */

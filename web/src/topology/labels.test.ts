@@ -62,12 +62,14 @@ describe('线上写多少字', () => {
     expect(labelMode(25)).toBe('full')
   })
 
-  it('线多了只写延迟，不是一个字都不写', () => {
-    expect(labelMode(46)).toBe('brief')
-    expect(labelMode(120)).toBe('brief')
+  it('线多了默认不写；人打开了开关才写延迟', () => {
+    expect(labelMode(41)).toBe('none')
+    expect(labelMode(41, true)).toBe('brief')
+    expect(labelMode(120, true)).toBe('brief')
   })
 
-  it('大网才不写', () => {
-    expect(labelMode(121)).toBe('none')
+  it('大网打开了也不写；关了开关时线再少也不写', () => {
+    expect(labelMode(121, true)).toBe('none')
+    expect(labelMode(3, false)).toBe('none')
   })
 })

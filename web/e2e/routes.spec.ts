@@ -85,8 +85,8 @@ test('拓扑的实时图：三个节点、relay 画在中间，选两个节点�
   await pick(t.topology.pickA, nodes.laptop.ip)
   await pick(t.topology.pickB, nodes.nas.ip)
   await expect(page).toHaveURL(/[?&]a=2&b=3/)
-  // 两个方向各一段，画在最上面；面板上用文字再说一遍。
-  await expect(graph.locator('.react-flow__edge')).toHaveCount(5)
+  // 选了一对就只画这一对的路：直连，两个方向各一段；面板上用文字再说一遍。
+  await expect(graph.locator('.react-flow__edge')).toHaveCount(2)
   await expect(page.getByTestId('pair-forward')).toContainText(t.topology.forward({ a: 'laptop', b: 'nas' }))
   await expect(page.getByTestId('pair-forward')).toContainText(t.routes.direct)
   await expect(page.getByTestId('pair-reverse')).toContainText(t.topology.forward({ a: 'nas', b: 'laptop' }))

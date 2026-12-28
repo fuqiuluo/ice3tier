@@ -2077,6 +2077,7 @@ topology-title = Topology
 topology-subtitle = How traffic flows between nodes: direct or via a relay
 topology-viewLabel = View
 topology-viewGraph = Live graph
+topology-viewGlobe = Globe
 topology-viewMatrix = Route matrix
 topology-viewBackbone = Backbone
 topology-pickA = Node A
@@ -2130,6 +2131,23 @@ topology-legendNone = Unreachable
 topology-legendForward = A → B
 topology-legendReverse = B → A
 topology-legendOffline = Offline node
+topology-legendLeftover = Stale (offline nodes: on hover)
+topology-showRegions = By region
+topology-showRegionsLabel = Merge nodes by country or region
+topology-regionUnknown = Unknown region
+topology-regionOnline = { $online }/{ $total } online
+topology-regionInside = { $ms } ms inside
+topology-regionLabel =
+    { $unreachable ->
+        [0] { $name }: { $total } nodes, { $online } online. Show nodes
+       *[other] { $name }: { $total } nodes, { $online } online, { $unreachable } unreachable. Show nodes
+    }
+topology-regionClose = Close
+topology-bundleUnreachable = { $n } unreachable
+topology-bundleTitle = { $a } ⇄ { $b }
+topology-bundleKinds = { $direct } direct, { $relayed } relayed
+topology-bundleMedian = Median latency { $rtt }
+topology-bundleStale = { $n } with stale data
 topology-panelTitle = Both directions
 topology-forward = { $a } → { $b }
 topology-legNoData = No data
@@ -2168,6 +2186,26 @@ topology-backbone-unreachable = Unreachable
 topology-backbone-noLink = No data
 topology-backbone-cell = { $rtt } ms, jitter { $jitter } ms, loss { $loss }
 topology-backbone-detail = jitter { $jitter } ms · loss { $loss }
+
+# topology-globe
+
+topology-globe-label = Globe. Drag or use the arrow keys to rotate, plus and minus to zoom
+topology-globe-zoomIn = Zoom in
+topology-globe-zoomOut = Zoom out
+topology-globe-reset = Show all nodes
+topology-globe-clusterLabel =
+    { $total ->
+        [one] { $name }: 1 node, { $online } online
+       *[other] { $name }: { $total } nodes, { $online } online
+    }
+topology-globe-placesMore = { $places } and more
+topology-globe-inside = Between nodes here
+topology-globe-zoomHere = Zoom in here
+topology-globe-close = Close
+topology-globe-lost = Unknown location: { $names }
+topology-globe-source = Locations are derived from exit IP addresses, down to the country or region.
+topology-globe-noWebGl = This browser can't show the globe
+topology-globe-noWebGlHint = It needs WebGL. Use the live graph or the route matrix instead
 
 ## path
 

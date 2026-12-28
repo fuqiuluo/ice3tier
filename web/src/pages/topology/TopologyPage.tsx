@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Plus, Waypoints } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router'
 
 import { q } from '@/api/queries'
@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/button'
 import { Segmented } from '@/components/ui/segmented'
 import { t } from '@/i18n'
 import { REPORT_INTERVAL_SECS } from '@/lib/product'
+import { isChoice, readStored, writeStored } from '@/lib/storage'
 import { useElementSize } from '@/lib/useElementSize'
 import { useDocumentTitle } from '@/lib/useDocumentTitle'
 import { cn } from '@/lib/utils'
@@ -20,21 +21,55 @@ import { useNetwork } from '@/pages/networks/context'
 import { AddNodeDialog } from '@/pages/nodes/AddNodeDialog'
 import { useLineColors } from '@/topology/colors'
 import { LineSample } from '@/topology/line-edge'
-import { buildTopology, type Selection, STRETCH_NONE, STRETCH_X } from '@/topology/graph'
+import { buildTopology, STRETCH_NONE, STRETCH_X } from '@/topology/graph'
 import { nextPick, type Pair, readPair, writePair } from '@/topology/pair'
+import { canGroup, regionsOf } from '@/topology/regions'
 
 import { BackboneView } from './BackboneView'
 import { MatrixView } from './MatrixView'
 import { PairPanel } from './PairPanel'
+import { RegionPanel } from './RegionPanel'
 import { LANE_DASH, TopologyGraph } from './TopologyGraph'
 
 const g = t.topology
 
-type View = 'graph' | 'matrix' | 'backbone'
+/** 画地球的库只有这个视图用，点到它才取。 */
+const GlobeView = lazy(() => import('./GlobeView').then((module) => ({ default: module.GlobeView })))
 
-const VIEWS: readonly View[] = ['graph', 'matrix', 'backbone']
+type View = 'graph' | 'globe' | 'matrix' | 'backbone'
 
-function GraphLegend() {
+const VIEWS: readonly View[] = ['graph', 'globe', 'matrix', 'backbone']
+
+/** 地球视图的图例，和位置是怎么来的。 */
+function GlobeLegend() {
+  const colors = useLineColors()
+  const line = (color: string, dash?: string) => <LineSample color={color} dash={dash} width={2} />
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-1.5 text-xs text-muted-foreground">
+      <ul className="flex flex-wrap items-center gap-x-5 gap-y-1.5" aria-label={t.routes.legendLabel}>
+        <li className="flex items-center gap-1.5">
+          {line(colors.direct)}
+          {g.legendDirect}
+        </li>
+        <li className="flex items-center gap-1.5">
+          {line(colors.relay, '5 3')}
+          {g.legendRelay}
+        </li>
+        <li className="flex items-center gap-1.5">
+          {line(colors.stale, '2 3')}
+          {g.legendStale}
+        </li>
+        <li className="flex items-center gap-1.5">
+          {line(colors.none, '2 3')}
+          {g.legendNone}
+        </li>
+      </ul>
+      <p>{g.globe.source}</p>
+    </div>
+  )
+}
+
+function GraphLegend({ leftover }: { leftover: boolean }) {
   const colors = useLineColors()
   const line = (color: string, dash?: string, width?: number) => <LineSample color={color} dash={dash} width={width} />
   return (
@@ -56,7 +91,7 @@ function GraphLegend() {
       </li>
       <li className="flex items-center gap-1.5">
         {line(colors.stale, '5 4')}
-        {g.legendStale}
+        {leftover ? g.legendLeftover : g.legendStale}
       </li>
       <li className="flex items-center gap-1.5">
         {line(colors.none, '2 4')}
@@ -82,8 +117,8 @@ function GraphLegend() {
 const NARROW_GRAPH = 640
 
 /**
- * 拓扑：整个网络。节点、relay 和它们之间现在走的路。两种看法共用同一份路由矩阵：
- * 实时图（看得快）和路由矩阵（精确）。选中的一对节点写在地址里，两种看法之间、和路径诊断之间来回切换时跟着走。
+ * 拓扑：整个网络。节点、relay 和它们之间现在走的路。三种看法共用同一份路由矩阵：
+ * 实时图（看得快）、地球（看在哪里）和路由矩阵（精确）。选中的一对节点写在地址里，几种看法之间、和路径诊断之间来回切换时跟着走。
  * 另一个视图"骨干"是别的数据：relay 之间测的延迟，每次现问节点。
  */
 export function TopologyPage() {
@@ -91,8 +126,10 @@ export function TopologyPage() {
   const network = useNetwork()
   const [params, setParams] = useSearchParams()
   const [adding, setAdding] = useState(false)
+  /** 实时图旁边列着的那个地区。点开时盖过选中的那一对，选齐了新的一对就收起来。 */
+  const [openRegion, setOpenRegion] = useState<string | null>(null)
   const view: View = VIEWS.find((candidate) => candidate === params.get('view')) ?? 'graph'
-  const pair = readPair(params)
+  const asked = readPair(params)
 
   const matrix = useQuery(q.matrix(network.id))
   const nodes = useQuery(q.nodes(network.id))
@@ -105,23 +142,35 @@ export function TopologyPage() {
       new Map((nodes.data ?? []).map((node) => [node.id, { country: node.country ?? null, platform: node.platform }])),
     [nodes.data],
   )
-  const known = (id: NodeId | null) => id !== null && matrix.data?.nodes.some((node) => node.id === id) === true
-  const selection: Selection | null =
-    pair.a !== null && pair.b !== null && pair.a !== pair.b && known(pair.a) && known(pair.b)
-      ? { a: pair.a, b: pair.b }
-      : null
   // 图那一块窄的时候（手机）排成圆，不横向拉宽：整个网络缩进画布时，卡片能大一些。还没量到宽度时按宽的排。
   // 量的是图和右边那一栏合起来的宽度：选中一对、多出右边那一栏时，排法不跟着变。
   const [graphRef, graphArea] = useElementSize()
   const stretch = graphArea.width > 0 && graphArea.width < NARROW_GRAPH ? STRETCH_NONE : STRETCH_X
   const shape = useMemo(
-    () => (matrix.data === undefined ? null : buildTopology(matrix.data, relays, selection, stretch)),
-    // selection 由 pair 算出，按两个编号比较就够了。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [matrix.data, relays, selection?.a, selection?.b, stretch],
+    () => (matrix.data === undefined ? null : buildTopology(matrix.data, relays, { a: asked.a, b: asked.b }, stretch)),
+    [matrix.data, relays, asked.a, asked.b, stretch],
   )
+  // 地址里的节点可能已经不在了：路由矩阵到了之后，这一页上都按真正选中的来。
+  const pair = shape?.picked ?? asked
+  const regions = useMemo(
+    () => regionsOf(matrix.data?.nodes ?? [], (id) => looks.get(id)?.country),
+    [matrix.data, looks],
+  )
+  // 实时图按地区合并：有得合并、又没有拨过开关时合并。
+  const [grouping, setGrouping] = useState(() => readStored<boolean | null>('topology.regions', null, isChoice))
+  const grouped = canGroup(regions) ? (grouping ?? true) : null
+  const region = grouped === true ? regions.find((candidate) => candidate.id === openRegion) : undefined
 
-  const setPair = (next: Pair) => setParams(writePair(params, next), { replace: true })
+  const setPair = (next: Pair) => {
+    // 选齐了一对：旁边那一栏写这一对，地区的收起来。
+    if (next.a !== null && next.b !== null) setOpenRegion(null)
+    setParams(writePair(params, next), { replace: true })
+  }
+  const setGrouped = (on: boolean) => {
+    setGrouping(on)
+    writeStored('topology.regions', on)
+    setOpenRegion(null)
+  }
   const setView = (next: View) => {
     const updated = new URLSearchParams(params)
     if (next === 'graph') updated.delete('view')
@@ -131,14 +180,26 @@ export function TopologyPage() {
 
   const names = new Map((matrix.data?.nodes ?? []).map((node) => [node.id, node.name]))
   const name = (id: NodeId) => names.get(id) ?? t.common.nodeMissing({ id })
-  const nodeA = matrix.data?.nodes.find((node) => node.id === selection?.a)
-  const nodeB = matrix.data?.nodes.find((node) => node.id === selection?.b)
+  const focus = shape?.focus
+  const nodeA = focus?.kind === 'pair' ? matrix.data?.nodes.find((node) => node.id === focus.a) : undefined
+  const nodeB = focus?.kind === 'pair' ? matrix.data?.nodes.find((node) => node.id === focus.b) : undefined
 
   const tooFew = matrix.data !== undefined && matrix.data.nodes.length < 2
   const noRoutes = matrix.data?.entries.length === 0
 
   const panel =
-    shape !== null && nodeA !== undefined && nodeB !== undefined ? (
+    shape !== null && region !== undefined && view === 'graph' ? (
+      <RegionPanel
+        region={region}
+        pairs={shape.pairs}
+        picked={pair}
+        relays={relays}
+        name={name}
+        onPick={(id) => setPair(nextPick(pair, id))}
+        onPair={(a, b) => setPair({ a, b })}
+        onClose={() => setOpenRegion(null)}
+      />
+    ) : shape !== null && nodeA !== undefined && nodeB !== undefined ? (
       <PairPanel network={network.id} a={nodeA} b={nodeB} forward={shape.forward} reverse={shape.reverse} name={name} />
     ) : null
 
@@ -154,6 +215,7 @@ export function TopologyPage() {
             onChange={setView}
             options={[
               { value: 'graph', label: g.viewGraph },
+              { value: 'globe', label: g.viewGlobe },
               { value: 'matrix', label: g.viewMatrix },
               { value: 'backbone', label: g.viewBackbone },
             ]}
@@ -176,7 +238,7 @@ export function TopologyPage() {
               clearLabel={g.clearPair}
             />
             <p className="flex h-9 items-center text-xs text-muted-foreground">
-              {selection === null ? `${g.pickHint} · ` : null}
+              {panel === null ? `${g.pickHint} · ` : null}
               {t.common.updatedEvery({ secs: REPORT_INTERVAL_SECS })}
             </p>
           </div>
@@ -199,7 +261,7 @@ export function TopologyPage() {
           ) : (
             <div className="flex flex-1 flex-col gap-4">
               {noRoutes ? <Notice title={g.noRoutesTitle}>{g.noRoutesBody}</Notice> : null}
-              {view === 'graph' ? (
+              {view === 'graph' || view === 'globe' ? (
                 <div
                   ref={graphRef}
                   className={cn(
@@ -208,15 +270,46 @@ export function TopologyPage() {
                   )}
                 >
                   <div className="flex flex-col gap-3">
-                    <Canvas data-testid="topology-graph">
-                      <TopologyGraph
-                        shape={shape}
-                        looks={looks}
-                        rtt={{ forward: shape.forward?.rtt_ms ?? null, reverse: shape.reverse?.rtt_ms ?? null }}
-                        onPick={(id) => setPair(nextPick(pair, id))}
-                      />
-                    </Canvas>
-                    <GraphLegend />
+                    {view === 'globe' ? (
+                      <>
+                        <Canvas data-testid="topology-globe">
+                          {/* 位置在节点列表里：没取到之前不画，免得先看着别处再跳过来；取不到就没有可画的。 */}
+                          {nodes.isError && nodes.data === undefined ? (
+                            <ErrorState
+                              title={t.nodes.loadFailed}
+                              error={nodes.error}
+                              onRetry={() => void nodes.refetch()}
+                            />
+                          ) : nodes.data === undefined ? null : (
+                            <Suspense fallback={null}>
+                              <GlobeView shape={shape} looks={looks} onPick={(id) => setPair(nextPick(pair, id))} />
+                            </Suspense>
+                          )}
+                        </Canvas>
+                        <GlobeLegend />
+                      </>
+                    ) : (
+                      <>
+                        <Canvas data-testid="topology-graph">
+                          {/* 按地区合并要用节点列表里的国家：还没取到之前不画，免得先画一张网再合并。取不到时照样画，只是不合并。 */}
+                          {nodes.isPending ? null : (
+                            <TopologyGraph
+                              shape={shape}
+                              looks={looks}
+                              rtt={{ forward: shape.forward?.rtt_ms ?? null, reverse: shape.reverse?.rtt_ms ?? null }}
+                              onPick={(id) => setPair(nextPick(pair, id))}
+                              regions={regions}
+                              openRegion={region?.id ?? null}
+                              onRegion={setOpenRegion}
+                              grouped={grouped}
+                              onGrouped={setGrouped}
+                            />
+                          )}
+                        </Canvas>
+                        {/* 合并时不画离线节点留下的，选中它才画：说明里也不提悬停。 */}
+                        <GraphLegend leftover={grouped !== true && shape.links.some((link) => link.leftover)} />
+                      </>
+                    )}
                   </div>
                   {panel}
                 </div>
