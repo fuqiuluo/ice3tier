@@ -26,4 +26,6 @@ export function writeStored(key: string, value: unknown): void {
 }
 
 export const isBoolean = (value: unknown): value is boolean => typeof value === 'boolean'
+/** 能拨的开关：拨过是 `true`、`false`，没有拨过是 `null`。 */
+export const isChoice = (value: unknown): value is boolean | null => value === null || isBoolean(value)
 export const isNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)

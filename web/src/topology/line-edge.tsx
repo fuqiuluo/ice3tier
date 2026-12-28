@@ -17,10 +17,16 @@ import { cn } from '@/lib/utils'
 /** 线上的字分几段：协议、经过的中继、延迟，各有各的颜色。 */
 export interface LabelPart {
   text: string
-  tone?: 'ok' | 'relay' | 'lane' | 'warn'
+  tone?: 'ok' | 'relay' | 'lane' | 'warn' | 'danger'
 }
 
-const PART_TONE = { ok: 'text-ok', relay: 'text-relay', lane: 'text-lane', warn: 'text-warn' } as const
+const PART_TONE = {
+  ok: 'text-ok',
+  relay: 'text-relay',
+  lane: 'text-lane',
+  warn: 'text-warn',
+  danger: 'text-danger',
+} as const
 
 /** 一条线：同一对点之间的第几条（几条时各自弯开）、线上写的字、字要不要显眼。 */
 export interface LineData extends Record<string, unknown> {

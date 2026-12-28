@@ -566,6 +566,11 @@ test('有数据时：拓扑和路径诊断', async () => {
   await expect(page.getByTestId('pair-panel')).toBeVisible()
   await shot('topology-pair')
 
+  // 节点都在本机，地址库里查不到：地球上没有点，下面列出位置未知的节点。
+  await page.getByRole('radio', { name: t.topology.viewGlobe }).click()
+  await expect(page.getByRole('group', { name: t.topology.globe.label })).toBeVisible()
+  await shot('topology-globe')
+
   await page.getByRole('radio', { name: t.topology.viewMatrix }).click()
   await expect(page.getByTestId('route-matrix')).toBeVisible()
   await shot('topology-matrix')

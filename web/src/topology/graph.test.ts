@@ -5,7 +5,7 @@ import { t } from '@/i18n'
 import { direct, makeEntry, noRoute, viaRelays } from '@/test/fixtures'
 
 import { bendAround, buildTopology, layoutSignature, NODE_BOX, pointId, STRETCH_X, type TopoPoint } from './graph'
-import { nextPick, pairPath, readPair, writePair } from './pair'
+import { nextPick, type Pair, pairPath, readPair, writePair } from './pair'
 import { classify, entryText, hopsOf, relayedPairs, routeText } from './route'
 
 const node = (id: number, name: string, online = true): MatrixNode => ({
@@ -35,6 +35,21 @@ const MATRIX: RouteMatrix = {
 const RELAYS = new Set([1])
 
 describe('buildTopology：路由矩阵整理成拓扑图', () => {
+  it('离线节点留下的过期线标出来，图上平时不画；两端都在线的过期线照画', () => {
+    const matrix: RouteMatrix = {
+      nodes: MATRIX.nodes,
+      entries: [...MATRIX.entries, makeEntry(2, 6, direct(), { rtt_ms: 7, stale: true, age_secs: 300 })],
+    }
+    const links = buildTopology(matrix, RELAYS, null).links.filter((link) => link.stale)
+    expect(links.map((link) => [link.source, link.target, link.leftover])).toEqual(
+      expect.arrayContaining([
+        [pointId(3), pointId(5), true],
+        [pointId(2), pointId(6), false],
+      ]),
+    )
+    expect(links).toHaveLength(2)
+  })
+
   it('每个节点一个点；relay 在中间，其余按名字排在外圈', () => {
     const shape = buildTopology(MATRIX, RELAYS, null)
     expect(shape.points).toHaveLength(6)
@@ -137,8 +152,8 @@ describe('buildTopology：路由矩阵整理成拓扑图', () => {
         reverse: false,
         transport: 'tcp',
         legs: [
-          { from: 2, to: 1, rtt: 30 },
-          { from: 1, to: 3, rtt: 45 },
+          { from: 2, to: 1, rtt: 30, stale: false },
+          { from: 1, to: 3, rtt: 45, stale: false },
         ],
         index: 1,
         siblings: 2,
@@ -193,6 +208,110 @@ describe('buildTopology：路由矩阵整理成拓扑图', () => {
         siblings: 2,
       }),
     ])
+  })
+
+  const OLD = { stale: true, age_secs: 300 }
+  const linkOf = (id: string, matrix: RouteMatrix) =>
+    buildTopology(matrix, RELAYS, null).links.find((link) => link.id === id)
+
+  it('有一个方向过期时，延迟和怎么建立的只看没过期的；全过期时照旧写出来', () => {
+    const before = makeEntry(2, 3, direct(), { rtt_ms: 5, direct: 'lan', ...OLD })
+    const now = makeEntry(3, 2, direct(), { rtt_ms: 80, direct: 'punched' })
+    const of = (...entries: RouteMatrix['entries']) => linkOf('link:2-3:direct', { nodes: MATRIX.nodes, entries })
+    expect(of(before, now)).toMatchObject({
+      stale: false,
+      rtt: 80,
+      directKind: 'punched',
+      forward: true,
+      reverse: true,
+    })
+    expect(of(before)).toMatchObject({ stale: true, rtt: 5, directKind: 'lan' })
+  })
+
+  it('到第一个 relay 走什么传输是两头各报各的：一头离线、过期了，它那一段走 TCP 照样写', () => {
+    // home 走 TCP 连 hk，断开了 controller；office 走 UDP。home 是编号小的、编号大的都一样。
+    const nodes = [node(1, 'hk'), node(2, 'home', false), node(3, 'office')]
+    const entries = [
+      makeEntry(2, 3, viaRelays(1), { rtt_ms: 3, relay_leg: 'tcp', ...OLD }),
+      makeEntry(3, 2, viaRelays(1), { rtt_ms: 4, relay_leg: 'udp' }),
+      // hk 自己就是 relay，说不出这一段；home 说得出。
+      makeEntry(2, 1, viaRelays(1), { rtt_ms: 1, relay_leg: 'tcp', ...OLD }),
+      makeEntry(1, 2, viaRelays(1), { rtt_ms: 2, relay_leg: null }),
+    ]
+    expect(linkOf('link:2-3:1', { nodes, entries })).toMatchObject({ stale: false, rtt: 4, transport: 'tcp' })
+    expect(linkOf('link:1-2:1', { nodes, entries })).toMatchObject({ session: true, rtt: 2, transport: 'tcp' })
+  })
+
+  it('每一段的延迟按那两头现在的状态写：离线的一头留下的照样写，标成过期', () => {
+    const nodes = [node(1, 'hk'), node(2, 'nas', false), node(3, 'phone', false), node(4, 'office')]
+    const entries = [
+      // relay 说到离线的两个没有路：理所当然的，不顶掉它们先前报的。
+      makeEntry(1, 2, noRoute, { rtt_ms: null }),
+      makeEntry(1, 3, noRoute, { rtt_ms: null }),
+      makeEntry(2, 1, direct(), { rtt_ms: 30, ...OLD }),
+      makeEntry(3, 1, direct(), { rtt_ms: 10, ...OLD }),
+      makeEntry(2, 3, viaRelays(1), { rtt_ms: 40, ...OLD }),
+      makeEntry(4, 2, viaRelays(1), { rtt_ms: 50 }),
+      makeEntry(4, 1, direct(), { rtt_ms: 5, ...OLD }),
+      makeEntry(1, 4, direct(), { rtt_ms: 20 }),
+    ]
+    expect(linkOf('link:2-3:1', { nodes, entries })?.legs).toEqual([
+      { from: 2, to: 1, rtt: 30, stale: true },
+      { from: 1, to: 3, rtt: 10, stale: true },
+    ])
+    expect(linkOf('link:2-4:1', { nodes, entries })?.legs).toEqual([
+      { from: 2, to: 1, rtt: 30, stale: true },
+      { from: 1, to: 4, rtt: 20, stale: false },
+    ])
+  })
+
+  it('刚重连的一头还没有报时，对面现在说没有路就是不可达，不拿过期的那条路顶上', () => {
+    const matrix: RouteMatrix = {
+      nodes: [node(1, 'a'), node(2, 'b')],
+      entries: [makeEntry(1, 2, direct(), { rtt_ms: 9, ...OLD }), makeEntry(2, 1, noRoute, { rtt_ms: null })],
+    }
+    const shape = buildTopology(matrix, new Set(), null)
+    expect(shape.links).toEqual([])
+    expect(shape.unreachable).toEqual([expect.objectContaining({ id: 'none:1-2', stale: false })])
+  })
+
+  it('选中一个节点：只画它的线；它离线时画的是离线之前的样子', () => {
+    const nas = buildTopology(MATRIX, RELAYS, { a: 3, b: null })
+    expect(nas.focus).toEqual({ kind: 'node', id: 3 })
+    expect(nas.links.map((link) => link.id)).toEqual(['link:2-3:direct', 'link:3-5:direct'])
+    expect(nas.unreachable.map((pair) => pair.id)).toEqual(['none:3-6'])
+    expect([...nas.involved].sort()).toEqual([2, 3, 5, 6].map(pointId))
+    expect(nas.points.find((point) => point.id === pointId(3))?.picked).toBe('a')
+    expect(buildTopology(MATRIX, RELAYS, { a: null, b: 5 }).links).toMatchObject([
+      { id: 'link:3-5:direct', stale: true, leftover: false },
+    ])
+    // 全部节点对的状态不跟着选中的变，只是跟它有关的不再算离线节点留下的。
+    const settled = [...buildTopology(MATRIX, RELAYS, null).pairs.values()].map((pair) => ({
+      ...pair,
+      leftover: false,
+    }))
+    expect([...nas.pairs.values()]).toEqual(settled)
+  })
+
+  it('选中一对时别的线都不画；选中的不在这个网络里时当作没有选', () => {
+    const shape = buildTopology(MATRIX, RELAYS, { a: 2, b: 3 })
+    expect([shape.links, shape.unreachable, shape.drawn]).toEqual([[], [], []])
+    expect(buildTopology(MATRIX, RELAYS, { a: 99, b: null }).focus).toBeNull()
+    expect(buildTopology(MATRIX, RELAYS, { a: 2, b: 99 }).focus).toEqual({ kind: 'node', id: 2 })
+    expect(buildTopology(MATRIX, RELAYS, { a: 2, b: 99 }).picked).toEqual({ a: 2, b: null })
+    expect(buildTopology(MATRIX, RELAYS, { a: 3, b: 3 }).picked).toEqual({ a: 3, b: null })
+  })
+
+  it('选中的一对不可达：画那条不可达的线，不画重连之前的路；一端离线时没有这条线', () => {
+    const entries = [makeEntry(1, 2, noRoute), makeEntry(2, 1, direct(), { stale: true }), makeEntry(1, 3, direct())]
+    const select = (online: boolean) =>
+      buildTopology({ nodes: [node(1, 'a'), node(2, 'b', online), node(3, 'c')], entries }, new Set(), { a: 2, b: 1 })
+    expect(select(true)).toMatchObject({ unreachable: [{ id: 'none:1-2', stale: false }], links: [], highlight: [] })
+    expect(select(false)).toMatchObject({
+      unreachable: [],
+      links: [],
+      highlight: [{ direction: 'forward', stale: true }],
+    })
   })
 
   it('过期的格子画出来但标成过期；两个方向都无路可走的一对画一条不可达的线', () => {
@@ -276,14 +395,18 @@ describe('buildTopology：路由矩阵整理成拓扑图', () => {
     expect(shape.links.map((link) => link.id)).toEqual(['link:1-2:3'])
   })
 
-  it('布局的指纹只跟点和 relay 的集合有关：路变了，点的位置不动', () => {
-    const before = buildTopology(MATRIX, RELAYS, null)
-    const after = buildTopology({ ...MATRIX, entries: [] }, RELAYS, { a: 2, b: 3 })
-    expect(layoutSignature(after)).toBe(layoutSignature(before))
-    // hk 不再是 relay（也没有路经过它）：它挪到外圈去，点要重新排。
-    expect(layoutSignature(buildTopology({ ...MATRIX, entries: [] }, new Set(), null))).not.toBe(
-      layoutSignature(before),
-    )
+  it('布局的指纹只跟点的位置有关：路变了、选中了谁都不变；一个 relay 不再是 relay 时要重新排', () => {
+    const signature = (entries: RouteMatrix['entries'], relays: ReadonlySet<number>, picked: Pair | null) =>
+      layoutSignature(buildTopology({ ...MATRIX, entries }, relays, picked).points)
+    const before = signature(MATRIX.entries, RELAYS, null)
+    expect(signature([], RELAYS, { a: 2, b: 3 })).toBe(before)
+    // hk 不再是 relay（也没有路经过它）：它挪到外圈去。
+    expect(signature([], new Set(), null)).not.toBe(before)
+    // 框还是那几个、只是挪了地方（节点换了国家）也要重新排。
+    const { points } = buildTopology(MATRIX, RELAYS, null)
+    expect(
+      layoutSignature(points.map((point, index) => (index === 0 ? { ...point, x: point.x + 40 } : point))),
+    ).not.toBe(layoutSignature(points))
   })
 
   it('几十个节点也排得开：外圈相邻两个点的中心距离放得下一个点', () => {

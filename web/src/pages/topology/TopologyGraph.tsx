@@ -1,18 +1,26 @@
 import { MarkerType, type Node, type NodeProps, Panel, type XYPosition } from '@xyflow/react'
-import { Timer } from 'lucide-react'
-import { useMemo, useRef, useState } from 'react'
+import { Globe2, Timer } from 'lucide-react'
+import { type ReactNode, useMemo, useRef, useState } from 'react'
 
-import { type NodeId } from '@/api/types'
+import { type MatrixEntry, type NodeId } from '@/api/types'
 import { Flag } from '@/components/flag'
 import { OsIcon } from '@/components/os-icon'
 import { Switch } from '@/components/ui/switch'
 import { t, useLocale } from '@/i18n'
-import { isBoolean, readStored, writeStored } from '@/lib/storage'
+import { isChoice, readStored, writeStored } from '@/lib/storage'
 import { cn } from '@/lib/utils'
 import { GraphCanvas } from '@/pages/access/flow'
 import { type LineColors, useLineColors } from '@/topology/colors'
 import { curveOf, type Rect } from '@/access/geometry'
-import { LABEL_HEIGHT, type LabelItem, type LabelMode, labelMode, labelWidth, placeLabels } from '@/topology/labels'
+import {
+  isBusy,
+  LABEL_HEIGHT,
+  type LabelItem,
+  type LabelMode,
+  labelMode,
+  labelWidth,
+  placeLabels,
+} from '@/topology/labels'
 import { HiddenHandles, type LabelPart, LineEdgeView, type LineFlowEdge } from '@/topology/line-edge'
 import { entryText } from '@/topology/route'
 import {
@@ -23,10 +31,20 @@ import {
   type TopologyShape,
   type TopoPoint,
 } from '@/topology/graph'
+import { type Bundle, bundleKind, bundleWidth } from '@/topology/bundles'
+import {
+  groupByRegion,
+  type GroupedShape,
+  lineCount,
+  type Region,
+  type RegionBox,
+  regionName,
+  ungrouped,
+} from '@/topology/regions'
 
 const g = t.topology
 
-/** 节点列表里才有的东西：在哪个国家（画旗子）、什么系统（没有国家时画系统的图标）。 */
+/** 节点列表里才有的东西：在哪个国家（画旗子、按地区合并、画在地球上）、什么系统（没有国家时画系统的图标）。 */
 export interface NodeLook {
   country: string | null
   platform: string
@@ -95,17 +113,91 @@ function TopoNodeView({ data }: NodeProps<TopoFlowNode>) {
           </span>
           <span className="truncate font-mono text-[11px] text-muted-foreground">{node.virtual_ip}</span>
         </span>
-        {point.picked !== null ? (
-          <span className="absolute -top-2 -right-2 grid size-5 place-items-center rounded-full bg-primary text-[11px] font-semibold text-primary-foreground shadow-card ring-2 ring-card">
-            {point.picked.toUpperCase()}
-          </span>
-        ) : null}
+        <Marks marks={point.picked === null ? [] : [point.picked]} />
       </div>
     </div>
   )
 }
 
-const nodeTypes = { topo: TopoNodeView }
+/** 卡片右上角的 A、B。 */
+function Marks({ marks }: { marks: readonly ('a' | 'b')[] }) {
+  if (marks.length === 0) return null
+  return (
+    <span className="absolute -top-2 -right-2 flex -space-x-1">
+      {marks.map((mark) => (
+        <span
+          key={mark}
+          className="grid size-5 place-items-center rounded-full bg-primary text-[11px] font-semibold text-primary-foreground shadow-card ring-2 ring-card"
+        >
+          {mark.toUpperCase()}
+        </span>
+      ))}
+    </span>
+  )
+}
+
+type RegionFlowNode = Node<{ card: RegionBox; dimmed: boolean; open: boolean; order: number }, 'region'>
+type GraphNode = TopoFlowNode | RegionFlowNode
+
+/**
+ * 一个地区的卡片：旗子、名字、几个节点几个在线。第二行只写一样：选中的节点在里面时是它的名字，里面有不可达的时写红字，
+ * 平时是里面互相的延迟。后面叠着一层边，看得出不是一个节点。点一下在旁边列出里面的节点（`RegionPanel`）。
+ */
+function RegionNodeView({ data }: NodeProps<RegionFlowNode>) {
+  const { card, dimmed, open, order } = data
+  const { code, nodes } = card.region
+  const locale = useLocale()
+  const unreachable = card.inside?.unreachable ?? 0
+  const rtt = card.inside?.rtt ?? null
+  return (
+    <div
+      style={{ width: card.width, height: card.height, animationDelay: `${order * 45}ms` }}
+      className={cn('relative motion-safe:animate-topo-in', dimmed && 'opacity-35 saturate-50', 'transition-opacity')}
+    >
+      <span aria-hidden className="absolute inset-x-2 -bottom-1.5 h-6 rounded-b-xl border bg-card/70" />
+      <div
+        className={cn(
+          'relative flex size-full cursor-pointer items-center gap-2.5 rounded-xl border bg-card px-3 shadow-card transition-[box-shadow,transform,border-color] duration-200 hover:-translate-y-0.5 hover:border-border-strong hover:shadow-pop',
+          open && 'border-border-strong bg-muted',
+          card.picked.length > 0 && 'border-primary ring-2 ring-primary/25 hover:border-primary',
+        )}
+      >
+        <HiddenHandles />
+        <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-muted">
+          {code === null ? (
+            <Globe2 className="size-4 text-muted-foreground" aria-hidden />
+          ) : (
+            <Flag code={code} className="size-5" />
+          )}
+        </span>
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="min-w-0 flex-1 truncate text-[13px] font-semibold">{regionName(code, locale)}</span>
+            <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground tabular">
+              <span
+                aria-hidden
+                className={cn('size-1.5 rounded-full', card.online > 0 ? 'bg-ok-dot' : 'bg-idle-dot')}
+              />
+              {card.online}/{nodes.length}
+            </span>
+          </span>
+          <span className="truncate text-[11px] text-muted-foreground tabular">
+            {card.picked.length > 0 ? (
+              card.picked.map(({ node }) => node.name).join(' · ')
+            ) : unreachable > 0 ? (
+              <span className="font-medium text-danger">{g.bundleUnreachable({ n: unreachable })}</span>
+            ) : rtt === null ? null : (
+              g.regionInside({ ms: rtt })
+            )}
+          </span>
+        </span>
+        <Marks marks={card.picked.map(({ mark }) => mark)} />
+      </div>
+    </div>
+  )
+}
+
+const nodeTypes = { topo: TopoNodeView, region: RegionNodeView }
 const edgeTypes = { line: LineEdgeView }
 
 /** ice3proxy 的线是长虚线：颜色之外线型也不一样。 */
@@ -167,6 +259,28 @@ function briefParts(link: TopoLink): LabelPart[] | undefined {
   return [{ text: rtt, tone: link.stale ? undefined : link.kind === 'direct' ? 'ok' : 'relay' }]
 }
 
+/** 合并的线上的字：延迟的中位数，有不可达的时写几对，全都过期时写过期。各是几对、怎么走的在悬停的说明里。 */
+function bundleParts({ summary }: Bundle): LabelPart[] {
+  if (bundleKind(summary) === 'stale') return [{ text: t.routes.stale }]
+  const parts: LabelPart[] = []
+  const rtt = rttText(summary.rtt)
+  if (rtt !== null) parts.push({ text: rtt, tone: bundleKind(summary) === 'relay' ? 'relay' : 'ok' })
+  if (summary.unreachable > 0) parts.push({ text: g.bundleUnreachable({ n: summary.unreachable }), tone: 'danger' })
+  return parts
+}
+
+/** 一条合并的线各是几对、怎么走的，一样一句。 */
+function bundleFacts({ summary }: Bundle): string[] {
+  const { direct, relayed, unreachable, stale } = summary
+  const rtt = rttText(summary.rtt)
+  return [
+    ...(direct + relayed > 0 ? [g.bundleKinds({ direct, relayed })] : []),
+    ...(rtt === null ? [] : [g.bundleMedian({ rtt })]),
+    ...(unreachable > 0 ? [g.bundleUnreachable({ n: unreachable })] : []),
+    ...(stale > 0 ? [g.bundleStale({ n: stale })] : []),
+  ]
+}
+
 type RectOf = (id: string) => Rect | null
 
 /** 线上的字自动排开：按卡片的位置算每条线的样子，字沿线挪到不压别的字、不压卡片的地方。 */
@@ -177,7 +291,7 @@ function placeOnLines(edges: LineFlowEdge[], rect: RectOf, cards: readonly Rect[
     const text = data?.parts?.map((part) => part.text) ?? (data?.label === null ? null : [data?.label ?? ''])
     const from = rect(edge.source)
     const to = rect(edge.target)
-    if (data === undefined || text === null || from === null || to === null) continue
+    if (data === undefined || edge.hidden === true || text === null || from === null || to === null) continue
     items.push({
       id: edge.id,
       curve: curveOf(from, to, data.index, data.siblings, data.bend ?? 0),
@@ -196,11 +310,24 @@ function placeOnLines(edges: LineFlowEdge[], rect: RectOf, cards: readonly Rect[
 /** 没拖过卡片时用同一个空的，免得每次画都是一份新的、跟着它算的东西全部重算。 */
 const NO_MOVES: Record<string, XYPosition> = {}
 
+/** 几个方向各一行，节点报的原样。 */
+function Directions({ entries, name }: { entries: readonly MatrixEntry[]; name: (id: NodeId) => string }) {
+  return entries.map((entry) => (
+    <p key={`${entry.from}>${entry.to}`}>
+      {g.forward({ a: name(entry.from), b: name(entry.to) })}：{entryText(entry, name)}
+    </p>
+  ))
+}
+
 /** 悬停在线上的字时：哪一对、怎么连的，两个方向各一行（节点报的原样），经中继时每一段的延迟，协议。 */
 function LinkTip({ link, name }: { link: TopoLink; name: Name }) {
   const a = name(link.source)
   const b = name(link.target)
   const byId = (id: NodeId) => name(pointId(id))
+  const legText = (leg: TopoLink['legs'][number]) => {
+    const rtt = rttText(leg.rtt) ?? t.routes.rttUnknown
+    return leg.stale ? t.common.comma({ first: rtt, second: t.routes.stale }) : rtt
+  }
   const title =
     link.kind === 'direct'
       ? g.tipDirect({ a, b })
@@ -226,18 +353,12 @@ function LinkTip({ link, name }: { link: TopoLink; name: Name }) {
         </>
       ) : (
         <>
-          {link.entries.map((entry) => (
-            <p key={`${entry.from}>${entry.to}`}>
-              {t.topology.forward({ a: byId(entry.from), b: byId(entry.to) })}：{entryText(entry, byId)}
-            </p>
-          ))}
+          <Directions entries={link.entries} name={byId} />
           {link.legs.length > 0 ? (
             <p>
               {g.tipLegs({
                 legs: link.legs
-                  .map((leg) =>
-                    g.tipLeg({ from: byId(leg.from), to: byId(leg.to), rtt: rttText(leg.rtt) ?? t.routes.rttUnknown }),
-                  )
+                  .map((leg) => g.tipLeg({ from: byId(leg.from), to: byId(leg.to), rtt: legText(leg) }))
                   .join(' · '),
               })}
             </p>
@@ -249,6 +370,34 @@ function LinkTip({ link, name }: { link: TopoLink; name: Name }) {
                 ? g.tipProtocolRelay({ transport: link.transport === 'tcp' ? g.tcp : g.udp })
                 : g.tipProtocolRelayUnknown}
           </p>
+        </>
+      )}
+    </div>
+  )
+}
+
+/** 悬停在合并的线的字上时：哪两头，一共几对，各是怎么走的；只有一对时直接写两个方向，不可达的写出是哪几对。 */
+const NAMED_UNREACHABLE = 3
+
+function BundleTip({ bundle, name, nodeName }: { bundle: Bundle; name: Name; nodeName: (id: NodeId) => string }) {
+  const [only] = bundle.pairs
+  const blocked = bundle.pairs.filter((pair) => pair.status === 'none' && !pair.stale)
+  return (
+    <div className="space-y-1">
+      <p className="font-medium">{g.bundleTitle({ a: name(bundle.source), b: name(bundle.target) })}</p>
+      {bundle.pairs.length === 1 && only !== undefined ? (
+        <Directions entries={[only.forward, only.reverse].filter((entry) => entry !== null)} name={nodeName} />
+      ) : (
+        <>
+          {bundleFacts(bundle).map((fact) => (
+            <p key={fact}>{fact}</p>
+          ))}
+          {blocked.slice(0, NAMED_UNREACHABLE).map((pair) => (
+            <p key={pair.key} className="text-danger">
+              {g.bundleTitle({ a: nodeName(pair.a), b: nodeName(pair.b) })}
+            </p>
+          ))}
+          {blocked.length > NAMED_UNREACHABLE ? <p>…</p> : null}
         </>
       )}
     </div>
@@ -270,7 +419,7 @@ interface Spot {
  * 停在节点上：连着它的线、经它中转的线，和这些线两头、经过的节点。停在线上：这条线、两头和经过的节点。
  * 不可达的线（`none:`）只亮它自己和两头。
  */
-function spotlight(shape: TopologyShape, hover: Hover): Spot {
+function spotlight(shape: GroupedShape, hover: Hover): Spot {
   const nodes = new Set<string>()
   const links = new Set<string>()
   const light = (id: string, source: string, target: string, relays: readonly NodeId[]) => {
@@ -288,7 +437,7 @@ function spotlight(shape: TopologyShape, hover: Hover): Spot {
         : link.id === hover.id
     if (touches) light(link.id, link.source, link.target, link.relays)
   }
-  for (const pair of shape.unreachable) {
+  for (const pair of [...shape.unreachable, ...shape.bundles]) {
     const touches = hover.kind === 'node' ? pair.source === hover.id || pair.target === hover.id : pair.id === hover.id
     if (touches) light(pair.id, pair.source, pair.target, [])
   }
@@ -303,20 +452,93 @@ interface TopologyGraphProps {
   /** 节点列表里的国家和系统，按节点编号；还没取到时是空的。 */
   looks: ReadonlyMap<NodeId, NodeLook>
   onPick: (node: NodeId) => void
+  /** 全部节点按地区分好的，和旁边列着的那个地区；点一张地区卡片时报是哪个。 */
+  regions: readonly Region[]
+  openRegion: string | null
+  onRegion: (region: string | null) => void
+  /** 按不按地区合并；没有什么可合并的时是 `null`，不给那个开关。 */
+  grouped: boolean | null
+  onGrouped: (on: boolean) => void
+}
+
+/** 右下角的一个开关，和左上角缩放的按钮一个样子：28 像素高、一圈细边；开着时图标和字是主色。 */
+function CanvasSwitch({
+  icon,
+  text,
+  label,
+  checked,
+  onChange,
+  testId,
+}: {
+  icon: ReactNode
+  text: string
+  label: string
+  checked: boolean
+  onChange: (on: boolean) => void
+  testId: string
+}) {
+  return (
+    <label
+      className={cn(
+        'flex h-7 cursor-pointer items-center gap-1.5 rounded-md bg-card pr-1.5 pl-2 text-xs font-medium shadow-[0_0_0_1px_var(--border)] transition-colors select-none hover:bg-muted [&>svg]:size-3.5 [&>svg]:transition-colors',
+        checked ? 'text-foreground [&>svg]:text-primary' : 'text-muted-foreground',
+      )}
+    >
+      {icon}
+      <span aria-hidden>{text}</span>
+      <Switch
+        size="sm"
+        checked={checked}
+        onCheckedChange={onChange}
+        aria-label={label}
+        className="ml-0.5"
+        data-testid={testId}
+      />
+    </label>
+  )
 }
 
 /**
- * 拓扑的实时图。颜色之外总有线型：直连实线，经 relay 的那一段紫色实线，过期的灰色虚线，不可达红色点线；
- * 选中的那一对 A → B 是粗实线，B → A 是粗虚线，都带箭头，其余的变暗。
- * 有连接的线上两个方向各跑一个小光点；选中一对时只在它的路上沿方向跑。卡片可以拖开，换了节点的集合才回到原位。
+ * 拓扑的实时图。有几个地区时默认按国家或地区合并，一个地区一张卡片（右下角能关），点一下在旁边列出里面的节点。
+ * 卡片放在哪里只跟有哪些节点有关：路变了、选中了节点都不挪。
+ *
+ * 不合并、线多时直连的线调淡，让经中继和不可达的显出来；离线节点留下的过期线停在它上面才画。
+ * 颜色之外总有线型：直连实线，经 relay 紫色实线，过期的灰色虚线，不可达红色点线。
+ *
+ * 选中一个节点时只画它的线。选中一对时只画它走的路，A → B 是粗实线，B → A 是粗虚线，都带箭头。
+ * 有连接的线上两个方向各跑一个小光点；选中一对时只沿方向跑。卡片可以拖开，换了节点的集合才回到原位。
  */
-export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps) {
+export function TopologyGraph({
+  shape: whole,
+  rtt,
+  looks,
+  onPick,
+  regions,
+  openRegion,
+  onRegion,
+  grouped,
+  onGrouped,
+}: TopologyGraphProps) {
   // 点和线上的文字（读屏的说明、线上的延迟）算好存着，换语言时要重新算。
   const locale = useLocale()
   const colors = useLineColors()
-  const signature = layoutSignature(shape)
-  const focused = shape.involved.size > 0
-  const name = (id: string) => shape.points.find((point) => point.id === id)?.node.name ?? id
+  const shape = useMemo(
+    () => (grouped === true ? groupByRegion(whole, regions) : ungrouped(whole)),
+    [grouped, whole, regions],
+  )
+  const lines = lineCount(shape)
+  const busy = isBusy(lines)
+  const signature = layoutSignature([...shape.points, ...shape.regions])
+  // 选中了一对：只画它的路，不管悬停。
+  const focused = shape.focus?.kind === 'pair'
+  const dimmed = (id: string, spot: Spot | null) =>
+    (shape.focus !== null && !shape.involved.has(id)) || (spot !== null && !spot.nodes.has(id))
+  const name = (id: string) => {
+    const card = shape.regions.find((candidate) => candidate.id === id)
+    if (card !== undefined) return regionName(card.region.code, locale)
+    return whole.points.find((point) => point.id === id)?.node.name ?? id
+  }
+  const nodeName = (id: NodeId) => name(pointId(id))
   // 拖开的卡片停在哪里：只对这一套节点有效，节点的集合变了（重新排了）就作废。
   // `settled` 是松手时的位置：线上的字按它排，拖的时候字跟着线走、不重新排，免得乱跳。
   const [moved, setMoved] = useState<{
@@ -328,18 +550,32 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
   const settled = moved.signature === signature ? moved.settled : NO_MOVES
 
   // 鼠标停在一个节点或者一条线上：它和跟它有关的亮着，别的淡下去。选中了一对时不管悬停（那一对已经亮着了）。
+  // 数据更新之后它可能不在了（节点删了、换了地区，路变了）：元素不见了浏览器不报"移开"，不清掉的话别的一直暗着。
   const [hover, setHover] = useState<Hover | null>(null)
+  const targets =
+    hover?.kind === 'node' ? [shape.points, shape.regions] : [shape.links, shape.unreachable, shape.bundles]
+  if (hover !== null && !targets.some((items) => items.some(({ id }) => id === hover.id))) setHover(null)
   const spot = useMemo(() => (focused || hover === null ? null : spotlight(shape, hover)), [shape, focused, hover])
 
-  const nodes = useMemo<TopoFlowNode[]>(
-    () =>
-      shape.points.map((point, order) => ({
+  const nodes = useMemo<GraphNode[]>(
+    () => [
+      ...shape.regions.map((card, order): RegionFlowNode => ({
+        id: card.id,
+        type: 'region',
+        position: dragged[card.id] ?? { x: card.x - card.width / 2, y: card.y - card.height / 2 },
+        data: { card, dimmed: dimmed(card.id, spot), open: card.id === openRegion, order },
+        measured: { width: card.width, height: card.height },
+        ariaLabel: regionLabel(card, locale),
+        draggable: true,
+        connectable: false,
+      })),
+      ...shape.points.map((point, order): TopoFlowNode => ({
         id: point.id,
         type: 'topo',
         position: dragged[point.id] ?? { x: point.x - point.width / 2, y: point.y - point.height / 2 },
         data: {
           point,
-          dimmed: (focused && !shape.involved.has(point.id)) || (spot !== null && !spot.nodes.has(point.id)),
+          dimmed: dimmed(point.id, spot),
           look: looks.get(point.node.id) ?? null,
           order,
         },
@@ -349,34 +585,39 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
         draggable: true,
         connectable: false,
       })),
+    ],
+    // dimmed 只读 shape 和 spot。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [shape, focused, locale, looks, dragged, spot],
+    [shape, locale, looks, dragged, spot, openRegion],
   )
 
   // 线上的字按松手时卡片的位置排（拖的时候字跟着线走、不重新排）。
   const cards = useMemo(() => {
-    const at = new Map(shape.points.map((point) => [point.id, point]))
+    const solid = [...shape.points, ...shape.regions]
+    const at = new Map(solid.map((box) => [box.id, box]))
     const rect: RectOf = (id) => {
       const point = at.get(id)
       if (point === undefined) return null
       const position = settled[id] ?? { x: point.x - point.width / 2, y: point.y - point.height / 2 }
       return { ...position, width: point.width, height: point.height }
     }
-    return { rect, all: shape.points.map((point) => rect(point.id)).filter((card): card is Rect => card !== null) }
+    return { rect, all: solid.map((box) => rect(box.id)).filter((card): card is Rect => card !== null) }
   }, [shape, settled])
-  // 右下角的开关：线上写不写字，记在浏览器里。关了之后悬停时亮着的线照样写全。
-  const [latency, setLatency] = useState(() => readStored('topology.latency', true, isBoolean))
+  // 右下角的开关：线上写不写字，记在浏览器里；没有拨过时线不多才写，选中了一对时只有那一对的路上有字，总是写。
+  // 不写的时候，悬停时亮着的线照样写全。
+  const [wanted, setLatency] = useState(() => readStored<boolean | null>('topology.latency', null, isChoice))
+  const latency = wanted ?? (focused || !busy)
   const toggleLatency = (on: boolean) => {
     setLatency(on)
     writeStored('topology.latency', on)
   }
   // 选中一对时只有那一对的路上写字（全程的延迟）。
-  const labels: LabelMode = focused || !latency ? 'none' : labelMode(shape.links.length)
+  const labels: LabelMode = focused ? 'none' : labelMode(lines, wanted)
 
   const laid = useMemo<LineFlowEdge[]>(() => {
-    const flows = shape.links.length <= FLOW_UP_TO
+    const flows = lines <= FLOW_UP_TO
     // 光点跑一趟多久按排好时的线长算，拖动卡片时不跟着变：一变，正在跑的点就跳到别处、忽明忽暗。
-    const at = new Map(shape.points.map((point) => [point.id, point]))
+    const at = new Map([...shape.points, ...shape.regions].map((box) => [box.id, box]))
     const lengthOf = (source: string, target: string) => {
       const a = at.get(source)
       const b = at.get(target)
@@ -393,6 +634,8 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
         type: 'line',
         source,
         target,
+        // 离线节点留下的过期线平时不画，停在它的一端上时才出来。
+        hidden: link.leftover,
         data: {
           index: link.index,
           siblings: link.siblings,
@@ -403,7 +646,7 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
           strong: false,
           bend: link.bend,
           onHover: (on: boolean) => setHover(on ? { kind: 'link', id: link.id } : null),
-          flow: flows && !focused && !link.stale && !quiet ? (oneWay ? 'forward' : 'both') : undefined,
+          flow: flows && !link.stale && !quiet ? (oneWay ? 'forward' : 'both') : undefined,
           length: lengthOf(link.source, link.target),
         },
         markerEnd: oneWay ? { type: MarkerType.ArrowClosed, color, width: 12, height: 12 } : undefined,
@@ -411,10 +654,44 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
           stroke: color,
           strokeWidth: 1.6,
           strokeDasharray: link.stale ? '5 4' : link.kind === 'lane' ? LANE_DASH : undefined,
-          opacity: focused ? 0.15 : 0.9,
+          // 线多时都调淡，直连的更淡：那是常态，要看的是经中继的。
+          opacity: !busy ? 0.9 : link.kind === 'direct' ? 0.3 : 0.55,
         },
         focusable: false,
         ariaLabel: g.linkLabel({ a: name(source), b: name(target), what: linkDescription(link, name) }),
+      }
+    })
+    const bundles: LineFlowEdge[] = shape.bundles.map((bundle) => {
+      const kind = bundleKind(bundle.summary)
+      return {
+        id: bundle.id,
+        type: 'line',
+        source: bundle.source,
+        target: bundle.target,
+        data: {
+          index: 0,
+          siblings: 1,
+          label: null,
+          parts: labels === 'none' ? undefined : bundleParts(bundle),
+          tip: <BundleTip bundle={bundle} name={name} nodeName={nodeName} />,
+          strong: false,
+          bend: bundle.bend,
+          onHover: (on: boolean) => setHover(on ? { kind: 'link', id: bundle.id } : null),
+          flow: flows && (kind === 'direct' || kind === 'relay') ? 'both' : undefined,
+          length: lengthOf(bundle.source, bundle.target),
+        },
+        style: {
+          stroke: colors[kind],
+          strokeWidth: bundleWidth(bundle.pairs.length),
+          strokeDasharray: kind === 'stale' ? '5 4' : kind === 'none' ? '2 4' : undefined,
+          opacity: 0.9,
+        },
+        focusable: false,
+        ariaLabel: g.linkLabel({
+          a: name(bundle.source),
+          b: name(bundle.target),
+          what: bundleFacts(bundle).join(t.routes.factSeparator),
+        }),
       }
     })
     const none: LineFlowEdge[] = shape.unreachable.map((pair) => ({
@@ -427,7 +704,7 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
         stroke: pair.stale ? colors.stale : colors.none,
         strokeWidth: 1.4,
         strokeDasharray: '2 4',
-        opacity: focused ? 0.15 : 0.85,
+        opacity: 0.85,
       },
       focusable: false,
       ariaLabel: g.linkLabel({ a: name(pair.source), b: name(pair.target), what: g.linkUnreachable }),
@@ -459,10 +736,10 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
         focusable: false,
       }
     })
-    return placeOnLines([...base, ...none, ...highlight], cards.rect, cards.all)
-    // name 只读 shape.points；语言变了线上的说明要换。
+    return placeOnLines([...bundles, ...base, ...none, ...highlight], cards.rect, cards.all)
+    // name 只读 shape 和 whole；语言变了线上的说明要换。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shape, focused, labels, latency, rtt.forward, rtt.reverse, locale, colors, cards])
+  }, [shape, focused, busy, labels, latency, rtt.forward, rtt.reverse, locale, colors, cards])
 
   // 悬停时：亮着的线粗一点、字和光点照常（光点快一些），别的线淡下去、不写字、不跑光点；亮着的画在最上面。
   // 平时没写全时（线多只写延迟，或者关了延迟），亮着的线写全。停在节点上时亮着的几条重新排开（别的线不写字了，地方够）；
@@ -471,12 +748,15 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
     if (spot === null) return laid
     const lit = (edge: LineFlowEdge) => spot.links.has(edge.id)
     const links = new Map(shape.links.map((link) => [link.id, link]))
+    const bundles = new Map(shape.bundles.map((bundle) => [bundle.id, bundle]))
     const shown = [...laid.filter((edge) => !lit(edge)), ...laid.filter(lit)].map((edge): LineFlowEdge => {
       const on = lit(edge)
       const width = Number(edge.style?.strokeWidth ?? 1.6)
       const link = links.get(edge.id)
+      const bundle = bundles.get(edge.id)
       return {
         ...edge,
+        hidden: on ? false : edge.hidden,
         style: { ...edge.style, opacity: on ? 1 : 0.08, strokeWidth: on ? width + 1 : width },
         data:
           edge.data === undefined
@@ -485,7 +765,14 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
               ? {
                   ...edge.data,
                   strong: true,
-                  parts: labels !== 'full' && link !== undefined ? linkParts(link, name) : edge.data.parts,
+                  parts:
+                    labels === 'full'
+                      ? edge.data.parts
+                      : link !== undefined
+                        ? linkParts(link, name)
+                        : bundle !== undefined
+                          ? bundleParts(bundle)
+                          : edge.data.parts,
                 }
               : { ...edge.data, label: null, parts: undefined, tip: undefined, flow: undefined },
       }
@@ -501,12 +788,16 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
     const now = performance.now()
     if (last.current.id === id && now - last.current.at < 300) return
     last.current = { id, at: now }
+    if (shape.regions.some((card) => card.id === id)) {
+      onRegion(id === openRegion ? null : id)
+      return
+    }
     const point = shape.points.find((candidate) => candidate.id === id)
     if (point !== undefined) onPick(point.node.id)
   }
 
   return (
-    <GraphCanvas<TopoFlowNode, LineFlowEdge>
+    <GraphCanvas<GraphNode, LineFlowEdge>
       key={signature}
       label={g.canvas}
       nodes={nodes}
@@ -538,25 +829,25 @@ export function TopologyGraph({ shape, rtt, looks, onPick }: TopologyGraphProps)
         }
       }}
     >
-      <Panel position="bottom-right">
-        {/* 和左上角缩放的按钮一个样子：28 像素高、一圈细边；开着时图标和字是主色。 */}
-        <label
-          className={cn(
-            'flex h-7 cursor-pointer items-center gap-1.5 rounded-md bg-card pr-1.5 pl-2 text-xs font-medium shadow-[0_0_0_1px_var(--border)] transition-colors select-none hover:bg-muted',
-            latency ? 'text-foreground' : 'text-muted-foreground',
-          )}
-        >
-          <Timer className={cn('size-3.5 transition-colors', latency && 'text-primary')} aria-hidden />
-          <span aria-hidden>{g.showLatency}</span>
-          <Switch
-            size="sm"
-            checked={latency}
-            onCheckedChange={toggleLatency}
-            aria-label={g.showLatencyLabel}
-            className="ml-0.5"
-            data-testid="topology-latency"
+      <Panel position="bottom-right" className="flex flex-wrap justify-end gap-2">
+        {grouped !== null ? (
+          <CanvasSwitch
+            icon={<Globe2 aria-hidden />}
+            text={g.showRegions}
+            label={g.showRegionsLabel}
+            checked={grouped}
+            onChange={onGrouped}
+            testId="topology-regions"
           />
-        </label>
+        ) : null}
+        <CanvasSwitch
+          icon={<Timer aria-hidden />}
+          text={g.showLatency}
+          label={g.showLatencyLabel}
+          checked={latency}
+          onChange={toggleLatency}
+          testId="topology-latency"
+        />
       </Panel>
     </GraphCanvas>
   )
@@ -567,4 +858,13 @@ function nodeLabel(name: string, relay: boolean, online: boolean): string {
   const g = t.topology
   if (relay) return online ? g.relayLabelOnline({ name }) : g.relayLabelOffline({ name })
   return online ? g.nodeLabelOnline({ name }) : g.nodeLabelOffline({ name })
+}
+
+function regionLabel(card: RegionBox, locale: string): string {
+  return t.topology.regionLabel({
+    name: regionName(card.region.code, locale),
+    total: card.region.nodes.length,
+    online: card.online,
+    unreachable: card.inside?.unreachable ?? 0,
+  })
 }

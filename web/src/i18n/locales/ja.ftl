@@ -1811,6 +1811,7 @@ topology-title = トポロジー
 topology-subtitle = ノード間で実際に使われている経路：直接接続か中継経由か
 topology-viewLabel = ビュー
 topology-viewGraph = リアルタイムグラフ
+topology-viewGlobe = 地球儀
 topology-viewMatrix = ルートマトリクス
 topology-viewBackbone = バックボーン
 topology-pickA = ノード A
@@ -1864,6 +1865,23 @@ topology-legendNone = 到達不可
 topology-legendForward = A → B
 topology-legendReverse = B → A
 topology-legendOffline = オフラインのノード
+topology-legendLeftover = 古い情報（オフラインのノードはホバー時に表示）
+topology-showRegions = 地域別
+topology-showRegionsLabel = 国・地域ごとにノードをまとめる
+topology-regionUnknown = 地域不明
+topology-regionOnline = { $online }/{ $total } オンライン
+topology-regionInside = グループ内 { $ms } ms
+topology-regionLabel =
+    { $unreachable ->
+        [0] { $name }：ノード { $total } 台、オンライン { $online } 台。ノードを表示
+       *[other] { $name }：ノード { $total } 台、オンライン { $online } 台、到達不可 { $unreachable } 組。ノードを表示
+    }
+topology-regionClose = 閉じる
+topology-bundleUnreachable = 到達不可 { $n } 組
+topology-bundleTitle = { $a } ⇄ { $b }
+topology-bundleKinds = 直接 { $direct } 組、中継経由 { $relayed } 組
+topology-bundleMedian = 遅延の中央値 { $rtt }
+topology-bundleStale = { $n } 組のデータは古い情報です
 topology-panelTitle = 両方向
 topology-forward = { $a } → { $b }
 topology-legNoData = データなし
@@ -1902,6 +1920,22 @@ topology-backbone-unreachable = 到達不可
 topology-backbone-noLink = データなし
 topology-backbone-cell = { $rtt } ms、ジッター { $jitter } ms、パケットロス { $loss }
 topology-backbone-detail = ジッター { $jitter } ms · パケットロス { $loss }
+
+# topology-globe
+
+topology-globe-label = 地球儀。ドラッグまたは矢印キーで回転、プラスとマイナスで拡大・縮小
+topology-globe-zoomIn = 拡大
+topology-globe-zoomOut = 縮小
+topology-globe-reset = すべてのノードを表示
+topology-globe-clusterLabel = { $name }：ノード { $total } 台、オンライン { $online } 台
+topology-globe-placesMore = { $places } など
+topology-globe-inside = ここのノード間
+topology-globe-zoomHere = ここを拡大
+topology-globe-close = 閉じる
+topology-globe-lost = 位置不明：{ $names }
+topology-globe-source = 位置は出口 IP から推定しています。国・地域までです。
+topology-globe-noWebGl = このブラウザでは地球儀を表示できません
+topology-globe-noWebGlHint = WebGL が必要です。ライブ図または経路マトリクスをご利用ください
 
 ## path
 

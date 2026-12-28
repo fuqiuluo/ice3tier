@@ -1884,6 +1884,7 @@ topology-title = 拓扑
 topology-subtitle = 节点之间实际走的路：直连还是经中继
 topology-viewLabel = 视图
 topology-viewGraph = 实时图
+topology-viewGlobe = 地球
 topology-viewMatrix = 路由矩阵
 topology-viewBackbone = 骨干
 topology-pickA = 节点 A
@@ -1940,6 +1941,24 @@ topology-legendNone = 不可达
 topology-legendForward = A → B
 topology-legendReverse = B → A
 topology-legendOffline = 离线节点
+topology-legendLeftover = 过期（离线节点的，悬停时显示）
+# 按国家或地区合并：一个地区一张卡片，地区之间的线合成一条。线上写延迟的中位数和不可达的有几对，其余的在悬停的说明里。
+topology-showRegions = 按地区
+topology-showRegionsLabel = 按国家或地区合并节点
+topology-regionUnknown = 未知地区
+topology-regionOnline = { $online }/{ $total } 在线
+topology-regionInside = 组内 { $ms } ms
+topology-regionLabel =
+    { $unreachable ->
+        [0] { $name }：{ $total } 个节点，{ $online } 个在线。查看节点
+       *[other] { $name }：{ $total } 个节点，{ $online } 个在线，{ $unreachable } 对不可达。查看节点
+    }
+topology-regionClose = 关闭
+topology-bundleUnreachable = { $n } 对不可达
+topology-bundleTitle = { $a } ⇄ { $b }
+topology-bundleKinds = 直连 { $direct } 对，经中继 { $relayed } 对
+topology-bundleMedian = 延迟中位数 { $rtt }
+topology-bundleStale = { $n } 对的数据已过期
 # 选中一对之后的面板。
 topology-panelTitle = 两个方向
 topology-forward = { $a } → { $b }
@@ -1982,6 +2001,22 @@ topology-backbone-unreachable = 不可达
 topology-backbone-noLink = 没有数据
 topology-backbone-cell = { $rtt } ms，抖动 { $jitter } ms，丢包 { $loss }
 topology-backbone-detail = 抖动 { $jitter } ms · 丢包 { $loss }
+
+# topology-globe：地球视图。节点画在所在国家或地区的中心，离得近的合成一个点。
+
+topology-globe-label = 地球。拖动或按方向键转动，加号和减号缩放
+topology-globe-zoomIn = 放大
+topology-globe-zoomOut = 缩小
+topology-globe-reset = 回到全部节点
+topology-globe-clusterLabel = { $name }：{ $total } 个节点，{ $online } 个在线
+topology-globe-placesMore = { $places } 等
+topology-globe-inside = 这里的节点之间
+topology-globe-zoomHere = 放大看这里
+topology-globe-close = 关闭
+topology-globe-lost = 位置未知：{ $names }
+topology-globe-source = 位置按出口 IP 推算，只到国家或地区。
+topology-globe-noWebGl = 浏览器无法显示地球
+topology-globe-noWebGlHint = 需要 WebGL。可以改看实时图或路由矩阵
 
 ## path
 

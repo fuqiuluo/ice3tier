@@ -1905,6 +1905,7 @@ export interface Messages {
     subtitle: string
     viewLabel: string
     viewGraph: string
+    viewGlobe: string
     viewMatrix: string
     viewBackbone: string
     pickA: string
@@ -1958,6 +1959,19 @@ export interface Messages {
     legendForward: string
     legendReverse: string
     legendOffline: string
+    legendLeftover: string
+    showRegions: string
+    showRegionsLabel: string
+    regionUnknown: string
+    regionOnline: (args: { online: Arg; total: Arg }) => string
+    regionInside: (args: { ms: Arg }) => string
+    regionLabel: (args: { name: Arg; online: Arg; total: Arg; unreachable: Arg }) => string
+    regionClose: string
+    bundleUnreachable: (args: { n: Arg }) => string
+    bundleTitle: (args: { a: Arg; b: Arg }) => string
+    bundleKinds: (args: { direct: Arg; relayed: Arg }) => string
+    bundleMedian: (args: { rtt: Arg }) => string
+    bundleStale: (args: { n: Arg }) => string
     panelTitle: string
     forward: (args: { a: Arg; b: Arg }) => string
     legNoData: string
@@ -2001,6 +2015,21 @@ export interface Messages {
       noLink: string
       cell: (args: { jitter: Arg; loss: Arg; rtt: Arg }) => string
       detail: (args: { jitter: Arg; loss: Arg }) => string
+    }
+    globe: {
+      label: string
+      zoomIn: string
+      zoomOut: string
+      reset: string
+      clusterLabel: (args: { name: Arg; online: Arg; total: Arg }) => string
+      placesMore: (args: { places: Arg }) => string
+      inside: string
+      zoomHere: string
+      close: string
+      lost: (args: { names: Arg }) => string
+      source: string
+      noWebGl: string
+      noWebGlHint: string
     }
   }
   path: {
@@ -3035,6 +3064,14 @@ export const PARAMETERIZED: ReadonlySet<string> = new Set([
   'topology-tipLeg',
   'topology-tipProtocolRelay',
   'topology-tipLaneCounts',
+  'topology-regionOnline',
+  'topology-regionInside',
+  'topology-regionLabel',
+  'topology-bundleUnreachable',
+  'topology-bundleTitle',
+  'topology-bundleKinds',
+  'topology-bundleMedian',
+  'topology-bundleStale',
   'topology-forward',
   'topology-legStale',
   'topology-cellLabel',
@@ -3045,6 +3082,9 @@ export const PARAMETERIZED: ReadonlySet<string> = new Set([
   'topology-backbone-reportedBy',
   'topology-backbone-cell',
   'topology-backbone-detail',
+  'topology-globe-clusterLabel',
+  'topology-globe-placesMore',
+  'topology-globe-lost',
   'path-queried',
   'path-forward',
   'path-age',

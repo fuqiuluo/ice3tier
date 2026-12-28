@@ -6,6 +6,9 @@ export const NARROW_SCREEN = '(max-width: 767.98px)'
 /** 没有悬停的设备（手机、平板的触屏）：悬停才出现的东西要换一种办法给出来。 */
 export const NO_HOVER = '(hover: none)'
 
+/** 系统里关了动画。样式里用 `motion-safe:`、`motion-reduce:`；脚本画的动画（地球转过去）看它。 */
+export const REDUCED_MOTION = '(prefers-reduced-motion: reduce)'
+
 /** 现在这一刻成不成立，不订阅。事件处理里用。 */
 export function matchesMedia(query: string): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia(query).matches
