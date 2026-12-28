@@ -91,6 +91,42 @@ describe('中继页的卡片', () => {
     expect(rows[1]).toHaveTextContent(d.relayVia({ path: 'tokyo → hk' }))
   })
 
+  it('和拓扑一个口径：一个方向过期时延迟写没过期的，不标过期；两个方向都过期才标', async () => {
+    const old = { stale: true, age_secs: 600 }
+    const entries = [
+      { ...cell(2, 3, via([1]), 40), ...old },
+      cell(3, 2, via([1]), 90),
+      { ...cell(4, 3, via([1]), 60), ...old },
+      // 重连之前经 hk，现在直连：不再是 hk 在替它们转。
+      { ...cell(2, 4, via([1]), 10), ...old },
+      cell(4, 2, { via: 'direct', addr: '198.51.100.4:20330' }, 9),
+    ]
+    fakeApi({ 'GET /networks/1/routes': { ...MATRIX, entries } })
+    renderWithApp(<RelayPairsCard network={NETWORK} relay={1} relayName="hk" />)
+    const list = await screen.findByRole('list', { name: d.relayPairsTitle({ name: 'hk' }) })
+    const rows = within(list).getAllByRole('listitem')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toHaveTextContent('pc')
+    expect(rows[0]).toHaveTextContent(t.routes.stale)
+    expect(rows[1]).toHaveTextContent('⇄')
+    expect(rows[1]).toHaveTextContent(t.common.ms({ n: 90 }))
+    expect(rows[1]).not.toHaveTextContent(t.routes.stale)
+  })
+
+  it('两个方向经的中继不一样：路和延迟出自同一个方向，谁在前面不跟着延迟换', async () => {
+    const there = cell(2, 3, via([1]), 180)
+    const back = cell(3, 2, via([1, 9]), 60)
+    fakeApi({ 'GET /networks/1/routes': { ...MATRIX, entries: [there, back] } })
+    renderWithApp(<RelayPairsCard network={NETWORK} relay={1} relayName="hk" />)
+    const row = within(await screen.findByRole('list', { name: d.relayPairsTitle({ name: 'hk' }) })).getByRole(
+      'listitem',
+    )
+    expect(row).toHaveTextContent(t.common.ms({ n: 60 }))
+    // nas → laptop 是先经 hk 再经 tokyo；从 laptop 数起就倒过来。
+    expect(row).toHaveTextContent(d.relayVia({ path: 'tokyo → hk' }))
+    expect(row).toHaveTextContent(`${t.common.online}laptop⇄${t.common.online}nas`)
+  })
+
   it('到其他中继：延迟、抖动、丢包，连不上的写出来', async () => {
     fakeApi({ 'GET /networks/1/backbone': BACKBONE, 'GET /networks/1/nodes': [makeNode(1, 'hk')] })
     renderWithApp(<RelayLinksCard network={NETWORK} relay={1} />)
