@@ -14,6 +14,7 @@ import {
   type RelayInput,
   type RelaySettings,
   type RelayState,
+  type RouteMatrix,
 } from '@/api/types'
 import { Flag } from '@/components/flag'
 import { NodeLink } from '@/components/node'
@@ -29,6 +30,7 @@ import { relayAddresses } from '@/lib/relay'
 import { cn } from '@/lib/utils'
 import { parseOptionalPositiveInt } from '@/lib/validate'
 import { networkPath } from '@/pages/networks/context'
+import { fastest, pairStates, touches } from '@/topology/pairs'
 import { formatPermille } from '@/topology/route'
 
 /*
@@ -219,30 +221,30 @@ interface PairRow {
 }
 
 /**
- * 路由矩阵里经这个中继的格子，两个方向都经它的合成一行。一端就是这个中继自己的不算：
+ * 经这个中继的节点对，按那一对现在的状态（`topology/pairs.ts`，和拓扑一个口径）。一端就是这个中继自己的不算：
  * 那是别人连到它，不是它在替别人转。
  */
-function pairRows(entries: readonly MatrixEntry[], relay: NodeId): PairRow[] {
-  const rows: PairRow[] = []
-  for (const entry of entries) {
-    if (entry.route.via !== 'relay' || !entry.route.relays.includes(relay)) continue
-    if (entry.from === relay || entry.to === relay) continue
-    const reverse = rows.find((row) => row.from === entry.to && row.to === entry.from)
-    if (reverse !== undefined) {
-      reverse.both = true
-      reverse.stale = reverse.stale || entry.stale
-      continue
-    }
-    rows.push({
-      key: `${entry.from}-${entry.to}`,
-      from: entry.from,
-      to: entry.to,
-      both: false,
-      relays: entry.route.relays,
-      rtt: entry.rtt_ms,
-      stale: entry.stale,
-    })
-  }
+function pairRows(matrix: RouteMatrix, relay: NodeId): PairRow[] {
+  const passes = (entry: MatrixEntry | null) =>
+    entry !== null && entry.route.via === 'relay' && entry.route.relays.includes(relay)
+  const rows = [...pairStates(matrix).values()].flatMap((pair): PairRow[] => {
+    const entry = fastest(pair.counted.filter(passes))
+    if (entry?.route.via !== 'relay' || touches(pair, relay)) return []
+    // 两个方向都经它时按编号排，不跟着哪个方向更快换来换去；经过的中继从左边那个节点数起。
+    const both = passes(pair.forward) && passes(pair.reverse)
+    const flipped = both && entry.from !== pair.a
+    return [
+      {
+        key: pair.key,
+        from: flipped ? entry.to : entry.from,
+        to: flipped ? entry.from : entry.to,
+        both,
+        relays: flipped ? [...entry.route.relays].reverse() : entry.route.relays,
+        rtt: entry.rtt_ms,
+        stale: pair.stale,
+      },
+    ]
+  })
   return rows.sort((x, y) => (x.rtt ?? Infinity) - (y.rtt ?? Infinity))
 }
 
@@ -270,7 +272,7 @@ function NamedText({ text, name }: { text: (name: string) => string; name: strin
 export function RelayPairsCard({ network, relay, relayName }: { network: Network; relay: NodeId; relayName: string }) {
   const matrix = useQuery(q.matrix(network.id))
   const names = matrix.data?.nodes ?? []
-  const rows = pairRows(matrix.data?.entries ?? [], relay)
+  const rows = matrix.data === undefined ? [] : pairRows(matrix.data, relay)
   const name = (id: NodeId) => names.find((node) => node.id === id)?.name ?? `#${id}`
   const online = (id: NodeId) => names.find((node) => node.id === id)?.online
 
