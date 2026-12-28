@@ -35,6 +35,7 @@ const node = (id: number, name: string): MatrixNode => ({ id, name, virtual_ip: 
 const place = (id: number, at: { lat: number; lon: number }): Place => ({
   ...at,
   node: node(id, `n${id}`),
+  city: null,
   country: 'ZZ',
 })
 const looking = (at: { lat: number; lon: number }, scale = 1): View => ({ ...facing(at), scale })

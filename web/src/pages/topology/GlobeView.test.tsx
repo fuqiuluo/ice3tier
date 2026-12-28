@@ -234,6 +234,29 @@ describe('地球视图', () => {
     await waitFor(() => expect(cobe.last.scale).toBeCloseTo(before))
   })
 
+  it('有城市级的位置时画在城市里、写城市的名字：一个国家里的几个城市分得开，没有位置的还在国家的中心', async () => {
+    const user = userEvent.setup()
+    const inUs = (lat: number, lon: number, city: string | null) => ({ ...look('US'), location: { lat, lon, city } })
+    show(
+      new Map([
+        ...LOOKS,
+        [1, inUs(34, -118, 'Los Angeles')],
+        [2, inUs(40.7, -74, 'New York')],
+        [5, { country: null, platform: 'linux-x86_64', location: { lat: 33, lon: -117, city: null } }],
+      ]),
+    )
+    // 洛杉矶和没有城市名、也不知道国家的那一个挨着，合成一个点。
+    const label = w.clusterLabel({
+      name: ['Los Angeles', g.regionUnknown].sort((a, b) => a.localeCompare(b)).join(' · '),
+      total: 2,
+      online: 2,
+    })
+    await user.click(await screen.findByLabelText(label))
+    expect(within(screen.getByTestId('globe-card')).getByText(w.zoomHere)).toBeInTheDocument()
+    expect(screen.getByLabelText(w.clusterLabel({ name: 'la2', total: 1, online: 1 }))).toBeInTheDocument()
+    expect(screen.getByLabelText(LOW_COUNTRIES())).toBeInTheDocument()
+  })
+
   it('选中一对时只画它走的路；停在一个点上时，不连着它的弧线淡下去', async () => {
     show(new Map([...LOOKS, [5, look('SG')]]), { a: 2, b: 3 })
     // 经中继的画成虚线：一条弧线是好几截，两头都是那两个点。

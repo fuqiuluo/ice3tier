@@ -82,7 +82,9 @@ export function dragged(view: View, dx: number, dy: number, size: Size): View {
 /** 地球上的一个节点。 */
 export interface Place extends LatLon {
   node: MatrixNode
-  country: string
+  /** 城市的名字；只知道国家、画在国家中心的是 `null`。 */
+  city: string | null
+  country: string | null
 }
 
 /** 画成一个点的几个节点。 */
@@ -101,7 +103,7 @@ function dot(a: Vector, b: Vector): number {
  */
 export function clusterPlaces(places: readonly Place[], angle: number): Cluster[] {
   const spots = new Map<string, { places: Place[]; sum: Vector; at: Vector }>()
-  // 同一个坐标的（都画在国家的中心）先合起来，后面要比的就少了。
+  // 同一个坐标的（同一个城市、同一个国家的中心）先合起来，后面要比的就少了。
   for (const place of places) {
     const key = `${place.lat},${place.lon}`
     const vector = vectorOf(place)

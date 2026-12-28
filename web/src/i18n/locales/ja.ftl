@@ -1528,6 +1528,8 @@ settings-log-actions-update_failure = ノード更新に失敗
 settings-log-actions-update_resume = 自動更新を再開
 settings-log-actions-update_force = ノードを今すぐ更新
 settings-log-actions-update_force_all = すべてのノードを今すぐ更新
+settings-log-actions-geo_install = 都市データベースのインストール
+settings-log-actions-geo_remove = 都市データベースの削除
 settings-log-sentences-mcpTokenCreate = MCP トークン #{ $id }（{ $name }）を発行：権限 { $scopes }、ネットワーク { $network } のみ
 settings-log-sentences-mcpTokenCreateAnyNetwork = MCP トークン #{ $id }（{ $name }）を発行：権限 { $scopes }、すべてのネットワーク
 settings-log-sentences-mcpTokenRevoke = MCP トークン #{ $id }（{ $name }）を取り消し
@@ -1549,6 +1551,25 @@ settings-about-offline = controller がオフラインのとき
 settings-about-offlineBody = 接続済みのノードは通常どおり動作しますが、ノードの追加や設定の変更はできません
 settings-about-geoip = IP アドレスデータベース
 settings-about-geoipSource = IP Geolocation by DB-IP
+settings-about-city-label = 都市データベース
+settings-about-city-none = 未インストール。ノードの位置は国・地域までです
+settings-about-city-installed = { $kind }、{ $date } 版、{ $size }
+settings-about-city-installedManual = { $kind }、{ $date } 版、{ $size }、手動で配置
+settings-about-city-unused = ダウンロードした { $date } 版は古いため使用していません
+settings-about-city-hint = トポロジーの地球儀で使います。controller が db-ip.com からダウンロードします（約 60 MB、展開後は約 120 MB）
+settings-about-city-download = ダウンロードしてインストール
+settings-about-city-update = 更新
+settings-about-city-remove = 削除
+settings-about-city-removed = ダウンロードした都市データベースを削除しました
+settings-about-city-removeTitle = 都市データベースを削除しますか？
+settings-about-city-removeBody = ダウンロードしたファイルだけを削除します。あとで再ダウンロードできます。ノードの位置は国・地域までに戻ります。手動で配置した都市データベースがあれば、それを使います。
+settings-about-city-removeConfirm = データベースを削除
+settings-about-city-downloading = ダウンロード中、{ $received } 受信済み
+settings-about-city-downloadingOf = ダウンロード中 { $received } / { $total }
+settings-about-city-failure-fetch = ダウンロードに失敗しました
+settings-about-city-failure-invalid = ダウンロードしたファイルは都市データベースとして使えません
+settings-about-city-failure-storage = データディレクトリに書き込めません
+settings-about-city-failure-unknown = インストールに失敗しました
 
 ## updates
 
@@ -1934,6 +1955,8 @@ topology-globe-zoomHere = ここを拡大
 topology-globe-close = 閉じる
 topology-globe-lost = 位置不明：{ $names }
 topology-globe-source = 位置は出口 IP から推定しています。国・地域までです。
+topology-globe-sourceCity = 位置は出口 IP から推定しています。おおよそ都市までです。
+topology-globe-install = 都市データベースをインストール
 topology-globe-noWebGl = このブラウザでは地球儀を表示できません
 topology-globe-noWebGlHint = WebGL が必要です。ライブ図または経路マトリクスをご利用ください
 

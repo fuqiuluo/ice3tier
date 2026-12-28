@@ -1752,6 +1752,8 @@ settings-log-actions-update_failure = Node update failed
 settings-log-actions-update_resume = Updates resumed
 settings-log-actions-update_force = Node update ordered
 settings-log-actions-update_force_all = Update of all nodes ordered
+settings-log-actions-geo_install = Install city database
+settings-log-actions-geo_remove = Remove city database
 settings-log-sentences-mcpTokenCreate = MCP token #{ $id } issued ({ $name }), scopes { $scopes }, network { $network } only
 settings-log-sentences-mcpTokenCreateAnyNetwork = MCP token #{ $id } issued ({ $name }), scopes { $scopes }, any network
 settings-log-sentences-mcpTokenRevoke = MCP token #{ $id } revoked ({ $name })
@@ -1788,6 +1790,25 @@ settings-about-offline = If the controller is offline
 settings-about-offlineBody = Connected nodes keep working; nodes cannot join and settings cannot change
 settings-about-geoip = IP database
 settings-about-geoipSource = IP Geolocation by DB-IP
+settings-about-city-label = City database
+settings-about-city-none = Not installed; nodes are located by country only
+settings-about-city-installed = { $kind }, built { $date }, { $size }
+settings-about-city-installedManual = { $kind }, built { $date }, { $size }, added by hand
+settings-about-city-unused = The downloaded one, built { $date }, is older and not in use
+settings-about-city-hint = Used by the globe in Topology. The controller downloads it from db-ip.com: about 60 MB, 120 MB on disk
+settings-about-city-download = Download and install
+settings-about-city-update = Update
+settings-about-city-remove = Remove
+settings-about-city-removed = Downloaded city database removed
+settings-about-city-removeTitle = Remove the city database?
+settings-about-city-removeBody = Only the downloaded file is removed, and you can download it again. Nodes are then located by country only, or by a city database you added by hand.
+settings-about-city-removeConfirm = Remove database
+settings-about-city-downloading = Downloading, { $received } received
+settings-about-city-downloadingOf = Downloading { $received } of { $total }
+settings-about-city-failure-fetch = Download failed
+settings-about-city-failure-invalid = The downloaded file is not a usable city database
+settings-about-city-failure-storage = Couldn't write to the data directory
+settings-about-city-failure-unknown = Installation failed
 
 ## updates
 
@@ -2204,6 +2225,8 @@ topology-globe-zoomHere = Zoom in here
 topology-globe-close = Close
 topology-globe-lost = Unknown location: { $names }
 topology-globe-source = Locations are derived from exit IP addresses, down to the country or region.
+topology-globe-sourceCity = Locations are derived from exit IP addresses, roughly down to the city.
+topology-globe-install = Install the city database
 topology-globe-noWebGl = This browser can't show the globe
 topology-globe-noWebGlHint = It needs WebGL. Use the live graph or the route matrix instead
 

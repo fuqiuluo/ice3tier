@@ -136,6 +136,8 @@ export const LOG_ACTIONS: readonly string[] = [
   'update.resume',
   'update.force',
   'update.force_all',
+  'geo.install',
+  'geo.remove',
 ]
 
 /**
