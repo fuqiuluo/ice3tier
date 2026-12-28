@@ -118,6 +118,13 @@ export function formatUtcDay(at: Timestamp): string {
   return dateFormat('utcDay', { timeZone: 'UTC', month: 'short', day: 'numeric' }).format(new Date(at * 1000))
 }
 
+/** 按 UTC 写的日期，带年份。给地址库的版本用：它按月出，月初生成的那一份在 UTC 以西的时区会显示成上个月的。 */
+export function formatUtcDate(at: Timestamp): string {
+  return dateFormat('utcDate', { timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric' }).format(
+    new Date(at * 1000),
+  )
+}
+
 export function nowSeconds(): Timestamp {
   return Math.floor(Date.now() / 1000)
 }

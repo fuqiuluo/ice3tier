@@ -1576,6 +1576,8 @@ settings-log-actions-update_failure = 节点更新失败
 settings-log-actions-update_resume = 恢复自动更新
 settings-log-actions-update_force = 立即更新节点
 settings-log-actions-update_force_all = 立即更新全部节点
+settings-log-actions-geo_install = 安装城市级地址库
+settings-log-actions-geo_remove = 删除城市级地址库
 
 # settings-log-sentences：只用操作和它的参数就写得出整句话的几种操作（MCP 令牌的）。不限网络的令牌用 …AnyNetwork 那一条。
 
@@ -1600,6 +1602,26 @@ settings-about-offline = controller 离线时
 settings-about-offlineBody = 已连接的节点照常工作；无法添加节点或修改配置
 settings-about-geoip = IP 地址库
 settings-about-geoipSource = IP Geolocation by DB-IP
+# 可选的城市级地址库：下载到 controller 的数据目录。
+settings-about-city-label = 城市级地址库
+settings-about-city-none = 未安装，节点位置只到国家或地区
+settings-about-city-installed = { $kind }，{ $date } 版，{ $size }
+settings-about-city-installedManual = { $kind }，{ $date } 版，{ $size }，手工放入
+settings-about-city-unused = 下载的 { $date } 版较旧，未使用
+settings-about-city-hint = 用于拓扑的地球视图。由 controller 从 db-ip.com 下载，约 60 MB，解压后约 120 MB
+settings-about-city-download = 下载并安装
+settings-about-city-update = 更新
+settings-about-city-remove = 删除
+settings-about-city-removed = 下载的城市级地址库已删除
+settings-about-city-removeTitle = 删除城市级地址库？
+settings-about-city-removeBody = 只删除下载的文件，可以重新下载。节点的位置退回到国家或地区；如果手工放入过城市级地址库，改用手工放入的。
+settings-about-city-removeConfirm = 删除地址库
+settings-about-city-downloading = 正在下载，已收到 { $received }
+settings-about-city-downloadingOf = 正在下载 { $received } / { $total }
+settings-about-city-failure-fetch = 下载失败
+settings-about-city-failure-invalid = 下载的文件不是可用的城市级地址库
+settings-about-city-failure-storage = 无法写入数据目录
+settings-about-city-failure-unknown = 安装失败
 
 ## updates
 
@@ -2002,7 +2024,7 @@ topology-backbone-noLink = 没有数据
 topology-backbone-cell = { $rtt } ms，抖动 { $jitter } ms，丢包 { $loss }
 topology-backbone-detail = 抖动 { $jitter } ms · 丢包 { $loss }
 
-# topology-globe：地球视图。节点画在所在国家或地区的中心，离得近的合成一个点。
+# topology-globe：地球视图。节点画在大致的位置，只知道国家或地区的画在它的中心，离得近的合成一个点。
 
 topology-globe-label = 地球。拖动或按方向键转动，加号和减号缩放
 topology-globe-zoomIn = 放大
@@ -2015,6 +2037,8 @@ topology-globe-zoomHere = 放大看这里
 topology-globe-close = 关闭
 topology-globe-lost = 位置未知：{ $names }
 topology-globe-source = 位置按出口 IP 推算，只到国家或地区。
+topology-globe-sourceCity = 位置按出口 IP 推算，大致到城市。
+topology-globe-install = 安装城市级地址库
 topology-globe-noWebGl = 浏览器无法显示地球
 topology-globe-noWebGlHint = 需要 WebGL。可以改看实时图或路由矩阵
 

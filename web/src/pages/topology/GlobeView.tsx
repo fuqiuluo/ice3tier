@@ -105,7 +105,7 @@ function clusterName(cluster: Cluster, locale: string): string {
   if (cluster.places.length === 1 && only !== undefined) return only.node.name
   const counts = new Map<string, number>()
   for (const place of cluster.places) {
-    const name = countryName(place.country, locale)
+    const name = place.city ?? (place.country === null ? g.regionUnknown : countryName(place.country, locale))
     counts.set(name, (counts.get(name) ?? 0) + 1)
   }
   const names = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name]) => name)
@@ -124,7 +124,7 @@ interface GlobeViewProps {
 }
 
 /**
- * 地球视图：节点画在所在国家或地区的中心，离得近的合成一个点，点和点之间的线合成一条弧线。
+ * 地球视图：节点画在大致的位置（只知道国家或地区时画在它的中心），离得近的合成一个点，点和点之间的线合成一条弧线。
  *
  * 拖动转动，按钮、双指、按着 Ctrl 滚轮缩放（光滚轮滚的是页面，和实时图一样），焦点在球上时方向键也能转。
  * 停在一个点上只亮它的线；点开是里面的节点和到别处的线，点节点选 A、B。选中一个节点时只画它的线，选中一对时只画它走的路。
@@ -152,10 +152,10 @@ function GlobeCanvas({ shape, looks, onPick, size }: GlobeViewProps & { size: Si
     const places: Place[] = []
     const lost: string[] = []
     for (const { node } of shape.points) {
-      const country = looks.get(node.id)?.country ?? null
-      const at = country === null ? null : countryCenter(country)
-      if (country === null || at === null) lost.push(node.name)
-      else places.push({ node, lat: at.lat, lon: at.lon, country })
+      const { country = null, location = null } = looks.get(node.id) ?? {}
+      const at = location ?? (country === null ? null : countryCenter(country))
+      if (at === null) lost.push(node.name)
+      else places.push({ node, lat: at.lat, lon: at.lon, city: location?.city ?? null, country })
     }
     return { places, lost }
   }, [shape, looks])

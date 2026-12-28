@@ -2,7 +2,7 @@ import { MarkerType, type Node, type NodeProps, Panel, type XYPosition } from '@
 import { Globe2, Timer } from 'lucide-react'
 import { type ReactNode, useMemo, useRef, useState } from 'react'
 
-import { type MatrixEntry, type NodeId } from '@/api/types'
+import { type MatrixEntry, type NodeId, type NodeLocation } from '@/api/types'
 import { Flag } from '@/components/flag'
 import { OsIcon } from '@/components/os-icon'
 import { Switch } from '@/components/ui/switch'
@@ -48,6 +48,8 @@ const g = t.topology
 export interface NodeLook {
   country: string | null
   platform: string
+  /** 城市级的位置，只有地球用；不知道时没有。 */
+  location?: NodeLocation | null
 }
 
 type TopoFlowNode = Node<{ point: TopoPoint; dimmed: boolean; look: NodeLook | null; order: number }, 'topo'>

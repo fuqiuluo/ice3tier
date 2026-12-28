@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { Plus, Waypoints } from 'lucide-react'
 import { lazy, Suspense, useMemo, useState } from 'react'
-import { useSearchParams } from 'react-router'
+import { Link, useSearchParams } from 'react-router'
 
 import { q } from '@/api/queries'
 import { type NodeId } from '@/api/types'
@@ -40,8 +40,8 @@ type View = 'graph' | 'globe' | 'matrix' | 'backbone'
 
 const VIEWS: readonly View[] = ['graph', 'globe', 'matrix', 'backbone']
 
-/** 地球视图的图例，和位置是怎么来的。 */
-function GlobeLegend() {
+/** 地球视图的图例，和位置是怎么来的。只到国家时给出装城市级地址库的入口。 */
+function GlobeLegend({ cityLevel }: { cityLevel: boolean }) {
   const colors = useLineColors()
   const line = (color: string, dash?: string) => <LineSample color={color} dash={dash} width={2} />
   return (
@@ -64,7 +64,18 @@ function GlobeLegend() {
           {g.legendNone}
         </li>
       </ul>
-      <p>{g.globe.source}</p>
+      <p>
+        {cityLevel ? (
+          g.globe.sourceCity
+        ) : (
+          <>
+            {g.globe.source}{' '}
+            <Link to="/settings/about" className="text-primary underline-offset-4 hover:underline">
+              {g.globe.install}
+            </Link>
+          </>
+        )}
+      </p>
     </div>
   )
 }
@@ -139,7 +150,12 @@ export function TopologyPage() {
   )
   const looks = useMemo(
     () =>
-      new Map((nodes.data ?? []).map((node) => [node.id, { country: node.country ?? null, platform: node.platform }])),
+      new Map(
+        (nodes.data ?? []).map((node) => [
+          node.id,
+          { country: node.country ?? null, platform: node.platform, location: node.location ?? null },
+        ]),
+      ),
     [nodes.data],
   )
   // 图那一块窄的时候（手机）排成圆，不横向拉宽：整个网络缩进画布时，卡片能大一些。还没量到宽度时按宽的排。
@@ -286,7 +302,7 @@ export function TopologyPage() {
                             </Suspense>
                           )}
                         </Canvas>
-                        <GlobeLegend />
+                        <GlobeLegend cityLevel={[...looks.values()].some((look) => look.location !== null)} />
                       </>
                     ) : (
                       <>

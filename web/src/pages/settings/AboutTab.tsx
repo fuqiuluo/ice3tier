@@ -11,6 +11,8 @@ import { Card, CardBody, CardHeader } from '@/components/ui/card'
 import { t } from '@/i18n'
 import { WEB_VERSION } from '@/lib/version'
 
+import { CityDatabase } from './CityDatabase'
+
 const s = t.settings
 const v = t.version
 
@@ -97,6 +99,7 @@ export function AboutTab() {
                 {s.about.geoipSource}
               </a>
             </InfoRow>
+            <CityDatabase />
           </dl>
         </CardBody>
       )}

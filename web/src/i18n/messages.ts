@@ -1584,6 +1584,8 @@ export interface Messages {
         update_resume: string
         update_force: string
         update_force_all: string
+        geo_install: string
+        geo_remove: string
       }
       sentences: {
         mcpTokenCreate: (args: { id: Arg; name: Arg; network: Arg; scopes: Arg }) => string
@@ -1610,6 +1612,29 @@ export interface Messages {
       offlineBody: string
       geoip: string
       geoipSource: string
+      city: {
+        label: string
+        none: string
+        installed: (args: { date: Arg; kind: Arg; size: Arg }) => string
+        installedManual: (args: { date: Arg; kind: Arg; size: Arg }) => string
+        unused: (args: { date: Arg }) => string
+        hint: string
+        download: string
+        update: string
+        remove: string
+        removed: string
+        removeTitle: string
+        removeBody: string
+        removeConfirm: string
+        downloading: (args: { received: Arg }) => string
+        downloadingOf: (args: { received: Arg; total: Arg }) => string
+        failure: {
+          fetch: string
+          invalid: string
+          storage: string
+          unknown: string
+        }
+      }
     }
   }
   updates: {
@@ -2028,6 +2053,8 @@ export interface Messages {
       close: string
       lost: (args: { names: Arg }) => string
       source: string
+      sourceCity: string
+      install: string
       noWebGl: string
       noWebGlHint: string
     }
@@ -2978,6 +3005,11 @@ export const PARAMETERIZED: ReadonlySet<string> = new Set([
   'settings-log-sentences-mcpKeyRotate',
   'settings-log-loaded',
   'settings-about-totalsValue',
+  'settings-about-city-installed',
+  'settings-about-city-installedManual',
+  'settings-about-city-unused',
+  'settings-about-city-downloading',
+  'settings-about-city-downloadingOf',
   'updates-paused-title',
   'updates-paused-titleNodeGone',
   'updates-paused-titleMany',

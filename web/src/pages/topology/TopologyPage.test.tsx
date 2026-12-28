@@ -318,7 +318,9 @@ describe('地球视图', () => {
     renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology' })
     await user.click(await screen.findByRole('radio', { name: g.viewGlobe }))
     expect(await screen.findByText(g.globe.noWebGl)).toBeVisible()
+    // 没有装城市级地址库：说清楚只到国家，带去装的地方。
     expect(screen.getByText(g.globe.source)).toBeVisible()
+    expect(screen.getByRole('link', { name: g.globe.install })).toHaveAttribute('href', '/settings/about')
     await user.click(screen.getByRole('radio', { name: g.viewGraph }))
     expect(await screen.findByTestId('topology-graph')).toBeInTheDocument()
   })
@@ -331,6 +333,14 @@ describe('地球视图', () => {
     api.use({ 'GET /networks/1/nodes': [makeNode(1, 'hk')] })
     await user.click(screen.getByRole('button', { name: t.common.retry }))
     expect(await screen.findByText(g.globe.noWebGl)).toBeVisible()
+  })
+
+  it('有节点查到了城市：说明里不再提安装', async () => {
+    const location = { lat: 35.68, lon: 139.69, city: 'Tokyo' }
+    setup({ 'GET /networks/1/nodes': [makeNode(1, 'hk', { country: 'JP', location }), makeNode(2, 'laptop')] })
+    renderWithApp(<TopologyPage />, { network: NETWORK, route: '/n/1/topology?view=globe' })
+    expect(await screen.findByText(g.globe.sourceCity)).toBeVisible()
+    expect(screen.queryByRole('link', { name: g.globe.install })).toBeNull()
   })
 })
 
