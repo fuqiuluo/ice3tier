@@ -370,6 +370,33 @@ i3tctl log                        # 经 MCP 做的改动后面注明是哪个令
 - 签令牌的是数据目录里的 `mcp.key`，不是 `controller.key`。要让签出去的令牌全部作废：停 controller，删掉 `mcp.key`，再启动。它会生成一把新的，原来签的令牌都不再认，列表里标成已撤销。
 - 认的 MCP 协议版本是 2025-03-26、2025-06-18、2025-11-25 和 2026-07-28，传输是 Streamable HTTP。不做 OAuth：令牌由你签好、配进客户端。
 
+### 地球视图和城市级地址库
+
+「拓扑 → 地球」把节点画在地球上。位置是 controller 按节点连上来的公网地址查出来的，不问节点，也不把地址发给别人。经 VPN 或代理连上来的节点，画在出口所在的地方。
+
+controller 自带的地址库只到国家或地区，节点画在国家的中心。要到城市，在「设置 → 关于 → 城市级地址库」里点「下载并安装」：controller 从 [DB-IP](https://db-ip.com) 下载 IP to City Lite（约 60 MB），放进数据目录的 `geo/downloaded/`（约 120 MB）。装上立刻生效，不用重启。它不会自己更新；DB-IP 每月出一份新的，要换时点「更新」。不想要了点「删除」，位置退回到国家；自己往 `geo/` 里放过一份的（见下面），接着用那一份。
+
+服务器连不上 `download.db-ip.com` 时，在别的电脑上从 <https://db-ip.com/db/download/ip-to-city-lite> 下载 MMDB 格式的那一份，拷过去，停下 controller 再放进数据目录的 `geo/`：
+
+```sh
+# Docker
+docker compose stop controller
+gunzip -c dbip-city-lite-2026-12.mmdb.gz | docker compose run --rm -T --entrypoint sh controller \
+  -c 'mkdir -p /data/geo && cat > /data/geo/dbip-city-lite.mmdb'
+docker compose start controller
+
+# 安装脚本
+sudo systemctl stop i3t-controller
+sudo -u i3t-controller mkdir -p /var/lib/i3t-controller/geo
+gunzip -c dbip-city-lite-2026-12.mmdb.gz \
+  | sudo -u i3t-controller tee /var/lib/i3t-controller/geo/dbip-city-lite.mmdb >/dev/null
+sudo systemctl start i3t-controller
+```
+
+别家的城市级 MMDB 文件，记录里有 `location.latitude` 和 `location.longitude` 的也能用，比如 GeoLite2 City。有几份时用生成日期最晚的那一份，下载来的也算。
+
+「更新」和「删除」只动 `geo/downloaded/` 里下载来的那一份。直接放在 `geo/` 里的，controller 不会改也不会删；要换掉或删掉，先停下 controller，再到服务器上动手。
+
 ### 卸载
 
 ```sh
@@ -427,7 +454,7 @@ sh install.sh --from . --token <注册令牌>
 
 | 内容                    | 位置                                                                                 |
 | ----------------------- | ------------------------------------------------------------------------------------ |
-| controller 的数据       | `/var/lib/i3t-controller`（`controller.key`、`mcp.key`、`database.url`、更新包的缓存） |
+| controller 的数据       | `/var/lib/i3t-controller`（`controller.key`、`mcp.key`、`database.url`、更新包的缓存、`geo/`） |
 | controller 的设置       | `/etc/i3t/controller.env`（`I3T_PUBLIC_ADDR`、`I3T_CONTROLLER_ARGS`）                |
 | controller 和命令行程序 | `/usr/local/bin/i3t-controller`、`/usr/local/bin/i3tctl`                             |
 | 节点的状态和设置        | `/var/lib/i3t`（设置在 `config.toml` 里）                                            |
@@ -450,4 +477,4 @@ sh install.sh --from . --token <注册令牌>
 | `--from <目录>`             | 用本地目录里的程序安装，不下载                         |
 | `--uninstall`、`--purge`    | 删掉服务和程序；加 `--purge` 连状态和设置一起删        |
 
-controller 的数据目录里是它的密钥 `controller.key`、签 MCP 令牌的密钥 `mcp.key` 和更新包的缓存；网络、节点和设置都在数据库里。数据库的连接串写成 `postgres://用户:密码@主机[:端口]/库名`，也可以写成 `host=… user=… dbname=…` 的形式。`i3t-controller` 先看选项 `--database-url`，再看环境变量 `I3T_DATABASE_URL`，最后读数据目录里只有一行的 `database.url` 文件。连接串里有密码，所以最好用环境变量或者文件，不要写在命令行上。
+controller 的数据目录里是它的密钥 `controller.key`、签 MCP 令牌的密钥 `mcp.key`、更新包的缓存，和 `geo/` 里的城市级地址库（装了才有）；网络、节点和设置都在数据库里。数据库的连接串写成 `postgres://用户:密码@主机[:端口]/库名`，也可以写成 `host=… user=… dbname=…` 的形式。`i3t-controller` 先看选项 `--database-url`，再看环境变量 `I3T_DATABASE_URL`，最后读数据目录里只有一行的 `database.url` 文件。连接串里有密码，所以最好用环境变量或者文件，不要写在命令行上。

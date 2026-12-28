@@ -46,6 +46,8 @@ export const keys = {
   update: ['update'] as const,
   /** MCP 令牌也是全局的：签给谁、限不限网络都记在令牌上。 */
   mcpTokens: ['mcp', 'tokens'] as const,
+  /** 城市级地址库也是全局的。 */
+  geo: ['geo'] as const,
   /** 所有网络下的查询：全局的修改（全部更新、暂停和继续）会改到每个网络里的节点。 */
   everyNetwork: ['n'] as const,
 }
@@ -186,6 +188,14 @@ export const q = {
   /** 有更新正在进行时页面会把轮询调勤（`WAITING_INTERVAL`），见 `pages/settings/updates`。 */
   update: (interval: number = LIVE_INTERVAL) =>
     queryOptions({ queryKey: keys.update, queryFn: api.updateOverview, refetchInterval: interval }),
+  /** 平时不会自己变，不轮询；正在下载时取得勤一些，好看进度。 */
+  geo: () =>
+    queryOptions({
+      queryKey: keys.geo,
+      queryFn: api.geo,
+      staleTime: 60_000,
+      refetchInterval: (query) => (query.state.data?.download ? 1_000 : false),
+    }),
   /** MCP 令牌到了时间自己过期，也可能在别处（`i3tctl`）被撤销，跟着轮询。 */
   mcpTokens: () => queryOptions({ queryKey: keys.mcpTokens, queryFn: api.mcpTokens, refetchInterval: LIVE_INTERVAL }),
 }
@@ -240,6 +250,7 @@ export function useAction<TData, TVars = void>(
         client.invalidateQueries({ queryKey: keys.status }),
         client.invalidateQueries({ queryKey: keys.update }),
         client.invalidateQueries({ queryKey: keys.mcpTokens }),
+        client.invalidateQueries({ queryKey: keys.geo }),
       ]
       if (network === 'all') pending.push(client.invalidateQueries({ queryKey: keys.everyNetwork }))
       else if (network !== null) pending.push(client.invalidateQueries({ queryKey: keys.scope(network) }))

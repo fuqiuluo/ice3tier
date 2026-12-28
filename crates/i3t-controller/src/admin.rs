@@ -66,6 +66,8 @@ pub fn router(controller: Arc<Controller>, webui: &WebUi) -> Router {
         .route("/update/check", post(check_update))
         .route("/update/resume", post(resume_update))
         .route("/update/force", post(force_update_all))
+        .route("/geo", get(show_geo).delete(remove_geo))
+        .route("/geo/download", post(download_geo))
         .route("/networks", get(list_networks).post(create_network))
         .route(network, get(show_network).patch(update_network).delete(delete_network))
         .route(&format!("{network}/overview"), get(overview))
@@ -415,6 +417,23 @@ async fn resume_update(State(app): State<App>, Body(request): Body<ResumeUpdate>
 
 async fn force_update_all(State(app): State<App>, Body(request): Body<ForceUpdate>) -> Reply {
     ok(&app, move |controller| controller.force_update_all(request.timing)).await
+}
+
+async fn show_geo(State(app): State<App>) -> Reply {
+    ok(&app, |controller| Ok(controller.geo_status())).await
+}
+
+async fn remove_geo(State(app): State<App>) -> Reply {
+    deleted(&app, Controller::remove_geo).await
+}
+
+/// 下载要几分钟：开始了就答，进度和结果由界面再来取（`GET /geo`）。
+async fn download_geo(State(app): State<App>) -> Reply {
+    let (ticket, status) =
+        blocking(&app, |controller| controller.begin_geo_download().map(|ticket| (ticket, controller.geo_status()))).await?;
+    let controller = Arc::clone(&app);
+    drop(tokio::task::spawn_blocking(move || controller.run_geo_download(ticket)));
+    Ok((StatusCode::ACCEPTED, Json(status)).into_response())
 }
 
 async fn show_node_update(State(app): State<App>, Path((network, node)): Path<(NetworkId, NodeId)>) -> Reply {

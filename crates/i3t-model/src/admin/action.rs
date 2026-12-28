@@ -80,6 +80,11 @@ pub const UPDATE_RESUME: &str = "update.resume";
 pub const UPDATE_FORCE: &str = "update.force";
 pub const UPDATE_FORCE_ALL: &str = "update.force_all";
 
+/// 下载并装上了城市级地址库。
+pub const GEO_INSTALL: &str = "geo.install";
+/// 删掉了城市级地址库。
+pub const GEO_REMOVE: &str = "geo.remove";
+
 pub const TEST_START: &str = "test.start";
 pub const TEST_CANCEL: &str = "test.cancel";
 pub const TEST_MATRIX: &str = "test.matrix";

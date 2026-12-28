@@ -800,6 +800,8 @@ fn log(entry: &LogEntry) -> Option<String> {
         action::UPDATE_RESUME => format!("Automatic updates to {} resumed", p.text("version")),
         action::UPDATE_FORCE => format!("Update {} {}", node(), timing()),
         action::UPDATE_FORCE_ALL => format!("Update all nodes {}: {}", timing(), p.text("nodes")),
+        action::GEO_INSTALL => format!("Installed the city-level IP database {}", p.text("kind")),
+        action::GEO_REMOVE => format!("Removed the city-level IP database {}", p.text("kind")),
         action::TEST_START => format!("Active test #{}: {} → {}", p.text("test"), p.thing("a_name", "a"), p.thing("b_name", "b")),
         action::TEST_CANCEL => format!("Active test #{} cancelled", p.text("test")),
         action::TEST_MATRIX => format!("Test matrix #{} started (pairs: {})", p.text("matrix"), p.text("pairs")),

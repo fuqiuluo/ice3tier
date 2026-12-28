@@ -19,6 +19,7 @@ import {
   type ForceUpdate,
   type Forward,
   type ForwardInput,
+  type GeoStatus,
   type Group,
   type GroupId,
   type GroupMembers,
@@ -184,6 +185,10 @@ export const api = {
   deletePair: (network: NetworkId, a: NodeId, b: NodeId) =>
     request<undefined>('DELETE', `${net(network)}/pairs/${a}/${b}`),
 
+  geo: () => request<GeoStatus>('GET', '/geo'),
+  /** 马上就答；下载在 controller 上接着做，进度看 `geo`。 */
+  downloadGeo: () => request<GeoStatus>('POST', '/geo/download'),
+  removeGeo: () => request<undefined>('DELETE', '/geo'),
   updateOverview: () => request<UpdateOverview>('GET', '/update'),
   updateSettings: (body: UpdateSettings) => request<UpdateOverview>('PATCH', '/update', { body }),
   /** 查完才应答，连不上发布源时最多等 30 秒左右。查不到不算请求失败，原因在 `check_error` 里。 */

@@ -2,6 +2,7 @@
 
 mod addresses;
 mod admin_token;
+mod geo;
 mod groups;
 mod limits;
 mod login;

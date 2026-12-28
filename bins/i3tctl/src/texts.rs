@@ -799,6 +799,8 @@ mod tests {
             ("update.resume", json!({ "version": "0.2.0" })),
             ("update.force", json!({ "node": 2, "node_name": "laptop", "timing": "after_drain" })),
             ("update.force_all", json!({ "timing": "now", "nodes": 3, "skipped": 1 })),
+            ("geo.install", json!({ "kind": "DBIP-City-Lite", "built_at": 9, "size": 10 })),
+            ("geo.remove", json!({ "kind": "DBIP-City-Lite" })),
             ("test.start", json!({ "test": 7, "a": 1, "a_name": "nas", "b": 2, "b_name": "laptop", "items": ["direct"], "throughput": false })),
             ("test.cancel", json!({ "test": 7, "a": 1, "a_name": "nas", "b": 2, "b_name": "laptop" })),
             ("test.matrix", json!({ "matrix": 1, "nodes": 3, "pairs": 3, "testing": 2 })),

@@ -35,6 +35,7 @@ use crate::update::{FailureKind, SelfUpdateBlocker, UpdateCause, UpdateStatus, U
 
 pub mod action;
 pub mod diag;
+pub mod geo;
 pub mod mcp;
 pub mod stats;
 
@@ -450,9 +451,12 @@ pub struct Node {
     #[serde(default)]
     pub attached: Vec<Attachment>,
     /// 出口地址（[`Node::egress_ip`]）所在的国家或地区，ISO 3166-1 的两个大写字母（`"JP"`），
-    /// controller 查自带的离线地址库得出。没有出口地址、库里没有时是 `null`。
+    /// controller 查离线地址库得出。没有出口地址、库里没有时是 `null`。
     #[serde(default)]
     pub country: Option<String>,
+    /// 出口地址所在的大致位置（城市级）。controller 上没有装城市级地址库（[`geo`]）、库里没有这个地址时是 `null`。
+    #[serde(default)]
+    pub location: Option<geo::Location>,
     /// 出口地址：这个节点发往互联网的流量出去时，互联网看到的公网地址。controller 看到的来源地址是公网地址时就是它；
     /// 不是（节点在 controller 所在的局域网里、或者同一台机器上）时取 relay 看到的公网地址，几个 relay 看到的不一样时取看到它的
     /// relay 最多的那个（一样多时取最近一次看到的）。只从内网地址被看到过时是 `null`。出口配了上游代理时，经它出去的流量其实是从
