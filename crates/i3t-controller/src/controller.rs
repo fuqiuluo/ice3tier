@@ -11,6 +11,7 @@ mod diag;
 mod enrollment;
 mod exit_test;
 mod forwards;
+mod geo;
 mod groups;
 mod login;
 mod mcp;
@@ -56,6 +57,7 @@ use tokio::sync::Notify;
 
 use crate::error::{Entity, Error, error_chain};
 use crate::gate::Throttle;
+use crate::geo::city::{self, CityBase};
 use crate::netmap::NetworkView;
 use crate::node_server::{PENDING, VerificationQuota};
 use crate::relay_reach::{self, ReachIndex};
@@ -161,6 +163,8 @@ pub struct Controller {
     release_wake: Notify,
     /// 设置变了、要尽快重新查发布源时叫醒查发布源的后台任务。
     check_wake: Notify,
+    /// 城市级地址库。查它、下载它都不拿大锁。`Inner` 手上也有一份。
+    geo: Arc<CityBase>,
     /// 给还没认出来的连接的拒绝日志限速。
     pub(crate) refusal_log: Throttle,
     /// 给整个数据库无法读写、表被锁住时处理节点报到、节点消息、注册请求出错的日志限速，每一类各一个：
@@ -233,6 +237,8 @@ pub(crate) struct Inner {
     /// controller 对外地址（`--public-addr`）里的主机是哪个 IP：节点走回环连过来时，别的机器要用它找到这个节点。
     /// 主机是域名、还没有解析出来时是 `None`。
     pub(crate) public_host: Option<IpAddr>,
+    /// 和 [`Controller`] 手上的是同一个。
+    pub(crate) geo: Arc<CityBase>,
     next_conn: u64,
     next_request: u64,
     last_purge: Option<Instant>,
@@ -310,6 +316,7 @@ impl Controller {
         }
         let mut controller =
             Self::assemble(store, key, mcp_key, public_addr, Timing::default())?.with_release_cache(data_dir.join(update::CACHE_DIR));
+        controller.set_geo(CityBase::open(data_dir.join(city::DIR), city::DEFAULT_SOURCE.to_owned()));
         controller.data_dir = Some(data_dir.to_owned());
         let admin_token = if controller.has_admin_token() { None } else { Some(controller.issue_admin_token()?) };
         Ok(Opened { controller, admin_token })
@@ -336,6 +343,7 @@ impl Controller {
         let wake = Arc::new(Notify::new());
         store.wake_on_unsettled_commit(Arc::clone(&wake));
         let switchboard = Arc::new(Mutex::new(Switchboard::default()));
+        let geo = Arc::new(CityBase::none());
         let mut inner = Inner {
             store,
             login_policy: None,
@@ -362,6 +370,7 @@ impl Controller {
             counters: metrics::Counters::default(),
             stats: stats::Collector::default(),
             public_host: host_ip(&public_addr),
+            geo: Arc::clone(&geo),
             next_conn: 0,
             next_request: 0,
             last_purge: None,
@@ -380,6 +389,7 @@ impl Controller {
             wake,
             release_wake: Notify::new(),
             check_wake: Notify::new(),
+            geo,
             refusal_log: Throttle::new(REFUSAL_LOG_EVERY),
             hello_error_log: Throttle::new(HANDLING_ERROR_LOG_EVERY),
             message_error_log: Throttle::new(HANDLING_ERROR_LOG_EVERY),
@@ -691,6 +701,7 @@ impl Inner {
         let running = self.live.get(&record.id).is_some_and(|live| !live.enrolling);
         let state = self.sync.get(&record.id).map_or(&record.netmap, |sync| &sync.state);
         let egress = relay_reach::egress_ip(record);
+        let (country, location) = egress.map(|ip| crate::geo::locate(&self.geo, ip)).unwrap_or_default();
         Node {
             id: record.id,
             network: record.network,
@@ -725,7 +736,8 @@ impl Inner {
             auto_update: record.auto_update,
             update: self.node_update(record),
             attached: record.attached.clone(),
-            country: egress.and_then(crate::geo::country),
+            country,
+            location,
             egress_ip: egress,
             warnings: node_addresses::warnings(record, network.cidr)
                 .into_iter()

@@ -785,6 +785,8 @@ fn log(entry: &LogEntry) -> Option<String> {
         action::UPDATE_RESUME => format!("继续 {} 的自动更新", p.text("version")),
         action::UPDATE_FORCE => format!("立即更新 {}（{}）", node(), timing()),
         action::UPDATE_FORCE_ALL => format!("立即更新全部节点（{}）：{} 个", timing(), p.text("nodes")),
+        action::GEO_INSTALL => format!("安装城市级地址库 {}", p.text("kind")),
+        action::GEO_REMOVE => format!("删除城市级地址库 {}", p.text("kind")),
         action::TEST_START => format!("主动测试 #{}：{} → {}", p.text("test"), p.thing("a_name", "a"), p.thing("b_name", "b")),
         action::TEST_CANCEL => format!("取消主动测试 #{}", p.text("test")),
         action::TEST_MATRIX => format!("开始全网矩阵 #{}：{} 对", p.text("matrix"), p.text("pairs")),

@@ -397,6 +397,8 @@ export interface Node {
    * 不知道（内网地址、从没连上过、库里没有）是 `null`。比这个界面旧的 controller 没有这个字段。
    */
   country?: string | null
+  /** 出口地址所在的大致位置。controller 上没有装城市级地址库、库里没有这个地址时是 `null`；更早的 controller 不写。 */
+  location?: NodeLocation | null
   /**
    * 0.1.11 起：节点出去上网用的公网 IP（`country` 按它算）。controller 只从内网地址看到过它时是 `null`。
    * 比这个界面旧的 controller 没有这个字段，看 `observed_endpoint`。
@@ -1059,6 +1061,36 @@ export interface ForcedUpdates {
 }
 
 /* 路由视图。数据都来自节点的上报；路是发送方选的，两个方向可以不一样。 */
+
+/** 城市级的位置，来自地址库：可能偏几十公里，也可能是运营商登记的地方。 */
+export interface NodeLocation {
+  /** 北纬为正。 */
+  lat: number
+  /** 东经为正。 */
+  lon: number
+  /** 城市的英文名字。 */
+  city: string | null
+}
+
+export interface GeoDatabase {
+  kind: string
+  built_at: Timestamp
+  size: number
+  /** 手工放进数据目录的，不是下载来的。controller 不动它，只能到服务器上删。 */
+  manual: boolean
+}
+
+/** 城市级地址库的现状（`GET /geo`）。 */
+export interface GeoStatus {
+  /** 在用的那一份。 */
+  database: GeoDatabase | null
+  /** 下载来的那一份，更新换的、删除删的都是它。一般就是在用的那一份，手工放的比它新时不是。 */
+  downloaded: GeoDatabase | null
+  /** 正在进行的下载；收到的和一共的字节数都是压缩着的。 */
+  download: { received: number; total: number | null } | null
+  /** 最近一次下载失败的原因；重新下载时清掉。 */
+  failure: { code: 'fetch' | 'invalid' | 'storage' | 'unknown'; detail: string } | null
+}
 
 export interface MatrixNode extends NodeRef {
   online: boolean
