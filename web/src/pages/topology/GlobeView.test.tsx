@@ -70,6 +70,9 @@ beforeEach(() => {
     addEventListener: () => undefined,
     removeEventListener: () => undefined,
   }))
+  // 浏览器里帧的时间和 performance.now() 是同一个钟。jsdom 的帧时间从窗口建好才算起，机器忙时能差一秒多，动画迟迟不走。
+  const nextFrame = requestAnimationFrame
+  vi.stubGlobal('requestAnimationFrame', (paint: FrameRequestCallback) => nextFrame(() => paint(performance.now())))
 })
 afterEach(() => {
   vi.restoreAllMocks()
