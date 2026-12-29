@@ -2,6 +2,17 @@
 
 The node, the controller, the command line and the web UI share one version number.
 
+## 0.2.7 (2026-12-29)
+
+- **Web UI: topology by region and globe view.**
+  - When nodes span several countries or regions, the live topology graph merges nodes into one card per region with one aggregated line between regions showing median latency and unreachable counts. Click a card to inspect its nodes and unreachable pairs on the side without moving the layout, or turn **By region** off in the bottom-right corner.
+  - Selecting a single node draws only its links; selecting a pair draws only its path. In ungrouped view on busy graphs, direct lines fade and stale lines left by offline nodes appear on hover.
+  - New **Globe** view in Topology places nodes at their country or region center (derived from exit IP), clusters nearby points, and draws direct, relayed and unreachable arcs.
+  - Pair status is now decided in one place across the live graph, globe view and relay detail page; pairs that have reconnected directly are no longer listed under a relay because of an older report from one end.
+- **Node: controller-assigned company exit with local consent.** A device administrator can run `i3t set exit-control on` to let the online controller pick or turn off its company exit while keeping local overrides authoritative. `i3t status` and node reports show the applied exit, mode, guard phase and any obstacle.
+- **Controller: versioned split-route rules and preview.** Manage ordered per-network split rules (IPv4 CIDR, wildcard domain, application) with gateway, direct or block actions in the web UI (**Nodes → Split routing**), `i3tctl split-routes`, and `/api/v1/networks/{network}/split-routes`. Saves check both `revision` and `etag` against concurrent edits or restored backups. Nodes still forward using existing exit settings in this release; split-route enforcement on nodes is tracked separately.
+- The controller adds split-route tables to its database (migrations 0006–0008) when it starts, and older controllers cannot open the database after that: back it up before upgrading. Nodes on 0.2.6 keep working with a 0.2.7 controller.
+
 ## 0.2.6 (2026-12-22)
 
 - **New: add devices by signing in through the browser.** With a self-hosted controller connected to an OIDC identity provider (Keycloak, Authentik, Google, Microsoft Entra ID and others), a device joins a network once someone signs in and approves it in the browser. There is no enrollment token to copy.
