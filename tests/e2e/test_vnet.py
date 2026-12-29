@@ -1572,6 +1572,14 @@ def internet_managed(lab: Lab, work: Path, t: Checks) -> None:
         return a.id in cached.get("no_vnet", []) and a.id in cached.get("internet", {}).get("clients", [])
 
     wait_until(stale_adapter, timeout=30, what="网关收到授权及网卡临时下线的报告")
+
+    def gateway_ready() -> bool:
+        cached = json.loads((a.state / "netmap.json").read_text())
+        return b.id in cached.get("internet", {}).get("gateways", []) and b.id not in cached.get("no_vnet", [])
+
+    # 成为网关时要重装网卡，这期间控制器记着它没有网卡。等它报完装好了再断开：断开时还有没确认的数据的话，
+    # 之后的报告都发不出去，客户端一直选不了它。
+    wait_until(gateway_ready, timeout=30, what="客户端看到网关的网卡装好了")
     hold = ("INPUT", "-s", controller.host.ip, "-p", "tcp", "--sport", "20331", "-j", "DROP")
     b.host.run("iptables", "-I", *hold)
     a.i3t("set", "network", "on", check=True)
