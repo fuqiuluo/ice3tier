@@ -140,6 +140,11 @@ impl Estimate {
         self.outcomes.push_back(lost);
     }
 
+    /// 防止在多个选路窗口重复计入同一次回答。
+    pub(crate) const fn last_answer(&self) -> Option<Instant> {
+        self.answered
+    }
+
     /// 平滑之后的往返延迟，不管新旧。用来定探测的超时。
     pub(crate) const fn rtt(&self) -> Option<Rtt> {
         self.rtt
@@ -273,6 +278,10 @@ pub(crate) struct Sampler {
 }
 
 impl Sampler {
+    pub(crate) const fn last_sent(&self) -> Option<Instant> {
+        self.sent
+    }
+
     pub(crate) const fn new() -> Self {
         Self { size: Size::Large, estimate: Estimate::new(), pending: None, late: Train::new(), sent: None }
     }

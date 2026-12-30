@@ -432,6 +432,13 @@ impl RelayLink {
         }
     }
 
+    pub(crate) fn last_answer(&self) -> Option<Instant> {
+        match self.leg()? {
+            Leg::Udp(_) => self.udp.measured().last_answer(),
+            Leg::Tcp => self.tcp.as_ref()?.session.measured().last_answer(),
+        }
+    }
+
     /// 选挂靠对象时用的延迟估计：有会话的用会话上测的，没有的用最近一次单独测的；都没有或者过期了就是 `None`。
     ///
     /// 会话上测的和报给别的节点的是同一个数（[`reported_rtt`](Self::reported_rtt)）：走 TCP 时是最近几分钟的平均，

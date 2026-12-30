@@ -85,6 +85,7 @@ pub fn peer(raw: u32, exit: Option<PeerExit>) -> Peer {
         lane: LaneMode::Off,
         congestion: None,
         no_udp: false,
+        quality_probes: false,
     }
 }
 

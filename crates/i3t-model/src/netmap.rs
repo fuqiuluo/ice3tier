@@ -473,7 +473,7 @@ pub(crate) const fn default_vnet_mtu() -> u16 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingMode {
-    /// 直连可用就走直连；否则只经一个 relay，取离目的节点最近的。
+    /// 自动选路，表现接近时优先直连。
     #[default]
     DirectFirst,
     /// 直连和各条 relay 路径按实测代价比较，取最低的。
@@ -766,6 +766,9 @@ pub struct Peer {
     /// 旧版本 controller 不会下发该字段，默认解析为 `false`；旧版本节点会忽略该字段。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_udp: bool,
+    /// 允许向该对端发送分方向的质量探测。旧 controller 和旧节点不参与。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quality_probes: bool,
 }
 
 /// netmap 中的拥塞控制设置：未知值解析为 `None`，避免因新增取值导致整份 netmap 解析失败。

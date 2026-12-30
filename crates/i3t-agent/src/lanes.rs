@@ -488,6 +488,7 @@ mod tests {
             lane,
             congestion: None,
             no_udp: false,
+            quality_probes: false,
         });
         id
     }

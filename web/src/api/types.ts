@@ -1103,9 +1103,20 @@ export interface RouteMatrix {
  */
 export type PathSource = 'query' | 'report' | 'not_peers' | 'none' | 'unknown'
 
+/** 换路原因。只列界面使用的测量字段，旧节点或未知代码仍可显示原话。 */
+export interface RouteCause {
+  code: string
+  previous_rtt_us?: number
+  rtt_us?: number
+  direct_lost?: number
+  relay_lost?: number
+  probes?: number
+}
+
 export interface RouteSince {
   secs_ago: number
   reason: string
+  cause?: RouteCause | null
 }
 
 /** 路径上一段的测量值。目的节点到它挂靠的 relay 的那一段只知道延迟，抖动和丢包是 0。 */
@@ -1145,6 +1156,7 @@ export interface PathLeg extends RouteDetail {
   mode?: RoutingMode | null
   /** 发送方的路由层说的"为什么是现在这条路"。有没有同 `mode`。 */
   reason?: string | null
+  cause?: RouteCause | null
   /** 发送方考虑过的候选路径，按代价从低到高，最多 16 条。`null` 是不知道，`[]` 是它手上还没有任何测量值。 */
   candidates?: PathCandidate[] | null
 }
@@ -1436,6 +1448,10 @@ export interface PathResult {
 export type ChoiceReason =
   | 'lan'
   | 'direct'
+  | 'auto_faster'
+  | 'auto_reliable'
+  | 'auto_return'
+  | 'auto_overload'
   | 'peer_is_relay'
   | 'own_relay'
   | 'peer_relay'
@@ -1457,7 +1473,7 @@ export interface Choice {
 export interface DecisionView {
   from: NodeId
   to: NodeId
-  mode: RoutingMode
+  mode: RoutingMode | null
   current: Route | null
   direct_first: Choice
   lowest_cost: Choice

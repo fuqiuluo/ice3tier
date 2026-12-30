@@ -536,9 +536,17 @@ pub struct CheaperPath {
 /// 为什么选这条路。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChoiceReason {
+    /// 自动选路：中继持续明显更快。
+    AutoFaster,
+    /// 自动选路：去程收包率改善。
+    AutoReliable,
+    /// 自动选路：直连恢复且中继已无明显优势。
+    AutoReturn,
+    /// 自动选路：迁出过载中继。
+    AutoOverload,
     /// 对端在同一个局域网里，局域网直连无条件优先。
     Lan,
-    /// 默认模式：直连可用就走直连。
+    /// 自动模式当前选择直连。
     Direct,
     /// 对端自己就是 relay，两个节点之间有直接的中转会话。
     PeerIsRelay,

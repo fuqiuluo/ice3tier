@@ -807,7 +807,7 @@ fn path_note(leg: &PathLeg, name: &dyn Fn(NodeId) -> String) -> Option<String> {
     let (t, lang, codes) = context();
     match leg.source {
         PathSource::Query => leg.since.as_ref().map(|since| {
-            let why = since.cause.as_ref().map_or_else(|| since.reason.clone(), |cause| (codes.route_cause)(cause, name));
+            let why = codes.route_reason(since.cause.as_ref(), &since.reason, name);
             lang.labelled(&(t.switched_ago)(&lang.ago(since.secs_ago)), &why)
         }),
         PathSource::Report => Some((t.path_from_report)(&leg.from.name)),
@@ -823,9 +823,8 @@ fn path_candidates(leg: &PathLeg, name: &dyn Fn(NodeId) -> String) {
     let Some(candidates) = &leg.candidates else { return };
     let mode = optional(leg.mode.as_ref().map(label));
     println!("\n{}", (t.candidates_of)(&leg.from.name, &leg.to.name, &mode));
-    let why =
-        leg.cause.as_ref().map(|cause| (codes.route_cause)(cause, name)).or_else(|| leg.reason.clone().filter(|reason| !reason.is_empty()));
-    if let Some(why) = why {
+    let why = codes.route_reason(leg.cause.as_ref(), leg.reason.as_deref().unwrap_or_default(), name);
+    if !why.is_empty() {
         println!("  {}", lang.labelled(t.why_this_route, &why));
     }
     if candidates.is_empty() {

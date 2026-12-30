@@ -91,5 +91,6 @@ fn probe_bytes(frame: &probe::Frame) -> Vec<u8> {
         probe::Frame::Pong(pong) => pong.to_bytes(),
         probe::Frame::TestPing(ping) => ping.to_bytes(),
         probe::Frame::TestPong(pong) => pong.to_bytes(),
+        probe::Frame::Quality(probe) => probe.to_bytes(),
     }
 }

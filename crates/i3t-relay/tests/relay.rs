@@ -468,6 +468,21 @@ async fn frames_addressed_to_the_relay_node_itself_are_delivered_locally_and_it_
 }
 
 #[tokio::test]
+async fn local_probes_report_udp_errors_without_changing_normal_forwarding() {
+    let client = Client::new(1).await;
+    let relay = TestRelay::start(&[&client]);
+    client.attach(&relay).await;
+    let local: &dyn i3t_path::LocalRelay = relay.relay();
+    let oversized = relayed(client.id, node(RELAY_ID), &vec![0; 65_536]);
+    assert!(!local.send_probe_to_client(client.id, &oversized));
+    assert!(local.send_to_client(client.id, &oversized, None, None), "业务发送仍按普通丢包处理");
+    let probe = relayed(client.id, node(RELAY_ID), b"probe");
+    assert!(!local.send_probe_to_client(node(7), &probe), "没有会话");
+    assert!(local.send_probe_to_client(client.id, &probe));
+    assert_eq!(client.recv().await, probe);
+}
+
+#[tokio::test]
 async fn datagram_classification_and_relay_agree_on_what_a_request_is() {
     // relay 的应答从节点一侧看都是"不是请求"的会话帧，路径层靠这个把它们留给自己。
     let client = Client::new(1).await;

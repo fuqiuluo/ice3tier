@@ -23,9 +23,8 @@
 //!
 //! 选路模式按 netmap 里本节点的设置（没有就用网络的默认值），每个节点只为自己发出的包选路，所以一条连接的两个方向可以走不同的路：
 //!
-//! - 默认模式：直连可用就走直连，否则经单个 relay。两节点间存在直接中转会话时优先使用
-//!   （对端自身为 relay，或对端挂靠在本节点 relay 上），否则使用对端挂靠列表中首个可用 relay。
-//!   当无两端共同可达的单个 relay 时，选用延迟优先候选中代价最低的多级 relay 路径。
+//! - 自动选路（默认）：首次建路优先直连，其次单跳或多跳中继。持续比较候选，在中继显著更快或更可靠时切换，
+//!   优势消失且直连持续健康时回切，过载时尽量避免中继。
 //! - 延迟优先：直连与经 1 至最大跳数个 relay 的路径按代价比较，切换带迟滞；局域网直连无条件优先。
 //!
 //! 当本节点同时担任 relay 时，路径层还负责骨干网维护：与其他 relay 保持会话并互测链路质量，将本节点及收集到的其他 relay 矩阵行
@@ -97,6 +96,11 @@ pub trait LocalRelay: Send + Sync + 'static {
     /// 把带着中转头的数据报送到 `client` 的会话上。`contents` 可以是若干个等长的首尾相接，
     /// 这时 `segment_size` 是每个的长度。返回有没有送出去。
     fn send_to_client(&self, client: NodeId, contents: &[u8], segment_size: Option<usize>, ecn: Option<Ecn>) -> bool;
+
+    /// 发送一个带中转头的探测帧。已知的本地发送失败必须返回 `false`，以免误计路径丢包。
+    fn send_probe_to_client(&self, client: NodeId, frame: &[u8]) -> bool {
+        self.send_to_client(client, frame, None, None)
+    }
 
     /// `client`（另一个 relay）在本节点的 relay 上的会话绑定在哪里；没有会话是 `None`。
     /// 骨干上的一条连接要两边互相都有会话、而且走的是同一种传输（同一条 TCP）才转发得过去，本节点报矩阵时靠它判断这条连接算不算通。

@@ -8,6 +8,7 @@ use i3t_model::control::{RouteHint, Signal};
 use i3t_proto::{NodeId, PublicKey, probe};
 use i3t_underlay::lan::Sighting;
 
+use super::standby::ReturnPath;
 use super::{Control, PATH_PING_MIN_GAP, direct_policy, observed_is_mine};
 use crate::direct::{Action, Change};
 use crate::vnet::is_own_virtual_ip;
@@ -95,13 +96,16 @@ impl Control {
         }
         let (guard, virtual_ip) = (self.guard(), self.vnet_address());
         let Some(peer) = self.peers.get_mut(&pong.src) else { return };
-        // 对端从直连回答了本端经 relay 发的路径探测（它那个方向走的是直连）。
-        if peer.probe.pending.is_some_and(|(nonce, _)| nonce == pong.nonce) || peer.local_leg.expected_size(&pong.nonce).is_some() {
-            self.on_path_pong(pong.src, pong, now);
-            return;
-        }
         // 来源在本节点虚拟网卡的网段里：发往它的探测在网卡装上时已经作废，这是迟到的回答。
         if guard.covers(from.ip()) {
+            return;
+        }
+        // 对端从直连回答了本端经 relay 发的路径探测。保留实际回程，不能把这个回答当作直连保活。
+        if peer.probe.pending.is_some_and(|(nonce, _)| nonce == pong.nonce)
+            || peer.local_leg.expected_size(&pong.nonce).is_some()
+            || peer.standby.expected_size(&pong.nonce, now).is_some()
+        {
+            self.receive_path_pong(pong.src, pong, ReturnPath::Direct(from), now);
             return;
         }
         // 先看它是不是在回答本端发过的 PING，是才值得验签名。
@@ -164,12 +168,27 @@ impl Control {
         peer.slot.send_frame(&self.shared, &pong.to_bytes());
     }
 
-    /// 处理对端返回的路径探测应答：确认当前多级路径可达；若属于测量“本节点 relay → 对端”链路的探测（`View::local_leg`），则记录往返耗时。
+    /// 经中继回来的路径探测应答，`from` 为中转头里的来源。
     pub(super) fn on_path_pong(&mut self, from: NodeId, pong: &probe::Pong, now: Instant) {
+        self.receive_path_pong(from, pong, ReturnPath::Relayed, now);
+    }
+
+    /// 在用的多级路径、本节点的中继会话和备选路径共用普通应答的验签，各自只认自己发出的随机数。
+    fn receive_path_pong(&mut self, from: NodeId, pong: &probe::Pong, via: ReturnPath, now: Instant) {
         let Some(peer) = self.peers.get_mut(&from) else { return };
         let path_probe = peer.probe.pending.is_some_and(|(nonce, _)| nonce == pong.nonce);
+        let standby = peer.standby.expected_size(&pong.nonce, now);
         let expected = if path_probe {
             peer.probe.size
+        } else if let Some(size) = standby {
+            // 经 relay 发出的 PING 在对端没有来源地址，PONG 的观测地址固定为 0.0.0.0:0。
+            // 若从直连回来，只采信已验证的那个对端地址。
+            if pong.observed != SocketAddr::from(([0, 0, 0, 0], 0))
+                || matches!(via, ReturnPath::Direct(addr) if peer.direct.active().is_none_or(|(active, _)| active != addr))
+            {
+                return;
+            }
+            size
         } else if let Some(size) = peer.local_leg.expected_size(&pong.nonce) {
             size
         } else {
@@ -191,6 +210,8 @@ impl Control {
             if peer.hint == Some(RouteHint::PathProbeSilent) {
                 peer.hint = None;
             }
+        } else if standby.is_some() {
+            peer.standby.answered(via, now);
         } else {
             peer.local_leg.on_reply(&pong.nonce, now);
         }

@@ -165,6 +165,7 @@ mod tests {
             lane: LaneMode::Off,
             congestion: None,
             no_udp: false,
+            quality_probes: false,
         };
         Netmap {
             version: 1,

@@ -313,7 +313,7 @@ fn route_table(live: &LiveStatus) {
         let since = entry.since.as_ref().map_or_else(
             || NONE.to_owned(),
             |since| {
-                let why = since.cause.as_ref().map_or_else(|| since.reason.clone(), |cause| (codes.route_cause)(cause, &name));
+                let why = codes.route_reason(since.cause.as_ref(), &since.reason, &name);
                 lang.labelled(&lang.ago(since.secs_ago), &why)
             },
         );

@@ -98,7 +98,7 @@ pub struct LegReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CandidateReport {
     pub route: Route,
-    /// 按代价公式（`crate::cost`）算出来的代价，毫秒。默认模式不拿它做选择，但照样算出来给人看。
+    /// 按代价公式（`crate::cost`）算出来的代价，毫秒。自动模式还会考虑方向性丢包和中继负载。
     pub cost_ms: f64,
     /// 各段的测量值，按经过的顺序。
     pub legs: Vec<LegReport>,
@@ -135,7 +135,7 @@ pub struct PathReport {
     /// 直连现在在哪一步，不管现在走不走它。
     pub direct_status: DirectStatus,
     /// 另一种未启用的选路模式当前会选择的路径：默认模式下对应延迟优先的选择（按选路器阈值基于当前路径计算），
-    /// 延迟优先模式下对应默认模式的选择（直连可用优先直连，否则按常规规则选择 relay）。若该模式无可用路径则为 [`Route::None`]。
+    /// 延迟优先模式下对应默认模式的选择（含质量复测的证据）。若该模式无可用路径则为 [`Route::None`]。
     /// 当与当前路径相同或尚未计算（默认模式首个评估窗口前）时为 `None`。
     #[serde(default)]
     pub alternative: Option<Alternative>,

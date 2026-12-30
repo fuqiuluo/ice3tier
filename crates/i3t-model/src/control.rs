@@ -70,10 +70,13 @@ pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 /// - 5：`udp_fallback` 拨号方按需拨号：仅当本节点这一跳无 UDP 路径时拨号，UDP 恢复一段时间后释放。
 /// - 6：支持按分组下发的透明出口授权，能区分普通组网与出口专用数据帧。
 /// - 7：支持控制台选卡的公司出口及其内网和 DNS 策略。
+/// - 8：支持按出站路径反馈收包情况的质量探测。
 ///
 /// 代理的 [`lane`](crate::netmap::Proxy::lane)（只有选了 ice3proxy 的代理的流走它）没有升版：认识 ice3proxy 的旧节点拿到
 /// `always` 时照它自己的做法，把到那个对端的 TCP 流（端口转发也在内）都放到 ice3proxy 上，代理的流照样走 ice3proxy。
-pub const PROTOCOL_REVISION: u32 = 7;
+pub const PROTOCOL_REVISION: u32 = 8;
+/// 两端均达到此版本时才下发质量探测能力。
+pub const QUALITY_PROBE_REVISION: u32 = 8;
 /// 控制台指定公司网关的网卡，支持公司内网和 DNS 代查。
 pub const MANAGED_EXIT_REVISION: u32 = 7;
 /// 能区分只提供透明上网的对端与普通互访对端。
@@ -1223,7 +1226,7 @@ pub struct PathDetail {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathCandidate {
     pub route: Route,
-    /// 按代价公式（`i3t_path::cost`）算出来的代价，微秒。默认模式不拿它做选择，但照样算出来给人看。
+    /// 按代价公式（`i3t_path::cost`）算出来的代价，微秒。自动选路还会比较延迟和可靠性。
     pub cost_us: u64,
     /// 各段的测量值，按经过的顺序。
     #[serde(default)]
@@ -1319,7 +1322,7 @@ impl RouteCause {
     pub fn relays(&self) -> &[NodeId] {
         match self {
             Self::RelayChanged { previous, .. } => previous,
-            Self::Cheaper { previous, .. } => previous.relays(),
+            Self::Cheaper { previous, .. } | Self::AutoFaster { previous, .. } | Self::AutoReliable { previous, .. } => previous.relays(),
             Self::NoRouteYet
             | Self::TestPinned
             | Self::TestEnded
@@ -1333,6 +1336,8 @@ impl RouteCause {
             | Self::Lan
             | Self::LowestCost { .. }
             | Self::Failover { .. }
+            | Self::AutoReturn
+            | Self::AutoOverload
             | Self::Unknown => &[],
         }
     }
@@ -1373,22 +1378,29 @@ pub enum RouteCause {
     LegChanged { transport: Option<LegTransport> },
     /// 换了一串 relay。`previous` 是原来经过的 relay。
     RelayChanged { hint: RouteHint, previous: Vec<NodeId> },
-    /// 默认模式：不存在两端均可用的单个 relay（且无直连），因此经多级 relay 转发：在网络最大中转级数内代价最低的链路（见 `route`）。
-    /// `hint` 为离开原路径的起因；原本无路径时为 `null`。一旦直连或单跳 relay 路径可用即切换过去，原因仍为
-    /// `direct_verified` 或带 `shortcut` 的 `relay_changed`。
+    /// 自动选路在建路或故障转移时找不到可用直连或共同中继，改经多级 relay。
+    /// `hint` 为离开原路径的起因，原本无路径时为 `null`。
     NoSharedRelay { hint: Option<RouteHint> },
     /// 没有路可走了。
     Unreachable { hint: RouteHint },
     /// 对端不在本节点的配置里了：访问规则不再连通它们，或者它被删掉了。
     PeerRemoved,
-    /// 延迟优先：对端在同一个局域网里，局域网直连无条件优先。
+    /// 对端在同一个局域网里，优先使用局域网直连。
     Lan,
     /// 延迟优先：`candidates` 条候选里代价最低。`cost_us` 是它的代价，不知道时是 `null`。
     LowestCost { candidates: u32, cost_us: Option<u64> },
     /// 延迟优先：原来的路不能用了，不等迟滞，立刻换到剩下的候选里代价最低的。
     Failover { hint: RouteHint, candidates: u32, cost_us: Option<u64> },
-    /// 延迟优先：新的路连续 `windows` 个评估窗口都比原来的 `previous` 便宜得多。
+    /// 新的路连续 `windows` 个评估窗口都比原来的 `previous` 便宜得多。
     Cheaper { previous: Route, previous_cost_us: u64, cost_us: u64, windows: u32 },
+    /// 自动选路发现明显更快的路径。记录换路前后两条路径的往返时间，单位为微秒。
+    AutoFaster { previous: Route, previous_rtt_us: u64, rtt_us: u64 },
+    /// 两条路径各发送 `probes` 个探测，直连持续丢包，中继更可靠。
+    AutoReliable { previous: Route, direct_lost: u32, relay_lost: u32, probes: u32 },
+    /// 直连恢复稳定，中继的优势不足以继续占用中继带宽。
+    AutoReturn,
+    /// 当前路径上的中继过载，自动选路迁往其他可用路径。
+    AutoOverload,
     /// 较新版本节点上报的未知原因。
     #[serde(other)]
     Unknown,
@@ -1763,6 +1775,28 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((newer.mode, newer.direct, newer.relay_leg), (None, Some(DirectKind::Unknown), Some(LegTransport::Unknown)));
+    }
+
+    #[test]
+    fn auto_route_causes_preserve_the_previous_route_and_measurements() {
+        let relays = vec![NodeId::new(8).unwrap(), NodeId::new(9).unwrap()];
+        let previous = Route::Relay { relays: relays.clone() };
+        let faster = RouteCause::AutoFaster { previous: previous.clone(), previous_rtt_us: 240_000, rtt_us: 150_000 };
+        let reliable = RouteCause::AutoReliable { previous, direct_lost: 7, relay_lost: 1, probes: 60 };
+        assert_eq!(faster.relays(), relays);
+        assert_eq!(reliable.relays(), relays);
+        for (cause, code) in [
+            (faster, "auto_faster"),
+            (reliable, "auto_reliable"),
+            (RouteCause::AutoReturn, "auto_return"),
+            (RouteCause::AutoOverload, "auto_overload"),
+        ] {
+            let wire = serde_json::to_value(&cause).unwrap();
+            assert_eq!(wire["code"], code);
+            assert_eq!(serde_json::from_value::<RouteCause>(wire).unwrap(), cause);
+        }
+        let future = serde_json::json!({ "code": "newer_policy", "probes": 6 });
+        assert_eq!(serde_json::from_value::<RouteCause>(future).unwrap(), RouteCause::Unknown);
     }
 
     #[test]

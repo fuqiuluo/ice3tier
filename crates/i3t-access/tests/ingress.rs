@@ -86,6 +86,7 @@ fn netmap() -> Netmap {
             lane: LaneMode::Off,
             congestion: None,
             no_udp: false,
+            quality_probes: false,
         }],
         relays: Vec::new(),
         relay_clients: Vec::new(),
