@@ -71,6 +71,9 @@ D 和 R 分别表示直连与完整中继路径的 RTT，单位为毫秒。节�
 
 1. 更新 Controller，沿用现有配置，默认自动选路。
 2. 分批更新发送和接收节点。双方协议版本至少为 8 时，控制面才下发 `quality_probes: true`。缺省为关闭。任一端降级时停止分方向复测。普通延迟复核可与旧端配合。旧节点保留原有选路行为，新节点上显式配置的 `direct_first` 也采用新语义。
+
+   原来「最近 30 次保活丢包超过 20% 就停用直连」的规则已经去掉，因为没有中继时它会让对端 60 秒不可达。代价是不能做分方向复测，或中继比直连慢出上限时，丢包本身不再让自动选路离开直连，要等保活连续 3 次超时。
+
 3. 观察换路原因 `auto_faster`、`auto_reliable`、`auto_return`、`auto_overload`，按方向记录切换次数、恢复时间、最长传输停顿、探测字节和中继业务流量。阈值为初值。建议先在小范围验证，再扩大部署。
 
 [签名反馈测试](../../crates/i3t-path/src/control/quality/tests.rs)覆盖双端处理、去重、反馈缺失和限频。[本机中继测试](../../crates/i3t-path/src/control/tests/automatic.rs)模拟切出和回切。[中继集成测试](../../crates/i3t-relay/tests/routing.rs)覆盖过载、排空及多跳故障。[持续下载场景](../../tests/e2e/test_routing.py)需要 Linux 网络命名空间和流量整形。
