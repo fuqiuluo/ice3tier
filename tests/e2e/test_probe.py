@@ -111,7 +111,9 @@ def quality_and_throughput(lab: Lab, work: Path, t: Checks) -> None:
     direct = (view.get("direct_quality") or {}).get("latency") or {}
     t.check("直连：100 个探测", direct.get("probes") == 100, str(direct))
     t.check("直连的平均延迟接近 60ms", between(ms(direct.get("avg_us")), 55, 85), str(direct))
-    t.check("最小 ≤ 平均 ≤ p95", (direct.get("min_us") or 0) <= (direct.get("avg_us") or 0) <= (direct.get("p95_us") or 0), str(direct))
+    # 平均值不和 p95 比：只要有几个探测特别慢（CI 的机器卡了一下），平均值就会被拉到 p95 以上。
+    lowest, average, p95 = (direct.get(key) or 0 for key in ("min_us", "avg_us", "p95_us"))
+    t.check("最小值不超过平均值，也不超过 p95", 0 < lowest <= min(average, p95), str(direct))
     # 一百个探测，期望丢 6 个左右：范围放宽到不会因为运气误报。
     t.check("直连的往返丢包接近 6%（每个方向 3%）", between(direct.get("loss_permille"), 5, 140), str(direct))
     t.check("丢包分得出去程和回程", between(direct.get("loss_up_permille"), 0, 100) and between(direct.get("loss_down_permille"), 0, 100),
