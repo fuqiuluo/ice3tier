@@ -344,6 +344,11 @@ impl DirectPath {
         self.active.as_ref().map(|active| active.confirmed)
     }
 
+    /// 丢包率的样本够不够。地址每次验证通过后统计都从头开始，样本不够时没看到丢包不等于没有丢包。
+    pub(crate) fn loss_measured(&self) -> bool {
+        self.last_answer().and_then(|at| self.quality(at)).is_some_and(|q| q.probes > 0)
+    }
+
     /// 第一次保活超时就建议复测。重试成功后，仍看最近的保活和探测包列的丢包率。
     /// 这里只是复测信号，不能据此撤销直连或认定某个方向丢包。
     pub(crate) fn loss_suspected(&self) -> bool {
