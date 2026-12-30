@@ -7,8 +7,10 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
+use std::time::Duration;
 
 use common::{Node, Running, fast_timing};
 use i3t_controller::Controller;
@@ -20,7 +22,7 @@ use i3t_crypto::NodeKey;
 use i3t_login::{CancelOutcome, Device, JoinUrl, Outcome, Request};
 use i3t_model::admin::{LoginState, NetworkId};
 use i3t_model::control::EnrollToken;
-use i3t_model::login::{Polled, fingerprint};
+use i3t_model::login::{CANCEL, POLL, Polled, Start, fingerprint};
 
 const ALLOW: &str = "[[allow]]\nnetwork = \"office\"\ngroups = [\"laptops\"]\nemails = [\"alice@example.com\"]\n";
 
@@ -334,6 +336,65 @@ async fn a_denied_request_ends_and_a_wrong_code_finds_nothing() {
     let (polled, again) = blocking(move || (request.poll(), request.poll())).await;
     assert_eq!(polled.unwrap(), Polled::Denied);
     assert_eq!(again.unwrap(), Polled::SlowDown { interval: 10 }, "问得太勤了");
+}
+
+/// 在 `stream` 上 `POST` 一个 `{}`，请求体比请求头晚到。返回应答的头（小写）和体。
+fn post_with_a_late_body(stream: &mut TcpStream, path: &str, secret: &str) -> (String, String) {
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: controller\r\nAuthorization: Bearer {secret}\r\n\
+         Content-Type: application/json\r\nContent-Length: 2\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let early = stream.peek(&mut [0; 1]);
+    assert!(
+        early.as_ref().is_err_and(|error| matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+        "{path}：请求体还没到就有了动静（应答或者断开）：{early:?}"
+    );
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.write_all(b"{}").unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut head).unwrap(), 0, "{path}：应答没读完连接就断了：{head}");
+    }
+    let head = head.to_ascii_lowercase();
+    let length = head.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    (head, String::from_utf8(body).unwrap())
+}
+
+/// 节点先发请求头再发请求体，后者可能晚到。不等它就应答的话 hyper 会关掉连接，迟到的请求体换来一个重置，
+/// 应答可能就读不到了（#148）。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_body_does_not_cost_the_device_its_connection() {
+    let setup = setup().await;
+    let started = {
+        let node = Node::new();
+        let start = Start {
+            device: "mac-mini".to_owned(),
+            platform: "macos-aarch64".to_owned(),
+            client: String::new(),
+            public_key: node.key.public(),
+        };
+        setup.running.controller.start_login(&start, None).unwrap()
+    };
+    let address = setup.running.login_addr.unwrap();
+    blocking(move || {
+        for (path, answers) in [(POLL, ["pending", "slow_down"]), (CANCEL, ["cancelled", "cancelled"])] {
+            // 两个请求用同一条连接：第一个答完之后它还能用。
+            let mut stream = TcpStream::connect(address).unwrap();
+            for answer in answers {
+                let (head, body) = post_with_a_late_body(&mut stream, path, &started.poll_secret);
+                assert!(head.starts_with("http/1.1 200 "), "{path}：{head}{body}");
+                assert!(!head.contains("connection: close"), "{path}：{head}");
+                assert!(body.contains(answer), "{path}：应该答 {answer}：{body}");
+            }
+        }
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

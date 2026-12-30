@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use axum::extract::rejection::{FormRejection, JsonRejection, QueryRejection};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -400,7 +401,9 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
     (scheme.eq_ignore_ascii_case("bearer") && !secret.is_empty() && secret.len() <= MAX_SECRET_LEN).then(|| secret.to_owned())
 }
 
-async fn poll(State(entry): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+/// 轮询和取消只看请求头，但请求体（节点发的是 `{}`）也要读完再应答：没读完就应答，hyper 会关掉连接，迟到的请求体换来
+/// 一个重置，节点可能读不到应答。[`cancel`] 的 `_body` 也是为此。
+async fn poll(State(entry): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, _body: Bytes) -> Response {
     let Some(secret) = bearer(&headers) else {
         return problem(StatusCode::UNAUTHORIZED, ProblemCode::BadRequest, "Authorization: Bearer <poll secret> is required");
     };
@@ -424,7 +427,7 @@ async fn poll(State(entry): State<App>, ConnectInfo(peer): ConnectInfo<SocketAdd
     }
 }
 
-async fn cancel(State(entry): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+async fn cancel(State(entry): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, _body: Bytes) -> Response {
     let Some(secret) = bearer(&headers) else {
         return problem(StatusCode::UNAUTHORIZED, ProblemCode::BadRequest, "Authorization: Bearer <poll secret> is required");
     };
