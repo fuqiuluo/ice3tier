@@ -1824,6 +1824,8 @@ def internet(lab: Lab, work: Path, t: Checks) -> None:
     t.check("发给酒店解析器的 DNS 改走指定解析器", answer.stdout.strip() == web.ip, answer.stdout)
     digest = send_checked(a.host, web.ip, 9000, 2 * MB)
     t.check("单条 TCP 连接传输 2 MB 内容一致", digest.get("ok") is True, str(digest))
+    # 前面断过网关的上游，那时退到了中继。自动选路要等直连稳定 30 秒才切回来，等它回到直连再测断开直连。
+    wait_until(lambda: current_route(a, b).startswith("直连"), timeout=90, what="网关上游恢复后 a 到 b 回到直连")
     # 同一个 socket。先确认收到数据再切断直连，之后要收到远多于停顿期间缓存的数据。
     reader = """
 import socket, sys
