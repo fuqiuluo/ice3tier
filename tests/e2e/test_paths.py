@@ -73,8 +73,12 @@ def path_candidates_and_backbone(lab: Lab, work: Path, t: Checks) -> None:
     url, expect = f"http://{web.ip}/", lab.hosts["nat-b"].ip
     t.check("a 经 b 出得去", reaches(a, url, b, expect))
 
+    # 直连一验证通过就会列出候选，那时对端挂靠在哪个 relay 上可能还没下发，经 relay 的那条要到下一个评估窗口（5 秒）才出现。
+    via_relay = {"via": "relay", "relays": [r.id]}
     path = eventually(lambda: controller.ctl("path", str(a.id), str(b.id)),
-                      lambda view: candidates_are_sane(view["forward"])[0] and candidates_are_sane(view["reverse"])[0])
+                      lambda view: all(candidates_are_sane(view[direction])[0]
+                                       and any(candidate["route"] == via_relay for candidate in view[direction]["candidates"])
+                                       for direction in ("forward", "reverse")))
     for direction in ("forward", "reverse"):
         leg = path[direction]
         t.check(f"{direction}：现问到了发送方", leg["source"] == "query", str(leg))
@@ -82,7 +86,7 @@ def path_candidates_and_backbone(lab: Lab, work: Path, t: Checks) -> None:
         t.check(f"{direction}：候选路径带着代价和每一段的延迟、抖动、丢包，按代价排好，现在走的那条标出来了", ok, detail)
         t.check(f"{direction}：有选路模式和节点自己说的原因", leg["mode"] in ("direct_first", "lowest_cost") and bool(leg["reason"]),
                 f"mode={leg['mode']!r} reason={leg['reason']!r}")
-    relayed = [candidate for candidate in path["forward"]["candidates"] if candidate["route"] == {"via": "relay", "relays": [r.id]}]
+    relayed = [candidate for candidate in path["forward"]["candidates"] if candidate["route"] == via_relay]
     t.check("候选里有经 relay 的那条，它有两段", bool(relayed) and len(relayed[0]["legs"]) == 2, str(path["forward"]["candidates"]))
     shown = human(controller, "path", "a", "b")
     t.check("i3tctl path 打印出候选路径", "a → b 的候选路径" in shown and "代价 ms" in shown, shown)
