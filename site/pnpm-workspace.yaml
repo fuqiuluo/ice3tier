@@ -1,0 +1,4 @@
+# svgo 要的 css-select 6 带着有漏洞的 domutils 3（GHSA-42h4-gpjh-8xhf、GHSA-67qx-9g9r-35qr）。
+# svgo 改用 css-select 7 以后去掉这一条。
+overrides:
+  css-select: ^7.0.0
