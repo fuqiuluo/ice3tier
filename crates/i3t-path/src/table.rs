@@ -383,30 +383,22 @@ impl PeerSlot {
 }
 
 /// 从 `hop` 这条路给对端 `peer` 发路径层自己的一个帧，不管这条路是不是它现在走的。主动测试从指定的路径回答探测时用它。
-/// 尽力而为：发不出去就算了。
-pub(crate) fn send_frame_via(shared: &Shared, peer: NodeId, hop: &Hop, frame: &[u8]) {
-    emit(shared, peer, hop, &mut Vec::new(), frame);
+/// 返回是否已提交给 UDP 或成功入队。质量探测不能把本地已知的发送失败算成路径丢包。
+pub(crate) fn send_frame_via(shared: &Shared, peer: NodeId, hop: &Hop, frame: &[u8]) -> bool {
+    emit(shared, peer, hop, &mut Vec::new(), frame)
 }
 
-fn emit(shared: &Shared, peer: NodeId, hop: &Hop, scratch: &mut Vec<u8>, packet: &[u8]) {
+fn emit(shared: &Shared, peer: NodeId, hop: &Hop, scratch: &mut Vec<u8>, packet: &[u8]) -> bool {
     let packets = Packets { contents: packet, segment_size: None, ecn: None };
     match hop {
-        Hop::None => {}
-        Hop::Direct(addr) => {
-            let _sent = shared.port.send_or_drop(&Transmit { destination: *addr, contents: packet, segment_size: None, ecn: None });
-        }
-        Hop::RelayUdp { addr, header, .. } => {
-            let _sent = shared.port.send_or_drop(&framed(header.as_slice(), scratch, &packets, *addr));
-        }
-        Hop::RelayTcp { sender, header, .. } => {
-            let _queued = sender.try_send(frame(header.as_slice(), packet));
-        }
+        Hop::None => false,
+        Hop::Direct(addr) => shared.port.send_probe(&Transmit { destination: *addr, contents: packet, segment_size: None, ecn: None }),
+        Hop::RelayUdp { addr, header, .. } => shared.port.send_probe(&framed(header.as_slice(), scratch, &packets, *addr)),
+        Hop::RelayTcp { sender, header, .. } => sender.try_send(frame(header.as_slice(), packet)),
         Hop::Local => {
             let header = RelayHeader { dst: peer, src: shared.me }.to_bytes();
             let transmit = framed(&header, scratch, &packets, shared.port.local_addr());
-            if let Some(relay) = shared.local_relay.get() {
-                relay.send_to_client(peer, transmit.contents, transmit.segment_size, transmit.ecn);
-            }
+            shared.local_relay.get().is_some_and(|relay| relay.send_probe_to_client(peer, transmit.contents))
         }
     }
 }

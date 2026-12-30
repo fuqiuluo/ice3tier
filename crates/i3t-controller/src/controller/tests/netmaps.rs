@@ -1100,6 +1100,21 @@ fn join_speaking(lab: &mut Lab, network: i3t_model::admin::NetworkId, protocol: 
 }
 
 #[test]
+fn directional_probes_require_two_capable_nodes_and_follow_upgrades() {
+    let mut lab = Lab::new();
+    let network = lab.network("quality").id;
+    let revision = i3t_model::control::QUALITY_PROBE_REVISION;
+    let mut a = join_speaking(&mut lab, network, revision);
+    let mut b = join_speaking(&mut lab, network, revision - 1);
+    for protocol in [revision - 1, revision, revision - 1] {
+        b = reconnect(&mut lab, &b, &Hello { protocol, ..client_hello() });
+        lab.settle(&mut [&mut a, &mut b]);
+        assert_eq!(a.netmap().peer(b.id).unwrap().quality_probes, protocol >= revision);
+        assert_eq!(b.netmap().peer(a.id).unwrap().quality_probes, protocol >= revision);
+    }
+}
+
+#[test]
 fn the_pair_list_holds_every_pair_and_only_special_settings_are_stored() {
     let mut lab = Lab::new();
     let network = lab.network("home");

@@ -227,7 +227,8 @@ def two_relays_and_route_decision(lab: Lab, work: Path, t: Checks) -> None:
     t.check("延迟优先模式会选经 r1、r2 的路径", chosen == {"via": "relay", "relays": [r1.id, r2.id]}, str(decision))
     t.check("节点之后真的走它", wait_route(controller, a, b, "relay", timeout=60, relays=chosen.get("relays")),
             str(forward_route(controller, a, b)))
-    t.check("默认模式的选择仍然是直连", (decision.get("direct_first") or {}).get("route", {}).get("via") == "direct", str(decision))
+    automatic = (decision.get("direct_first") or {}).get("route") or {}
+    t.check("自动模式在复测中保留直连，确认优势后也可选中同一条中继", automatic.get("via") == "direct" or automatic == chosen, str(decision))
     shown = human(controller, "tests", "show", str(view["id"]))
     t.check("i3tctl 打印出两种模式的选择", "延迟优先" in shown and "代价最低" in shown, shown)
     if t.failures:

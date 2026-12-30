@@ -446,6 +446,11 @@ impl Inner {
 
         let mut whole_network = false;
         let mut affected = BTreeSet::from([node.id]);
+        let revision = i3t_model::control::QUALITY_PROBE_REVISION;
+        if (before.protocol >= revision) != (node.protocol >= revision) {
+            // 升降级都要通知持有此节点的对端，不能等地址或挂靠变化。
+            affected.extend(self.holders_of(node.id));
+        }
         let mut withdrawn = Vec::new();
         if node.relay.is_some() && !node.declared.relay {
             node.relay = None;

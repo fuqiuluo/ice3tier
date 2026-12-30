@@ -6,8 +6,8 @@
 //!
 //! 选路有两种模式，按 netmap 里本节点的设置（没有就用网络的默认值）：
 //!
-//! - **默认模式**：直连可用时优先直连；否则经单个 relay，按 [`relay_candidates`](route::relay_candidates) 顺序取首个可用者；
-//!   无可用单跳 relay 时经多级 relay（`View::chain`）。每轮均重新评估，直连验证通过或 relay 断开时立即切换。
+//! - **自动选路**：首次建路按直连、单跳、多跳顺序兜底。持续比较候选，只有显著提速或复测证实更可靠才主动离开直连。
+//!   中继过载时优先回健康直连。断路无需等下一个窗口。
 //! - **延迟优先**：候选路径（直连、经 1 至最大跳数个 relay）按代价比较，规则见 [`crate::routing`]。
 //!   代价每个评估窗口（5 秒）计算一次；窗口之间仅检查当前路径是否仍可用，不可用时立即切换。
 //!
@@ -49,7 +49,7 @@ use i3t_underlay::{AddrQuery, ifaddr};
 use ipnet::Ipv4Net;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use self::route::{Reason, RouteKey, Via, View, describe, explain, relay_in_use};
+use self::route::{Reason, RouteKey, Via, View, explain, relay_in_use};
 use crate::RouteChange;
 use crate::backbone::{Accepted, Gate};
 use crate::budget::Budget;
@@ -60,7 +60,7 @@ use crate::direct::{DirectPath, Policy};
 use crate::estimate::Sampler;
 use crate::matrix::Matrix;
 use crate::relays::{RelayLink, Wire};
-use crate::routing::{Candidate, PathId, Selector};
+use crate::routing::{Candidate, PathId, Proposal, Selector, Why};
 use crate::table::{self, Hop, PeerSlot, RelaySlot, Shared, Table};
 use crate::tcp::{self, TcpEvent, TcpLegHandle};
 use crate::timing::{EVAL_WINDOW, MAX_TIMEOUTS, PEER_ACTIVE, PROBE_INTERVAL, TICK};
@@ -69,8 +69,10 @@ use crate::vnet::{Guard, is_own_virtual_ip};
 mod active;
 mod backbone;
 mod direct;
+mod quality;
 mod relays;
 mod route;
+mod standby;
 mod status;
 
 /// 多久重新看一次本机的网卡地址。
@@ -229,7 +231,9 @@ struct PeerState {
     /// 端到端的探测没有回音的多级路径，到什么时候为止不用。
     suspect: Vec<(RelayPath, Instant)>,
     probe: PathProbe,
-    /// 延迟优先模式下的选路状态。
+    /// 备选中继的端到端验证、丢包复测和两种模式共用的换路状态。
+    standby: standby::Standby,
+    quality: quality::Review,
     selector: Selector,
     /// 最近一次算出来的候选路径，按代价从低到高。
     candidates: Vec<Candidate>,
@@ -246,7 +250,7 @@ struct PeerState {
     /// 所以测试结束之后回到的是没有这次测试时会走的那条路。
     policy_route: RouteKey,
     /// 本节点没在用的那种选路模式此刻会选的路，给界面比较用（[`PathReport::alternative`](crate::report::PathReport::alternative)），不影响选路。
-    /// 默认模式下每个评估窗口按延迟优先的规则算一次，延迟优先模式下每一轮按默认模式的规则算。
+    /// 两种模式都在评估时计算另一模式的建议。
     /// 外层是 `None`：还没有算过；里层是 `None`：那种模式此刻没有路可走。
     other_mode: Option<Option<PathId>>,
     /// 不等流量就试到它的直连（见 [`EAGER_DIRECT_PEERS`]）：从这个时刻起。不这样试的对端是 `None`。
@@ -368,6 +372,8 @@ pub(crate) struct Control {
     mapping_varies: Option<bool>,
     /// 陌生地址来的 PING 全体的验签额度。
     verify_budget: Budget,
+    quality_budget: Budget,
+    quality_verify: Budget,
     /// 各个 relay 的矩阵行的验签额度和转发的节奏。只有 netmap 里的 relay 在这里。
     row_gates: HashMap<NodeId, RowGate>,
     next_conn: u64,
@@ -470,6 +476,9 @@ impl Control {
             endpoints: Vec::new(),
             public_addresses: Vec::new(),
             mapping_varies: None,
+            // 额外复测每秒最多 16 对大小包，接收侧独立限额，不占打洞配额。
+            quality_budget: Budget::new(16.0, 8.0, now),
+            quality_verify: Budget::new(128.0, 64.0, now),
             verify_budget: Budget::new(STRANGER_VERIFIES_PER_SEC, STRANGER_VERIFIES_PER_SEC, now),
             row_gates: HashMap::new(),
             next_conn: 1,
@@ -551,6 +560,12 @@ impl Control {
         match message {
             Ctrl::Frame { from, frame: Inbound::Session(frame) } => self.on_relay_frame(from, &frame, now),
             Ctrl::Frame { from, frame: Inbound::Refusal(refused, echo) } => self.on_relay_refusal(from, &refused, &echo, now),
+            Ctrl::Frame { from, frame: Inbound::Probe(probe::Frame::Quality(probe)) } => self.on_quality(from, false, &probe, now),
+            Ctrl::Frame { from, frame: Inbound::PathProbe { peer, frame: probe::Frame::Quality(probe) } } => {
+                if probe.src == peer {
+                    self.on_quality(from, true, &probe, now);
+                }
+            }
             Ctrl::Frame { from, frame: Inbound::Probe(probe::Frame::Ping(ping)) } => self.on_ping(from, &ping, now),
             Ctrl::Frame { from, frame: Inbound::Probe(probe::Frame::Pong(pong)) } => self.on_pong(from, &pong, now),
             Ctrl::Frame { from, frame: Inbound::AddrReply(reply) } => {
@@ -572,7 +587,7 @@ impl Control {
             // 收包路径只把测试的帧放进 `Test`，也不会把测试的帧当作普通的探测：这几种组合不会出现。
             Ctrl::Frame {
                 frame:
-                    Inbound::Test { frame: probe::Frame::Ping(_) | probe::Frame::Pong(_), .. }
+                    Inbound::Test { frame: probe::Frame::Ping(_) | probe::Frame::Pong(_) | probe::Frame::Quality(_), .. }
                     | Inbound::Probe(probe::Frame::TestPing(_) | probe::Frame::TestPong(_))
                     | Inbound::PathProbe { frame: probe::Frame::TestPing(_) | probe::Frame::TestPong(_), .. },
                 ..
@@ -620,15 +635,17 @@ impl Control {
             tracing::error!(expected = %me, got = %netmap.me.id, "netmap 中本节点 ID 发生变更，忽略该份 netmap");
             return;
         }
+        let old_reach = (self.allow_direct, self.allow_relay);
         let reach = netmap.me.reach.unwrap_or(netmap.network.reach);
         self.allow_direct = reach != Reach::RelayOnly;
         self.allow_relay = reach != Reach::DirectOnly;
         self.dial_out_only = netmap.me.dial_out_only;
         let mode = netmap.me.routing.unwrap_or(netmap.network.routing);
         let max_hops = usize::from(netmap.network.max_relay_hops).clamp(1, MAX_RELAY_HOPS);
-        if (mode, max_hops) != (self.mode, self.max_hops) {
+        let reset = (mode, max_hops) != (self.mode, self.max_hops) || old_reach != (self.allow_direct, self.allow_relay);
+        if reset {
             let name = match mode {
-                RoutingMode::DirectFirst => "默认模式（直连优先，否则经单个 relay，无两端共同可达的单个 relay 时经多级 relay）",
+                RoutingMode::DirectFirst => "自动选路（表现接近时优先直连）",
                 RoutingMode::LowestCost => "延迟优先（按代价比较直连和各条 relay 路径）",
             };
             tracing::info!(mode = name, max_relay_hops = max_hops, "本节点的选路模式");
@@ -686,6 +703,8 @@ impl Control {
                     suspect: Vec::new(),
                     probe: PathProbe::default(),
                     selector: Selector::default(),
+                    standby: standby::Standby::default(),
+                    quality: quality::Review::new(now),
                     candidates: Vec::new(),
                     reason: Reason::no_route_yet(),
                     switched: None,
@@ -699,6 +718,14 @@ impl Control {
                     signalled: None,
                 }
             });
+            if reset || peer.key != info.key || peer.quality.enabled != info.quality_probes {
+                peer.selector.reset(peer.policy_route.path());
+                peer.quality = quality::Review::new(now);
+                peer.quality.enabled = info.quality_probes;
+                peer.quality.compared = peer.policy_route != RouteKey::None && peer.direct.active().is_some();
+                peer.standby = standby::Standby::default();
+                self.evaluated = None;
+            }
             if peer.key != info.key {
                 // 换了密钥就是另一个身份：以前验证过的地址全部作废。
                 tracing::info!(peer = %info.id, "对端公钥已变更，重新验证其直连地址");
@@ -908,7 +935,7 @@ impl Control {
     fn update_routes(&mut self, now: Instant, window: bool) -> bool {
         self.broken.retain(|(_, _, until)| now < *until);
         let entries = self.entries(now);
-        let Self { shared, key, relays, legs, peers, matrix, broken, allow_direct, allow_relay, mode, max_hops, .. } = self;
+        let Self { shared, key, relays, legs, peers, matrix, broken, allow_direct, allow_relay, mode, max_hops, quality_budget, .. } = self;
         let view = View {
             shared,
             relays,
@@ -930,6 +957,11 @@ impl Control {
             };
             if (&sources, active) != (&peer.sources, peer.active_source) {
                 peer.sources = sources;
+                if peer.active_source != active {
+                    peer.standby = standby::Standby::default();
+                    peer.quality.reset_path();
+                    peer.selector.clear();
+                }
                 peer.active_source = active;
                 claims_changed = true;
             }
@@ -938,6 +970,8 @@ impl Control {
             rebuild_direct(&mut shared.table_mut(), peers);
         }
         let mut announcements = Vec::new();
+        // 节点级预算之外再限制并发复测，避免大量对端同时启动后每轮都凑不齐样本。
+        let mut rounds = peers.values().filter(|p| p.quality.running()).count();
         for (&id, peer) in peers.iter_mut() {
             peer.unattached.retain(|(_, until)| now < *until);
             peer.suspect.retain(|(_, until)| now < *until);
@@ -971,15 +1005,17 @@ impl Control {
                     peer.probe = PathProbe { answered: peer.probe.answered, ..PathProbe::default() };
                 }
             }
-            // 延迟优先模式需将“经本节点 relay”路径与其他候选对比，因此需测量对端会话段的质量（见 `View::local_leg`）。
+            // 两种模式均需将“经本节点 relay”路径与其他候选对比，因此需测量对端会话段的质量（见 `View::local_leg`）。
             // 与上方多级路径探测错开：对端对同一来源的路径探测有限频，间隔过近会导致其中一个被限频丢弃。
             let apart = peer.probe.pending.is_none()
                 && peer.probe.last_sent.is_none_or(|at| now.saturating_duration_since(at) >= LOCAL_PROBE_APART);
-            let wanted = *mode == RoutingMode::LowestCost
-                && *allow_relay
+            // 对端上报的 RTT 可能长期不变。需要比价或回切时，仍要有本地采样的时间戳。
+            let compare_local = *mode == RoutingMode::LowestCost || matches!(peer.policy_route, RouteKey::Relay { .. });
+            let competing = (*allow_direct && peer.direct.active().is_some()) || peer.candidates.len() > 1;
+            let wanted = *allow_relay
                 && apart
                 && peer.slot.is_active(&shared.clock)
-                && view.needs_local_probe(id, peer);
+                && (view.needs_local_probe(id, peer) || (compare_local && competing && view.local_session(id)));
             if let Some(nonce) = peer.local_leg.poll(now, wanted, PROBE_INTERVAL) {
                 let message = probe::Ping::signed_message(shared.me, id, &nonce);
                 let size = peer.local_leg.size();
@@ -987,44 +1023,55 @@ impl Control {
                 table::send_frame_via(shared, id, &Hop::Local, &probe::Ping { size, src: shared.me, dst: id, nonce, signature }.to_bytes());
             }
 
+            let current = peer.selector.current();
+            let auto = *mode == RoutingMode::DirectFirst;
+            let gone = current.is_none_or(|path| !view.alive(id, peer, path));
+            let waiting = *allow_direct
+                && peer.direct.active().is_some()
+                && !matches!(current, Some(PathId::Direct(_)))
+                && (peer.direct.is_lan_active() || (auto && !peer.quality.compared));
+            let startup = auto && matches!(current, Some(PathId::Relays(_))) && relay_in_use(peer, now).is_none();
+            let overload = auto && peer.hint == Some(RouteHint::RelayOverloaded);
+            let refresh = window || gone || waiting || startup || overload;
+            if refresh {
+                let mut found = view.candidates(id, peer);
+                found.retain(|c| view.resolve(id, peer, c.path).is_some());
+                peer.candidates = found;
+            }
+            view.poll_quality(id, peer, key, quality_budget, auto.then_some(&mut rounds));
             let mut why = None;
-            let path = match mode {
-                RoutingMode::DirectFirst => {
-                    // 直连和单跳 relay 均不可达时回退至多级 relay（见 `View::chain`）；当前使用的多级路径仍可用时无需每轮重算候选。
-                    let single = view.direct_first(id, peer);
-                    let chain = match peer.policy_route {
-                        RouteKey::Relay { path, .. } if path.as_slice().len() > 1 => {
-                            Some(PathId::Relays(path)).filter(|path| view.alive(id, peer, *path))
-                        }
-                        RouteKey::Relay { .. } | RouteKey::Direct(_) | RouteKey::None => None,
-                    };
-                    if window || (single.is_none() && chain.is_none()) {
-                        peer.candidates = view.candidates(id, peer);
+            if refresh {
+                let proposal = if auto {
+                    let usable: Vec<_> = peer.candidates.iter().collect();
+                    peer.other_mode = Some(active::lowest_cost_path(&usable, current));
+                    view.automatic(id, peer, &peer.candidates, &mut random_below)
+                } else {
+                    peer.other_mode = Some(view.automatic(id, peer, &peer.candidates, &mut |_| 0).path(current));
+                    // 单跳会话在测出 RTT 之前也能发包。测量暂缺不能造成断路。
+                    if !gone && !peer.candidates.iter().any(|c| c.lan || Some(c.path) == current) {
+                        Proposal::Keep
+                    } else if peer.candidates.is_empty() {
+                        Proposal::Now(view.direct_first(id, peer), Why::Default)
+                    } else {
+                        peer.selector.latency(&peer.candidates, &mut random_below)
                     }
-                    let chosen = single.or_else(|| view.chain(id, peer, &peer.candidates, chain));
-                    if window {
-                        // 默认模式不拿代价在直连和 relay 之间做选择，算出来给界面看：候选和它们的代价，以及延迟优先模式会选哪条。
-                        let usable: Vec<&Candidate> =
-                            peer.candidates.iter().filter(|candidate| view.resolve(id, peer, candidate.path).is_some()).collect();
-                        peer.other_mode = Some(active::lowest_cost_path(&usable, chosen));
+                };
+                // 复测备选的端到端应答比只看首跳更可信。本机中继也没有独立的首跳。
+                let from = current.and_then(|path| view.measured_at(peer, path));
+                let to = match proposal {
+                    Proposal::Compare(path, Why::AutoFaster { from_ms, .. }) => {
+                        view.resolve(id, peer, path).and_then(|(route, _)| peer.standby.confirmed(route, now, from_ms))
                     }
-                    chosen
+                    Proposal::Compare(path, _) => view.measured_at(peer, path),
+                    _ => None,
+                };
+                why = peer.selector.apply(now, proposal, window, |path| if Some(path) == current { from } else { to });
+                peer.quality.selected(why, peer.selector.current());
+                if overload && why.is_none() {
+                    peer.hint = None;
                 }
-                RoutingMode::LowestCost => {
-                    let current = peer.selector.current();
-                    let gone = current.is_none_or(|path| !view.alive(id, peer, path));
-                    let lan_waiting = *allow_direct && peer.direct.is_lan_active() && !matches!(current, Some(PathId::Direct(_)));
-                    if window || gone || lan_waiting {
-                        let mut found = view.candidates(id, peer);
-                        found.retain(|candidate| view.resolve(id, peer, candidate.path).is_some());
-                        peer.candidates = found;
-                        why = peer.selector.choose(now, &peer.candidates, window, &mut random_below);
-                    }
-                    // 给界面比较：默认模式此刻会选哪条（直连、一个 relay，都没有时一串 relay）。候选刚算过，不多花什么。
-                    peer.other_mode = Some(view.default_route(id, peer, &peer.candidates, None));
-                    peer.selector.current()
-                }
-            };
+            }
+            let path = peer.selector.current();
             let (policy_key, policy_hop) = path.and_then(|path| view.resolve(id, peer, path)).unwrap_or((RouteKey::None, Hop::None));
             peer.policy_route = policy_key;
             if peer.pin.is_some_and(|pin| now >= pin.until) {
@@ -1068,10 +1115,7 @@ impl Control {
                 } else if was_pinned {
                     Reason::new(format!("主动测试结束，回到选路规则选的{key}"), RouteCause::TestEnded)
                 } else {
-                    match why {
-                        Some(why) => explain(why, key, peer.route, &peer.candidates, hint),
-                        None => describe(id, peer.route, key, hint),
-                    }
+                    explain(id, *mode, why.unwrap_or(Why::Default), key, peer.route, &peer.candidates, hint)
                 };
                 peer.slot.set_hop(hop);
                 // 新的路要从头探测。
@@ -1256,6 +1300,8 @@ fn random_below(bound: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    mod automatic;
+
     use i3t_crypto::Signature;
     use i3t_model::control::Route;
     use i3t_proto::backbone::Link;
@@ -1523,7 +1569,7 @@ mod tests {
                 match frame {
                     probe::Frame::Pong(pong) => pongs.push(pong),
                     probe::Frame::Ping(ping) => pings.push(ping),
-                    probe::Frame::TestPing(_) | probe::Frame::TestPong(_) => {}
+                    probe::Frame::TestPing(_) | probe::Frame::TestPong(_) | probe::Frame::Quality(_) => {}
                 }
             }
             (pongs, pings)

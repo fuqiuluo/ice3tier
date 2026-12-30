@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""选路的端到端测试：延迟优先和多级中转、局域网发现、relay 下线通知。节点用静态的 netmap 运行，不需要 controller。
+"""选路的端到端测试：自动选路、延迟优先和多级中转、局域网发现、relay 下线通知。节点用静态的 netmap 运行，不需要 controller。
 
     python3 tests/e2e/test_routing.py [场景名...]
 """
@@ -28,17 +28,17 @@ def reaches(node: Node, url: str, via: Node, expect: str, timeout: float = 30) -
     return False
 
 
-def start_download(node: Node, url: str, via: Node, megabytes: float, rate: str):
+def start_download(node: Node, url: str, via: Node, megabytes: float, rate: str, output: Path | None = None):
     """在后台开始一次限速下载，返回进程和应有的字节数。限速是为了让它持续一两分钟，中间好换路。"""
     size = int(megabytes * 1_000_000)
-    cmd = node.host.cmd("curl", "-sS", "--max-time", "400", "--limit-rate", rate, "-o", "/dev/null", "-w", "%{size_download}",
+    cmd = node.host.cmd("curl", "-sS", "--max-time", "400", "--limit-rate", rate, "-o", str(output or "/dev/null"), "-w", "%{size_download}",
                         "-x", node.entry(via).url("socks5h"), f"{url}bytes/{size}")
     return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), size
 
 
 def finished_intact(download, size: int, timeout: float = 400) -> tuple[bool, str]:
     out, err = download.communicate(timeout=timeout)
-    return out == str(size), f"下载了 {out!r}，应该是 {size}；{err.strip()}"
+    return download.returncode == 0 and out == str(size), f"下载了 {out!r}，应该是 {size}；{err.strip()}"
 
 
 def waited(condition, timeout: float, what: str) -> bool:
@@ -47,6 +47,124 @@ def waited(condition, timeout: float, what: str) -> bool:
         return True
     except TimeoutError:
         return False
+
+
+def auto_faster_relay(lab: Lab, work: Path, t: Checks) -> None:
+    """自动选路：零丢包直连也能换到明显更快的中继，优势消失后稳定回切，全程下载同一文件。"""
+    web = lab.host("web")
+    start_whoami(web)
+    relay = Node(lab.host("r"), work, 8, declare=("relay",))
+    a = Node(lab.host("a"), work, 1)
+    d = Node(lab.host("d"), work, 2, declare=("exit",))
+
+    # 中继上联双向各加 15 ms，a—r 和 d—r 两段的 RTT 都是 30 ms。静态挂靠里的末段 RTT 不会跟着 tc 变，
+    # 所以实验中只调整直连。两端均省略 routing，验证默认行为。没有控制器下发单向丢包探测能力。
+    relay.host.shape(Shape(rtt_ms=30))
+    shape_between(a.host, d.host, Shape(rtt_ms=140))
+    relays = [relay.as_relay()]
+    attached = [(relay, 30)]
+    relay.start_static(relay.netmap(me={"relay": {}}, relays=relays, relay_clients=[a, d]))
+    a.start_static(a.netmap(peers=[d.as_peer(attached=attached, exit=True)], relays=relays, proxies=[a.proxy_to(d)]))
+    d.start_static(d.netmap(peers=[a.as_peer(attached=attached)], relays=relays, me={"exit": {}}))
+    url = f"http://{web.ip}/"
+    if not t.check("a 经 d 出去访问得到", reaches(a, url, d, d.host.ip), tail(a.read_log(), 10)):
+        return
+
+    # 下载数据由 d 发出，a 负责发请求和确认。两端独立切换，两边的日志都要检查。
+    directions = [(a, d), (d, a)]
+
+    def both_direct() -> bool:
+        return all(current_route(src, dst).startswith("直连 ") for src, dst in directions)
+
+    if not t.check("两端先走健康直连", waited(both_direct, 15, "直连验证"), str([route_changes(*pair) for pair in directions])):
+        return
+    initial = [len(route_changes(*pair)) for pair in directions]
+    via = f"经 relay {relay.id}"
+    # 在 HTTP 服务端限速，40 MB 足够维持 320 秒。回切后解除限速，无须等满整个时间。
+    web.shape(Shape(rate_mbit=1))
+    output = work / "download.bin"
+    download, size = start_download(a, url, d, 40, rate="10M", output=output)
+    try:
+        wait_until(lambda: output.exists() and output.stat().st_size > 0 and both_direct(), timeout=10, what="直连下载开始")
+        wait_until(lambda: all(current_route(*pair) == via for pair in directions), timeout=90, what="双方主动改走中继")
+        relayed = output.stat().st_size
+        # 直连一直可用。跨过回切观察期，中继优势仍在就不能换回去。
+        time.sleep(35)
+        t.check("保持中继期间仍在下载", relayed < output.stat().st_size < size and download.poll() is None)
+        t.check("中继明显更快时保持中继", all(current_route(*pair) == via for pair in directions))
+        shape_between(a.host, d.host, Shape(rtt_ms=35))
+        changed = time.monotonic()
+        wait_until(both_direct, timeout=150, interval=0.5, what="中继优势消失后两端回切直连")
+        elapsed = time.monotonic() - changed
+        t.check("直连恢复后先观察再回切", elapsed >= 29, f"{elapsed:.1f} 秒")
+        t.check("两端都回切时同一次下载仍在进行", download.poll() is None and output.stat().st_size < size)
+        web.shape(None)
+        ok, detail = finished_intact(download, size, timeout=60)
+        with output.open("rb") as data:
+            intact = all(chunk == b"x" * len(chunk) for chunk in iter(lambda: data.read(1 << 20), b""))
+        t.check("两次切换期间下载不断，字节数和内容均正确", ok and output.stat().st_size == size and intact, detail)
+    finally:
+        if download.poll() is None:
+            download.kill()
+            download.communicate()
+        for (src, dst), offset in zip(directions, initial):
+            changes = route_changes(src, dst)[offset:]
+            expected = (len(changes) == 2 and changes[0][0] == via and "持续更快" in changes[0][1]
+                        and changes[1][0].startswith("直连 ") and "回到直连" in changes[1][1])
+            t.check(f"{src.name} 到 {dst.name} 仅因提速和恢复各换路一次", expected, str(changes))
+
+
+def auto_directional_loss(lab: Lab, work: Path, t: Checks) -> None:
+    """只有下载方向的直连丢探测包。发送端切到更可靠但略慢的中继，反向保持直连。"""
+    web = lab.host("web")
+    start_whoami(web)
+    relay = Node(lab.host("r"), work, 8, declare=("relay",))
+    a = Node(lab.host("a"), work, 1)
+    d = Node(lab.host("d"), work, 2, declare=("exit",))
+    relay.host.shape(Shape(rtt_ms=22))
+    shape_between(a.host, d.host, Shape(rtt_ms=30))
+    relays = [relay.as_relay()]
+    attached = [(relay, 22)]
+    relay.start_static(relay.netmap(me={"relay": {}}, relays=relays, relay_clients=[a, d]))
+    download_peer = {**d.as_peer(attached=attached, exit=True), "quality_probes": True}
+    request_peer = {**a.as_peer(attached=attached), "quality_probes": True}
+    a.start_static(a.netmap(peers=[download_peer], relays=relays, proxies=[a.proxy_to(d)]))
+    d.start_static(d.netmap(peers=[request_peer], relays=relays, me={"exit": {}}))
+    url = f"http://{web.ip}/"
+    if not t.check("先连通下载出口", reaches(a, url, d, d.host.ip), tail(a.read_log(), 10)):
+        return
+    wait_until(lambda: all(current_route(x, y).startswith("直连 ") for x, y in [(a, d), (d, a)]), timeout=15, what="双向直连")
+    before = len(route_changes(d, a)), len(route_changes(a, d))
+    # 只影响 d → a 的 UDP 直连。每七个普通 PING 丢一个以触发复测，保活重试仍能收到回答。
+    # QPING 的序号位于 UDP 头之后的第 17 字节（从 0 数）。固定丢九个样本，跨六组，保留查询和应答。
+    # 在接收侧模拟线路丢包。发送侧 OUTPUT 丢弃会返回 EPERM，那是已知的本地拒发，整轮必须作废。
+    a.host.run("nft", "-f", "-", input=f"""
+table ip quality {{
+    chain input {{
+        type filter hook input priority 0; policy accept;
+        ip saddr {d.host.ip} udp dport 20330 @th,64,8 0x08 numgen inc mod 7 0 drop
+        ip saddr {d.host.ip} udp dport 20330 @th,64,8 0x12 @th,200,8 {{ 0, 4, 11, 15, 20, 27, 30, 43, 59 }} drop
+    }}
+}}
+""")
+    web.shape(Shape(rate_mbit=1))
+    download, size = start_download(a, url, d, 15, rate="10M")
+    try:
+        via = f"经 relay {relay.id}"
+        changed = waited(lambda: current_route(d, a) == via, 90, "下载发送端因丢包切往中继")
+        forward = route_changes(d, a)[before[0]:]
+        reverse = route_changes(a, d)[before[1]:]
+        t.check("只有一次换路，原因是 60 个去程样本里直连丢 9 个，中继一个不丢",
+                changed and len(forward) == 1 and "直连丢失 9 个，中继丢失 0 个" in forward[0][1], str(forward))
+        t.check("反向没有把回程丢包算作自己的去程丢包", not reverse and current_route(a, d).startswith("直连 "), str(reverse))
+        t.check("换路时下载仍在继续", download.poll() is None)
+        web.shape(None)
+        ok, detail = finished_intact(download, size, timeout=60)
+        t.check("丢包换路期间下载完整", ok, detail)
+    finally:
+        if download.poll() is None:
+            download.kill()
+            download.communicate()
 
 
 def lowest_cost_two_relays(lab: Lab, work: Path, t: Checks) -> None:
@@ -174,6 +292,8 @@ def graceful_relay_shutdown(lab: Lab, work: Path, t: Checks) -> None:
 
 
 SCENARIOS = {
+    "auto_faster_relay": auto_faster_relay,
+    "auto_directional_loss": auto_directional_loss,
     "lowest_cost_two_relays": lowest_cost_two_relays,
     "same_lan": same_lan,
     "graceful_relay_shutdown": graceful_relay_shutdown,

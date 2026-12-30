@@ -101,6 +101,32 @@ describe('describeLeg：路径诊断里一个方向怎么说', () => {
 })
 
 describe('现问到时的细节：直连的方式、选路模式、原因', () => {
+  it('用本地语言显示自动选路的往返时间收益和单向丢包计数', () => {
+    const view = describeLeg(
+      leg({
+        mode: 'direct_first',
+        route: viaRelays(3),
+        cause: { code: 'auto_faster', previous_rtt_us: 240_000, rtt_us: 150_000 },
+        reason: '原话',
+        since: {
+          secs_ago: 100,
+          cause: { code: 'auto_reliable', direct_lost: 6, relay_lost: 0, probes: 60 },
+          reason: '上次切换时的原话',
+        },
+      }),
+      name,
+    )
+    expect(view.mode?.label).toBe(p.mode.direct_first)
+    expect(view.reason).toBe(p.autoFaster({ before: '240 ms', after: '150 ms', saved: '90.0 ms' }))
+    expect(view.sinceReason).toBe(p.autoReliable({ direct: 6, relay: 0, probes: 60 }))
+  })
+
+  it('原因代码太新或者缺测量字段时保留节点的原话', () => {
+    for (const code of ['auto_faster', 'auto_reliable', 'future_policy']) {
+      expect(describeLeg(leg({ cause: { code }, reason: '原话' }), name).reason).toBe('原话')
+    }
+  })
+
   it('直连写出方式；模式按自己的话写，原因是发送方的原话、原样给出', () => {
     const view = describeLeg(leg({ direct: 'punched', mode: 'lowest_cost', reason: '直连可用' }), name)
     expect(view.route?.detail).toBe(t.routes.directKind.punched)

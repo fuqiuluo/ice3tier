@@ -443,6 +443,7 @@ impl NetworkView {
             lane: lanes.mode(me.id, peer.id),
             congestion: stored.and_then(|pair| pair.congestion),
             no_udp: facts.has_no_udp(peer.id),
+            quality_probes: me.protocol.min(peer.protocol) >= i3t_model::control::QUALITY_PROBE_REVISION,
         }
     }
 }

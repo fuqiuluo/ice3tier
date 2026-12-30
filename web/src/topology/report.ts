@@ -35,9 +35,10 @@ function legLine(leg: PathLeg, nodes: Named): string {
     view.route === null
       ? t.routes.noData
       : [view.route.text, view.route.detail, view.rtt].filter((part): part is string => part !== null).join(' · ')
+  const reason = view.reason ?? view.sinceReason
   return r.line({
     label: t.path.forward({ a: leg.from.name, b: leg.to.name }),
-    value: `${route}${r.paren({ text: view.sourceLabel })}`,
+    value: `${route}${r.paren({ text: view.sourceLabel })}${reason === null ? '' : ` · ${reason}`}`,
   })
 }
 
@@ -53,7 +54,7 @@ function decisionLines(decision: DecisionView, nodes: Named): string[] {
   return [
     r.line({
       label: t.path.forward({ a: nameOf(nodes, decision.from), b: nameOf(nodes, decision.to) }),
-      value: d.modeNow({ mode: t.path.mode[decision.mode] }),
+      value: decision.mode === null ? t.routes.noData : d.modeNow({ mode: t.path.mode[decision.mode] }),
     }),
     `  ${choiceLine(t.path.mode.direct_first, decision.direct_first, nodes)}`,
     `  ${choiceLine(t.path.mode.lowest_cost, decision.lowest_cost, nodes)}`,

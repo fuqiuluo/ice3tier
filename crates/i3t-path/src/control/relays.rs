@@ -251,7 +251,7 @@ impl Control {
                     Some(RouteHint::RelayDraining)
                 }
                 RelayState::Overloaded => {
-                    tracing::info!(relay = %id, "relay 通知过载，若有其他可用 relay 将暂时切换并等待恢复");
+                    tracing::info!(relay = %id, "relay 通知过载，将按选路模式重新评估路径");
                     Some(RouteHint::RelayOverloaded)
                 }
                 RelayState::Serving => {
@@ -329,8 +329,8 @@ impl Control {
                 wanted.extend(relay_candidates(self.shared.me, id, peer, None));
             }
         }
-        if lowest_cost {
-            // 延迟优先：多级路径从离本节点最近的几个 relay 进。只连这几个，探测量才有上限。
+        if self.allow_relay && self.max_hops > 1 && !active.is_empty() {
+            // 两种模式的多级路径都从离本节点最近的几个 relay 进。只连这几个，探测量才有上限。
             let mut nearest: Vec<(Duration, NodeId)> =
                 self.relays.iter().filter_map(|(&id, entry)| Some((entry.link.estimate(now)?, id))).collect();
             nearest.sort_unstable();

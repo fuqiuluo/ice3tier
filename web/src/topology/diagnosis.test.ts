@@ -207,6 +207,51 @@ describe('逐项检查', () => {
     expect(verdict(list, TEST)).toEqual({ tone: 'warn', title: d.verdict.warn({ n: 2 }) })
   })
 
+  it('有明确选路原因的中继不报告直连未使用，反方向仍独立检查', () => {
+    for (const code of ['auto_faster', 'auto_reliable', 'auto_overload', 'cheaper', 'lowest_cost']) {
+      const forward = { ...PATH.forward, route: viaRelays(3), cause: { code } }
+      const explained = checks(input({ path: { ...PATH, forward } }))
+      expect(status(explained, 'routing')).toBe('pass')
+      const reverse = { ...PATH.reverse, route: viaRelays(3), cause: { code: 'direct_lost' } }
+      const mixed = checks(input({ path: { forward, reverse } }))
+      expect(status(mixed, 'routing')).toBe('warn')
+      expect(value(mixed, 'routing')).toBe(
+        d.value.directUnused({ direction: t.path.forward({ a: 'b', b: 'a' }), route: t.routes.via({ hops: 'r' }) }),
+      )
+    }
+  })
+
+  it('缺少原因时只参考同方向、同模式、同路径的诊断，并在导出报告中保留换路证据', () => {
+    const relay = viaRelays(3)
+    const test: TestView = {
+      ...TEST,
+      route: {
+        state: 'done',
+        problem: null,
+        forward: {
+          from: A.id,
+          to: B.id,
+          mode: 'direct_first',
+          current: relay,
+          direct_first: { reason: 'auto_reliable', route: relay, cost_us: 46_000 },
+          lowest_cost: { reason: 'lowest_cost', route: PATH.forward.route, cost_us: 36_750 },
+          candidates: [],
+        },
+        reverse: null,
+      },
+    }
+    const forward = { ...PATH.forward, mode: 'direct_first' as const, route: relay }
+    expect(status(checks(input({ path: { ...PATH, forward }, test })), 'routing')).toBe('pass')
+    for (const change of [{ route: viaRelays(4) }, { mode: 'lowest_cost' as const }]) {
+      const path = { ...PATH, forward: { ...forward, ...change } }
+      expect(status(checks(input({ path, test })), 'routing')).toBe('warn')
+    }
+    const cause = { code: 'auto_reliable', direct_lost: 9, relay_lost: 1, probes: 60 }
+    const path = { ...PATH, forward: { ...forward, since: { cause, reason: '', secs_ago: 18 } } }
+    expect(status(checks(input({ path })), 'routing')).toBe('pass')
+    expect(reportText(input({ path }), 0)).toContain(t.path.autoReliable({ direct: 9, relay: 1, probes: 60 }))
+  })
+
   it('不能直连：直连要注意，写原因；UDP 不通、对称型 NAT：NAT 与 UDP 要注意', () => {
     const test: TestView = {
       ...TEST,

@@ -20,6 +20,7 @@
 //! | `0x0d` | 经多个 relay 转发的包 | 本模块 |
 //! | `0x0e` | 骨干矩阵的一行，也是 relay 的过载和下线通知 | [`crate::backbone`] |
 //! | `0x11` | 封好的网络包：虚拟网卡的 IP 包，单独加密，不进 QUIC | [`crate::sealed`] |
+//! | `0x12`、`0x13` | 选路质量复测请求与应答 | [`crate::probe`] |
 //!
 //! [`Datagram::parse`] 单次调用即可区分上述各类数据报。其余首字节为未知帧类型，数据报直接丢弃且不回应。
 //!
@@ -303,9 +304,12 @@ impl<'a> Datagram<'a> {
             backbone::KIND_ROW if backbone::Row::is_complete(datagram) => Ok(Self::Row(datagram)),
             backbone::KIND_ROW => Err(malformed),
             kind if session::Frame::is_session_kind(kind) => session::Frame::parse(datagram).map(Self::Session).ok_or(malformed),
-            probe::KIND_PING | probe::KIND_PONG | probe::KIND_TEST_PING | probe::KIND_TEST_PONG => {
-                probe::Frame::parse(datagram).map(Self::Probe).ok_or(malformed)
-            }
+            probe::KIND_PING
+            | probe::KIND_PONG
+            | probe::KIND_TEST_PING
+            | probe::KIND_TEST_PONG
+            | probe::KIND_QUALITY_PING
+            | probe::KIND_QUALITY_PONG => probe::Frame::parse(datagram).map(Self::Probe).ok_or(malformed),
             addr::KIND_QUERY => addr::Query::parse(datagram).map(Self::AddrQuery).ok_or(malformed),
             addr::KIND_REPLY => addr::Reply::parse(datagram).map(Self::AddrReply).ok_or(malformed),
             sealed::KIND_SEALED if SealedHeader::is_complete(datagram) => Ok(Self::Sealed(datagram)),
@@ -432,7 +436,7 @@ mod tests {
     #[test]
     fn empty_and_unknown_datagrams_are_rejected() {
         assert_eq!(Datagram::parse(&[]), Err(DatagramError::Empty));
-        for kind in [0x00, 0x12, 0x3f, 0x80, 0xbf] {
+        for kind in [0x00, 0x14, 0x3f, 0x80, 0xbf] {
             assert_eq!(Datagram::parse(&[kind, 0, 0, 0, 1, 0, 0, 0, 2]), Err(DatagramError::UnknownKind(kind)));
             assert_eq!(relayed_dst(&[kind, 0, 0, 0, 1, 0, 0, 0, 2]), None);
             assert_eq!(forwarding_header_len(&[kind, 0, 0, 0, 1, 0, 0, 0, 2]), None);
@@ -475,6 +479,11 @@ mod tests {
         assert_eq!(Datagram::parse(&ping.to_bytes()), Ok(Datagram::Probe(probe::Frame::Ping(ping))));
         let pong = probe::Pong { size: probe::Size::Small, src: node(2), dst: node(1), nonce, observed, signature: [4; 64] };
         assert_eq!(Datagram::parse(&pong.to_bytes()), Ok(Datagram::Probe(probe::Frame::Pong(pong))));
+        for received in [None, Some(0)] {
+            let quality =
+                probe::QualityProbe { src: node(1), dst: node(2), round: 7, seq: 61, relayed: false, received, signature: [4; 64] };
+            assert_eq!(Datagram::parse(&quality.to_bytes()), Ok(Datagram::Probe(probe::Frame::Quality(quality))));
+        }
 
         let query = addr::Query { nonce };
         assert_eq!(Datagram::parse(&query.to_bytes()), Ok(Datagram::AddrQuery(query)));
@@ -484,7 +493,7 @@ mod tests {
 
     #[test]
     fn truncated_frames_of_a_known_kind_are_rejected_as_malformed() {
-        for kind in [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0e] {
+        for kind in [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0e, 0x12, 0x13] {
             assert_eq!(Datagram::parse(&[kind, 0, 0, 0, 1]), Err(DatagramError::Malformed { kind }));
         }
     }

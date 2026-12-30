@@ -95,6 +95,18 @@ pub struct Codes {
     pub direct_status: fn(&DirectStatus) -> String,
 }
 
+impl Codes {
+    /// 旧节点没有原因代码，旧 controller 转发新代码时也可能只剩 `Unknown`。这两种情况都保留发送方的原话。
+    #[must_use]
+    pub fn route_reason(&self, cause: Option<&RouteCause>, original: &str, names: Names<'_>) -> String {
+        match cause {
+            None | Some(RouteCause::Unknown) if !original.is_empty() => original.to_owned(),
+            Some(cause) => (self.route_cause)(cause, names),
+            None => String::new(),
+        }
+    }
+}
+
 impl Lang {
     /// 控制面的代码在这种语言里的写法。
     #[must_use]
@@ -113,7 +125,7 @@ fn relays(relays: &[NodeId], names: Names<'_>) -> String {
 
 /// 代价的微秒数写成毫秒，取整。
 fn cost_ms(micros: u64) -> u64 {
-    (micros + 500) / 1000
+    micros.saturating_add(500) / 1000
 }
 
 #[cfg(test)]
@@ -275,7 +287,15 @@ mod tests {
             RouteCause::LowestCost { candidates: 3, cost_us: Some(12_400) },
             RouteCause::Failover { hint: RouteHint::RelayDraining, candidates: 2, cost_us: None },
             RouteCause::Cheaper { previous: Route::None, previous_cost_us: 20_000, cost_us: 12_000, windows: 3 },
+            RouteCause::AutoFaster { previous: Route::None, previous_rtt_us: 240_000, rtt_us: 150_000 },
+            RouteCause::AutoReliable { previous: Route::None, direct_lost: 6, relay_lost: 1, probes: 60 },
+            RouteCause::AutoReturn,
+            RouteCause::AutoOverload,
         ];
+        out.extend(
+            [ChoiceCode::AutoFaster, ChoiceCode::AutoReliable, ChoiceCode::AutoReturn, ChoiceCode::AutoOverload]
+                .map(|code| (codes.choice)(code).to_owned()),
+        );
         out.extend(causes.iter().map(|cause| (codes.route_cause)(cause, names)));
         out.extend(
             [UpdateCause::BadSignature, UpdateCause::Cancelled, UpdateCause::NotConfirmed { minutes: 5 }]
@@ -338,6 +358,16 @@ mod tests {
     }
 
     #[test]
+    fn route_reason_prefers_known_codes_and_preserves_text_from_other_versions() {
+        let codes = Lang::English.codes();
+        let names: Names<'_> = &name;
+        let raw = "来自节点的说明";
+        assert_eq!(codes.route_reason(None, raw, names), raw);
+        assert_eq!(codes.route_reason(Some(&RouteCause::Unknown), raw, names), raw);
+        assert_eq!(codes.route_reason(Some(&RouteCause::AutoReturn), raw, names), (codes.route_cause)(&RouteCause::AutoReturn, names));
+    }
+
+    #[test]
     fn values_named_by_a_cause_appear_in_its_sentence() {
         for lang in Lang::ALL {
             let codes = lang.codes();
@@ -349,6 +379,14 @@ mod tests {
                 names,
             );
             assert!(cheaper.contains("20") && cheaper.contains("12"), "{cheaper}");
+            let previous = Route::Relay { relays: vec![node(5)] };
+            let faster = (codes.route_cause)(
+                &RouteCause::AutoFaster { previous: previous.clone(), previous_rtt_us: 240_000, rtt_us: 150_000 },
+                names,
+            );
+            assert!(faster.contains("240 ms") && faster.contains("150 ms") && faster.contains("n5"), "{faster}");
+            let reliable = (codes.route_cause)(&RouteCause::AutoReliable { previous, direct_lost: 6, relay_lost: 1, probes: 60 }, names);
+            assert!(reliable.contains("6/60") && reliable.contains("1/60") && reliable.contains("n5"), "{reliable}");
             let check = (codes.update_cause)(&UpdateCause::SelfCheck { exit_code: Some(3), output: "boom".into() });
             assert!(check.contains('3') && check.contains("boom"), "{check}");
         }

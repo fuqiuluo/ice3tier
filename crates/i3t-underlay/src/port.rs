@@ -286,10 +286,10 @@ impl UdpPort {
     /// 别的发送错误（目的不可达、包太大等）只记日志：UDP 本来就会丢包，上面的协议自己会重传。
     pub fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         let Some(transmit) = self.outgoing(transmit) else { return Ok(()) };
-        self.io.try_io(Interest::WRITABLE, || self.hand_to_kernel(&transmit))
+        self.io.try_io(Interest::WRITABLE, || self.hand_to_kernel(&transmit).map(|_| ()))
     }
 
-    /// 发送，内核的发送缓冲区满了就丢掉。返回有没有发出去。
+    /// 尽力发送。过滤器拦截、地址族不支持或缓冲区已满时返回 `false`，其他发送错误仍视同网络丢包。
     ///
     /// 给不等待的调用方用：relay 转发（它不替任何人排队），路径层自己的帧（它们都有各自的重试），
     /// 以及封好的网络包（丢了由包里面的协议重传）。
@@ -299,17 +299,24 @@ impl UdpPort {
         self.hand_to_kernel(&transmit).is_ok()
     }
 
-    /// 交由内核发送。仅将 [`io::ErrorKind::WouldBlock`] 返回给调用方；其余错误在此记录日志并视同丢包：
-    /// UDP 本身不保证可靠交付，由上层协议负责重传。
+    /// 发送质量探测，只有内核接受发送时才返回 `true`。本地已知的发送失败不能计入路径丢包。
+    #[must_use]
+    pub fn send_probe(&self, transmit: &Transmit<'_>) -> bool {
+        let Some(transmit) = self.outgoing(transmit) else { return false };
+        self.hand_to_kernel(&transmit).unwrap_or(false)
+    }
+
+    /// 交由内核发送。仅 [`io::ErrorKind::WouldBlock`] 需要等待端口可写，其他失败记日志并返回 `Ok(false)`。
+    /// 连接层和普通转发照常将其视作网络丢包，质量探测可以据此跳过无效样本。
     ///
     /// 不使用底层库自带的错误处理：其会将所有错误（包括目标地址不可达）记为警告，
     /// 导致无 IPv6 的主机在存在公布 IPv6 地址的对端时每分钟产生一条警告日志。
-    fn hand_to_kernel(&self, transmit: &quinn_udp::Transmit<'_>) -> io::Result<()> {
+    fn hand_to_kernel(&self, transmit: &quinn_udp::Transmit<'_>) -> io::Result<bool> {
         #[cfg(any(target_os = "macos", windows))]
         if crate::desktop::active() && transmit.destination.is_ipv4() && crate::desktop::follow(&self.io, &self.uplink).is_err() {
-            return Ok(());
+            return Ok(false);
         }
-        let Err(error) = self.state.try_send((&self.io).into(), transmit) else { return Ok(()) };
+        let Err(error) = self.state.try_send((&self.io).into(), transmit) else { return Ok(true) };
         let destination = SocketAddr::new(transmit.destination.ip().to_canonical(), transmit.destination.port());
         match SendFailure::of(&error) {
             SendFailure::Busy => return Err(error),
@@ -325,7 +332,7 @@ impl UdpPort {
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// 用 [`send_or_drop`](Self::send_or_drop) 发一个数据报。
@@ -537,6 +544,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probes_report_kernel_rejection_without_changing_normal_transmits() {
+        let (a, b) = (bind(), bind());
+        // 无分段的单个 UDP 数据报超过 IPv4 长度上限，即使走回环也无法提交。
+        let oversized = vec![0; 65_536];
+        let packet = Transmit { destination: b.local_addr(), contents: &oversized, segment_size: None, ecn: None };
+        assert!(!a.send_probe(&packet));
+        assert!(a.send_or_drop(&packet), "业务包仍按普通丢包处理");
+        a.writable().await.unwrap();
+        assert!(a.try_send(&packet).is_ok(), "连接层只需处理 WouldBlock");
+
+        let probe = Transmit { contents: b"check", ..packet };
+        assert!(a.send_probe(&probe));
+        assert_eq!(receive(&b, 1).await, [(a.local_addr(), b"check".to_vec())]);
+    }
+
+    #[tokio::test]
     async fn a_segmented_transmit_arrives_as_separate_datagrams_in_order() {
         let (a, b) = (bind(), bind());
         let count = a.max_gso_segments().min(4);
@@ -608,5 +631,6 @@ mod tests {
         let transmit = Transmit { destination: "[2001:db8::1]:9".parse().unwrap(), contents: b"x", segment_size: None, ecn: None };
         assert!(port.try_send(&transmit).is_ok());
         assert!(!port.send_or_drop(&transmit));
+        assert!(!port.send_probe(&transmit));
     }
 }

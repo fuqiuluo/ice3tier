@@ -1,4 +1,4 @@
-import { type NodeId, type PathCandidate, type PathLeg, type PathSource } from '@/api/types'
+import { type NodeId, type PathCandidate, type PathLeg, type PathSource, type RouteCause } from '@/api/types'
 import { type Tone } from '@/components/status'
 import { t } from '@/i18n'
 import { formatAge } from '@/lib/time'
@@ -46,16 +46,16 @@ export interface LegView {
     detail: string | null
     detailHint: string | null
   } | null
-  /** 选路模式的名字（"默认"）和它的说明。只有现问到、发送方的版本会说时才有。 */
+  /** 选路模式的名字和说明。只有现问到、发送方的版本会说时才有。 */
   mode: { label: string; hint: string } | null
-  /** 发送方的路由层说的"为什么是这条"，是节点的原话，原样显示。有没有同 `mode`。 */
+  /** 当前路径的选择原因，未知代码保留发送方的原话。 */
   reason: string | null
   rtt: string | null
   /** "6 秒前的数据"。刚问到的不写（是现在）；没有数据时是 `null`。 */
   age: string | null
   /** 这条路是什么时候换上的："5 分钟前"；现问到、启动以来没换过时是"启动以来没有切换"。 */
   since: string | null
-  /** 换上它的原因：节点的原话，作为 `since` 下面的补充。 */
+  /** 上次换路的原因，作为 `since` 下面的补充。 */
   sinceReason: string | null
 }
 
@@ -65,6 +65,29 @@ const SOURCE_TONE: Record<PathSource, Tone> = {
   not_peers: 'warn',
   none: 'idle',
   unknown: 'idle',
+}
+
+function routeReason(cause: RouteCause | null | undefined, original: string | null | undefined): string | null {
+  switch (cause?.code) {
+    case 'auto_faster':
+      if (cause.previous_rtt_us !== undefined && cause.rtt_us !== undefined) {
+        return p.autoFaster({
+          before: formatMicros(cause.previous_rtt_us),
+          after: formatMicros(cause.rtt_us),
+          saved: formatMicros(cause.previous_rtt_us - cause.rtt_us),
+        })
+      }
+      break
+    case 'auto_reliable':
+      if (cause.direct_lost !== undefined && cause.relay_lost !== undefined && cause.probes !== undefined) {
+        return p.autoReliable({ direct: cause.direct_lost, relay: cause.relay_lost, probes: cause.probes })
+      }
+      break
+    case 'auto_return':
+    case 'auto_overload':
+      return t.diagnosis.reason[cause.code]
+  }
+  return original === '' ? null : (original ?? null)
 }
 
 export function describeLeg(leg: PathLeg, name: (id: NodeId) => string): LegView {
@@ -90,13 +113,12 @@ export function describeLeg(leg: PathLeg, name: (id: NodeId) => string): LegView
   let since: string | null = null
   if (leg.since !== null) since = formatAge(leg.since.secs_ago)
   else if (state === 'query' && route !== null) since = p.sinceUnknown
-  const sinceReason = leg.since === null || leg.since.reason === '' ? null : leg.since.reason
+  const sinceReason = routeReason(leg.since?.cause, leg.since?.reason)
   const mode = leg.mode ?? null
-  const reason = leg.reason ?? null
   return {
     state,
     mode: mode === null ? null : { label: textFor(p.mode, mode) ?? mode, hint: textFor(p.modeHint, mode) ?? '' },
-    reason: reason === null || reason === '' ? null : reason,
+    reason: routeReason(leg.cause, leg.reason),
     sourceLabel: textFor(p.source, state) ?? p.source.unknown,
     sourceTone: SOURCE_TONE[state],
     sourceHint: textFor(p.sourceHint, state) ?? p.sourceHint.unknown,

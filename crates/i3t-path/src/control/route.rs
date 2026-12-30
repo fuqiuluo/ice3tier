@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use i3t_model::control::{LegTransport, Route, RouteCause, RouteHint};
+use i3t_model::netmap::RoutingMode;
 use i3t_proto::NodeId;
 use i3t_proto::backbone::RelayState;
 use i3t_proto::datagram::{RelayHeader, RelayPath, RouteHeader};
@@ -93,12 +94,39 @@ impl View<'_> {
         self.relays.get(&relay).is_some_and(|entry| entry.state != RelayState::Serving)
     }
 
+    pub(super) fn overloaded(&self, path: PathId) -> bool {
+        let PathId::Relays(path) = path else { return false };
+        path.as_slice().iter().any(|id| {
+            if *id == self.shared.me {
+                self.shared.local_relay.get().and_then(|local| local.status()).is_some_and(|status| status.state == RelayState::Overloaded)
+            } else {
+                self.relays.get(id).is_some_and(|entry| entry.state == RelayState::Overloaded)
+            }
+        })
+    }
+
+    pub(super) fn measured_at(&self, peer: &PeerState, path: PathId) -> Option<Instant> {
+        match path {
+            PathId::Direct(_) => peer.direct.last_answer(),
+            PathId::Relays(path) if path.first() == self.shared.me => peer.local_leg.measured().last_answer(),
+            PathId::Relays(path) => self.relays.get(&path.first())?.link.last_answer(),
+        }
+    }
+
     fn draining(&self, relay: NodeId) -> bool {
+        if relay == self.shared.me {
+            return self
+                .shared
+                .local_relay
+                .get()
+                .and_then(|local| local.status())
+                .is_some_and(|status| status.state == RelayState::Draining);
+        }
         self.relays.get(&relay).is_some_and(|entry| entry.state == RelayState::Draining)
     }
 
     /// 对端在本节点自己的 relay 上有没有会话。
-    fn local_session(&self, peer: NodeId) -> bool {
+    pub(super) fn local_session(&self, peer: NodeId) -> bool {
         self.shared.local_relay.get().is_some_and(|local| local.has_session(peer))
     }
 
@@ -170,7 +198,7 @@ impl View<'_> {
         }
     }
 
-    /// 默认模式的选择：直连可用就走直连；否则经一个 relay，按 [`relay_candidates`] 的顺序取第一个现在能用的。
+    /// 自动模式建路或故障时的选择：直连可用就走直连；否则经一个 relay，按 [`relay_candidates`] 的顺序取第一个现在能用的。
     pub(super) fn direct_first(&self, id: NodeId, peer: &PeerState) -> Option<PathId> {
         let direct = if self.allow_direct { peer.direct.active().map(|(addr, _)| addr) } else { None };
         if !self.allow_relay {
@@ -193,18 +221,22 @@ impl View<'_> {
     /// 若当前正在使用的多级路径（`current`）仍可达，且不存在代价低 `max(5ms, 10%)` 以上的其他多级路径，则保持不变
     /// （与主动测试判断延迟优先决策的规则一致，见 [`super::active::lowest_cost_path`]），避免随测量波动频繁切换。
     pub(super) fn chain(&self, id: NodeId, peer: &PeerState, candidates: &[Candidate], current: Option<PathId>) -> Option<PathId> {
-        let usable: Vec<&Candidate> = candidates.iter().filter(|candidate| self.resolve(id, peer, candidate.path).is_some()).collect();
+        let mut usable: Vec<&Candidate> = candidates.iter().filter(|candidate| self.resolve(id, peer, candidate.path).is_some()).collect();
+        if usable.iter().any(|c| matches!(c.path,PathId::Relays(path) if path.as_slice().len()>1) && !self.overloaded(c.path)) {
+            usable.retain(|c| !self.overloaded(c.path));
+        }
         routing::fallback_chain(&usable, current)
     }
 
-    /// 默认模式此刻会选的路：直连，一个 relay，都没有的话一串 relay（[`chain`](Self::chain)）。`candidates` 是候选路径，
+    /// 自动模式首次建路或故障后的选择：直连，一个 relay，都没有的话一串 relay（[`chain`](Self::chain)）。`candidates` 是候选路径，
     /// `current` 是现在走着的那一串（不是一串时是 `None`）。
     pub(super) fn default_route(&self, id: NodeId, peer: &PeerState, candidates: &[Candidate], current: Option<PathId>) -> Option<PathId> {
         let single = self.direct_first(id, peer);
-        if single.is_some() {
-            return single;
+        // 有可用的正常中继时，过载、排空或拒绝转发的单跳只留作最后兜底。
+        if single.is_some_and(|p| self.overloaded(p) || !self.alive(id, peer, p)) {
+            return candidates.iter().find(|c| !self.overloaded(c.path) && self.alive(id, peer, c.path)).map(|c| c.path).or(single);
         }
-        self.chain(id, peer, candidates, current)
+        single.or_else(|| self.chain(id, peer, candidates, current))
     }
 
     /// 到这个对端的全部候选路径和它们的代价，按代价从低到高。
@@ -244,24 +276,26 @@ impl View<'_> {
                 Graph { me, max_hops: self.max_hops, entries: &entries, matrix: self.matrix, now: self.now, avoid, broken: &broken };
             routing::candidates(&graph, &Destination { id, exits: &exits, direct })
         };
-        let is_relayed = |candidate: &Candidate| matches!(candidate.path, PathId::Relays(_));
-        // 通知过过载的 relay 只在没有别的 relay 可走时才用，通知过即将下线的更靠后：只有它一个 relay 可走时，
-        // 它退出之前（或者很快回来之后）还能送到，比没有路强。
-        let mut found = enumerate(&|relay| self.avoided(relay));
-        if !found.iter().any(is_relayed) {
-            found = enumerate(&|relay| self.draining(relay));
-        }
-        if !found.iter().any(is_relayed) {
+        // 过载是质量信号，不能在延迟优先算代价之前过滤。即将下线的会话仅在无其他路时兜底。
+        let mut found = enumerate(&|relay| self.draining(relay));
+        if found.is_empty() {
             found = enumerate(&|_| false);
         }
-        // 刚被报告或怀疑不可达的路径暂不使用，除非排除后无任何经 relay 的可用路径。
+        // 本机不会把自己的签名行写回矩阵，直接从中继服务取负载。经本机的候选只能是单跳。
+        if let Some(local) = found.iter_mut().find(|c| matches!(c.path, PathId::Relays(path) if path.first()==me))
+            && let Some(status) = self.shared.local_relay.get().and_then(|relay| relay.status())
+        {
+            local.load_percent = status.load_percent;
+            local.cost_ms += crate::cost::load_penalty_ms(status.load_percent);
+        }
+        // 只有一条可用路径时允许暂时可疑的路径继续兜底。
         let doubtful = |candidate: &Candidate| match candidate.path {
             PathId::Direct(_) => false,
             PathId::Relays(path) => {
                 peer.suspect.iter().any(|(suspect, _)| *suspect == path) || peer.unattached.iter().any(|(relay, _)| *relay == path.last())
             }
         };
-        if found.iter().any(|candidate| is_relayed(candidate) && !doubtful(candidate)) {
+        if found.iter().any(|candidate| !doubtful(candidate)) {
             found.retain(|candidate| !doubtful(candidate));
         }
         found.sort_by(|a, b| a.cost_ms.total_cmp(&b.cost_ms));
@@ -279,6 +313,9 @@ impl View<'_> {
             PathId::Relays(path) => path,
         };
         if !self.allow_relay {
+            return None;
+        }
+        if path.as_slice().len() > self.max_hops {
             return None;
         }
         let first = path.first();
@@ -303,21 +340,27 @@ impl View<'_> {
         }
     }
 
-    /// 延迟优先模式下，现在选定的路是不是还能走。不能走了要立刻重新选，不等评估窗口。
+    /// 现在选定的路是不是还能走。不能走了要立刻重新选，不等评估窗口。
     pub(super) fn alive(&self, id: NodeId, peer: &PeerState, path: PathId) -> bool {
         if self.resolve(id, peer, path).is_none() {
             return false;
         }
         let PathId::Relays(path) = path else { return true };
         let relays = path.as_slice();
-        !relays.iter().any(|relay| self.avoided(*relay))
-            && !relays.windows(2).any(|pair| self.is_broken(pair[0], pair[1]))
+        let last = path.last();
+        let attached = last == self.shared.me || (last == id && peer.is_relay) || peer.attached.iter().any(|a| a.relay == last);
+        attached
+            && relays.len() <= self.max_hops
+            && !relays.iter().any(|relay| self.draining(*relay))
+            && relays
+                .windows(2)
+                .all(|pair| !self.is_broken(pair[0], pair[1]) && self.matrix.links_from(pair[0], self.now).any(|(to, _)| to == pair[1]))
             && !peer.suspect.iter().any(|(suspect, _)| *suspect == path)
             && !peer.unattached.iter().any(|(relay, _)| *relay == path.last())
     }
 }
 
-/// 默认模式下现在走着的 relay（默认模式只经一个）。它在对端的挂靠表里排在前面，不因为刚连上往后排，免得来回换。
+/// 自动模式下现在走着的首个 relay。它在对端的挂靠表里排在前面，不因为刚连上往后排，免得来回换。
 ///
 /// 刚从没有路变成有路的头 [`FIRST_ROUTE_GRACE`] 里不算：启动时到几个 relay 的会话往往前后脚建立，相差不到一毫秒，
 /// 先建好的那个只是碰巧先到，不该因此一直占着、把对端排在前面的 relay 挡在后面。
@@ -331,7 +374,7 @@ pub(super) fn relay_in_use(peer: &PeerState, now: Instant) -> Option<NodeId> {
     }
 }
 
-/// 默认模式下经哪些 relay 能到这个对端，按优先顺序。本节点会和其中是 relay 的那些保持会话。
+/// 初次建路时经哪些 relay 能到这个对端，按优先顺序。本节点会和其中是 relay 的那些保持会话。
 ///
 /// 1. **对端自己。** 对端本身是启用了的 relay 时，在它那里建一个会话，把中转帧直接发给它，它收到目的是自己的帧就地收下。
 ///    相当于对端“挂靠于自身、延迟为 0”：数据包仅经由本节点至对端一段，不绕行第三节点。完全无法使用 UDP 的节点
@@ -429,12 +472,38 @@ fn relays_text(path: RelayPath) -> String {
     format!("relay {}", hops.join(" → "))
 }
 
-/// 延迟优先模式换路的原因。`candidates` 是做决定时的候选，用来写出代价。
-pub(super) fn explain(why: Why, to: RouteKey, from: RouteKey, candidates: &[Candidate], hint: Option<RouteHint>) -> Reason {
+/// 根据质量或代价换路的原因。`candidates` 是做决定时的候选，用来写出代价。
+pub(super) fn explain(
+    peer: NodeId,
+    mode: RoutingMode,
+    why: Why,
+    to: RouteKey,
+    from: RouteKey,
+    candidates: &[Candidate],
+    hint: Option<RouteHint>,
+) -> Reason {
     let chosen = to.path();
     let cost = candidates.iter().find(|candidate| Some(candidate.path) == chosen).map_or(f64::NAN, |candidate| candidate.cost_ms);
     let count = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
     match why {
+        Why::Default => describe(peer, from, to, hint),
+        Why::AutoFaster { from_ms, to_ms } => Reason::new(
+            format!("自动选路：{to}持续更快，往返延迟从 {from_ms:.1} ms 降至 {to_ms:.1} ms"),
+            RouteCause::AutoFaster {
+                previous: from.to_route(),
+                previous_rtt_us: micros(from_ms).unwrap_or_default(),
+                rtt_us: micros(to_ms).unwrap_or_default(),
+            },
+        ),
+        Why::AutoReliable { direct_lost, relay_lost } => {
+            let probes = u32::from(i3t_proto::probe::QualityProbe::SAMPLES);
+            Reason::new(
+                format!("自动选路：{probes} 个去程探测中，直连丢失 {direct_lost} 个，中继丢失 {relay_lost} 个，切换到{to}"),
+                RouteCause::AutoReliable { previous: from.to_route(), direct_lost, relay_lost, probes },
+            )
+        }
+        Why::AutoReturn => Reason::new("自动选路：直连已稳定恢复，中继已无明显优势，回到直连", RouteCause::AutoReturn),
+        Why::AutoOverload => Reason::new(format!("自动选路：relay 通知过载，切换到{to}"), RouteCause::AutoOverload),
         Why::Lan => Reason::new(format!("对端在同一个局域网里，局域网直连无条件优先，改走{to}"), RouteCause::Lan),
         Why::First => Reason::new(
             format!("延迟优先：{} 条候选里{to}的代价最低（{cost:.0}ms）", candidates.len()),
@@ -449,7 +518,8 @@ pub(super) fn explain(why: Why, to: RouteKey, from: RouteKey, candidates: &[Cand
         }
         Why::Cheaper { from_ms, to_ms } => Reason::new(
             format!(
-                "延迟优先：{to}的代价（{to_ms:.0}ms）连续 {SWITCH_WINDOWS} 个评估窗口都比原来的{from}（{from_ms:.0}ms）低至少 max(5ms, 10%)，切换"
+                "{}{to}的代价（{to_ms:.0}ms）连续 {SWITCH_WINDOWS} 个评估窗口都比原来的{from}（{from_ms:.0}ms）低至少 max(5ms, 10%)，切换",
+                if mode == RoutingMode::DirectFirst { "自动选路：" } else { "延迟优先：" }
             ),
             RouteCause::Cheaper {
                 previous: from.to_route(),
@@ -667,20 +737,24 @@ mod tests {
             |path: PathId, cost_ms: f64| Candidate { path, legs: Vec::new(), cost_ms, load_percent: 0, lan: false, settled: true };
         let candidates = [candidate(PathId::Direct(addr("203.0.113.7:4000")), 12.5)];
         assert_eq!(
-            explain(Why::First, direct, RouteKey::None, &candidates, None).cause,
+            explain(node(2), RoutingMode::LowestCost, Why::First, direct, RouteKey::None, &candidates, None).cause,
             RouteCause::LowestCost { candidates: 1, cost_us: Some(12_500) }
         );
         assert_eq!(
-            explain(Why::Cheaper { from_ms: 20.0, to_ms: 12.5 }, direct, via_udp, &candidates, None).cause,
+            explain(node(2), RoutingMode::LowestCost, Why::Cheaper { from_ms: 20.0, to_ms: 12.5 }, direct, via_udp, &candidates, None)
+                .cause,
             RouteCause::Cheaper { previous: via_udp.to_route(), previous_cost_us: 20_000, cost_us: 12_500, windows: 3 }
         );
         assert_eq!(
-            explain(Why::Failover, via_udp, direct, &[], Some(RouteHint::DirectStale)).cause,
+            explain(node(2), RoutingMode::LowestCost, Why::Failover, via_udp, direct, &[], Some(RouteHint::DirectStale)).cause,
             RouteCause::Failover { hint: RouteHint::DirectStale, candidates: 0, cost_us: None },
             "候选里没有它时说不出代价"
         );
-        assert_eq!(explain(Why::Lan, direct, via_udp, &candidates, None).cause, RouteCause::Lan);
-        assert_eq!(explain(Why::NoPath, RouteKey::None, direct, &[], None).cause, RouteCause::Unreachable { hint: RouteHint::NoPath });
+        assert_eq!(explain(node(2), RoutingMode::LowestCost, Why::Lan, direct, via_udp, &candidates, None).cause, RouteCause::Lan);
+        assert_eq!(
+            explain(node(2), RoutingMode::LowestCost, Why::NoPath, RouteKey::None, direct, &[], None).cause,
+            RouteCause::Unreachable { hint: RouteHint::NoPath }
+        );
     }
 
     #[test]
@@ -692,27 +766,32 @@ mod tests {
         let candidates = [candidate(PathId::Relays(path(&[8, 9])), 185.8), candidate(PathId::Direct(addr("203.0.113.7:4000")), 201.4)];
 
         assert_eq!(
-            explain(Why::First, two_hops, RouteKey::None, &candidates, None).text,
+            explain(node(2), RoutingMode::LowestCost, Why::First, two_hops, RouteKey::None, &candidates, None).text,
             "延迟优先：2 条候选里经 relay 8 → 9的代价最低（186ms）"
         );
         assert_eq!(
-            explain(Why::Cheaper { from_ms: 201.4, to_ms: 185.8 }, two_hops, direct, &candidates, None).text,
+            explain(node(2), RoutingMode::LowestCost, Why::Cheaper { from_ms: 201.4, to_ms: 185.8 }, two_hops, direct, &candidates, None)
+                .text,
             "延迟优先：经 relay 8 → 9的代价（186ms）连续 3 个评估窗口都比原来的直连 203.0.113.7:4000（201ms）低至少 max(5ms, 10%)，切换"
         );
         assert_eq!(
-            explain(Why::Failover, direct, two_hops, &candidates[1..], Some(RouteHint::RelayPathBroken)).text,
+            explain(node(2), RoutingMode::LowestCost, Why::Failover, direct, two_hops, &candidates[1..], Some(RouteHint::RelayPathBroken))
+                .text,
             "relay 报告多级路径不可达，不等迟滞，立刻换到剩下的 1 条候选里代价最低的直连 203.0.113.7:4000（201ms）"
         );
         assert_eq!(
-            explain(Why::Failover, direct, two_hops, &candidates[1..], None).text,
+            explain(node(2), RoutingMode::LowestCost, Why::Failover, direct, two_hops, &candidates[1..], None).text,
             "原路径不可用，不等迟滞，立刻换到剩下的 1 条候选里代价最低的直连 203.0.113.7:4000（201ms）"
         );
         assert_eq!(
-            explain(Why::Lan, direct, two_hops, &candidates, None).text,
+            explain(node(2), RoutingMode::LowestCost, Why::Lan, direct, two_hops, &candidates, None).text,
             "对端在同一个局域网里，局域网直连无条件优先，改走直连 203.0.113.7:4000"
         );
-        assert_eq!(explain(Why::NoPath, RouteKey::None, direct, &[], None).text, "没有任何可用的路径");
-        assert_eq!(explain(Why::NoPath, RouteKey::None, direct, &[], Some(RouteHint::DirectTimeouts)).text, "直连探测连续超时");
+        assert_eq!(explain(node(2), RoutingMode::LowestCost, Why::NoPath, RouteKey::None, direct, &[], None).text, "没有任何可用的路径");
+        assert_eq!(
+            explain(node(2), RoutingMode::LowestCost, Why::NoPath, RouteKey::None, direct, &[], Some(RouteHint::DirectTimeouts)).text,
+            "直连探测连续超时"
+        );
     }
 
     fn peer_attached_to(relays: &[u32]) -> PeerState {
@@ -734,6 +813,8 @@ mod tests {
             suspect: Vec::new(),
             probe: crate::control::PathProbe::default(),
             selector: Selector::default(),
+            standby: Default::default(),
+            quality: super::super::quality::Review::new(Instant::now()),
             candidates: Vec::new(),
             reason: Reason::no_route_yet(),
             switched: None,

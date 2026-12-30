@@ -5,8 +5,8 @@
 //!
 //! 一个地址要先验证才能用：小包往返打通后，再用 1200 字节的探测确认两个方向都能传 QUIC 握手包。
 //! 大包只发往回答过本端小包的地址，避免向伪造的来源地址发大包。验证过的地址每 5 秒交替探测大小包，
-//! 连续超时或者丢得太多就判为不可用。没有可用地址时按固定的节奏重试：每次尝试向所有候选地址发几轮 PING，
-//! 并且发信令请对端同时向本端发，这就是打洞。
+//! 连续超时才撤销地址。零散丢包只提示选路器复测，仍可通过这条路发包。没有可用地址时按固定的节奏重试：
+//! 每次尝试向所有候选地址发几轮 PING，并且发信令请对端同时向本端发，这就是打洞。
 //!
 //! # 安全性与防滥用
 //!
@@ -20,7 +20,7 @@
 //! - 每个候选地址独立维护 PING 验签配额，伪造探测无法消耗其他地址的配额。
 //! - 任何知晓对端公钥的节点都可伪造局域网信标，因此信标提供的地址仅作为线索（[`DirectPath::on_lan_sighting`]）：
 //!   其占用独立的有限名额（[`MAX_SIGHTED`]），不会挤占其他来源学到的候选；单条信标最多触发一次受配额限制的探测；
-//!   不会重置重试节奏、退避或搁置状态，也不因此发送打洞信令；在被其他来源确认前，该地址发来的 PING 不使用候选地址独立的验签配额。
+//!   不会重置重试节奏或退避状态，也不因此发送打洞信令；在被其他来源确认前，该地址发来的 PING 不使用候选地址独立的验签配额。
 //!   公网 IPv4 地址不会因信标被标记为本地网段地址，且信标停止一段时间后本地标记也会失效。
 
 use std::collections::VecDeque;
@@ -62,10 +62,8 @@ const SIGHTING_PROBE_BURST: f64 = 4.0;
 /// 已发出 PING 的最大等待超时时间（长于单次打洞尝试，超时前迟到的 PONG 仍有效）。
 const PENDING_TTL: Duration = Duration::from_secs(5);
 const MAX_PENDING: usize = 64;
-/// 丢包率统计窗口（最近若干次保活探测）。原窗口为 10 次（丢 3 次即判定失效），实测 3%～5% 突发丢包的直连每小时会被误判十余次。
-const LOSS_WINDOW: usize = 30;
-/// 窗口内丢包超过该数量（20%）即判定直连不可用（无需等窗口填满）。
-const MAX_LOSSES: usize = LOSS_WINDOW / 5;
+/// 最近探测的丢包率达到这个百分比时建议复测直连与备选路径。
+const LOSS_RECHECK_PERCENT: usize = 5;
 /// 同一地址上由对端 PING 触发反向验证的最小间隔，防止重放旧 PING 触发高频回探。
 const REVERSE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 /// 两条信令通道（controller、连接里）会把同一个打洞请求各送来一份，这么短的时间里的第二份不再处理。
@@ -87,7 +85,7 @@ pub(crate) struct Policy<'a> {
     pub(crate) silent: bool,
     /// 本节点自己的候选端点，放进信令里告诉对端。
     pub(crate) local: &'a [SocketAddr],
-    /// 直连是正在评估的候选路径（延迟优先模式）：给在用的地址定期发探测包列来估丢包。
+    /// 直连是正在评估的候选路径：给在用的地址定期发探测包列来估丢包。
     pub(crate) train: bool,
 }
 
@@ -116,8 +114,6 @@ pub(crate) enum Change {
 pub(crate) enum DownReason {
     /// 探测连续超时。
     Timeouts,
-    /// 最近的探测丢了超过 20%。
-    Loss,
     /// 对端不活跃了，地址也很久没有验证过。
     Stale,
 }
@@ -127,7 +123,6 @@ impl DownReason {
     pub(crate) const fn hint(self) -> RouteHint {
         match self {
             Self::Timeouts => RouteHint::DirectTimeouts,
-            Self::Loss => RouteHint::DirectLoss,
             Self::Stale => RouteHint::DirectStale,
         }
     }
@@ -136,7 +131,6 @@ impl DownReason {
     const fn failure(self) -> DirectFailureCause {
         match self {
             Self::Timeouts => DirectFailureCause::Timeouts,
-            Self::Loss => DirectFailureCause::Loss,
             Self::Stale => DirectFailureCause::Stale,
         }
     }
@@ -215,8 +209,6 @@ struct Active {
     awaiting: Vec<(Nonce, Instant)>,
     /// 同一轮保活始终使用同一种大小。
     ping_size: Size,
-    /// 最近几次保活探测是不是丢了。
-    history: VecDeque<bool>,
     /// 给选路用的延迟、抖动和丢包估计。保活和探测包列的结果都记在这里。
     estimate: Estimate,
     train: Train,
@@ -237,7 +229,6 @@ impl Active {
             last_probe: now,
             awaiting: Vec::with_capacity(usize::from(MAX_TIMEOUTS)),
             ping_size: Size::Large,
-            history: VecDeque::new(),
             estimate,
             train: Train::new(),
             punched,
@@ -255,17 +246,6 @@ impl Active {
     fn expects(&self, nonce: &Nonce, size: Size) -> bool {
         self.keepalive_sent(nonce, size).is_some() || self.train.expected_size(nonce) == Some(size)
     }
-
-    fn record(&mut self, lost: bool) {
-        if self.history.len() == LOSS_WINDOW {
-            self.history.pop_front();
-        }
-        self.history.push_back(lost);
-    }
-
-    fn too_lossy(&self) -> bool {
-        self.history.iter().filter(|&&lost| lost).count() > MAX_LOSSES
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,9 +258,6 @@ enum Punch {
     Backoff { round: usize, until: Instant },
     /// 一整轮都失败了。之后候选地址有变化就立刻重来，否则到 `retry_at` 再试一次。
     Exhausted { retry_at: Instant },
-    /// 当前直连地址 `addr` 因丢包过高被判定为不可用。由于该地址通常仍会响应探测，在 `until` 之前忽略其应答，
-    /// 过期后再重新尝试；若候选地址列表变更则立即重试，期间若其他地址验证通过也可正常启用。
-    Shunned { addr: SocketAddr, until: Instant },
 }
 
 /// 到一个对端的直连状态。
@@ -336,8 +313,8 @@ impl DirectPath {
         Self { loopback: local.ip().is_loopback(), guard, ..Self::new() }
     }
 
-    /// 保护范围变了（本节点的虚拟网卡装上、拆掉，或者网络换了网段）。新范围里的地址全部作废：候选、在等回答的探测、因为丢包
-    /// 搁着的地址，和在用的地址。返回在用的地址是不是被撤掉了；撤掉之后下一次推进就从头尝试别的候选。
+    /// 保护范围变了（本节点的虚拟网卡装上、拆掉，或者网络换了网段）。新范围里的候选、在等回答的探测和在用的地址全部作废。
+    /// 返回在用的地址是不是被撤掉了；撤掉之后下一次推进就从头尝试别的候选。
     ///
     /// 范围缩小时这里什么都学不回来：之前被拒的地址要靠调用方再报一次（[`set_reported`](Self::set_reported)），
     /// 或者等对端的下一个信标、探测。
@@ -349,9 +326,6 @@ impl DirectPath {
         self.candidates.retain(|candidate| !guard.covers(candidate.addr.ip()));
         // 发往这些地址的探测不再等回答：迟到的 PONG 认不上，恢复不了被撤掉的地址。
         self.pending.retain(|pending| !guard.covers(pending.addr.ip()));
-        if matches!(self.punch, Punch::Shunned { addr, .. } if guard.covers(addr.ip())) {
-            self.punch = Punch::Idle;
-        }
         let withdrawn = self.active.as_ref().is_some_and(|active| guard.covers(active.addr.ip()));
         if withdrawn {
             self.active = None;
@@ -363,6 +337,21 @@ impl DirectPath {
     /// 在用的地址上测到的延迟、抖动和丢包。没有在用的地址，或者估计过期了，是 `None`。
     pub(crate) fn quality(&self, now: Instant) -> Option<Quality> {
         self.active.as_ref().and_then(|active| active.estimate.quality(now))
+    }
+
+    /// 当前地址验证通过或收到保活应答的最近时刻。探测包列只更新质量，不替保活续期。
+    pub(crate) fn last_answer(&self) -> Option<Instant> {
+        self.active.as_ref().map(|active| active.confirmed)
+    }
+
+    /// 第一次保活超时就建议复测。重试成功后，仍看最近的保活和探测包列的丢包率。
+    /// 这里只是复测信号，不能据此撤销直连或认定某个方向丢包。
+    pub(crate) fn loss_suspected(&self) -> bool {
+        self.in_doubt()
+            || self
+                .last_answer()
+                .and_then(|at| self.quality(at))
+                .is_some_and(|q| q.probes > 0 && q.lost * 100 >= q.probes * LOSS_RECHECK_PERCENT)
     }
 
     /// 在用的直连是怎么建立起来的。
@@ -389,15 +378,15 @@ impl DirectPath {
         let state = match (self.kind(), self.punch, self.failure) {
             (Some(_), _, _) => DirectState::Verified,
             (None, Punch::Attempt { .. }, _) => DirectState::Trying,
-            (None, Punch::Idle | Punch::Backoff { .. } | Punch::Exhausted { .. } | Punch::Shunned { .. }, Some(_)) => DirectState::Failed,
-            (None, Punch::Idle | Punch::Backoff { .. } | Punch::Exhausted { .. } | Punch::Shunned { .. }, None) => DirectState::NotTried,
+            (None, Punch::Idle | Punch::Backoff { .. } | Punch::Exhausted { .. }, Some(_)) => DirectState::Failed,
+            (None, Punch::Idle | Punch::Backoff { .. } | Punch::Exhausted { .. }, None) => DirectState::NotTried,
         };
         let attempted_ms = self.attempted.map(|at| u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX));
         let failure = if state == DirectState::Verified { None } else { self.failure };
         DirectStatus { state, kind: self.kind(), failure, attempted_ms }
     }
 
-    /// 在用的直连是不是局域网直连。两种模式下它都无条件优先。
+    /// 在用的直连是不是局域网直连。
     pub(crate) fn is_lan_active(&self) -> bool {
         self.active.as_ref().is_some_and(|active| self.is_lan(active.addr))
     }
@@ -448,7 +437,7 @@ impl DirectPath {
         self.candidate_mut(addr)?.sighted = Some(now);
         // 有地址在用时不为它另发。还没有开始试的也不用：下一次推进就从头尝试，那一轮探测里有它。
         let due = policy.wanted && policy.initiate && self.active.is_none() && self.punch != Punch::Idle;
-        if !due || self.is_shunned(addr, now) {
+        if !due {
             return None;
         }
         let budget = self.sighting_probes.get_or_insert_with(|| Budget::new(SIGHTING_PROBES_PER_SEC, SIGHTING_PROBE_BURST, now));
@@ -543,10 +532,7 @@ impl DirectPath {
         }
         // 信令引出的探测最多每 `PUNCH_ATTEMPT` 一轮：对端发多少信令，本节点也只按一次尝试的节奏发。
         let volley_due = self.signal_volley.is_none_or(|at| now.saturating_duration_since(at) >= PUNCH_ATTEMPT);
-        // 在因丢包过高而暂避该地址期间，不跟随对端信令重试，避免切回劣化地址。若对端更换了新地址，
-        // 其探测将从新地址到达并正常触发反向验证（见 `on_ping`）。
-        let shunning = matches!(self.punch, Punch::Shunned { until, .. } if now < until);
-        if self.active.is_none() && volley_due && !shunning {
+        if self.active.is_none() && volley_due {
             // 对端此刻正在向本端发探测。本端也立刻发，并把这一次尝试的节奏对齐到现在，后面两轮跟着来。
             let round = match self.punch {
                 Punch::Idle => 0,
@@ -554,7 +540,7 @@ impl DirectPath {
                 // 上一轮已失败（或已到达失败判定时刻），推进至下一轮：退避按常规递进，
                 // 防止外部信令导致本节点停留在低退避档位。
                 Punch::Attempt { round, .. } | Punch::Backoff { round, .. } => round + 1,
-                Punch::Exhausted { .. } | Punch::Shunned { .. } => PUNCH_BACKOFF.len(),
+                Punch::Exhausted { .. } => PUNCH_BACKOFF.len(),
             };
             self.signal_volley = Some(now);
             self.punch = Punch::Attempt { round, started: now, volleys: 1 };
@@ -573,7 +559,6 @@ impl DirectPath {
         // 因此所建立的连接归类为打洞成功，与收到对端信令情形一致（见 [`Pending::coordinated`]）。
         let coordinated = in_round || !quiet(self.requested);
         let in_use = self.active.as_ref().is_some_and(|active| active.addr == from);
-        let shunned = self.is_shunned(from, now);
         // 不可发送、不合法或超出候选容量上限的地址不执行反向验证：本端仅接受候选地址的数据包，
         // 即使验证通过也无法使用；同时将反向验证时间戳保存在候选条目中可限制状态内存上限。
         let candidate = self.candidate_mut(from)?;
@@ -583,10 +568,6 @@ impl DirectPath {
         }
         // 大包可能是上一轮验证的第二步，抵达时已过反向探测间隔。照常记录来源，只让小包发起反向验证。
         if in_use || size == Size::Large {
-            return None;
-        }
-        // 该地址因丢包过高正处于暂避期，无需发送反向验证（但其数据包在 `pinged` 有效期内仍被接纳）。
-        if shunned {
             return None;
         }
         // 按地址记录上次反向验证时刻而非仅检查待应答队列：避免双方在非主用地址上循环互探。
@@ -623,7 +604,6 @@ impl DirectPath {
             active.confirmed = now;
             active.awaiting.clear();
             active.ping_size = size.alternate();
-            active.record(false);
             if let Some(candidate) = self.candidate_mut(from) {
                 candidate.proven = Some(now);
             }
@@ -638,7 +618,7 @@ impl DirectPath {
         }
         let index = self.pending_index(from, nonce, Size::Small)?;
         let answered = self.pending.remove(index)?;
-        if now.saturating_duration_since(answered.sent) > PENDING_TTL || self.is_shunned(from, now) {
+        if now.saturating_duration_since(answered.sent) > PENDING_TTL {
             return None;
         }
         Some(self.probe(from, Size::Large, answered.coordinated, now))
@@ -659,12 +639,9 @@ impl DirectPath {
         // 若无法写入（候选表已满且均为对端上报的地址）则放弃使用，因为收包仅接受候选表中的地址。
         self.learn(from, now);
         self.candidate_mut(from)?.proven = Some(now);
-        let shunned = self.is_shunned(from, now);
         match &mut self.active {
             // 局域网直连无条件优先：已经在用公网地址时，局域网地址验证通过就换过去。别的情况先到先得。
             Some(active) if !ifaddr::is_private(from.ip()) || ifaddr::is_private(active.addr.ip()) => None,
-            // 因丢包过高处于暂避期的地址：忽略其延迟返回的旧探测应答。
-            None if shunned => None,
             Some(_) | None => {
                 let unsolicited = self.candidates.iter().any(|candidate| {
                     candidate.addr == from && candidate.unsolicited.is_some_and(|at| now.saturating_duration_since(at) < PENDING_TTL)
@@ -707,26 +684,13 @@ impl DirectPath {
         let due = match active.awaiting.last() {
             Some(_) if since_probe < active.rtt.probe_timeout() => false,
             Some(_) => {
-                active.record(true);
+                // 每次超时都影响质量，只有同一轮保活连续失败才说明地址已不可用。
                 active.estimate.lost();
-                let verdict = if active.awaiting.len() >= usize::from(MAX_TIMEOUTS) {
-                    Some(DownReason::Timeouts)
-                } else if active.too_lossy() {
-                    Some(DownReason::Loss)
-                } else {
-                    None
-                };
-                if let Some(reason) = verdict {
-                    let addr = active.addr;
+                if active.awaiting.len() >= usize::from(MAX_TIMEOUTS) {
+                    let reason = DownReason::Timeouts;
                     self.active = None;
                     self.failure = Some(reason.failure());
-                    // 路径超时断开时立即从头重试；若仅因丢包过高判定失效，该地址通常仍可响应探测，
-                    // 立即重试易导致路由反复抖动，因此进入暂避期。暂避期间即使对端保活 PING 触发了反向验证，
-                    // 也不重新启用该地址（避免数秒后立刻切回高丢包直连）。
-                    self.punch = match reason {
-                        DownReason::Loss => Punch::Shunned { addr, until: now + PUNCH_IDLE_RETRY },
-                        DownReason::Timeouts | DownReason::Stale => Punch::Idle,
-                    };
+                    self.punch = Punch::Idle;
                     step.change = Some(Change::Down { reason });
                     return;
                 }
@@ -751,8 +715,7 @@ impl DirectPath {
             Punch::Idle => Punch::Attempt { round: 0, started: now, volleys: 0 },
             Punch::Backoff { round, until } if now >= until => Punch::Attempt { round: round + 1, started: now, volleys: 0 },
             Punch::Exhausted { retry_at } if now >= retry_at => Punch::Attempt { round: PUNCH_BACKOFF.len(), started: now, volleys: 0 },
-            Punch::Shunned { until, .. } if now >= until => Punch::Attempt { round: PUNCH_BACKOFF.len(), started: now, volleys: 0 },
-            waiting @ (Punch::Attempt { .. } | Punch::Backoff { .. } | Punch::Exhausted { .. } | Punch::Shunned { .. }) => waiting,
+            waiting @ (Punch::Attempt { .. } | Punch::Backoff { .. } | Punch::Exhausted { .. }) => waiting,
         };
         let Punch::Attempt { round, started, volleys } = self.punch else { return };
         if started == now && volleys == 0 {
@@ -868,11 +831,6 @@ impl DirectPath {
 
     fn candidate_mut(&mut self, addr: SocketAddr) -> Option<&mut Candidate> {
         self.candidates.iter_mut().find(|candidate| candidate.addr == addr)
-    }
-
-    /// `addr` 是不是因为丢包太多正搁着不用（见 [`Punch::Shunned`]）。
-    fn is_shunned(&self, addr: SocketAddr, now: Instant) -> bool {
-        matches!(self.punch, Punch::Shunned { addr: shunned, until } if shunned == addr && now < until)
     }
 
     /// 任何一方的候选端点变了：之前的失败记录清掉，立刻重新尝试。
@@ -1235,41 +1193,72 @@ mod tests {
         assert_eq!(path.active().map(|(addr, _)| addr), Some(peer));
     }
 
-    /// 一条因为丢包太多刚被判掉的直连：每三个探测丢一个，从不连续超时三次，但丢包率是三分之一。
-    /// 返回它、判掉的时刻，和判掉之前最后发出去、没有等到回答的那个探测的随机数。
-    fn taken_down_for_loss(peer: SocketAddr) -> (DirectPath, Instant, Nonce) {
+    /// 反复三次应答、一次超时。重试也算一次，直到 40 次保活中有 10 次超时，最后一次重试成功。
+    fn with_intermittent_loss(peer: SocketAddr) -> (DirectPath, Instant) {
         let (mut path, up) = established(peer);
         let policy = policy(&[]);
-        let mut now = up;
-        for round in 0..60 {
-            now += PROBE_INTERVAL;
+        let mut now = up + PROBE_INTERVAL;
+        for attempt in 1..=41 {
             let step = path.poll(now, &policy);
-            let (_, nonce) = pings(&step.actions)[0];
-            if round % 2 == 0 {
-                path.answer_keepalive(peer, &nonce, now + 5 * MS);
-                continue;
+            assert_eq!(step.change, None, "第 {attempt} 次保活前不应撤路");
+            assert_eq!(path.established_at(), Some(up));
+            let [Action::Ping { to, nonce, .. }] = step.actions.as_slice() else { panic!("{step:?}") };
+            assert_eq!(*to, peer);
+            if attempt % 4 == 0 {
+                now += path.active().unwrap().1.probe_timeout();
+            } else {
+                if attempt > 1 && attempt % 4 == 1 {
+                    assert!(path.in_doubt());
+                    assert!(path.loss_suspected());
+                }
+                path.answer_keepalive(peer, nonce, now + 5 * MS);
+                now += PROBE_INTERVAL;
             }
-            now += path.active().unwrap().1.probe_timeout();
-            let step = path.poll(now, &policy);
-            if let Some(change) = step.change {
-                assert_eq!(change, Change::Down { reason: DownReason::Loss });
-                assert!(step.actions.is_empty(), "丢包多的路不立刻重试，免得来回切");
-                return (path, now, nonce);
-            }
-            let (_, nonce) = pings(&step.actions)[0];
-            path.answer_keepalive(peer, &nonce, now + 5 * MS);
         }
-        panic!("三分之一的丢包率早该判掉了");
+        (path, now - PROBE_INTERVAL + 5 * MS)
     }
 
     #[test]
-    fn losing_more_than_a_fifth_of_recent_probes_takes_the_path_down_and_waits_before_retrying() {
+    fn intermittent_timeouts_prompt_a_recheck_without_withdrawing_the_only_address() {
         let peer = addr("203.0.113.7:20330");
-        let (mut path, down, _) = taken_down_for_loss(peer);
+        let (path, now) = with_intermittent_loss(peer);
+        let quality = path.quality(now).unwrap();
+        assert_eq!((quality.lost, quality.probes), (10, 40));
+        assert_eq!(path.active().map(|(addr, _)| addr), Some(peer));
+        assert_eq!(path.sources(now).collect::<Vec<_>>(), [peer]);
+        assert_eq!(path.status(now).state, DirectState::Verified);
+        assert_eq!(path.status(now).failure, None);
+        assert_eq!(path.last_answer(), Some(now));
+        assert!(!path.in_doubt(), "最近一次重试已应答");
+        assert!(path.loss_suspected(), "累计丢包仍应触发质量复测");
+    }
+
+    #[test]
+    fn the_first_keepalive_timeout_prompts_a_recheck_even_before_there_are_enough_samples() {
+        let peer = addr("203.0.113.7:20330");
+        let (mut path, up) = established(peer);
         let policy = policy(&[]);
-        assert_eq!(path.active(), None);
-        assert!(path.poll(down + Duration::from_secs(59), &policy).actions.is_empty());
-        assert!(!path.poll(down + PUNCH_IDLE_RETRY, &policy).actions.is_empty());
+        let sent = up + PROBE_INTERVAL;
+        path.poll(sent, &policy);
+        assert!(!path.loss_suspected());
+        let retried = sent + path.active().unwrap().1.probe_timeout();
+        let nonce = pings(&path.poll(retried, &policy).actions)[0].1;
+        assert!(path.loss_suspected());
+        assert_eq!(path.last_answer(), Some(up));
+        path.answer_keepalive(peer, &nonce, retried + 5 * MS);
+        assert_eq!(path.last_answer(), Some(retried + 5 * MS));
+        assert!(!path.loss_suspected(), "样本不足时，重试成功就清除这次超时的提示");
+
+        // 初次验证、保活超时、重试成功，再加 17 个成功的保活，刚好丢 1/20。
+        for round in 1..=18 {
+            let sent = retried + round * PROBE_INTERVAL;
+            let nonce = pings(&path.poll(sent, &policy).actions)[0].1;
+            path.answer_keepalive(peer, &nonce, sent + 5 * MS);
+            if round == 17 {
+                assert!(path.loss_suspected(), "恰好 5% 仍应复测");
+            }
+        }
+        assert!(!path.loss_suspected(), "低于 5% 后清除提示");
     }
 
     #[test]
@@ -1295,54 +1284,18 @@ mod tests {
     }
 
     #[test]
-    fn a_path_taken_down_for_loss_is_not_brought_back_by_answers_until_the_wait_is_over() {
+    fn a_newly_verified_lan_address_does_not_inherit_loss_from_the_old_address() {
         let peer = addr("203.0.113.7:20330");
-        let (mut path, down, unanswered) = taken_down_for_loss(peer);
-        let policy = policy(&[]);
-
-        // 判掉之前发的探测这时才答回来。
-        assert_eq!(path.on_large_pong(peer, &unanswered, down + 10 * MS), None);
-        // 对端的直连还在，它的保活 PING 照常来：不引出反向验证，它发来的包照样认。
-        let later = down + Duration::from_secs(1);
-        assert_eq!(path.on_ping(peer, Size::Small, later), None);
-        assert_eq!(path.sources(later).collect::<Vec<_>>(), [peer]);
-        // 对端请本端一起打洞：回答它，但不跟着去试。
-        let actions = path.on_signal(&Signal::PunchRequest { endpoints: vec![peer] }, later, &policy);
-        assert!(matches!(signals(&actions)[..], [Signal::PunchReply { .. }]), "{actions:?}");
-        assert!(pings(&actions).is_empty(), "{actions:?}");
-        assert_eq!(path.active(), None);
-        assert_eq!(path.status(later).failure, Some(DirectFailureCause::Loss));
-
-        // 等够了再试一次，这一次的回答算数。
-        let retry = down + PUNCH_IDLE_RETRY;
-        let step = path.poll(retry, &policy);
-        let (to, nonce) = pings(&step.actions)[0];
-        assert_eq!(path.verify(to, &nonce, retry + 20 * MS), Some(Change::Up { addr: peer }));
-    }
-
-    #[test]
-    fn another_address_of_the_peer_can_still_come_up_while_the_lossy_one_waits() {
-        let peer = addr("203.0.113.7:20330");
-        let moved = addr("203.0.113.7:40000");
-        let (mut path, down, _) = taken_down_for_loss(peer);
-        let at = down + Duration::from_secs(3);
-        let Some(Action::Ping { to, nonce, size: Size::Small }) = path.on_ping(moved, Size::Small, at) else {
+        let lan = addr("192.168.1.7:20330");
+        let (mut path, now) = with_intermittent_loss(peer);
+        assert!(path.loss_suspected());
+        let Some(Action::Ping { to, nonce, size: Size::Small }) = path.on_ping(lan, Size::Small, now) else {
             panic!("对端从新地址来的探测应该引出反向验证")
         };
-        assert_eq!(to, moved);
-        assert_eq!(path.verify(moved, &nonce, at + 20 * MS), Some(Change::Up { addr: moved }));
-    }
-
-    #[test]
-    fn a_new_candidate_ends_the_wait_after_loss_at_once() {
-        let peer = addr("203.0.113.7:20330");
-        let (mut path, down, _) = taken_down_for_loss(peer);
-        let policy = policy(&[]);
-        let at = down + Duration::from_secs(3);
-        assert!(path.set_reported(&[peer, addr("203.0.113.8:20330")], at));
-        let step = path.poll(at, &policy);
-        let (_, nonce) = pings(&step.actions).into_iter().find(|(to, _)| *to == peer).expect("两个候选都该探测");
-        assert_eq!(path.verify(peer, &nonce, at + 20 * MS), Some(Change::Up { addr: peer }), "候选变了就从头来，原来那个地址也算数");
+        assert_eq!(to, lan);
+        assert_eq!(path.verify(lan, &nonce, now + 20 * MS), Some(Change::Up { addr: lan }));
+        assert_eq!(path.last_answer(), Some(now + 20 * MS));
+        assert!(!path.loss_suspected());
     }
 
     #[test]
@@ -1544,7 +1497,7 @@ mod tests {
         let advanced = match path.punch {
             Punch::Attempt { round, .. } | Punch::Backoff { round, .. } => round >= 2,
             Punch::Exhausted { .. } => true,
-            Punch::Idle | Punch::Shunned { .. } => false,
+            Punch::Idle => false,
         };
         assert!(advanced, "退避在往前走：{:?}", path.punch);
     }
@@ -1793,26 +1746,18 @@ mod tests {
     }
 
     #[test]
-    fn beacons_do_not_bring_back_an_address_put_aside_for_loss() {
+    fn incoming_probes_signals_and_beacons_do_not_reset_a_lossy_active_path() {
         let peer = addr("192.168.1.7:20330");
-        let (mut path, down, _) = taken_down_for_loss(peer);
+        let (mut path, now) = with_intermittent_loss(peer);
         let policy = policy(&[]);
-        let shunned = path.punch;
-        assert!(matches!(shunned, Punch::Shunned { .. }));
-        // 对端的信标照常每 10 秒一个：搁着的那个地址不因为它提前再试。
-        for seconds in [1, 11, 21, 31, 41, 51] {
-            let now = down + Duration::from_secs(seconds);
-            assert_eq!(path.on_lan_sighting(peer, now, &policy), None);
-            assert!(path.poll(now, &policy).actions.is_empty());
-            assert_eq!(path.punch, shunned);
-        }
-        // 别的地址上看到了它：只探测那一个，搁着的照旧搁着。
-        let other = addr("192.168.1.8:20330");
-        let now = down + Duration::from_secs(52);
-        let probe = path.on_lan_sighting(other, now, &policy);
-        let Some(Action::Ping { to, nonce, size: Size::Small }) = probe else { panic!("别的地址照样探测：{probe:?}") };
-        assert_eq!((to, path.punch), (other, shunned));
-        assert_eq!(path.verify(other, &nonce, now + MS), Some(Change::Up { addr: other }), "别的地址验证通过了照样用");
+        let later = now + MS;
+        assert_eq!(path.on_lan_sighting(peer, later, &policy), None);
+        assert_eq!(path.on_ping(peer, Size::Small, later), None);
+        let actions = path.on_signal(&Signal::PunchRequest { endpoints: vec![peer] }, later, &policy);
+        assert!(matches!(signals(&actions)[..], [Signal::PunchReply { .. }]), "{actions:?}");
+        assert!(pings(&actions).is_empty());
+        assert_eq!(path.last_answer(), Some(now));
+        assert!(path.loss_suspected());
     }
 
     #[test]
@@ -2049,7 +1994,10 @@ mod tests {
         assert_eq!((quality.lost, quality.probes), (2, 11), "验证时的一个样本，加上 10 个探测里丢的 2 个");
         assert!(!path.in_doubt(), "探测包列丢了回答不算保活超时");
 
-        // 默认模式不比代价，不发探测包列。
+        assert!(path.loss_suspected(), "探测包列的丢包也触发复测");
+        assert_eq!(path.last_answer(), Some(up), "探测包列不能刷新保活时刻");
+
+        // 未开启额外测量时，不发探测包列。
         let (mut quiet, up) = established(peer);
         assert!((1..20u32).all(|step| quiet.poll(up + 50 * MS * step, &policy(&[])).actions.is_empty()));
         assert_eq!(quiet.quality(up).map(|quality| quality.probes), Some(0), "样本不够时不报丢包率");
@@ -2132,13 +2080,19 @@ mod tests {
     }
 
     #[test]
-    fn an_address_put_aside_for_loss_is_forgotten_when_the_range_takes_it_over() {
+    fn the_guard_withdraws_a_lossy_address_and_forgets_its_quality() {
         let peer = addr("10.66.0.2:20330");
-        let (mut path, down, _) = taken_down_for_loss(peer);
-        assert!(path.is_shunned(peer, down));
-        assert!(!path.set_guard(guard("10.66.0.0/16")), "没有在用的地址");
+        let (mut path, now) = with_intermittent_loss(peer);
+        assert!(path.loss_suspected());
+        assert!(path.set_guard(guard("10.66.0.0/16")));
         assert_eq!(path.punch, Punch::Idle);
         assert_eq!(path.candidate_count(), 0);
+        assert_eq!(path.active(), None);
+        assert_eq!(path.quality(now), None);
+        assert_eq!(path.last_answer(), None);
+        assert!(!path.loss_suspected());
+        assert_eq!(path.on_ping(peer, Size::Small, now + MS), None);
+        assert!(pings(&path.poll(now + MS, &policy(&[])).actions).is_empty());
     }
 
     #[test]

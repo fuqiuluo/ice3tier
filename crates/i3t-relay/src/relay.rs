@@ -265,9 +265,20 @@ impl Relay {
     ///
     /// 这是本节点自己的流量，不算转发，也不受带宽上限限制。
     pub fn send_to_client(&self, client: NodeId, contents: &[u8], segment_size: Option<usize>, ecn: Option<Ecn>) -> bool {
+        self.send_to_client_with(client, contents, segment_size, ecn, UdpPort::send_or_drop)
+    }
+
+    fn send_to_client_with(
+        &self,
+        client: NodeId,
+        contents: &[u8],
+        segment_size: Option<usize>,
+        ecn: Option<Ecn>,
+        send_udp: impl FnOnce(&UdpPort, &Transmit<'_>) -> bool,
+    ) -> bool {
         let Some(binding) = self.inner.read().sessions.binding(client, Instant::now()).cloned() else { return false };
         match binding {
-            Binding::Udp(destination) => self.inner.port.send_or_drop(&Transmit { destination, contents, segment_size, ecn }),
+            Binding::Udp(destination) => send_udp(&self.inner.port, &Transmit { destination, contents, segment_size, ecn }),
             Binding::Tcp { sender, .. } => {
                 let stride = segment_size.unwrap_or(contents.len()).max(1);
                 // 队列已满时仍继续尝试后续数据报，期间可能已有空位释放。
@@ -390,6 +401,10 @@ impl i3t_path::LocalRelay for Relay {
 
     fn send_to_client(&self, client: NodeId, contents: &[u8], segment_size: Option<usize>, ecn: Option<Ecn>) -> bool {
         Self::send_to_client(self, client, contents, segment_size, ecn)
+    }
+
+    fn send_probe_to_client(&self, client: NodeId, frame: &[u8]) -> bool {
+        self.send_to_client_with(client, frame, None, None, UdpPort::send_probe)
     }
 
     fn session_leg(&self, client: NodeId) -> Option<SessionLeg> {

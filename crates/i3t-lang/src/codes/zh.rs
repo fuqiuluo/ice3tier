@@ -103,6 +103,18 @@ fn route_cause(cause: &RouteCause, names: Names<'_>) -> String {
             cost_ms(*cost_us),
             cost_ms(*previous_cost_us)
         ),
+        RouteCause::AutoFaster { previous, previous_rtt_us, rtt_us } => format!(
+            "自动选路发现更快的路径，往返时间从 {} ms 降至 {} ms，原路径为{}",
+            cost_ms(*previous_rtt_us),
+            cost_ms(*rtt_us),
+            route(previous, names),
+        ),
+        RouteCause::AutoReliable { previous, direct_lost, relay_lost, probes } => format!(
+            "自动选路改用更可靠的中继，直连丢包 {direct_lost}/{probes}，中继丢包 {relay_lost}/{probes}，原路径为{}",
+            route(previous, names),
+        ),
+        RouteCause::AutoReturn => "直连已稳定，中继优势不足，回到直连".to_owned(),
+        RouteCause::AutoOverload => "原路径的中继过载，已切换路径".to_owned(),
         RouteCause::Unknown => "原因未知".to_owned(),
     }
 }
@@ -547,6 +559,10 @@ const fn choice(code: ChoiceCode) -> &'static str {
         ChoiceCode::NoSharedRelay => "没有两端均可用的中继，经多级中继",
         ChoiceCode::LowestCost => "代价最低",
         ChoiceCode::WithinMargin => "保持原路径：代价优势未达切换阈值",
+        ChoiceCode::AutoFaster => "中继的往返时间明显更短",
+        ChoiceCode::AutoReliable => "直连持续丢包，中继更可靠",
+        ChoiceCode::AutoReturn => "直连已稳定，中继优势不足",
+        ChoiceCode::AutoOverload => "避开过载的中继",
         ChoiceCode::NoPath => "无可用路径",
         ChoiceCode::Unknown => "未知",
     }
@@ -564,7 +580,7 @@ const fn hop_source(source: HopSource) -> &'static str {
 const fn path_pick(pick: PathPick) -> &'static str {
     match pick {
         PathPick::Direct => "直连",
-        PathPick::DirectFirst => "默认",
+        PathPick::DirectFirst => "自动选路",
         PathPick::LowestCost => "延迟优先",
         PathPick::Admin => "指定",
         PathPick::Unknown => "未知",

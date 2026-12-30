@@ -163,10 +163,33 @@ function direct({ test, nodes }: DiagnosisInput): Check {
   return check('direct', 'pass', join([t.tests.directOk, ...how]))
 }
 
+/** 当前路径的原因优先。旧控制器可能不认识新代码，此时只采信同一方向、同一模式、同一条中继路径的诊断。 */
+function chosenForQuality(leg: PathLeg, test: TestView): boolean {
+  const cause = leg.cause?.code ?? leg.since?.cause?.code
+  if (cause === 'auto_faster' || cause === 'auto_reliable' || cause === 'auto_overload') return true
+  if (cause === 'cheaper' || cause === 'lowest_cost') return true
+  if (cause !== undefined && cause !== 'unknown') return false
+  const current = leg.route
+  if (current?.via !== 'relay' || test.route?.state !== 'done') return false
+  const decision = [test.route.forward, test.route.reverse].find(
+    (pick) => pick?.from === leg.from.id && pick.to === leg.to.id && pick.mode === leg.mode,
+  )
+  if (!decision || (decision.mode !== 'direct_first' && decision.mode !== 'lowest_cost')) return false
+  const choice = decision[decision.mode]
+  const same = [decision.current, choice.route].every(
+    (route) => route?.via === 'relay' && route.relays.join('.') === current.relays.join('.'),
+  )
+  return (
+    same && ['auto_faster', 'auto_reliable', 'auto_overload', 'lowest_cost', 'within_margin'].includes(choice.reason)
+  )
+}
+
 function routing({ path, test, nodes }: DiagnosisInput): Check {
   if (path === undefined) return check('routing', 'pending', t.path.querying, { section: 'routing' })
   if (test?.direct?.state === 'done' && test.direct.ok === true) {
-    const unused = [path.forward, path.reverse].filter((leg) => leg.source === 'query' && leg.route?.via === 'relay')
+    const unused = [path.forward, path.reverse].filter(
+      (leg) => leg.source === 'query' && leg.route?.via === 'relay' && !chosenForQuality(leg, test),
+    )
     if (unused.length > 0) {
       return check(
         'routing',

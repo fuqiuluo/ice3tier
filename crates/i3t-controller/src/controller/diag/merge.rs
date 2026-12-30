@@ -350,6 +350,32 @@ mod tests {
     }
 
     #[test]
+    fn routing_decisions_keep_auto_reasons_separate_for_each_direction() {
+        let view = base(&[TestItem::Route], false);
+        let report = |reason| TestReport {
+            test: 7,
+            last: true,
+            decision: Some(Decision { direct_first: Choice { reason, ..choice() }, ..decision() }),
+            ..TestReport::default()
+        };
+        let initiator = report(ChoiceCode::AutoFaster);
+        let responder = report(ChoiceCode::AutoReliable);
+        let merged = merge(&Inputs {
+            base: &view,
+            skips: &Skips::default(),
+            initiator: Some(&initiator),
+            responder: Some(&responder),
+            finished: true,
+        });
+        let route = merged.route.unwrap();
+        let forward = route.forward.unwrap();
+        let reverse = route.reverse.unwrap();
+        assert_eq!((forward.from, forward.direct_first.reason), (node(1), ChoiceCode::AutoFaster));
+        assert_eq!((reverse.from, reverse.direct_first.reason), (node(2), ChoiceCode::AutoReliable));
+        assert_eq!(forward.lowest_cost, choice());
+    }
+
+    #[test]
     fn the_two_ends_are_merged_into_one_result_with_the_failure_blamed_on_the_node_that_has_it() {
         let items = [TestItem::Direct, TestItem::Route];
         let view = base(&items, false);

@@ -105,6 +105,18 @@ fn route_cause(cause: &RouteCause, names: Names<'_>) -> String {
             cost_ms(*cost_us),
             cost_ms(*previous_cost_us)
         ),
+        RouteCause::AutoFaster { previous, previous_rtt_us, rtt_us } => format!(
+            "Auto routing reduced RTT from {} ms to {} ms (previous path was {})",
+            cost_ms(*previous_rtt_us),
+            cost_ms(*rtt_us),
+            route(previous, names),
+        ),
+        RouteCause::AutoReliable { previous, direct_lost, relay_lost, probes } => format!(
+            "Auto routing chose a more reliable relay (direct loss {direct_lost}/{probes}, relay loss {relay_lost}/{probes}, previous path was {})",
+            route(previous, names),
+        ),
+        RouteCause::AutoReturn => "Returned to a stable direct path as the relay's advantage faded".to_owned(),
+        RouteCause::AutoOverload => "Switched paths to avoid an overloaded relay".to_owned(),
         RouteCause::Unknown => "Unknown reason".to_owned(),
     }
 }
@@ -657,6 +669,10 @@ const fn choice(code: ChoiceCode) -> &'static str {
         ChoiceCode::NoSharedRelay => "no relay serves both ends, a chain of relays",
         ChoiceCode::LowestCost => "lowest cost",
         ChoiceCode::WithinMargin => "stays: not cheaper by the switch margin",
+        ChoiceCode::AutoFaster => "relay has significantly lower RTT",
+        ChoiceCode::AutoReliable => "persistent loss on the direct path, relay more reliable",
+        ChoiceCode::AutoReturn => "stable direct path, little benefit from the relay",
+        ChoiceCode::AutoOverload => "avoids an overloaded relay",
         ChoiceCode::NoPath => "no route",
         ChoiceCode::Unknown => "unknown",
     }
@@ -674,7 +690,7 @@ const fn hop_source(source: HopSource) -> &'static str {
 const fn path_pick(pick: PathPick) -> &'static str {
     match pick {
         PathPick::Direct => "direct",
-        PathPick::DirectFirst => "default",
+        PathPick::DirectFirst => "auto routing",
         PathPick::LowestCost => "lowest latency",
         PathPick::Admin => "given",
         PathPick::Unknown => "unknown",

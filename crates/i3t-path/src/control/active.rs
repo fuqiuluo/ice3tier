@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use i3t_crypto::Signature;
+use i3t_model::control::RouteCause;
 use i3t_proto::NodeId;
 use i3t_proto::probe::{TestId, TestPing, TestPong};
 use tokio::sync::oneshot;
@@ -18,7 +19,7 @@ use crate::diag::{
 use crate::relays::Leg;
 use crate::report::{CandidateReport, RelayLeg};
 pub(super) use crate::routing::lowest_cost_path;
-use crate::routing::{Candidate, PathId};
+use crate::routing::{Candidate, PathId, Proposal, Why};
 use crate::table::{Hop, send_frame_via};
 
 impl Control {
@@ -267,7 +268,9 @@ impl Control {
         pong.signature = *self.key.sign(TestPong::PURPOSE, &pong.signed_message()).as_bytes();
         let bytes = pong.to_bytes();
         match hop {
-            Some(hop) => send_frame_via(&self.shared, ping.src, &hop, &bytes),
+            Some(hop) => {
+                send_frame_via(&self.shared, ping.src, &hop, &bytes);
+            }
             // 反向路径当前不可达：改沿本节点当前路由返回应答，并在应答字段中标记。
             None => peer.slot.send_frame(&self.shared, &bytes),
         }
@@ -381,7 +384,12 @@ impl Control {
         let me = self.shared.me;
 
         let current_chain = peer.policy_route.path().filter(|path| matches!(path, PathId::Relays(relays) if relays.as_slice().len() > 1));
-        let direct_first = match view.default_route(id, peer, &candidates, current_chain) {
+        let auto = view.automatic(id, peer, &candidates, &mut |_| 0);
+        let why = match auto {
+            Proposal::Compare(_, why) | Proposal::Now(_, why) => Some(why),
+            Proposal::Keep => None,
+        };
+        let mut direct_first = match auto.path(peer.policy_route.path()) {
             Some(path @ PathId::Direct(_)) => {
                 let reason = if peer.direct.is_lan_active() { ChoiceReason::Lan } else { ChoiceReason::Direct };
                 ModeChoice { route: path.to_route(), reason, cost_ms: cost_of(path), cheaper: None }
@@ -396,6 +404,15 @@ impl Control {
                 ModeChoice { route: path.to_route(), reason, cost_ms: cost_of(path), cheaper: None }
             }
             None => ModeChoice::none(),
+        };
+        direct_first.reason = match why {
+            Some(Why::AutoFaster { .. }) => ChoiceReason::AutoFaster,
+            Some(Why::AutoReliable { .. }) => ChoiceReason::AutoReliable,
+            Some(Why::AutoReturn) => ChoiceReason::AutoReturn,
+            Some(Why::AutoOverload) => ChoiceReason::AutoOverload,
+            None if matches!(peer.reason.cause, RouteCause::AutoFaster { .. }) => ChoiceReason::AutoFaster,
+            None if matches!(peer.reason.cause, RouteCause::AutoReliable { .. }) => ChoiceReason::AutoReliable,
+            _ => direct_first.reason,
         };
         let current = peer.policy_route.path().and_then(|path| candidates.iter().find(|candidate| candidate.path == path));
         let lowest_cost = lowest_cost_choice(&candidates, current);

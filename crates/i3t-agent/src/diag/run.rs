@@ -370,6 +370,10 @@ fn decision(decision: &RouteDecision) -> Decision {
             ChoiceReason::NoSharedRelay => ChoiceCode::NoSharedRelay,
             ChoiceReason::LowestCost => ChoiceCode::LowestCost,
             ChoiceReason::WithinMargin => ChoiceCode::WithinMargin,
+            ChoiceReason::AutoFaster => ChoiceCode::AutoFaster,
+            ChoiceReason::AutoReliable => ChoiceCode::AutoReliable,
+            ChoiceReason::AutoReturn => ChoiceCode::AutoReturn,
+            ChoiceReason::AutoOverload => ChoiceCode::AutoOverload,
             ChoiceReason::NoPath => ChoiceCode::NoPath,
         },
         cost_us: choice.cost_ms.map(|cost| u64::from(micros(cost))),
@@ -393,6 +397,37 @@ mod tests {
     use i3t_proto::flow::{Reply, Status};
 
     use super::*;
+
+    #[test]
+    fn auto_routing_diagnostics_keep_the_reason_and_current_route() {
+        let current = Route::Direct { addr: "203.0.113.7:20330".parse().unwrap() };
+        let relay = Route::Relay { relays: vec![i3t_proto::NodeId::new(3).unwrap()] };
+        for (reason, code) in [
+            (ChoiceReason::AutoFaster, ChoiceCode::AutoFaster),
+            (ChoiceReason::AutoReliable, ChoiceCode::AutoReliable),
+            (ChoiceReason::AutoReturn, ChoiceCode::AutoReturn),
+            (ChoiceReason::AutoOverload, ChoiceCode::AutoOverload),
+        ] {
+            let report = decision(&RouteDecision {
+                mode: i3t_model::netmap::RoutingMode::DirectFirst,
+                current: current.clone(),
+                direct_first: i3t_conn::ModeChoice { route: relay.clone(), reason, cost_ms: Some(89.0), cheaper: None },
+                lowest_cost: i3t_conn::ModeChoice {
+                    route: current.clone(),
+                    reason: ChoiceReason::LowestCost,
+                    cost_ms: None,
+                    cheaper: None,
+                },
+                default_relay: None,
+                cheapest_relay: None,
+                candidates: Vec::new(),
+            });
+            assert_eq!(report.current.as_ref(), Some(&current));
+            assert_eq!(report.direct_first.reason, code);
+            assert_eq!(report.direct_first.cost_us, Some(89_000));
+            assert_eq!(report.lowest_cost.reason, ChoiceCode::LowestCost);
+        }
+    }
 
     #[test]
     fn a_transfer_reports_its_rate_in_whole_bits_per_second() {

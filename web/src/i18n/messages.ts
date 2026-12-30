@@ -2101,6 +2101,8 @@ export interface Messages {
       direct_first: string
       lowest_cost: string
     }
+    autoFaster: (args: { after: Arg; before: Arg; saved: Arg }) => string
+    autoReliable: (args: { direct: Arg; probes: Arg; relay: Arg }) => string
     candidatesTitle: string
     direction: string
     costHint: string
@@ -2256,6 +2258,10 @@ export interface Messages {
     reason: {
       lan: string
       direct: string
+      auto_faster: string
+      auto_reliable: string
+      auto_return: string
+      auto_overload: string
       peer_is_relay: string
       own_relay: string
       peer_relay: string
@@ -3120,6 +3126,8 @@ export const PARAMETERIZED: ReadonlySet<string> = new Set([
   'path-queried',
   'path-forward',
   'path-age',
+  'path-autoFaster',
+  'path-autoReliable',
   'path-legLine',
   'path-offline',
   'tests-started',

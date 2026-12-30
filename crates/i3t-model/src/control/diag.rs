@@ -522,9 +522,9 @@ pub struct CheaperPath {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChoiceCode {
-    /// 同一个局域网，局域网直连无条件优先。
+    /// 同一个局域网，优先使用局域网直连。
     Lan,
-    /// 默认模式：直连可用就走直连。
+    /// 自动选路优先保留直连。
     Direct,
     /// 对端自己就是 relay，两个节点之间有直接的中转会话。
     PeerIsRelay,
@@ -538,6 +538,14 @@ pub enum ChoiceCode {
     LowestCost,
     /// 延迟优先：留在现在的路上。有更便宜的候选（`cheaper`），但没有便宜到选路器换路要的差距（`max(5ms, 10%)`）。
     WithinMargin,
+    /// 自动选路发现明显更快的中继。
+    AutoFaster,
+    /// 直连持续丢包，中继更可靠。
+    AutoReliable,
+    /// 直连恢复稳定，中继优势缩小。
+    AutoReturn,
+    /// 绕开过载的中继。
+    AutoOverload,
     /// 没有能走的路。
     NoPath,
     #[serde(other)]
@@ -625,6 +633,20 @@ mod tests {
         assert_eq!(wire["throughput"]["up"]["stopped_by"], "bytes");
         assert_eq!(wire["throughput"]["failure"], "throughput_off");
         assert_eq!(serde_json::from_value::<PathMeasure>(wire).unwrap(), path);
+    }
+
+    #[test]
+    fn auto_choice_codes_match_the_console() {
+        for (reason, code) in [
+            (ChoiceCode::AutoFaster, "auto_faster"),
+            (ChoiceCode::AutoReliable, "auto_reliable"),
+            (ChoiceCode::AutoReturn, "auto_return"),
+            (ChoiceCode::AutoOverload, "auto_overload"),
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), code);
+            let choice: Choice = serde_json::from_value(serde_json::json!({ "reason": code })).unwrap();
+            assert_eq!(choice.reason, reason);
+        }
     }
 
     #[test]
