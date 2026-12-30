@@ -1232,8 +1232,9 @@ fn direct_policy<'a>(
         signal: !node_dial_out_only && !peer.dial_out_only,
         silent: matches!(peer.route, RouteKey::Direct(_)) && table::unanswered(clock, &peer.slot.last_tx, &peer.slot.last_rx_direct),
         local: endpoints,
-        // 延迟优先模式下直连是要和 relay 路径比代价的候选，丢包率得测出来；没在用的对端不用为它多发探测包列。
-        train: mode == RoutingMode::LowestCost && in_use,
+        // 直连要和 relay 路径比较时，丢包率得测出来：延迟优先模式一直在比，自动选路走着 relay 时要靠它判断直连恢复没有。
+        // 没在用的对端不用为它多发探测包列。
+        train: in_use && (mode == RoutingMode::LowestCost || matches!(peer.policy_route, RouteKey::Relay { .. })),
     }
 }
 

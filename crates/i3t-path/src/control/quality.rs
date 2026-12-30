@@ -172,7 +172,9 @@ impl Review {
         if let Some(e) = self.fresh(now) {
             return e.direct_lost <= 3;
         }
-        !self.recovering && !peer.direct.loss_suspected()
+        // 断开后重新验证的地址还没有丢包记录，样本不够时不能算恢复。局域网直连无条件优先，验证通过就用。
+        let measured = peer.direct.is_lan_active() || peer.direct.loss_measured();
+        measured && !self.recovering && !peer.direct.loss_suspected()
     }
 
     fn finish(&mut self, now: Instant) {

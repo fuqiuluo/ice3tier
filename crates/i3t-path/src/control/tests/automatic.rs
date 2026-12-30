@@ -17,6 +17,23 @@ fn answer_keepalive(control: &mut Control, sent: Instant) {
     assert_eq!(peer.direct.last_answer(), Some(now));
 }
 
+/// 走中继时另外给直连发的一组探测包列，全部回答。它们只补丢包的样本，不刷新保活。
+fn answer_train(control: &mut Control, start: Instant) {
+    for tick in 1..=u32::from(crate::timing::TRAIN_PROBES) {
+        let sent = start + tick * TICK;
+        let peer = control.peers.get_mut(&node(2)).unwrap();
+        let confirmed = peer.direct.last_answer();
+        let policy = direct_policy(&control.shared, true, false, control.mode, &[], peer, sent);
+        let step = peer.direct.poll(sent, &policy);
+        let [Action::Ping { to, nonce, size }] = step.actions.as_slice() else { panic!("缺少第 {tick} 个包列探测") };
+        match size {
+            probe::Size::Small => assert!(peer.direct.on_small_pong(*to, nonce, sent + DIRECT_RTT).is_none()),
+            probe::Size::Large => assert!(peer.direct.on_large_pong(*to, nonce, sent + DIRECT_RTT).is_none()),
+        }
+        assert_eq!(peer.direct.last_answer(), confirmed);
+    }
+}
+
 /// 在对端验签后沿中继回包。切换前后，同一条会话上的探测分别属于备选复核和在用路径测量。
 fn answer_relay(harness: &mut Harness, relay: &OwnRelay, sent: Instant, rtt: Duration, standby: bool) {
     let pings = probes_sent(relay);
@@ -76,6 +93,7 @@ async fn automatic_confirms_a_faster_local_relay_and_returns_only_after_sustaine
     let switched = up + 3 * EVAL_WINDOW + DIRECT_RTT;
     netmap.peers[0].attached[0].rtt_ms = 232;
     harness.control.apply_netmap(Arc::new(netmap), switched);
+    answer_train(&mut harness.control, switched);
     for window in 1..=7 {
         let probe = switched + (window - 1) * EVAL_WINDOW + TICK;
         harness.control.update_routes(probe, false);
@@ -240,4 +258,88 @@ async fn automatic_switches_from_a_remote_relay_to_a_cheaper_reported_local_sess
         assert_eq!(harness.control.peers[&id].route, if window == 3 { via_local } else { via_remote });
     }
     assert!(matches!(harness.control.peers[&id].reason.cause, RouteCause::Cheaper { windows: 3, .. }));
+}
+
+#[tokio::test]
+async fn a_direct_path_that_comes_back_lossy_is_not_taken_for_recovered() {
+    const RTT: Duration = Duration::from_millis(30);
+    let (mut harness, relay) = own_relay_harness();
+    let id = node(2);
+    let start = Instant::now();
+    let mut netmap = (*harness.control.netmap).clone();
+    netmap.me.routing = None;
+    netmap.me.reach = None;
+    // 对端不支持分方向复测，能不能回直连只看直连自己的探测。
+    netmap.peers[0].attached = vec![Attachment { relay: node(ME), rtt_ms: 45, shared: false }];
+    harness.control.apply_netmap(Arc::new(netmap), start);
+    let endpoint = addr("203.0.113.2:20330");
+    let wan = RouteKey::Direct(endpoint);
+    let local = RouteKey::Relay { path: RelayPath::new(&[node(ME)]).unwrap(), via: Via::Local };
+    let verify = |control: &mut Control, now| {
+        let direct = &mut control.peers.get_mut(&id).unwrap().direct;
+        let Some(Action::Ping { nonce, .. }) = direct.on_ping(endpoint, probe::Size::Small, now) else { panic!("应当反向验证") };
+        let Some(Action::Ping { nonce, .. }) = direct.on_small_pong(endpoint, &nonce, now + RTT) else { panic!("应当验证大包") };
+        direct.on_large_pong(endpoint, &nonce, now + 2 * RTT).unwrap();
+        now + 2 * RTT
+    };
+    let ask = |control: &mut Control, now| {
+        let peer = control.peers.get_mut(&id).unwrap();
+        let policy = direct_policy(&control.shared, true, false, control.mode, &[], peer, now);
+        let train = policy.train;
+        let pings = peer.direct.poll(now, &policy).actions.into_iter().filter_map(|action| match action {
+            Action::Ping { nonce, size, .. } => Some((nonce, size)),
+            Action::Signal(_) => None,
+        });
+        (pings.collect::<Vec<_>>(), train)
+    };
+
+    let mut now = verify(&mut harness.control, start);
+    harness.control.update_routes(now, true);
+    assert_eq!(harness.control.peers[&id].route, wan);
+    now += PROBE_INTERVAL;
+    while harness.control.peers[&id].direct.active().is_some() {
+        assert!(!ask(&mut harness.control, now).1, "走直连时不为比价多发探测");
+        now += crate::timing::PROBE_TIMEOUT_MAX;
+    }
+    harness.control.update_routes(now, true);
+    assert_eq!(harness.control.peers[&id].route, local, "连续超时后退回中继");
+
+    // 同一个地址重新验证通过，但每五个探测仍丢一个，从不连续丢三个。之后不再丢包。
+    let up = verify(&mut harness.control, now + Duration::from_secs(1));
+    let (lossy, clean) = (up + Duration::from_secs(120), up + Duration::from_secs(300));
+    let (mut sent, mut back) = (0, None);
+    for tick in 1u32.. {
+        now = up + tick * TICK;
+        if back.is_some() || now > clean {
+            break;
+        }
+        for (nonce, size) in ask(&mut harness.control, now).0 {
+            sent += 1;
+            if now < lossy && sent % 5 == 0 {
+                continue;
+            }
+            let direct = &mut harness.control.peers.get_mut(&id).unwrap().direct;
+            match size {
+                probe::Size::Small => assert!(direct.on_small_pong(endpoint, &nonce, now + RTT).is_none()),
+                probe::Size::Large => assert!(direct.on_large_pong(endpoint, &nonce, now + RTT).is_none()),
+            }
+        }
+        harness.control.update_routes(now, tick % 100 == 0);
+        for ping in probes_sent(&relay) {
+            let pong = harness.signed_pong(id, ping.nonce, addr("0.0.0.0:0"), ping.size);
+            harness.control.on_path_pong(id, &pong, now + 45 * MS);
+        }
+        let peer = &harness.control.peers[&id];
+        if now >= up + Duration::from_secs(1) {
+            assert!(peer.direct.loss_measured(), "重新连上后很快就要有足够的样本");
+        }
+        if peer.route == wan {
+            back = Some(now);
+        } else {
+            assert_eq!(peer.route, local);
+        }
+    }
+    let back = back.expect("不再丢包后应回到直连");
+    assert!(back >= lossy + crate::timing::MIN_DWELL, "还在丢包时就回了直连：验证通过后 {:?}", back - up);
+    assert_eq!(harness.control.peers[&id].reason.cause, RouteCause::AutoReturn);
 }
