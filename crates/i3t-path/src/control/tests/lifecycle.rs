@@ -171,6 +171,29 @@ async fn a_paired_result_does_not_hide_the_round_trips_of_the_same_relay() {
     assert_eq!(quality.measured_at(), Some(now), "{quality:?}");
 }
 
+/// 路一直是候选，但每换一次网它就是另一个身份。旧身份的记录没有人再读，不能一直留着。
+#[tokio::test]
+async fn records_of_former_identities_are_dropped_while_the_path_stays_a_candidate() {
+    let (mut harness, _relay, _socket, now) = paired_local_relay(SessionLeg::Accepted(7)).await;
+    let ctrl = &mut harness.control;
+    let id = node(2);
+    let path = PathId::Relays(RelayPath::new(&[node(ME)]).unwrap());
+    let mut at = now;
+    for host in 0..20 {
+        // 第一次见到的地址只作基线。
+        if ctrl.uplink.local([std::net::IpAddr::from([192, 168, 1, host])]) {
+            ctrl.uplink_changed();
+        }
+        let key = ctrl.view(&[], at).identity(id, &ctrl.peers[&id], path).unwrap();
+        ctrl.peers.get_mut(&id).unwrap().ledger.suspend(key, at);
+        at += Duration::from_secs(60);
+        ctrl.update_routes(at, true);
+        assert!(ctrl.peers[&id].paths.candidates.iter().any(|c| c.path == path));
+    }
+    let kept = ctrl.peers[&id].ledger.len();
+    assert!(kept <= 3, "两分钟没有动过的旧身份都该丢掉了，还留着 {kept} 条");
+}
+
 /// 一个窗口一百步里什么都没有发生：候选只在窗口开始时枚举一次，对端很多时也不会每一步都组合一遍多跳路径。
 #[tokio::test]
 async fn candidates_are_only_rebuilt_when_something_changed_or_a_window_starts() {
