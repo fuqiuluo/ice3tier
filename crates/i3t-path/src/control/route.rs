@@ -2,6 +2,7 @@
 //!
 //! [`View`] 是选路时能看到的全部东西的只读快照；[`RouteKey`] 是选出来的结果；剩下的是把结果写成给人看的话。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -29,7 +30,7 @@ use crate::timing::{PROBE_TIMEOUT_MAX, SETTLE, SWITCH_WINDOWS};
 const FIRST_ROUTE_GRACE: Duration = Duration::from_secs(1);
 
 /// 到路径上首个 relay 的传输方式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Via {
     /// UDP 会话编号。同一地址重新握手后，旧探测和暂停状态一并失效。
     Udp(u64),
@@ -40,7 +41,7 @@ pub(super) enum Via {
 }
 
 /// 到一个对端现在走哪条路。和收发路径上的 [`Hop`] 一一对应，多出来的用处是能比较"变没变"。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum RouteKey {
     None,
     Direct(SocketAddr),
@@ -70,6 +71,25 @@ impl fmt::Display for RouteKey {
             Self::None => f.write_str("没有路"),
             Self::Direct(addr) => write!(f, "直连 {addr}"),
             Self::Relay { path, .. } => write!(f, "经 {}", relays_text(*path)),
+        }
+    }
+}
+
+/// 同一份入口绑定同时用于核对会话和构造发送条目。只比较身份时无需复制发送队列或编码帧头。
+enum Binding<'a> {
+    Direct(SocketAddr),
+    Local(RelayPath),
+    Udp { path: RelayPath, entry: &'a RelayEntry, addr: SocketAddr, conn: u64 },
+    Tcp { path: RelayPath, entry: &'a RelayEntry, leg: &'a TcpLegHandle },
+}
+
+impl Binding<'_> {
+    fn key(&self) -> RouteKey {
+        match *self {
+            Self::Direct(addr) => RouteKey::Direct(addr),
+            Self::Local(path) => RouteKey::Relay { path, via: Via::Local },
+            Self::Udp { path, conn, .. } => RouteKey::Relay { path, via: Via::Udp(conn) },
+            Self::Tcp { path, leg, .. } => RouteKey::Relay { path, via: Via::Tcp(leg.conn) },
         }
     }
 }
@@ -247,7 +267,8 @@ impl View<'_> {
     /// 若当前正在使用的多级路径（`current`）仍可达，且不存在代价低 `max(5ms, 10%)` 以上的其他多级路径，则保持不变，
     /// 避免随测量波动频繁切换。
     pub(super) fn chain(&self, id: NodeId, peer: &PeerState, candidates: &[Candidate], current: Option<PathId>) -> Option<PathId> {
-        let mut usable: Vec<&Candidate> = candidates.iter().filter(|candidate| self.resolve(id, peer, candidate.path).is_some()).collect();
+        let mut usable: Vec<&Candidate> =
+            candidates.iter().filter(|candidate| self.route_key(id, peer, candidate.path).is_some()).collect();
         if usable.iter().any(|c| matches!(c.path,PathId::Relays(path) if path.as_slice().len()>1) && !self.overloaded(c.path)) {
             usable.retain(|c| !self.overloaded(c.path));
         }
@@ -282,24 +303,31 @@ impl View<'_> {
                 .map_or_else(|| Segment::from_rtt_ms(rtt.get().as_secs_f64() * 1000.0), |quality| quality.segment()),
             lan: peer.direct.is_lan_active(),
         });
-        let mut entries: Vec<Entry> = Vec::new();
+        let mut entries: Cow<'_, [Entry]> = Cow::Borrowed(&[]);
         let mut exits: Vec<(NodeId, Option<Segment>)> = Vec::new();
         if self.allow_relay {
-            entries.extend_from_slice(self.entries);
+            for attachment in peer.attached.iter().filter(|attachment| attachment.relay != id && attachment.relay != me) {
+                exits.push((attachment.relay, Some(Segment::from_rtt_ms(f64::from(attachment.rtt_ms)))));
+            }
+            if peer.is_relay {
+                exits.push((id, None));
+            }
+            // 没有远端出口就不必遍历中继图。本机中继只用于直接交给挂在这里的对端。
+            if !exits.is_empty() {
+                entries = Cow::Borrowed(self.entries);
+            }
             if self.local_session(id) {
                 // 对端挂靠在本节点自身 relay 上：数据包直接交给其会话，本节点侧无延迟，后半段质量见 `local_leg`。
                 // 尚未测得时按探测超时上限（1.5 秒）估算：通常高于已测路径代价，仅在无其他路径时选用，也不会因低代价触发切换。
                 // WebUI 认这个数：经本节点自己的 relay、代价不低于 1.5 秒的候选显示成「未测」。改这个上限或者这里的算法时要告诉前端。
                 let leg = self.local_leg(id, peer).map(|(segment, _)| segment);
                 let unmeasured = Segment::from_rtt_ms(PROBE_TIMEOUT_MAX.as_secs_f64() * 1000.0);
-                entries.push(Entry { relay: me, segment: Segment::from_rtt_ms(0.0), settled: leg.is_some() && self.settled(id, me) });
+                entries.to_mut().push(Entry {
+                    relay: me,
+                    segment: Segment::from_rtt_ms(0.0),
+                    settled: leg.is_some() && self.settled(id, me),
+                });
                 exits.push((me, Some(leg.unwrap_or(unmeasured))));
-            }
-            for attachment in peer.attached.iter().filter(|attachment| attachment.relay != id && attachment.relay != me) {
-                exits.push((attachment.relay, Some(Segment::from_rtt_ms(f64::from(attachment.rtt_ms)))));
-            }
-            if peer.is_relay {
-                exits.push((id, None));
             }
         }
         let broken = |from: NodeId, to: NodeId| self.is_broken(from, to);
@@ -310,7 +338,7 @@ impl View<'_> {
         };
         // 过载是质量信号，不能在延迟优先算代价之前过滤。即将下线的会话仅在无其他路时兜底。
         let mut found = enumerate(&|relay| self.draining(relay));
-        if found.is_empty() {
+        if found.is_empty() && !entries.is_empty() {
             found = enumerate(&|_| false);
         }
         // 本机不会把自己的签名行写回矩阵，直接从中继服务取负载。经本机的候选只能是单跳。
@@ -320,12 +348,12 @@ impl View<'_> {
             local.load_percent = status.load_percent;
             local.cost_ms += crate::cost::load_penalty_ms(status.load_percent);
         }
-        found.retain(|c| self.resolve(id, peer, c.path).is_some());
+        found.retain(|c| self.route_key(id, peer, c.path).is_some());
         // 只有一条可用路径时允许暂时可疑的路径继续兜底。
         let doubtful = |candidate: &Candidate| match candidate.path {
             PathId::Direct(_) => false,
             PathId::Relays(path) => {
-                peer.probe.held_path(candidate.path, self.now, || self.resolve(id, peer, candidate.path).map(|(route, _)| route))
+                peer.probe.held_path(candidate.path, self.now, || self.route_key(id, peer, candidate.path))
                     || peer.unattached.iter().any(|(relay, _)| *relay == path.last())
             }
         };
@@ -337,49 +365,56 @@ impl View<'_> {
         found
     }
 
-    /// 将逻辑路径解析为收发路径使用的转发条目。若当前不可达（直连未验证或到首个 relay 无会话）则返回 `None`。
-    pub(super) fn resolve(&self, id: NodeId, peer: &PeerState, path: PathId) -> Option<(RouteKey, Hop)> {
-        let me = self.shared.me;
+    fn binding(&self, id: NodeId, peer: &PeerState, path: PathId) -> Option<Binding<'_>> {
         let path = match path {
             PathId::Direct(addr) => {
                 let active = self.allow_direct && peer.direct.active().is_some_and(|(active, _)| active == addr);
-                return active.then_some((RouteKey::Direct(addr), Hop::Direct(addr)));
+                return active.then_some(Binding::Direct(addr));
             }
             PathId::Relays(path) => path,
         };
-        if !self.allow_relay {
-            return None;
-        }
-        if path.as_slice().len() > self.max_hops {
+        if !self.allow_relay || path.as_slice().len() > self.max_hops {
             return None;
         }
         let first = path.first();
-        if first == me {
+        if first == self.shared.me {
             // 本节点自己的 relay 只用来把包交给挂在它上面的对端。
-            let local = path.as_slice().len() == 1 && self.local_session(id);
-            return local.then_some((RouteKey::Relay { path, via: Via::Local }, Hop::Local));
+            return (path.as_slice().len() == 1 && self.local_session(id)).then_some(Binding::Local(path));
         }
         let entry = self.relays.get(&first)?;
-        let header = match *path.as_slice() {
-            // 只经一个 relay 时用老的 9 字节的头。
+        Some(match entry.link.leg()? {
+            Leg::Udp(addr) => Binding::Udp { path, entry, addr, conn: entry.link.udp_conn()? },
+            Leg::Tcp => Binding::Tcp { path, entry, leg: self.legs.get(&first)? },
+        })
+    }
+
+    pub(super) fn route_key(&self, id: NodeId, peer: &PeerState, path: PathId) -> Option<RouteKey> {
+        Some(self.binding(id, peer, path)?.key())
+    }
+
+    /// 将逻辑路径解析为收发路径使用的转发条目。若当前不可达（直连未验证或到首个 relay 无会话）则返回 `None`。
+    pub(super) fn resolve(&self, id: NodeId, peer: &PeerState, path: PathId) -> Option<(RouteKey, Hop)> {
+        let binding = self.binding(id, peer, path)?;
+        let key = binding.key();
+        let me = self.shared.me;
+        let header = |path: RelayPath| match *path.as_slice() {
             [_] => FrameHeader::single(RelayHeader { dst: id, src: me }),
             _ => FrameHeader::routed(&RouteHeader { dst: id, src: me, relays: path }),
         };
-        let relay = Arc::clone(&entry.slot);
-        match entry.link.leg()? {
-            Leg::Udp(addr) => {
-                Some((RouteKey::Relay { path, via: Via::Udp(entry.link.udp_conn()?) }, Hop::RelayUdp { relay, addr, header }))
+        let hop = match binding {
+            Binding::Direct(addr) => Hop::Direct(addr),
+            Binding::Local(_) => Hop::Local,
+            Binding::Udp { path, entry, addr, .. } => Hop::RelayUdp { relay: Arc::clone(&entry.slot), addr, header: header(path) },
+            Binding::Tcp { path, entry, leg } => {
+                Hop::RelayTcp { relay: Arc::clone(&entry.slot), sender: leg.sender.clone(), header: header(path) }
             }
-            Leg::Tcp => {
-                let leg = self.legs.get(&first)?;
-                Some((RouteKey::Relay { path, via: Via::Tcp(leg.conn) }, Hop::RelayTcp { relay, sender: leg.sender.clone(), header }))
-            }
-        }
+        };
+        Some((key, hop))
     }
 
     /// 现在选定的路是不是还能走。不能走了要立刻重新选，不等评估窗口。
     pub(super) fn alive(&self, id: NodeId, peer: &PeerState, path: PathId) -> bool {
-        let Some((route, _)) = self.resolve(id, peer, path) else { return false };
+        let Some(route) = self.route_key(id, peer, path) else { return false };
         let PathId::Relays(path) = path else { return true };
         let relays = path.as_slice();
         let last = path.last();

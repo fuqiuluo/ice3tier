@@ -34,7 +34,10 @@ pub(crate) fn start(runtime: &Arc<Runtime>) -> Option<JoinHandle<()>> {
 
 pub(crate) fn direct_egress(runtime: &Runtime) -> bool {
     // 选用公司出口时，系统工具与维持组网的底层连接可能走不同接口。不要让探测绕过出站策略。
-    let exit = runtime.exit_client.borrow();
+    is_direct(&runtime.exit_client.borrow())
+}
+
+pub(crate) fn is_direct(exit: &i3t_model::control::ExitClientReport) -> bool {
     exit.gateway.is_none() && !exit.routed && exit.phase == "off"
 }
 
@@ -53,13 +56,14 @@ async fn query_local(runtime: &Runtime, enabled: bool) {
     loop {
         let at = Instant::now();
         let mut delay = IDLE;
-        if !direct_egress(runtime) {
-            endpoint.as_paths().clear();
-        } else if let Some(ip) = endpoint.as_paths().next_bgp(&endpoint.origin_snapshot().1, last, at) {
+        if direct_egress(runtime)
+            && let Some(query) = endpoint.as_paths().next_bgp(&endpoint.origin_snapshot().1, last, at)
+        {
+            let ip = query.ip();
             last = Some(ip);
-            let route = frr::selected(ip).await;
-            if direct_egress(runtime) && endpoint.origin_snapshot().1.contains(&ip) {
-                endpoint.as_paths().record_bgp(ip, at, route);
+            let active = || direct_egress(runtime) && endpoint.as_paths().is_current(&query) && endpoint.origin_snapshot().1.contains(&ip);
+            if let Some(route) = while_current(active, frr::selected(ip)).await {
+                endpoint.as_paths().record_bgp(query, route);
             }
             delay = LOCAL_INTERVAL;
         }
@@ -76,32 +80,34 @@ async fn query_trace(runtime: &Runtime, enabled: bool, local: bool) {
     loop {
         let at = Instant::now();
         let mut delay = IDLE;
-        if !direct_egress(runtime) {
-            endpoint.as_paths().clear();
-        } else if let (Some(table), ips) = endpoint.origin_snapshot()
-            && let Some(ip) = endpoint.as_paths().next_trace(&ips, last, &table, local, at)
+        if direct_egress(runtime)
+            && let (Some(table), ips) = endpoint.origin_snapshot()
+            && let Some(query) = endpoint.as_paths().next_trace(&ips, last, &table, local, at)
         {
+            let ip = query.ip();
             last = Some(ip);
             let active = || {
-                if !direct_egress(runtime) {
+                if !direct_egress(runtime) || !endpoint.as_paths().is_current(&query) {
                     return false;
                 }
                 let (current, ips) = endpoint.origin_snapshot();
                 current.is_some_and(|t| Arc::ptr_eq(&t, &table)) && ips.contains(&ip)
             };
-            // 地址、出口或前缀表变动时终止本次采集。即使取消也要保持两次主动探测之间的间隔。
-            tokio::select! {
-                biased;
-                () = async { while active() { tokio::time::sleep(Duration::from_secs(1)).await; } } => {},
-                result = trace::observe(ip, &table) => {
-                    if active() {
-                        endpoint.as_paths().record_trace(ip, at, &table, result);
-                    }
-                }
+            if let Some(result) = while_current(active, trace::observe(ip, &table)).await {
+                endpoint.as_paths().record_trace(query, &table, result);
             }
             delay = TRACE_INTERVAL;
         }
         tokio::time::sleep(delay).await;
+    }
+}
+
+// 地址、出口或前缀表变动时终止本次采集。即使取消也要由调用方保留两次采集之间的间隔。
+async fn while_current<T>(active: impl Fn() -> bool, query: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = async { while active() { tokio::time::sleep(Duration::from_secs(1)).await; } } => None,
+        result = query => active().then_some(result),
     }
 }
 
@@ -158,9 +164,9 @@ mod tests {
             let batch = window(&ips, elapsed);
             if elapsed >= local_ready {
                 local_ready = elapsed
-                    + if let Some(ip) = paths.next_bgp(batch, bgp, now) {
-                        paths.record_bgp(ip, now, None);
-                        bgp = Some(ip);
+                    + if let Some(query) = paths.next_bgp(batch, bgp, now) {
+                        bgp = Some(query.ip());
+                        paths.record_bgp(query, None);
                         LOCAL_INTERVAL
                     } else {
                         IDLE
@@ -169,14 +175,15 @@ mod tests {
             if elapsed < trace_ready {
                 continue;
             }
-            let Some(ip) = paths.next_trace(batch, trace, &table, true, now) else {
+            let Some(query) = paths.next_trace(batch, trace, &table, true, now) else {
                 trace_ready = elapsed + IDLE;
                 continue;
             };
+            let ip = query.ip();
             trace = Some(ip);
             let end = elapsed + Duration::from_secs(1);
             if window(&ips, end).contains(&ip) {
-                paths.record_trace(ip, now, &table, None);
+                paths.record_trace(query, &table, None);
                 *observed.entry(ip).or_insert(0) += 1;
             }
             trace_ready = end + TRACE_INTERVAL;
@@ -203,13 +210,14 @@ mod tests {
             let index = usize::try_from(window % 2).unwrap();
             let batch = &batches[index];
             let now = start + elapsed;
-            let ip = paths.next_trace(batch, last, &table, false, now).unwrap();
+            let query = paths.next_trace(batch, last, &table, false, now).unwrap();
+            let ip = query.ip();
             last = Some(ip);
             let slow = batch[..3].contains(&ip);
             let finish = elapsed + Duration::from_secs(if slow { 24 } else { 1 });
             let end = Duration::from_secs((window + 1) * 50);
             if finish < end {
-                paths.record_trace(ip, now, &table, None);
+                paths.record_trace(query, &table, None);
                 fast[index] |= !slow;
             } else {
                 // 本次取消不会提交结果，未试过的目标应先于它获得机会。
@@ -233,14 +241,15 @@ mod tests {
         let mut observed = HashMap::new();
         while elapsed < Duration::from_secs(4800) {
             let now = start + elapsed;
-            let Some(ip) = paths.next_bgp(window(&ips, elapsed), last, now) else {
+            let Some(query) = paths.next_bgp(window(&ips, elapsed), last, now) else {
                 elapsed += IDLE;
                 continue;
             };
+            let ip = query.ip();
             last = Some(ip);
             elapsed += frr::TIMEOUT;
             if window(&ips, elapsed).contains(&ip) {
-                paths.record_bgp(ip, now, None);
+                paths.record_bgp(query, None);
                 *observed.entry(ip).or_insert(0) += 1;
             }
             elapsed += LOCAL_INTERVAL;
@@ -259,15 +268,16 @@ mod tests {
         let mut now = start;
         // 模拟每次本机查询用满 2 秒，即使主动探测队列没有进展，也要能查完所有地址。
         for &expected in &ips {
-            let ip = paths.next_bgp(&ips, last, now).unwrap();
+            let query = paths.next_bgp(&ips, last, now).unwrap();
+            let ip = query.ip();
             assert_eq!(ip, expected);
             let route = LocalBgp { prefix: ipnet::IpNet::from(ip), as_path: vec![123, 456], age_secs: 0 };
-            paths.record_bgp(ip, now, Some(route));
+            paths.record_bgp(query, Some(route));
             last = Some(ip);
             now += frr::TIMEOUT + LOCAL_INTERVAL;
         }
-        assert_eq!(paths.next_bgp(&ips, last, now), None);
-        assert_eq!(paths.next_trace(&ips, None, &table, true, now), None);
+        assert!(paths.next_bgp(&ips, last, now).is_none());
+        assert!(paths.next_trace(&ips, None, &table, true, now).is_none());
         assert!(now - start < Duration::from_secs(15 * 60));
     }
 

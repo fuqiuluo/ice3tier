@@ -61,7 +61,7 @@ use i3t_proto::backbone::{Link, RelayState};
 use i3t_underlay::Ecn;
 use i3t_underlay::tcp_leg::FrameSender;
 
-pub use as_paths::AsPaths;
+pub use as_paths::{AsPaths, AsQuery};
 pub use backbone::BackboneInbox;
 pub use cost::Segment;
 pub use diag::{

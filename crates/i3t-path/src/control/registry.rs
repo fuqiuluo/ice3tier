@@ -24,6 +24,8 @@ pub(super) struct Registry {
     pub(super) changed: bool,
     /// 已经为这条失效路径找过备选。故障持续期间只在窗口或可用性发生变化时重试。
     unavailable: Option<PathId>,
+    /// 无路时，首次有业务需求就重查一次。持续发包不会反复触发重查。
+    searching: bool,
     #[cfg(test)]
     pub(super) refreshes: usize,
 }
@@ -38,6 +40,7 @@ impl Registry {
             comparison: [None; 2],
             changed: true,
             unavailable: None,
+            searching: false,
             #[cfg(test)]
             refreshes: 0,
         }
@@ -86,13 +89,20 @@ impl View<'_> {
         if paths.local.bind(session, active) {
             paths.changed = true;
             peer.probe.rebound(peer.route);
-            peer.quality.local_session_changed(self.shared.me, self.now);
+            peer.quality.local_session_changed(self.now);
             if matches!(peer.standby.target(), Some(RouteKey::Relay { via: Via::Local, .. })) {
-                peer.standby = Default::default();
+                peer.standby.cancel();
             }
             if had_local {
                 peer.selector.clear();
             }
+        }
+        // 等待应答时首跳可能已被撤销或同地址重建。先释放旧的预约，再登记这轮需求。
+        if let Some(route @ RouteKey::Relay { path, via: Via::Udp(_) | Via::Tcp(_) }) = peer.standby.target()
+            && self.route_key(id, peer, PathId::Relays(path)) != Some(route)
+        {
+            peer.standby.cancel();
+            peer.paths.changed = true;
         }
         claims_changed
     }
@@ -106,7 +116,11 @@ impl View<'_> {
         let startup = auto && matches!(current, Some(PathId::Relays(_))) && relay_in_use(peer, self.now).is_none();
         let unavailable = current.filter(|&path| !self.alive(id, peer, path));
         let changed = std::mem::replace(&mut peer.paths.unavailable, unavailable) != unavailable;
-        let recheck = current.is_none() || changed || (retry && unavailable.is_some());
+        // 空快照也能复用。直连和本机会话由 sync_bindings 标脏，其他入口、挂靠及骨干变化由 retry 通知。
+        let searching = current.is_none() && peer.slot.is_active(&self.shared.clock);
+        let demand = searching && !peer.paths.searching;
+        peer.paths.searching = searching;
+        let recheck = changed || demand || (retry && (current.is_none() || unavailable.is_some()));
         if window || peer.paths.changed || waiting || startup || recheck {
             #[cfg(test)]
             {

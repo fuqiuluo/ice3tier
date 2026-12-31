@@ -73,7 +73,11 @@ impl Control {
             let Some(entry) = relays.get_mut(&relay) else { continue };
             let mut wire = LinkWire { shared, slot: &entry.slot, legs, inbound, next_conn };
             let before = (entry.link.leg(), entry.link.rtt().is_some());
+            let previous = entry.link.observed(now);
             entry.link.on_udp_frame(from, frame, now, who, &mut wire);
+            if before.0 == Some(relays::Leg::Udp(from)) {
+                shared.as_paths.observe_egress(previous, entry.link.observed(now));
+            }
             self.topology_changed |= before != (entry.link.leg(), entry.link.rtt().is_some());
         }
         self.sync_relay_targets();

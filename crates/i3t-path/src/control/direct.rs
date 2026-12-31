@@ -152,7 +152,7 @@ impl Control {
                 .paths
                 .candidates
                 .iter()
-                .find(|c| c.settled && !view.overloaded(c.path) && !peer.quality.cooling(c.path, now) && view.alive(id, peer, c.path))
+                .find(|c| c.settled && !view.overloaded(c.path) && !view.cooling(id, peer, c.path) && view.alive(id, peer, c.path))
             && let Some((_, hop)) = view.resolve(id, peer, candidate.path)
             && crate::table::send_frame_via(&self.shared, id, &hop, frame)
         {

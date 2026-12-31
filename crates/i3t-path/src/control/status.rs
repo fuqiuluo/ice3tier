@@ -150,7 +150,7 @@ impl View<'_> {
             direct,
             |path| {
                 let PathId::Relays(chain) = path else { return None };
-                if peer.quality.cooling(path, self.now)
+                if self.cooling(id, peer, path)
                     || self.overloaded(path)
                     || (chain.first() != self.shared.me && !self.relays.get(&chain.first())?.link.is_settled(self.now))
                 {

@@ -575,7 +575,9 @@ impl Control {
             Ctrl::Frame { from, frame: Inbound::Probe(probe::Frame::Ping(ping)) } => self.on_ping(from, &ping, now),
             Ctrl::Frame { from, frame: Inbound::Probe(probe::Frame::Pong(pong)) } => self.on_pong(from, &pong, now),
             Ctrl::Frame { from, frame: Inbound::AddrReply(reply) } => {
+                let previous = self.addr_query.observations(now).find(|o| o.observer == from).map(|o| o.observed);
                 if let Some(observation) = self.addr_query.handle_reply(from, &reply, now) {
+                    self.shared.as_paths.observe_egress(previous, Some(observation.observed));
                     tracing::debug!(observer = %from, observed = %observation.observed, "已收到地址查询应答");
                 }
             }
@@ -873,6 +875,10 @@ impl Control {
             self.local_checked = off_vnet(&sampled, self.vnet_address());
             let local = outside_overlay(sampled, &self.netmap);
             if local != self.local_candidates {
+                // 网卡地址已按 IP 排序。仅本地端口或 NAT 映射端口变化不影响 AS 路径。
+                if self.local_refreshed.is_some() && local.iter().map(SocketAddr::ip).ne(self.local_candidates.iter().map(SocketAddr::ip)) {
+                    self.shared.as_paths.clear();
+                }
                 // 本机接口地址变更通常意味着网络环境切换：网关可能变更，需重新申请端口映射。首次采集地址不视为变更。
                 if let (Some(mapper), true) = (&self.portmap, self.local_refreshed.is_some()) {
                     mapper.network_changed();

@@ -2,9 +2,11 @@ use crate::as_paths::{AsPath, Evidence as AsEvidence};
 use std::io::IoSliceMut;
 use std::sync::Arc;
 
+use i3t_model::netmap::{Attachment, Relay};
 use i3t_proto::datagram::RelayPath;
 use i3t_proto::probe::{Frame, Size};
 use i3t_underlay::{RecvMeta, UdpPort};
+use tokio::net::UdpSocket;
 
 use super::*;
 use crate::control::scheduler::MAX_ROUNDS;
@@ -368,16 +370,19 @@ fn local_session_changes_only_invalidate_measurements_through_that_session() {
     let mut review = Review::new(now);
     review.outgoing = Some(Outgoing::new(local, now));
     review.evidence = Some(Evidence { route: local, at: now, direct_lost: 9, relay_lost: 0, affected: 4 });
-    review.failed = vec![(local.path().unwrap(), now + MIN_DWELL), (relay().path().unwrap(), now + MIN_DWELL)];
-    review.local_session_changed(node(1), now);
-    assert!(!review.cooling(local.path().unwrap(), now));
-    assert!(review.cooling(relay().path().unwrap(), now));
+    review.defer(Check::Ordinary, local, now, false);
+    review.defer(Check::Paired, relay(), now, false);
+    review.local_session_changed(now);
+    assert!(!review.cooling(local, now));
+    assert!(review.cooling(relay(), now));
+    assert_eq!(review.tried.len(), 1);
+    assert!(!review.cooling(RouteKey::Relay { path: RelayPath::new(&[node(3)]).unwrap(), via: Via::Tcp(8) }, now));
     assert!(!review.running());
     assert!(review.fresh(now).is_none());
     assert!(review.retry.is_some_and(|t| t > now));
     let mut other = Review::new(now);
     other.outgoing = Some(Outgoing::new(relay(), now));
-    other.local_session_changed(node(1), now);
+    other.local_session_changed(now);
     assert!(other.running());
 }
 
@@ -391,16 +396,110 @@ async fn readding_a_relay_at_the_same_address_cannot_reuse_the_removed_session()
     reopen_remote(true).await;
 }
 
-async fn reopen_remote(replace_link: bool) {
-    use i3t_model::netmap::{Attachment, Relay};
-    use i3t_proto::session::{Accepted, Challenge, Frame, RefusalReason, Refused};
-    use tokio::net::UdpSocket;
+async fn receive_remote(socket: &UdpSocket) -> i3t_proto::session::Frame {
+    let mut buf = [0; 1400];
+    let len = tokio::time::timeout(Duration::from_secs(1), socket.recv(&mut buf)).await.unwrap().unwrap();
+    i3t_proto::session::Frame::parse(&buf[..len]).unwrap()
+}
 
-    async fn receive(socket: &UdpSocket) -> Frame {
-        let mut buf = [0; 1400];
-        let len = tokio::time::timeout(Duration::from_secs(1), socket.recv(&mut buf)).await.unwrap().unwrap();
-        Frame::parse(&buf[..len]).unwrap()
+async fn accept_remote(a: &mut Control, socket: &UdpSocket, key: &NodeKey, relay: NodeId, begin: Instant) {
+    use i3t_proto::session::{Accepted, Challenge, Frame};
+
+    let addr = socket.local_addr().unwrap();
+    let Frame::Init(init) = receive_remote(socket).await else { panic!("应发起握手") };
+    let challenge = Frame::Challenge(Challenge { nonce: init.nonce, cookie: [3; 16] });
+    a.on_relay_frame(addr, &challenge, begin + MS);
+    let Frame::Auth(auth) = receive_remote(socket).await else { panic!("应回答中继质询") };
+    let observed = a.shared.port.local_addr();
+    let message = Accepted::signed_message(relay, node(1), &auth.nonce, 60, observed);
+    let signature = *key.sign(Accepted::PURPOSE, &message).as_bytes();
+    let ok = Frame::Ok(Accepted { nonce: auth.nonce, valid_for: 60, observed, signature });
+    a.on_relay_frame(addr, &ok, begin + 2 * MS);
+}
+
+/// 第三条是唯一能显著减损的中继。复测加静默期超过一分钟，第一条的 60 秒退避会在第三轮前结束。
+#[tokio::test]
+async fn paired_checks_reach_the_third_relay_after_failed_or_unanswered_rounds() {
+    let key = Arc::new(NodeKey::generate().unwrap());
+    let other = Arc::new(NodeKey::generate().unwrap());
+    let mut a = control(1, Arc::clone(&key), 2, &other);
+    let b = control(2, other, 1, &key);
+    let id = node(2);
+    let addr = b.shared.port.local_addr();
+    let start = Instant::now();
+    let mut map = (*a.netmap).clone();
+    let mut relays = Vec::new();
+    for raw in 3..=5 {
+        let relay = node(raw);
+        let key = NodeKey::generate().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        map.relays.push(Relay {
+            id: relay,
+            key: key.public(),
+            name: format!("r{raw}"),
+            udp: vec![socket.local_addr().unwrap()],
+            tcp: vec![],
+        });
+        map.peers[0].attached.push(Attachment { relay, rtt_ms: 10 * raw, shared: false });
+        relays.push((relay, key, socket));
     }
+    a.apply_netmap(Arc::new(map), start);
+    verify_direct(&mut a, &b, start);
+    a.peers[&id].slot.last_demand.touch(&a.shared.clock);
+    a.poll_relays(start, &HashSet::from([id]));
+    for (relay, key, socket) in &relays {
+        accept_remote(&mut a, socket, key, *relay, start).await;
+    }
+    let mut peer = a.peers.remove(&id).unwrap();
+    peer.policy_route = RouteKey::Direct(addr);
+    peer.paths.candidates = vec![candidate(PathId::Direct(addr), 200., 200.)];
+    for (relay, _, _) in &relays {
+        let cost = 200. + 10. * f64::from(relay.get());
+        peer.paths.candidates.push(candidate(PathId::Relays(RelayPath::new(&[*relay]).unwrap()), cost, cost));
+    }
+    for feedback in [true, false] {
+        peer.quality = Review::new(start);
+        peer.quality.enabled = true;
+        let mut scheduler = Scheduler::new(start);
+        let mut now = start + EVAL_WINDOW;
+        // 绕开上次普通复核失败的路径只影响普通复核，退避期过后成对复测仍从它开始。
+        let first = a.view(&[], now).route_key(id, &peer, peer.paths.candidates[1].path).unwrap();
+        peer.quality.defer(Check::Ordinary, first, start, true);
+        for expected in 3..=5 {
+            let (route, _) = a.view(&[], now).paired_target(id, &mut peer, addr).unwrap();
+            let RouteKey::Relay { path, .. } = route else { panic!() };
+            assert_eq!(path.first(), node(expected));
+            let mut round = Outgoing::new(route, now);
+            round.seq = QualityProbe::SEQUENCES;
+            now += Duration::from_secs(34);
+            if feedback || expected == 5 {
+                // 直连丢九个，前两条中继各丢六个，第三条不丢。
+                let direct = MASK ^ (0..9).fold(0, |bits, i| bits | 1 << (7 * i));
+                round.feedback = [Some(direct), Some(if expected == 5 { MASK } else { MASK ^ 63 })];
+                peer.quality.outgoing = Some(round);
+                peer.quality.finish(now);
+            } else {
+                peer.quality.outgoing = Some(round);
+                a.view(&[], now).poll_quality(id, &mut peer, &a.key, &mut scheduler, true, false);
+                assert!(peer.quality.evidence.is_none());
+            }
+            now = peer.quality.retry.unwrap();
+        }
+        assert!(peer.quality.evidence.unwrap().reliable().is_some());
+    }
+    // 恢复时在用中继优先，即使上轮失败过，仍须等本会话退避结束。
+    let route = peer.quality.evidence.unwrap().route;
+    let now = peer.quality.retry.unwrap();
+    peer.quality.reset_path(now);
+    peer.policy_route = route;
+    peer.quality.recovering = true;
+    peer.quality.defer(Check::Paired, route, now, false);
+    assert_ne!(a.view(&[], now).paired_target(id, &mut peer, addr).unwrap().0, route);
+    assert_eq!(a.view(&[], now + MIN_DWELL * 2).paired_target(id, &mut peer, addr).unwrap().0, route);
+}
+
+async fn reopen_remote(replace_link: bool) {
+    use i3t_proto::session::{Frame, RefusalReason, Refused};
 
     let first = Arc::new(NodeKey::generate().unwrap());
     let second = Arc::new(NodeKey::generate().unwrap());
@@ -428,15 +527,7 @@ async fn reopen_remote(replace_link: bool) {
     for attempt in 1..=2 {
         let begin = start + Duration::from_secs(attempt);
         a.poll_relays(begin, &std::collections::HashSet::from([id]));
-        let Frame::Init(init) = receive(&socket).await else { panic!("应发起握手") };
-        let challenge = Frame::Challenge(Challenge { nonce: init.nonce, cookie: [3; 16] });
-        a.on_relay_frame(addr, &challenge, begin + MS);
-        let Frame::Auth(auth) = receive(&socket).await else { panic!("应回答中继质询") };
-        let observed = a.shared.port.local_addr();
-        let message = Accepted::signed_message(relay, node(1), &auth.nonce, 60, observed);
-        let signature = *key.sign(Accepted::PURPOSE, &message).as_bytes();
-        let ok = Frame::Ok(Accepted { nonce: auth.nonce, valid_for: 60, observed, signature });
-        a.on_relay_frame(addr, &ok, begin + 2 * MS);
+        accept_remote(&mut a, &socket, &key, relay, begin).await;
         if attempt == 1 {
             a.peers.get_mut(&id).unwrap().quality.evidence = Some(report(route(&a), begin + 3 * MS));
             if replace_link {
@@ -458,7 +549,7 @@ async fn reopen_remote(replace_link: bool) {
             // 首跳报告会话丢失。回显保活随机数后才重连。
             let refused = Refused { reason: RefusalReason::NoSession, node: node(1) };
             a.on_relay_refusal(addr, &refused, &[0; 8], begin + 4 * MS);
-            let Frame::Ping(ping) = receive(&socket).await else { panic!("应核实会话") };
+            let Frame::Ping(ping) = receive_remote(&socket).await else { panic!("应核实会话") };
             a.on_relay_refusal(addr, &refused, &ping.nonce, begin + 5 * MS);
             assert!(a.relays[&relay].link.leg().is_none());
         }
