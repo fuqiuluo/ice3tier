@@ -828,7 +828,7 @@ mod tests {
         assert_eq!(cause(via_udp, RouteKey::None, None), RouteCause::Unreachable { hint: RouteHint::RelayLost });
 
         let candidate = |path: PathId, cost_ms: f64| Candidate {
-            quality: crate::routing::PathQuality::Estimated,
+            quality: crate::routing::PathQuality::default(),
             path,
             legs: Vec::new(),
             cost_ms,
@@ -863,7 +863,7 @@ mod tests {
         let direct = RouteKey::Direct(addr("203.0.113.7:4000"));
         let two_hops = RouteKey::Relay { path: path(&[8, 9]), via: Via::Udp(8) };
         let candidate = |path: PathId, cost_ms: f64| Candidate {
-            quality: crate::routing::PathQuality::Estimated,
+            quality: crate::routing::PathQuality::default(),
             path,
             legs: Vec::new(),
             cost_ms,
