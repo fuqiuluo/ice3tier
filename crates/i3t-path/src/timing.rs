@@ -57,6 +57,14 @@ impl Wait {
     pub(crate) fn limit(what: &'static str, until: Option<std::time::Instant>, longest: Duration, now: std::time::Instant) -> Option<Self> {
         until.filter(|&until| now < until).map(|until| Self { what, until, longest })
     }
+
+    /// 一个状态机刚推进到 `now`：它在等的事都还没有到期，剩下的时间也不比说好的长。
+    pub(crate) fn check(waits: impl IntoIterator<Item = Self>, now: std::time::Instant, whose: &dyn std::fmt::Display) {
+        for Self { what, until, longest } in waits {
+            assert!(until > now, "{whose}：“{what}”早该结束了，超过了 {:?}", now - until);
+            assert!(until - now <= longest, "{whose}：“{what}”还要等 {:?}，说好最多 {longest:?}", until - now);
+        }
+    }
 }
 
 /// 控制任务多久把所有的定时器过一遍。各种超时的精度就是这么多。
