@@ -18,7 +18,7 @@ use super::{
     UNATTACHED_HOLD,
 };
 use crate::backbone::{Accepted, Gate};
-use crate::relays::{self, Backbone, Complaint, Identity, Standing};
+use crate::relays::{self, Backbone, Complaint, Identity, Leg, Standing};
 use crate::routing::Entry;
 use crate::table::{self, RelaySlot};
 use crate::tcp::TcpEvent;
@@ -74,9 +74,7 @@ impl Control {
         for relay in relays_at {
             let Some(entry) = relays.get_mut(&relay) else { continue };
             let mut wire = LinkWire { shared, slot: &entry.slot, legs, inbound, next_conn };
-            let before = (entry.link.leg(), entry.link.rtt().is_some());
             entry.link.on_udp_frame(from, frame, now, who, &mut wire);
-            self.topology += u64::from(before != (entry.link.leg(), entry.link.rtt().is_some()));
             sightings.push((relay, entry.link.take_sightings()));
         }
         self.sync_uplink(sightings, now);
@@ -132,7 +130,6 @@ impl Control {
         let Self { shared, key, relays, legs, inbound, next_conn, .. } = self;
         let Some(entry) = relays.get_mut(&relay) else { return };
         let who = Identity { me: shared.me, key };
-        let before = (entry.link.leg(), entry.link.rtt().is_some());
         let complaint = match event {
             TcpEvent::Connected(addr) => {
                 let mut wire = LinkWire { shared, slot: &entry.slot, legs, inbound, next_conn };
@@ -155,7 +152,6 @@ impl Control {
             }
             TcpEvent::Row(_) => None,
         };
-        self.topology += u64::from(before != (entry.link.leg(), entry.link.rtt().is_some()));
         let sightings = entry.link.take_sightings();
         self.sync_uplink([(relay, sightings)], now);
         if let Some(complaint) = complaint {
@@ -289,8 +285,23 @@ impl Control {
                 }
             }
             entry.state = state;
-            self.topology += 1;
             *attach_reviewed = None;
+        }
+    }
+
+    /// 到各个 relay 的连接有没有变。让它们变的地方很多（握手、拒绝、断开、超时、别的 relay 拨进来），所以不在每一处登记，
+    /// 而是每次选路前比较内容。
+    pub(super) fn sync_links(&mut self) {
+        let Self { relays, legs, links, .. } = self;
+        let conn = |id: &NodeId, entry: &RelayEntry| match entry.link.leg()? {
+            Leg::Udp(_) => entry.link.udp_conn(),
+            Leg::Tcp => legs.get(id).map(|leg| leg.conn),
+        };
+        let now = || relays.iter().map(|(id, entry)| (*id, conn(id, entry), entry.link.rtt().is_some(), entry.state));
+        if !now().eq(links.iter().copied()) {
+            let links: Vec<_> = now().collect();
+            self.links = links;
+            self.topology += 1;
         }
     }
 

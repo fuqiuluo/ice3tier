@@ -11,7 +11,7 @@ use super::PeerState;
 use super::route::View;
 use crate::RelaySessionId;
 use crate::identity::LinkId;
-use crate::routing::Candidate;
+use crate::routing::{Candidate, PathId};
 
 /// 决定候选有哪些、现在的路还能不能走的全部输入。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,8 +27,8 @@ struct Inputs {
     holds: u64,
     /// 哪些 relay 说过对端没挂在它上面，第几版。
     refusals: u64,
-    /// 现在的路还能不能走。
-    alive: bool,
+    /// 选着的路不能走了的话，是哪一条。
+    dead: Option<PathId>,
     /// 没有路可走，又有业务在等。
     starved: bool,
 }
@@ -81,7 +81,7 @@ impl View<'_> {
             local: self.shared.local_relay.get().and_then(|relay| relay.session_id(id)),
             holds: peer.ledger.holds(),
             refusals: peer.refusals,
-            alive: current.is_some_and(|path| self.alive(id, peer, path)),
+            dead: current.filter(|&path| !self.alive(id, peer, path)),
             starved: current.is_none() && peer.slot.is_active(&self.shared.clock),
         };
         if peer.paths.built != Some(inputs) || peer.paths.valid_until.is_some_and(|until| self.now >= until) {

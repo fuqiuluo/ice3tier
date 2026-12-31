@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use i3t_crypto::Signature;
 use i3t_model::control::{RouteHint, Signal};
-use i3t_proto::probe::RoundFrame;
+use i3t_proto::probe::{RoundFrame, RoundStep};
 use i3t_proto::{NodeId, PublicKey, probe};
 use i3t_underlay::lan::Sighting;
 
@@ -248,7 +248,9 @@ impl Control {
             return;
         }
         let Some(peer) = self.peers.get_mut(&frame.src) else { return };
-        if !peer.quality_probes || (!relayed && !peer.direct.sources(now).any(|source| source == from)) {
+        // 样本带着本端答应过的令牌，不看来源地址：本端刚重启、还没验证过直连时，收到了的样本也不能报成丢失。
+        let sample = matches!(frame.step, RoundStep::Sample { .. });
+        if !peer.quality_probes || !(relayed || sample || peer.direct.sources(now).any(|source| source == from)) {
             return;
         }
         let request = frame.step.is_request();

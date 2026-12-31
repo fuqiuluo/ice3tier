@@ -529,8 +529,8 @@ impl Paths {
             let Poll::Ready(Some((peer, packet))) = queue.poll_recv(cx) else { break };
             // TCP 中转来的、本节点的 relay 交过来的包里也可能夹着对端的路径探测和测试探测。
             if let Some(frame) = path_probe(&packet) {
-                let queued =
-                    self.relayed_probe(peer, frame).is_some_and(|inbound| self.shared.queue_frame(self.shared.port.local_addr(), inbound));
+                let queued = relayed_probe(&self.shared, peer, frame)
+                    .is_some_and(|inbound| self.shared.queue_frame(self.shared.port.local_addr(), inbound));
                 if !queued {
                     tracing::trace!(%peer, "经 relay 接收的探测未入队，已丢弃（队列不可用或不属于已开启的测试）");
                 }
@@ -559,7 +559,7 @@ impl Paths {
         let mut offset = 0;
         while offset < data.len() {
             let end = (offset + stride).min(data.len());
-            let verdict = self.classify(table, raw.addr, &data[offset..end]);
+            let verdict = classify(&self.shared, table, raw.addr, &data[offset..end]);
             if !matches!(verdict, Verdict::Relay)
                 && let Some(span) = for_relay.take()
             {
@@ -607,100 +607,6 @@ impl Paths {
             relay.handle_udp(raw.addr, raw.ecn, data, stride);
         }
     }
-
-    /// 一个数据报归谁。
-    fn classify<'t>(&self, table: &'t Table, from: SocketAddr, datagram: &[u8]) -> Verdict<'t> {
-        let clock = &self.shared.clock;
-        match Datagram::parse(datagram) {
-            // 直连的连接包，或者封好的网络包（它和连接包走同一条路，一样交给连接层）：
-            // 来源地址不是任何对端已验证的直连地址时丢掉。
-            Ok(Datagram::Conn(_) | Datagram::Sealed(_)) => match table.direct.get(&from) {
-                Some(slot) => {
-                    slot.last_rx_direct.touch(clock);
-                    slot.received(&self.shared);
-                    Verdict::Packet { slot, skip: 0 }
-                }
-                None => Verdict::Drop,
-            },
-            Ok(Datagram::Relayed { header, packet }) if header.dst == self.shared.me => {
-                // 发给本节点的中转帧只认两种来源：netmap 里的 relay；或者挂在本节点自己的 relay 上的节点，
-                // 并且帧里的来源节点就是那个会话的主人。
-                let vouched = match table.relays.get(&from) {
-                    Some(relay) => {
-                        relay.last_rx.touch(clock);
-                        true
-                    }
-                    None => self.shared.local_relay.get().is_some_and(|relay| relay.session_at(header.src, from)),
-                };
-                match (table.peers.get(&header.src), path_probe(packet)) {
-                    (Some(_), Some(frame)) if vouched => self.relayed_probe(header.src, frame).map_or(Verdict::Drop, Verdict::Control),
-                    // 空的连接包不交上去：它会成为一个长度为 0 的包，连接层没有理由收到这种东西。
-                    (Some(slot), None) if vouched && !packet.is_empty() => {
-                        slot.received(&self.shared);
-                        Verdict::Packet { slot, skip: RelayHeader::LEN }
-                    }
-                    (Some(_) | None, _) => Verdict::Drop,
-                }
-            }
-            // 多级中转的包，本节点是目的节点、又不在它的路径上：只认路径上最后一个 relay 发来的，而且它得是 netmap 里的 relay。
-            Ok(Datagram::Routed { header, packet }) if header.dst == self.shared.me && header.relays.around(self.shared.me).is_none() => {
-                match (table.relays.get(&from), table.peers.get(&header.src)) {
-                    (Some(relay), Some(slot)) if relay.id == header.relays.last() => {
-                        relay.last_rx.touch(clock);
-                        match path_probe(packet) {
-                            Some(frame) => self.relayed_probe(header.src, frame).map_or(Verdict::Drop, Verdict::Control),
-                            None if packet.is_empty() => Verdict::Drop,
-                            None => {
-                                slot.received(&self.shared);
-                                Verdict::Packet { slot, skip: header.encoded_len() }
-                            }
-                        }
-                    }
-                    _ => Verdict::Drop,
-                }
-            }
-            // 发给别人的中转帧、路径上有本节点的多级中转帧、节点发来的会话帧、地址查询：本节点是 relay 时由它处理，不是就没有人理。
-            Ok(Datagram::Relayed { .. } | Datagram::Routed { .. } | Datagram::AddrQuery(_)) => Verdict::Relay,
-            Ok(Datagram::Session(frame)) if frame.is_request() => Verdict::Relay,
-            // relay 的应答只认从 netmap 里 relay 的地址来的：别的地址来的没有人在等，不值得进控制任务的队列。
-            Ok(Datagram::Session(frame)) => match table.relays.get(&from) {
-                Some(relay) => {
-                    relay.last_rx.touch(clock);
-                    match (frame, Refused::echo(datagram)) {
-                        (session::Frame::Error(refused), Some(echo)) => Verdict::Control(Inbound::Refusal(refused, echo)),
-                        (frame, _) => Verdict::Control(Inbound::Session(frame)),
-                    }
-                }
-                None => Verdict::Drop,
-            },
-            // 矩阵行只认从 netmap 里的 relay 地址来的；是不是有会话、签名对不对由控制任务去查。
-            Ok(Datagram::Row(frame)) => match table.relays.get(&from) {
-                Some(relay) => {
-                    relay.last_rx.touch(clock);
-                    Verdict::Control(Inbound::Row(Bytes::copy_from_slice(frame)))
-                }
-                None => Verdict::Drop,
-            },
-            // 探测只收发给本节点的、自称来自 netmap 里的对端的：别的不可能验得过签名，不值得进控制任务的队列。
-            Ok(Datagram::Probe(frame)) => {
-                let probe::Ends { src, dst } = frame.ends();
-                if dst != self.shared.me || !table.peers.contains_key(&src) {
-                    return Verdict::Drop;
-                }
-                match frame {
-                    probe::Frame::Ping(_) | probe::Frame::Pong(_) | probe::Frame::Round(_) => Verdict::Control(Inbound::Probe(frame)),
-                    probe::Frame::TestPing(TestPing { test, .. }) | probe::Frame::TestPong(TestPong { test, .. })
-                        if self.shared.expects_test(test, src) =>
-                    {
-                        Verdict::Control(Inbound::Test { frame, at: Instant::now(), relayed: false })
-                    }
-                    probe::Frame::TestPing(_) | probe::Frame::TestPong(_) => Verdict::Drop,
-                }
-            }
-            Ok(Datagram::AddrReply(reply)) => Verdict::Control(Inbound::AddrReply(reply)),
-            Err(_) => Verdict::Drop,
-        }
-    }
 }
 
 impl Drop for Paths {
@@ -709,17 +615,109 @@ impl Drop for Paths {
     }
 }
 
-impl Paths {
-    /// 经 relay 送到的包里夹着的探测帧（`peer` 是中转头里的来源）该交给控制任务的哪一处。
-    /// 测试探测只有属于一个打开着的、和 `peer` 之间的测试时才交，帧里写的来源也要就是 `peer`。
-    fn relayed_probe(&self, peer: NodeId, frame: probe::Frame) -> Option<Inbound> {
-        match frame {
-            probe::Frame::Ping(_) | probe::Frame::Pong(_) | probe::Frame::Round(_) => {
-                (frame.ends().src == peer && frame.ends().dst == self.shared.me).then_some(Inbound::PathProbe { peer, frame })
+/// 一个数据报归谁。
+pub(crate) fn classify<'t>(shared: &Shared, table: &'t Table, from: SocketAddr, datagram: &[u8]) -> Verdict<'t> {
+    let clock = &shared.clock;
+    match Datagram::parse(datagram) {
+        // 直连的连接包，或者封好的网络包（它和连接包走同一条路，一样交给连接层）：
+        // 来源地址不是任何对端已验证的直连地址时丢掉。
+        Ok(Datagram::Conn(_) | Datagram::Sealed(_)) => match table.direct.get(&from) {
+            Some(slot) => {
+                slot.last_rx_direct.touch(clock);
+                slot.received(shared);
+                Verdict::Packet { slot, skip: 0 }
             }
-            probe::Frame::TestPing(TestPing { test, src, .. }) | probe::Frame::TestPong(TestPong { test, src, .. }) => {
-                (src == peer && self.shared.expects_test(test, peer)).then(|| Inbound::Test { frame, at: Instant::now(), relayed: true })
+            None => Verdict::Drop,
+        },
+        Ok(Datagram::Relayed { header, packet }) if header.dst == shared.me => {
+            // 发给本节点的中转帧只认两种来源：netmap 里的 relay；或者挂在本节点自己的 relay 上的节点，
+            // 并且帧里的来源节点就是那个会话的主人。
+            let vouched = match table.relays.get(&from) {
+                Some(relay) => {
+                    relay.last_rx.touch(clock);
+                    true
+                }
+                None => shared.local_relay.get().is_some_and(|relay| relay.session_at(header.src, from)),
+            };
+            match (table.peers.get(&header.src), path_probe(packet)) {
+                (Some(_), Some(frame)) if vouched => relayed_probe(shared, header.src, frame).map_or(Verdict::Drop, Verdict::Control),
+                // 空的连接包不交上去：它会成为一个长度为 0 的包，连接层没有理由收到这种东西。
+                (Some(slot), None) if vouched && !packet.is_empty() => {
+                    slot.received(shared);
+                    Verdict::Packet { slot, skip: RelayHeader::LEN }
+                }
+                (Some(_) | None, _) => Verdict::Drop,
             }
+        }
+        // 多级中转的包，本节点是目的节点、又不在它的路径上：只认路径上最后一个 relay 发来的，而且它得是 netmap 里的 relay。
+        Ok(Datagram::Routed { header, packet }) if header.dst == shared.me && header.relays.around(shared.me).is_none() => {
+            match (table.relays.get(&from), table.peers.get(&header.src)) {
+                (Some(relay), Some(slot)) if relay.id == header.relays.last() => {
+                    relay.last_rx.touch(clock);
+                    match path_probe(packet) {
+                        Some(frame) => relayed_probe(shared, header.src, frame).map_or(Verdict::Drop, Verdict::Control),
+                        None if packet.is_empty() => Verdict::Drop,
+                        None => {
+                            slot.received(shared);
+                            Verdict::Packet { slot, skip: header.encoded_len() }
+                        }
+                    }
+                }
+                _ => Verdict::Drop,
+            }
+        }
+        // 发给别人的中转帧、路径上有本节点的多级中转帧、节点发来的会话帧、地址查询：本节点是 relay 时由它处理，不是就没有人理。
+        Ok(Datagram::Relayed { .. } | Datagram::Routed { .. } | Datagram::AddrQuery(_)) => Verdict::Relay,
+        Ok(Datagram::Session(frame)) if frame.is_request() => Verdict::Relay,
+        // relay 的应答只认从 netmap 里 relay 的地址来的：别的地址来的没有人在等，不值得进控制任务的队列。
+        Ok(Datagram::Session(frame)) => match table.relays.get(&from) {
+            Some(relay) => {
+                relay.last_rx.touch(clock);
+                match (frame, Refused::echo(datagram)) {
+                    (session::Frame::Error(refused), Some(echo)) => Verdict::Control(Inbound::Refusal(refused, echo)),
+                    (frame, _) => Verdict::Control(Inbound::Session(frame)),
+                }
+            }
+            None => Verdict::Drop,
+        },
+        // 矩阵行只认从 netmap 里的 relay 地址来的；是不是有会话、签名对不对由控制任务去查。
+        Ok(Datagram::Row(frame)) => match table.relays.get(&from) {
+            Some(relay) => {
+                relay.last_rx.touch(clock);
+                Verdict::Control(Inbound::Row(Bytes::copy_from_slice(frame)))
+            }
+            None => Verdict::Drop,
+        },
+        // 探测只收发给本节点的、自称来自 netmap 里的对端的：别的不可能验得过签名，不值得进控制任务的队列。
+        Ok(Datagram::Probe(frame)) => {
+            let probe::Ends { src, dst } = frame.ends();
+            if dst != shared.me || !table.peers.contains_key(&src) {
+                return Verdict::Drop;
+            }
+            match frame {
+                probe::Frame::Ping(_) | probe::Frame::Pong(_) | probe::Frame::Round(_) => Verdict::Control(Inbound::Probe(frame)),
+                probe::Frame::TestPing(TestPing { test, .. }) | probe::Frame::TestPong(TestPong { test, .. })
+                    if shared.expects_test(test, src) =>
+                {
+                    Verdict::Control(Inbound::Test { frame, at: Instant::now(), relayed: false })
+                }
+                probe::Frame::TestPing(_) | probe::Frame::TestPong(_) => Verdict::Drop,
+            }
+        }
+        Ok(Datagram::AddrReply(reply)) => Verdict::Control(Inbound::AddrReply(reply)),
+        Err(_) => Verdict::Drop,
+    }
+}
+
+/// 经 relay 送到的包里夹着的探测帧（`peer` 是中转头里的来源）该交给控制任务的哪一处。
+/// 测试探测只有属于一个打开着的、和 `peer` 之间的测试时才交，帧里写的来源也要就是 `peer`。
+fn relayed_probe(shared: &Shared, peer: NodeId, frame: probe::Frame) -> Option<Inbound> {
+    match frame {
+        probe::Frame::Ping(_) | probe::Frame::Pong(_) | probe::Frame::Round(_) => {
+            (frame.ends().src == peer && frame.ends().dst == shared.me).then_some(Inbound::PathProbe { peer, frame })
+        }
+        probe::Frame::TestPing(TestPing { test, src, .. }) | probe::Frame::TestPong(TestPong { test, src, .. }) => {
+            (src == peer && shared.expects_test(test, peer)).then(|| Inbound::Test { frame, at: Instant::now(), relayed: true })
         }
     }
 }
@@ -766,7 +764,7 @@ fn path_probe(packet: &[u8]) -> Option<probe::Frame> {
 }
 
 /// 一个数据报的去向。
-enum Verdict<'t> {
+pub(crate) enum Verdict<'t> {
     /// 连接包，是 `slot` 这个对端发来的；前 `skip` 个字节是中转头，要去掉。
     Packet {
         slot: &'t Arc<PeerSlot>,
@@ -996,7 +994,7 @@ mod tests {
         let (paths, _netmap) = paths();
         let table = paths.shared.table();
         let stranger = addr("203.0.113.50:1");
-        let control = |from: SocketAddr, datagram: &[u8]| matches!(paths.classify(&table, from, datagram), Verdict::Control(_));
+        let control = |from: SocketAddr, datagram: &[u8]| matches!(classify(&paths.shared, &table, from, datagram), Verdict::Control(_));
         let ping = |src: u32, dst: u32| {
             probe::Ping { size: probe::Size::Small, src: node(src), dst: node(dst), nonce: [1; 8], signature: [0; 64] }.to_bytes()
         };
@@ -1014,13 +1012,13 @@ mod tests {
         assert!(!control(stranger, &Pong { size: probe::Size::Small, nonce: [1; 8], observed: stranger }.to_bytes()));
         assert!(!control(stranger, &error));
         assert!(matches!(
-            paths.classify(&table, addr(RELAY_ADDR), &error),
+            classify(&paths.shared, &table, addr(RELAY_ADDR), &error),
             Verdict::Control(Inbound::Refusal(_, [7, 7, 7, 7, 7, 7, 7, 7]))
         ));
         assert!(control(addr(RELAY_ADDR), &Pong { size: probe::Size::Small, nonce: [1; 8], observed: stranger }.to_bytes()));
 
         // 空的连接包不交给连接层。
-        assert!(matches!(paths.classify(&table, addr(RELAY_ADDR), &relayed(ME, 2, &[])), Verdict::Drop));
+        assert!(matches!(classify(&paths.shared, &table, addr(RELAY_ADDR), &relayed(ME, 2, &[])), Verdict::Drop));
     }
 
     #[tokio::test]
@@ -1047,8 +1045,9 @@ mod tests {
             probe::TestPing { src: node(src), dst: node(ME), test, seq: 0, path: None, signature: [0; 64] }.to_bytes()
         };
         let table = paths.shared.table();
-        let control =
-            |datagram: &[u8]| matches!(paths.classify(&table, addr("203.0.113.50:1"), datagram), Verdict::Control(Inbound::Test { .. }));
+        let control = |datagram: &[u8]| {
+            matches!(classify(&paths.shared, &table, addr("203.0.113.50:1"), datagram), Verdict::Control(Inbound::Test { .. }))
+        };
         assert!(!control(&ping(2, 7)), "没有打开的测试");
         paths.shared.open_tests.write().unwrap().insert((7, node(2)));
         assert!(control(&ping(2, 7)));
@@ -1056,8 +1055,8 @@ mod tests {
         assert!(!control(&ping(2, 8)), "别的测试");
         // 经 relay 来的：帧里写的来源要就是中转头里的来源。
         drop(table);
-        assert!(paths.relayed_probe(node(2), probe::Frame::parse(&ping(2, 7)).unwrap()).is_some());
-        assert!(paths.relayed_probe(node(3), probe::Frame::parse(&ping(2, 7)).unwrap()).is_none());
+        assert!(relayed_probe(&paths.shared, node(2), probe::Frame::parse(&ping(2, 7)).unwrap()).is_some());
+        assert!(relayed_probe(&paths.shared, node(3), probe::Frame::parse(&ping(2, 7)).unwrap()).is_none());
     }
 
     #[tokio::test]
