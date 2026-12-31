@@ -6,8 +6,8 @@
 //! | 模块 | 内容 |
 //! |---|---|
 //! | [`paths`] | 对外的入口 [`Paths`]：收发包（按首字节分类）、状态查询、信令、局域网发现和端口映射的开关 |
-//! | `control` | 控制任务：处理 relay 的应答和探测、应用 netmap、选路；`control::route` 是把选路结果落实成收发做法的那一部分 |
-//! | `routing` | 候选路径的穷举、代价的比较、延迟优先模式的迟滞 |
+//! | `control` | 控制任务：处理 relay 的应答和探测、应用 netmap、选路。证据账本在 `control::ledger`，成对复测在 `control::round`，候选快照在 `control::registry`，决定在 `control::selection`，`control::route` 把结果落实成收发做法 |
+//! | `routing` | 候选路径的穷举、代价的比较、两种模式的决定顺序和连续观察 |
 //! | `cost` | 一条路径的代价怎么算 |
 //! | `estimate` | 一段链路的延迟、抖动和丢包估计，探测包列 |
 //! | `identity` | 一份测量测的是哪条路：路径、首跳连接的编号、上联网络的编号 |
