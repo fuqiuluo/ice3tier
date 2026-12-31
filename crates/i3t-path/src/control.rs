@@ -1482,7 +1482,7 @@ mod tests {
         async fn answer_both(&mut self, socket: &Socket, small: &probe::Pong, now: Instant) {
             self.control.on_pong(socket.addr(), small, now);
             assert_eq!(self.control.peers[&small.src].direct.active(), None);
-            let Some(probe::Frame::Ping(large)) = socket.probe().await else { panic!("应继续验证大包") };
+            let large = socket.ping().await;
             assert_eq!((large.size, large.dst), (probe::Size::Large, small.src));
             let pong = self.signed_pong(small.src, large.nonce, small.observed, large.size);
             self.control.on_pong(socket.addr(), &pong, now);
@@ -1510,6 +1510,20 @@ mod tests {
             let mut buf = [0u8; 2048];
             let (len, _) = tokio::time::timeout(Duration::from_millis(300), self.0.recv_from(&mut buf)).await.ok()?.ok()?;
             probe::Frame::parse(&buf[..len])
+        }
+
+        /// 等到下一个 PING，跳过别的帧。它一定会来，所以多等一会儿：机器忙的时候 300 毫秒可能不够。
+        async fn ping(&self) -> probe::Ping {
+            let mut buf = [0u8; 2048];
+            let arrived = async {
+                loop {
+                    let (len, _) = self.0.recv_from(&mut buf).await.unwrap();
+                    if let Some(probe::Frame::Ping(ping)) = probe::Frame::parse(&buf[..len]) {
+                        return ping;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), arrived).await.expect("应该发来一个 PING")
         }
 
         /// 收完眼下到了的测试探测的回答。
@@ -1541,8 +1555,8 @@ mod tests {
     async fn validate(harness: &mut Harness, peer: u32, socket: &Socket, now: Instant) {
         let ping = harness.ping(peer, [peer.to_be_bytes()[3]; 8]);
         harness.control.on_ping(socket.addr(), &ping, now);
-        let (_, reverse) = socket.drain().await;
-        let pong = harness.pong(peer, reverse[0].nonce, harness.me());
+        let reverse = socket.ping().await;
+        let pong = harness.pong(peer, reverse.nonce, harness.me());
         harness.answer_both(socket, &pong, now).await;
         assert_eq!(harness.control.peers[&node(peer)].direct.active().map(|(addr, _)| addr), Some(socket.addr()));
     }

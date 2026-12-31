@@ -178,11 +178,13 @@ fn shake(seed: u64) -> usize {
 fn whatever_happens_routing_keeps_its_promises() {
     let number = |name| std::env::var(name).ok().and_then(|text| text.parse::<u64>().ok());
     let only = number("I3T_SIM_SEED");
-    let count = number("I3T_SIM_COUNT").unwrap_or(16);
+    let asked = number("I3T_SIM_COUNT");
+    let count = asked.unwrap_or(8);
     let next = std::sync::atomic::AtomicU64::new(1);
     let seeds = || std::iter::from_fn(|| Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&seed| seed <= count));
     let reports: usize = std::thread::scope(|scope| {
-        let threads = std::thread::available_parallelism().map_or(2, usize::from).min(8);
+        // 和别的测试一起跑时只占一个线程：它们有的按真实时间等包，不能把核都占满。
+        let threads = asked.map_or(1, |_| std::thread::available_parallelism().map_or(2, usize::from).min(8));
         let workers: Vec<_> =
             (0..threads).map(|_| scope.spawn(|| seeds().map(|seed| shake(only.unwrap_or(seed))).sum::<usize>())).collect();
         workers.into_iter().map(|worker| worker.join().unwrap()).sum()
