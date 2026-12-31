@@ -383,6 +383,15 @@ fn local_session_changes_only_invalidate_measurements_through_that_session() {
 
 #[tokio::test]
 async fn reopening_the_same_remote_udp_address_invalidates_the_old_loss_report() {
+    reopen_remote(false).await;
+}
+
+#[tokio::test]
+async fn readding_a_relay_at_the_same_address_cannot_reuse_the_removed_session() {
+    reopen_remote(true).await;
+}
+
+async fn reopen_remote(replace_link: bool) {
     use i3t_model::netmap::{Attachment, Relay};
     use i3t_proto::session::{Accepted, Challenge, Frame, RefusalReason, Refused};
     use tokio::net::UdpSocket;
@@ -402,7 +411,8 @@ async fn reopening_the_same_remote_udp_address_invalidates_the_old_loss_report()
     let key = NodeKey::generate().unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
-    let route = RouteKey::Relay { path: RelayPath::new(&[relay]).unwrap(), via: Via::Udp(addr) };
+    let route =
+        |a: &Control| RouteKey::Relay { path: RelayPath::new(&[relay]).unwrap(), via: Via::Udp(a.relays[&relay].link.udp_conn().unwrap()) };
     let mut map = (*a.netmap).clone();
     map.relays.push(Relay { id: relay, key: key.public(), name: "remote".into(), udp: vec![addr], tcp: vec![] });
     map.peers[0].attached = vec![Attachment { relay, rtt_ms: 5, shared: false }];
@@ -414,7 +424,7 @@ async fn reopening_the_same_remote_udp_address_invalidates_the_old_loss_report()
     let direct = RouteKey::Direct(b.shared.port.local_addr());
     assert_eq!(a.peers[&id].route, direct);
 
-    let report = |at| Evidence { route, at, direct_lost: 6, relay_lost: 0, affected: 3 };
+    let report = |route, at| Evidence { route, at, direct_lost: 6, relay_lost: 0, affected: 3 };
     for attempt in 1..=2 {
         let begin = start + Duration::from_secs(attempt);
         a.poll_relays(begin, &std::collections::HashSet::from([id]));
@@ -428,8 +438,24 @@ async fn reopening_the_same_remote_udp_address_invalidates_the_old_loss_report()
         let ok = Frame::Ok(Accepted { nonce: auth.nonce, valid_for: 60, observed, signature });
         a.on_relay_frame(addr, &ok, begin + 2 * MS);
         if attempt == 1 {
-            // 反馈刚到、尚未选路时，首跳报告会话丢失。回显保活随机数后才重连。
-            a.peers.get_mut(&id).unwrap().quality.evidence = Some(report(begin + 3 * MS));
+            a.peers.get_mut(&id).unwrap().quality.evidence = Some(report(route(&a), begin + 3 * MS));
+            if replace_link {
+                // 评估窗口之间同一 relay 被移除、重新加入。直连还在，期间不必重新枚举候选。
+                let mut restored = (*a.netmap).clone();
+                let mut removed = restored.clone();
+                removed.version += 1;
+                removed.relays.clear();
+                removed.peers[0].attached.clear();
+                a.apply_netmap(Arc::new(removed), begin + 4 * MS);
+                a.update_routes(begin + 4 * MS, false);
+                assert!(a.relays.is_empty());
+                assert_eq!(a.peers[&id].route, direct);
+                restored.version += 2;
+                a.apply_netmap(Arc::new(restored), begin + 5 * MS);
+                a.update_routes(begin + 5 * MS, false);
+                continue;
+            }
+            // 首跳报告会话丢失。回显保活随机数后才重连。
             let refused = Refused { reason: RefusalReason::NoSession, node: node(1) };
             a.on_relay_refusal(addr, &refused, &[0; 8], begin + 4 * MS);
             let Frame::Ping(ping) = receive(&socket).await else { panic!("应核实会话") };
@@ -437,14 +463,16 @@ async fn reopening_the_same_remote_udp_address_invalidates_the_old_loss_report()
             assert!(a.relays[&relay].link.leg().is_none());
         }
     }
-    // 跳过整个稳定期。同一个入口已恢复，旧反馈尚未过期，只有重连能使它失效。
-    let now = start + Duration::from_secs(3) + crate::timing::SETTLE;
+    // 重建的 relay 没有重连历史，下一窗已稳定。旧链接重连时跳过整个稳定期。
+    let now = if replace_link { start + EVAL_WINDOW } else { start + Duration::from_secs(3) + crate::timing::SETTLE };
+    let route = route(&a);
+    assert_ne!(a.peers[&id].quality.evidence.unwrap().route, route);
     assert!(a.relays[&relay].link.is_settled(now));
     assert!(a.peers[&id].quality.fresh(now).is_some());
     a.update_routes(now, true);
     assert_eq!(a.peers[&id].route, direct);
     assert!(a.peers[&id].quality.fresh(now).is_none());
-    a.peers.get_mut(&id).unwrap().quality.evidence = Some(report(now));
+    a.peers.get_mut(&id).unwrap().quality.evidence = Some(report(route, now));
     a.update_routes(now + EVAL_WINDOW, true);
     assert_eq!(a.peers[&id].route, route, "新会话的同样反馈应能触发换路");
 }

@@ -19,12 +19,28 @@ pub(super) struct Registry {
     pub(super) active: Option<SocketAddr>,
     pub(super) local: Sampler,
     pub(super) candidates: Vec<Candidate>,
-    changed: bool,
+    /// 上次比价时，当前路和备选路分别使用的远端入口连接编号。
+    pub(super) comparison: [Option<u64>; 2],
+    pub(super) changed: bool,
+    /// 已经为这条失效路径找过备选。故障持续期间只在窗口或可用性发生变化时重试。
+    unavailable: Option<PathId>,
+    #[cfg(test)]
+    pub(super) refreshes: usize,
 }
 
 impl Registry {
     pub(super) fn new() -> Self {
-        Self { sources: Vec::new(), active: None, local: Sampler::new(), candidates: Vec::new(), changed: true }
+        Self {
+            sources: Vec::new(),
+            active: None,
+            local: Sampler::new(),
+            candidates: Vec::new(),
+            comparison: [None; 2],
+            changed: true,
+            unavailable: None,
+            #[cfg(test)]
+            refreshes: 0,
+        }
     }
 }
 
@@ -81,14 +97,21 @@ impl View<'_> {
         claims_changed
     }
 
-    pub(super) fn refresh_paths(&self, id: NodeId, peer: &mut PeerState, mode: RoutingMode, window: bool) -> bool {
+    pub(super) fn refresh_paths(&self, id: NodeId, peer: &mut PeerState, mode: RoutingMode, window: bool, retry: bool) -> bool {
         let current = peer.selector.current();
         let auto = mode == RoutingMode::DirectFirst;
         let waiting = peer.paths.active.is_some()
             && !matches!(current, Some(PathId::Direct(_)))
             && (peer.direct.is_lan_active() || (auto && !peer.quality.compared));
         let startup = auto && matches!(current, Some(PathId::Relays(_))) && relay_in_use(peer, self.now).is_none();
-        if window || peer.paths.changed || waiting || startup || current.is_none_or(|path| !self.alive(id, peer, path)) {
+        let unavailable = current.filter(|&path| !self.alive(id, peer, path));
+        let changed = std::mem::replace(&mut peer.paths.unavailable, unavailable) != unavailable;
+        let recheck = current.is_none() || changed || (retry && unavailable.is_some());
+        if window || peer.paths.changed || waiting || startup || recheck {
+            #[cfg(test)]
+            {
+                peer.paths.refreshes += 1;
+            }
             self.validate_relay_evidence(id, peer);
             peer.paths.candidates = self.candidates(id, peer);
             peer.paths.changed = false;

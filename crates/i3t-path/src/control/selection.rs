@@ -5,6 +5,7 @@ use i3t_proto::NodeId;
 
 use super::route::View;
 use super::{PeerState, random_below};
+use crate::relays::Leg;
 use crate::routing::{Automatic, Candidate, PathId, Proposal, Why};
 
 impl View<'_> {
@@ -39,6 +40,23 @@ impl View<'_> {
         };
         peer.other_mode = Some(self.propose(id, peer, &peer.paths.candidates, other, &mut |_| 0).path(current));
         let proposal = self.propose(id, peer, &peer.paths.candidates, mode, &mut random_below);
+        // 选路器按逻辑路径累计连胜。即使中继链没变，任一侧更换入口会话也必须重新计数。
+        if window && let Proposal::Compare(target, _) = proposal {
+            let connection = |path| {
+                let PathId::Relays(chain) = path else { return None };
+                let first = chain.first();
+                let link = &self.relays.get(&first)?.link;
+                match link.leg()? {
+                    Leg::Udp(_) => link.udp_conn(),
+                    Leg::Tcp => self.legs.get(&first).map(|leg| leg.conn),
+                }
+            };
+            let sessions = [current.and_then(connection), connection(target)];
+            if sessions != peer.paths.comparison {
+                peer.selector.clear();
+                peer.paths.comparison = sessions;
+            }
+        }
         let from = current.and_then(|path| self.measured_at(peer, path));
         let to = match proposal {
             Proposal::Compare(path, _) => peer.paths.candidates.iter().find(|c| c.path == path).and_then(|c| c.quality.measured_at()),

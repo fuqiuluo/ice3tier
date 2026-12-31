@@ -360,6 +360,8 @@ pub(crate) struct Control {
     matrix: Matrix,
     /// relay 报告不可达的骨干链路（前驱至后继节点）及其回避截止时刻；两个节点 ID 相同表示该 relay 拒绝转发任何多级路径。
     broken: Vec<(NodeId, NodeId, Instant)>,
+    /// 上次选路后收到新的挂靠、首跳会话或可达骨干，等待备选的对端应立即重查。
+    topology_changed: bool,
     /// 上一个评估窗口是什么时候开始的。
     evaluated: Option<Instant>,
     /// 本节点是 relay 时：上一次把矩阵发给会话的时刻，和当时自己的状态、握手成功过的次数。
@@ -387,6 +389,12 @@ struct LinkWire<'a> {
 }
 
 impl Wire for LinkWire<'_> {
+    fn next_conn(&mut self) -> u64 {
+        let conn = *self.next_conn;
+        *self.next_conn += 1;
+        conn
+    }
+
     fn udp(&mut self, to: SocketAddr, frame: &[u8]) {
         self.shared.port.send_datagram(frame, to);
     }
@@ -399,18 +407,17 @@ impl Wire for LinkWire<'_> {
     }
 
     fn tcp_connect(&mut self, addrs: &[SocketAddr]) {
-        let conn = *self.next_conn;
-        *self.next_conn += 1;
+        let conn = self.next_conn();
         let leg = tcp::spawn(Arc::clone(self.shared), Arc::clone(self.slot), conn, addrs.to_vec());
         self.legs.insert(self.slot.id, leg);
     }
 
     fn tcp_adopt(&mut self) -> Option<(SocketAddr, u64)> {
         let offered = self.inbound.get(&self.slot.id)?;
-        let conn = *self.next_conn;
-        *self.next_conn += 1;
-        self.legs.insert(self.slot.id, TcpLegHandle::adopted(conn, offered.accepted, offered.sender.clone()));
-        Some((offered.addr, offered.accepted))
+        let (addr, accepted, sender) = (offered.addr, offered.accepted, offered.sender.clone());
+        let conn = self.next_conn();
+        self.legs.insert(self.slot.id, TcpLegHandle::adopted(conn, accepted, sender));
+        Some((addr, accepted))
     }
 
     fn tcp_close(&mut self) {
@@ -465,6 +472,7 @@ impl Control {
             origins: None,
             matrix: Matrix::default(),
             broken: Vec::new(),
+            topology_changed: false,
             evaluated: None,
             rows_sent: None,
             own_state: None,
@@ -766,6 +774,7 @@ impl Control {
             mapper.set_tcp(netmap.me.relay.is_some());
         }
         self.netmap = netmap;
+        self.topology_changed = true;
         // 网卡装着时，保护范围跟着 netmap 的网段和虚拟 IP 走。
         self.sync_vnet(now);
         self.sync_lan();
@@ -923,7 +932,9 @@ impl Control {
     /// 重新看一遍到每个对端走哪条路，把变化写进收发路径上的表。`window`：这一轮是不是一个评估窗口的开始。
     /// 返回有没有变化。
     fn update_routes(&mut self, now: Instant, window: bool) -> bool {
+        let held = self.broken.len();
         self.broken.retain(|(_, _, until)| now < *until);
+        let topology_changed = std::mem::take(&mut self.topology_changed) || self.broken.len() != held;
         let entries = self.entries(now);
         let Self { shared, key, relays, legs, peers, matrix, broken, allow_direct, allow_relay, mode, max_hops, scheduler, .. } = self;
         let view = View {
@@ -944,20 +955,22 @@ impl Control {
         scheduler.begin();
         for (&id, peer) in peers.iter_mut() {
             claims_changed |= view.sync_bindings(id, peer);
-            scheduler.account(id, peer.quality.running(), peer.quality.waiting_since, peer.standby.waiting_since);
+            scheduler.account(id, peer.quality.running(), peer.quality.waiting_since, peer.standby.request(now));
         }
         if claims_changed {
             rebuild_direct(&mut shared.table_mut(), peers);
         }
         let mut announcements = Vec::new();
         for (&id, peer) in peers.iter_mut() {
+            let refused = peer.unattached.len();
             peer.unattached.retain(|(_, until)| now < *until);
+            let retry = topology_changed || peer.unattached.len() != refused;
             let compare_local = *mode == RoutingMode::LowestCost || matches!(peer.policy_route, RouteKey::Relay { .. });
             view.poll_health(id, peer, key, compare_local);
 
             let auto = *mode == RoutingMode::DirectFirst;
             let overload = auto && peer.hint == Some(RouteHint::RelayOverloaded);
-            let refresh = view.refresh_paths(id, peer, *mode, window || overload);
+            let refresh = view.refresh_paths(id, peer, *mode, window || overload, retry);
             view.poll_quality(id, peer, key, scheduler, auto, refresh);
             let mut why = None;
             if refresh {
@@ -1309,7 +1322,7 @@ mod tests {
         let endpoint = addr("[::ffff:8.8.8.8]:20330");
         let direct = RouteKey::Direct(endpoint);
         let local = RouteKey::Relay { path: RelayPath::new(&[node(ME)]).unwrap(), via: Via::Local };
-        let disconnected = RouteKey::Relay { path: RelayPath::new(&[node(3)]).unwrap(), via: Via::Udp(endpoint) };
+        let disconnected = RouteKey::Relay { path: RelayPath::new(&[node(3)]).unwrap(), via: Via::Udp(1) };
         for route in [RouteKey::None, local, disconnected, direct] {
             control.peers.get_mut(&peer).unwrap().route = route;
             control.publish_status(now);
@@ -1662,7 +1675,7 @@ mod tests {
         assert!(harness.control.broken.is_empty(), "本节点没有在走 9 → 8");
 
         let path = RelayPath::new(&[node(9), node(8)]).unwrap();
-        harness.control.peers.get_mut(&node(2)).unwrap().route = RouteKey::Relay { path, via: Via::Udp(addr("198.51.100.9:20330")) };
+        harness.control.peers.get_mut(&node(2)).unwrap().route = RouteKey::Relay { path, via: Via::Udp(9) };
         for next in 1..=1000u32 {
             harness.control.on_complaint(node(9), Complaint::RouteUnavailable(node(next)), now);
         }

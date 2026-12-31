@@ -31,7 +31,8 @@ const FIRST_ROUTE_GRACE: Duration = Duration::from_secs(1);
 /// 到路径上首个 relay 的传输方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Via {
-    Udp(SocketAddr),
+    /// UDP 会话编号。同一地址重新握手后，旧探测和暂停状态一并失效。
+    Udp(u64),
     /// TCP 连接编号：重连后编号变更，发送队列也随之更新。
     Tcp(u64),
     /// relay 就是本节点自己。
@@ -232,7 +233,13 @@ impl View<'_> {
             refused: refused(relay),
             settled: self.settled(id, relay),
         });
-        routing::direct_first(direct, order, |relay| self.usable(id, relay))
+        let first = routing::direct_first(direct, order.iter().copied(), |relay| self.usable(id, relay));
+        if first.is_none_or(|path| self.alive(id, peer, path)) {
+            return first;
+        }
+        // 首选单跳已经不能转发。刚建好、尚无 RTT 的会话也能救急，不能只依赖估价列表。
+        routing::direct_first(None, order, |relay| RelayPath::new(&[relay]).is_ok_and(|path| self.alive(id, peer, PathId::Relays(path))))
+            .or(first)
     }
 
     /// 默认模式在直连与单跳 relay 均不可达时回退使用的多级 relay 路径（按“各自可达的 relay”拼接）：
@@ -251,22 +258,15 @@ impl View<'_> {
     /// `current` 是现在走着的那一串（不是一串时是 `None`）。
     pub(super) fn default_route(&self, id: NodeId, peer: &PeerState, candidates: &[Candidate], current: Option<PathId>) -> Option<PathId> {
         let single = self.direct_first(id, peer);
-        // 有可用的正常中继时，过载、排空或拒绝转发的单跳只留作最后兜底。
+        // 先按转发能力筛选，正常链路优先于过载链路，同档内单跳优先。
+        // 只有找不到任何可用备选时，才保留已经暂停的单跳继续验证。
         if single.is_some_and(|p| self.overloaded(p) || !self.alive(id, peer, p)) {
-            // 默认模式先尝试其余可用的单跳，避免用更低的估价把流量绕回刚刚失效的中继。
-            let mut chain = None;
-            for candidate in candidates {
-                let path = candidate.path;
-                if self.overloaded(path) || !self.alive(id, peer, path) {
-                    continue;
-                }
-                if matches!(path, PathId::Relays(p) if p.as_slice().len() > 1) {
-                    chain.get_or_insert(path);
-                } else {
-                    return Some(path);
-                }
-            }
-            return chain.or(single);
+            return single
+                .into_iter()
+                .chain(candidates.iter().map(|candidate| candidate.path))
+                .filter(|&path| self.alive(id, peer, path))
+                .min_by_key(|&path| (self.overloaded(path), matches!(path, PathId::Relays(p) if p.as_slice().len() > 1)))
+                .or(single);
         }
         single.or_else(|| self.chain(id, peer, candidates, current))
     }
@@ -367,7 +367,9 @@ impl View<'_> {
         };
         let relay = Arc::clone(&entry.slot);
         match entry.link.leg()? {
-            Leg::Udp(addr) => Some((RouteKey::Relay { path, via: Via::Udp(addr) }, Hop::RelayUdp { relay, addr, header })),
+            Leg::Udp(addr) => {
+                Some((RouteKey::Relay { path, via: Via::Udp(entry.link.udp_conn()?) }, Hop::RelayUdp { relay, addr, header }))
+            }
             Leg::Tcp => {
                 let leg = self.legs.get(&first)?;
                 Some((RouteKey::Relay { path, via: Via::Tcp(leg.conn) }, Hop::RelayTcp { relay, sender: leg.sender.clone(), header }))
@@ -669,9 +671,9 @@ mod tests {
     fn every_switch_is_described_with_its_reason() {
         let peer = node(2);
         let direct = RouteKey::Direct(addr("203.0.113.7:4000"));
-        let via_udp = RouteKey::Relay { path: path(&[9]), via: Via::Udp(addr("198.51.100.9:20330")) };
+        let via_udp = RouteKey::Relay { path: path(&[9]), via: Via::Udp(9) };
         let via_tcp = RouteKey::Relay { path: path(&[9]), via: Via::Tcp(1) };
-        let other = RouteKey::Relay { path: path(&[8]), via: Via::Udp(addr("198.51.100.8:20330")) };
+        let other = RouteKey::Relay { path: path(&[8]), via: Via::Udp(8) };
         let itself = RouteKey::Relay { path: path(&[2]), via: Via::Tcp(2) };
         let local = RouteKey::Relay { path: path(&[1]), via: Via::Local };
 
@@ -705,7 +707,7 @@ mod tests {
         );
 
         // 默认模式在无两端共同可达的单个 relay 时经多级 relay，出现可用的单跳 relay 后立即切换以缩短路径。
-        let two_hops = RouteKey::Relay { path: path(&[8, 9]), via: Via::Udp(addr("198.51.100.8:20330")) };
+        let two_hops = RouteKey::Relay { path: path(&[8, 9]), via: Via::Udp(8) };
         assert_eq!(
             describe(peer, RouteKey::None, two_hops, None).text,
             "无两端共同可达的单个 relay，经 relay 8 → 9（到首个 relay 的会话使用 UDP）"
@@ -739,9 +741,9 @@ mod tests {
     fn every_reason_carries_a_code_with_the_values_it_names() {
         let peer = node(2);
         let direct = RouteKey::Direct(addr("203.0.113.7:4000"));
-        let via_udp = RouteKey::Relay { path: path(&[9]), via: Via::Udp(addr("198.51.100.9:20330")) };
+        let via_udp = RouteKey::Relay { path: path(&[9]), via: Via::Udp(9) };
         let via_tcp = RouteKey::Relay { path: path(&[9]), via: Via::Tcp(1) };
-        let other = RouteKey::Relay { path: path(&[8]), via: Via::Udp(addr("198.51.100.8:20330")) };
+        let other = RouteKey::Relay { path: path(&[8]), via: Via::Udp(8) };
         let itself = RouteKey::Relay { path: path(&[2]), via: Via::Tcp(2) };
         let cause = |from, to, hint| describe(peer, from, to, hint).cause;
 
@@ -804,7 +806,7 @@ mod tests {
     #[test]
     fn every_cost_based_decision_is_explained_with_the_numbers_behind_it() {
         let direct = RouteKey::Direct(addr("203.0.113.7:4000"));
-        let two_hops = RouteKey::Relay { path: path(&[8, 9]), via: Via::Udp(addr("198.51.100.8:20330")) };
+        let two_hops = RouteKey::Relay { path: path(&[8, 9]), via: Via::Udp(8) };
         let candidate = |path: PathId, cost_ms: f64| Candidate {
             quality: crate::routing::PathQuality::Estimated,
             path,
@@ -880,7 +882,7 @@ mod tests {
     fn a_relay_picked_the_moment_a_route_first_appeared_does_not_count_as_in_use_yet() {
         let now = Instant::now();
         let mut peer = peer_attached_to(&[8, 9]);
-        peer.route = RouteKey::Relay { path: path(&[9]), via: Via::Udp(addr("198.51.100.9:20330")) };
+        peer.route = RouteKey::Relay { path: path(&[9]), via: Via::Udp(9) };
         peer.policy_route = peer.route;
         peer.first_route = Some(now);
         assert_eq!(relay_in_use(&peer, now + Duration::from_millis(1)), None, "到 8 的会话晚到一点点，照样按对端的顺序排");
@@ -890,7 +892,7 @@ mod tests {
         peer.policy_route = RouteKey::Direct(addr("203.0.113.7:4000"));
         assert_eq!(relay_in_use(&peer, now), None);
         // 主动测试把路固定在 relay 9 上时，"现在走着的 relay"仍然按选路规则选的那条算。
-        peer.route = RouteKey::Relay { path: path(&[9]), via: Via::Udp(addr("198.51.100.9:20330")) };
+        peer.route = RouteKey::Relay { path: path(&[9]), via: Via::Udp(9) };
         assert_eq!(relay_in_use(&peer, now), None);
     }
 

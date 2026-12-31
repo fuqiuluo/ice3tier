@@ -261,12 +261,67 @@ fn more_than_128_senders_rotate_through_live_assignments_and_receive_answers() {
 }
 
 #[test]
+fn a_shared_assignment_survives_a_withdrawal_until_the_last_request_expires() {
+    let (mut board, [mut one, mut two, mut relay, _four]) = lab();
+    let start = Instant::now();
+    let ask = || vec![request(4, &[3, 4])];
+    reported(&mut board, 1, ask(), vec![], start);
+    answer(&mut one);
+    reported(&mut board, 2, ask(), vec![], start);
+    answer(&mut two);
+    reported(&mut board, 3, vec![], vec![], start);
+    assert_eq!(answer(&mut relay).0, [node(4)]);
+
+    // 后请求的一方连续上报再撤回，不能把另一方的请求覆盖掉。
+    let later = start + Duration::from_secs(5);
+    reported(&mut board, 2, ask(), vec![], later);
+    answer(&mut two);
+    board.as_report(node(2), AS_ROUTES_REVISION, None, later);
+    assert_eq!(answer(&mut two), (vec![], vec![]));
+    let next = start + Duration::from_secs(10);
+    reported(&mut board, 3, vec![], vec![segment(4)], next);
+    assert_eq!(answer(&mut relay).0, [node(4)]);
+    reported(&mut board, 1, ask(), vec![], next);
+    assert_eq!(answer(&mut one).1, [RelayAsLeg { relay: node(3), path: segment(4), report_age_secs: 0 }]);
+    assert!(two.try_recv().is_err());
+
+    // 1 仍是备选请求者，到期前 2 再次请求后断开。过期的备选不能保留采集指派。
+    reported(&mut board, 2, ask(), vec![], next);
+    answer(&mut two);
+    board.disconnect(node(2));
+    let expiry = next + Duration::from_secs(AS_ROUTE_TTL_SECS.into());
+    reported(&mut board, 3, vec![], vec![segment(4)], expiry);
+    assert!(answer(&mut relay).0.is_empty());
+}
+
+#[test]
+fn a_backup_requester_must_still_have_permission_for_the_chain() {
+    let (mut board, [mut one, mut two, mut relay, _four]) = lab();
+    let start = Instant::now();
+    let ask = || vec![request(4, &[3, 4])];
+    reported(&mut board, 1, ask(), vec![], start);
+    answer(&mut one);
+    reported(&mut board, 2, ask(), vec![], start);
+    answer(&mut two);
+    reported(&mut board, 3, vec![], vec![], start);
+    assert_eq!(answer(&mut relay).0, [node(4)]);
+    board.disconnect(node(2));
+    let mut changed = map(4);
+    changed.peers.retain(|peer| peer.id != node(1));
+    board.send_netmap(node(4), changed).unwrap();
+    reported(&mut board, 3, vec![], vec![segment(4)], start + Duration::from_secs(10));
+    assert!(answer(&mut relay).0.is_empty());
+}
+
+#[test]
 fn a_popular_target_only_occupies_one_slot() {
     let mut demand = Demand::default();
     for sender in 10..500 {
         demand.request(node(2), node(sender));
     }
     assert_eq!(demand.by_target.len(), 1);
-    assert_eq!(demand.by_target[&node(2)], node(499));
+    let requesters = &demand.by_target[&node(2)];
+    assert_eq!(requesters.latest, node(499));
+    assert_eq!(requesters.previous, Some(node(498)));
     assert!(!demand.overflow);
 }

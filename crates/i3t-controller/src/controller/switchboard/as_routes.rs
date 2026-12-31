@@ -26,12 +26,29 @@ pub(super) struct State {
     report: Option<Snapshot>,
 }
 
-/// 同一去程段只需一名仍有权限的请求者来证明有需求。所有有权限的请求者都可取得结果。
-/// 每个中继最多保存 MAX_AS_SEGMENTS 对节点编号，不会因订阅同一目标的人数增长而扩容。
+/// 每段保留最近两名不同的请求者，一方退出时可用另一方的有效报告继续采集。
+/// 任一方的记录都不能替代对结果接收者的权限检查。
+#[derive(Debug)]
+struct Requesters {
+    latest: NodeId,
+    previous: Option<NodeId>,
+}
+
+impl Requesters {
+    fn still_needed(&mut self, valid: impl Fn(NodeId) -> bool) -> bool {
+        if valid(self.latest) {
+            return true;
+        }
+        let Some(previous) = self.previous.take() else { return false };
+        self.latest = previous;
+        valid(previous)
+    }
+}
+
+/// 每个中继最多保存 MAX_AS_SEGMENTS 个目标，内存不随订阅同一目标的人数增长。
 #[derive(Debug, Default)]
 struct Demand {
-    /// 目标 → 最近一次申请这个目标的节点。下发前重新核对请求和权限。
-    by_target: BTreeMap<NodeId, NodeId>,
+    by_target: BTreeMap<NodeId, Requesters>,
     after: Option<NodeId>,
     overflow: bool,
     since: Option<Instant>,
@@ -44,8 +61,11 @@ impl Demand {
     }
 
     fn request(&mut self, to: NodeId, from: NodeId) {
-        if let Some(watcher) = self.by_target.get_mut(&to) {
-            *watcher = from;
+        if let Some(requesters) = self.by_target.get_mut(&to) {
+            if requesters.latest != from {
+                requesters.previous = Some(requesters.latest);
+                requesters.latest = from;
+            }
             return;
         }
         if self.by_target.len() == MAX_AS_SEGMENTS {
@@ -57,7 +77,7 @@ impl Demand {
             }
             self.by_target.remove(&last);
         }
-        self.by_target.insert(to, from);
+        self.by_target.insert(to, Requesters { latest: from, previous: None });
     }
 
     /// 发出任务后至少保留几次上报，避免目标刚接到采集请求就被撤回。
@@ -138,9 +158,11 @@ impl Switchboard {
 
     /// 只核对有需求的去程段，不在消息队列锁里遍历全部在线节点。
     fn targets(&self, relay: NodeId, demand: &mut Demand, now: Instant) -> BTreeSet<NodeId> {
-        demand.by_target.retain(|&to, from| {
-            let Some((report, _)) = self.lines.get(from).and_then(|line| line.as_routes.fresh(now)) else { return false };
-            report.requests.iter().any(|request| edges(request).any(|edge| edge == (relay, to)) && self.allows_chain(*from, request))
+        demand.by_target.retain(|&to, requesters| {
+            requesters.still_needed(|from| {
+                let Some((report, _)) = self.lines.get(&from).and_then(|line| line.as_routes.fresh(now)) else { return false };
+                report.requests.iter().any(|request| edges(request).any(|edge| edge == (relay, to)) && self.allows_chain(from, request))
+            })
         });
         demand.by_target.keys().copied().collect()
     }

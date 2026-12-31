@@ -112,3 +112,37 @@ async fn a_signed_reply_on_a_different_return_path_only_confirms_forwarding() {
         assert!(peer.direct.active().is_none());
     }
 }
+
+#[tokio::test]
+async fn persistent_failure_of_the_only_relay_does_not_rebuild_candidates_every_tick() {
+    for mode in [RoutingMode::DirectFirst, RoutingMode::LowestCost] {
+        let (mut harness, relay) = own_relay_harness();
+        let id = node(2);
+        let start = Instant::now();
+        let mut map = (*harness.control.netmap).clone();
+        map.me.routing = Some(mode);
+        harness.control.apply_netmap(Arc::new(map), start);
+        harness.control.update_routes(start, true);
+        let local = harness.control.peers[&id].route;
+        assert!(matches!(local, RouteKey::Relay { via: Via::Local, .. }));
+        let mut suspended = false;
+        for window in 1..=6 {
+            let before = harness.control.peers[&id].paths.refreshes;
+            for tick in 1..=100 {
+                let now = start + (window - 1) * EVAL_WINDOW + tick * TICK;
+                harness.control.update_routes(now, tick == 100);
+                let _ = probes_sent(&relay);
+                let peer = &harness.control.peers[&id];
+                assert_eq!(peer.route, local);
+                if !suspended && peer.probe.suspended(local, now) {
+                    assert_eq!(peer.paths.refreshes, before + 1, "首次失效应立即重新枚举");
+                    suspended = true;
+                }
+            }
+            if matches!(window, 2 | 5 | 6) {
+                assert_eq!(harness.control.peers[&id].paths.refreshes, before + 1, "{mode:?} 第 {window} 窗只需枚举一次");
+            }
+        }
+        assert!(suspended);
+    }
+}

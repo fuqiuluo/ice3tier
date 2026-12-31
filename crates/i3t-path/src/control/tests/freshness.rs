@@ -60,7 +60,7 @@ async fn a_busy_policy_route_keeps_its_multihop_entry_outside_the_nearest_set() 
     assert!(ctrl.relays[&entry].link.estimate(start).is_none());
     let active = HashSet::from([id]);
     let path = RelayPath::new(&[entry, node(4)]).unwrap();
-    ctrl.peers.get_mut(&id).unwrap().policy_route = RouteKey::Relay { path, via: Via::Udp(remote.addr()) };
+    ctrl.peers.get_mut(&id).unwrap().policy_route = RouteKey::Relay { path, via: Via::Udp(1) };
     ctrl.poll_relays(start, &active);
     assert!(ctrl.relays[&entry].link.is_wanted());
     ctrl.peers.get_mut(&id).unwrap().policy_route = RouteKey::None;
