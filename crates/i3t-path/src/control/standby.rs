@@ -9,11 +9,11 @@ use i3t_proto::probe::{Ping, Size};
 use i3t_proto::session::Nonce;
 
 use super::route::RouteKey;
-use super::scheduler::Scheduler;
+use super::scheduler::{Ordinary, Scheduler};
 use crate::estimate::ProbePair;
 pub(super) use crate::estimate::ReturnPath;
 use crate::table::{Hop, Shared, send_frame_via};
-use crate::timing::PROBE_TIMEOUT_MAX;
+use crate::timing::{EVAL_WINDOW, PROBE_TIMEOUT_MAX, SWITCH_WINDOWS};
 
 // 每个评估窗口都有机会收到新样本。两次探测的间隔也要大于等待应答的最长时间。
 const INTERVAL: Duration = Duration::from_secs(3);
@@ -22,7 +22,9 @@ const INTERVAL: Duration = Duration::from_secs(3);
 pub(super) struct Standby {
     route: Option<RouteKey>,
     last_try: Option<Instant>,
-    pub(super) waiting_since: Option<Instant>,
+    waiting_since: Option<Instant>,
+    // 从第一包开始保留收齐大小包和连续胜出所需的时间，期满后与其他对端一起排队。
+    until: Option<Instant>,
     pending: Option<(Nonce, Instant)>,
     size: Size,
     pair: ProbePair,
@@ -37,9 +39,17 @@ impl Standby {
         self.last_try.is_none_or(|at| now.saturating_duration_since(at) >= INTERVAL)
     }
 
+    fn continuing(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    pub(super) fn request(&self, now: Instant) -> Option<Ordinary> {
+        if self.continuing(now) { Some(Ordinary::Serving(self.waiting_since)) } else { self.waiting_since.map(Ordinary::Waiting) }
+    }
+
     pub(super) fn needs_poll(&self, id: NodeId, now: Instant, scheduler: &mut Scheduler) -> bool {
         if self.waiting_since.is_some() {
-            return scheduler.can_send_ordinary(id, now);
+            return scheduler.can_send_ordinary(id, now, self.continuing(now));
         }
         self.route.is_some() && (self.expired(now) || self.due(now))
     }
@@ -61,7 +71,8 @@ impl Standby {
             return;
         }
         let (shared, key, dst) = sender;
-        if !scheduler.take_ordinary(dst, now) {
+        let continuing = self.continuing(now);
+        if !scheduler.take_ordinary(dst, now, continuing) {
             self.waiting_since.get_or_insert(now);
             return;
         }
@@ -72,6 +83,9 @@ impl Standby {
         let signature = *key.sign(self.size.ping_purpose(), &message).as_bytes();
         let ping = Ping { size: self.size, src: shared.me, dst, nonce, signature };
         if send_frame_via(shared, dst, &hop, &ping.to_bytes()) {
+            if !continuing {
+                self.until = Some(now + EVAL_WINDOW * (u32::from(SWITCH_WINDOWS) + 1));
+            }
             self.pending = Some((nonce, now));
         }
     }
@@ -165,8 +179,7 @@ mod tests {
         let addr = relay.local_addr().unwrap();
         let slot = RelaySlot::new(node(3));
         let header = RelayHeader { src: shared.me, dst: node(2) };
-        let target =
-            || Some((route(Via::Udp(addr)), Hop::RelayUdp { relay: Arc::clone(&slot), addr, header: FrameHeader::single(header) }));
+        let target = || Some((route(Via::Udp(1)), Hop::RelayUdp { relay: Arc::clone(&slot), addr, header: FrameHeader::single(header) }));
         let mut standby = Standby::default();
         let now = Instant::now();
         let mut scheduler = Scheduler::new(now);

@@ -424,12 +424,8 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
                 as_routes: Box::new({
                     let runtime = Arc::clone(&runtime);
                     move |version, targets, legs| {
-                        let paths = runtime.endpoint.as_paths();
-                        if crate::as_path::exchange_enabled(&runtime) {
-                            paths.replace_remote(version, targets, legs);
-                        } else {
-                            paths.replace_remote(0, Vec::new(), Vec::new());
-                        }
+                        let (version, targets, legs) = crate::as_path::Exchange::current(&runtime).received(version, targets, legs);
+                        runtime.endpoint.as_paths().replace_remote(version, targets, legs);
                     }
                 }),
                 backbone: Box::new({

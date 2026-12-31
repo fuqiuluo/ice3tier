@@ -2,6 +2,7 @@
 //! 对端沿自己的路回答。只看最后查询返回的收包掩码，避免把回程丢包当成去程丢包。
 //! 同一对端最多保留一轮发送、一轮接收，和管理员打开的测试窗口完全独立。
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -122,6 +123,8 @@ pub(super) struct Review {
     planned: Option<Demand>,
     /// 每条复核失败的路径单独退避，避免前两个候选反复占用探测机会。
     failed: Vec<(PathId, Instant)>,
+    /// 本轮普通复核已失败的候选。退避到期后也让未测过的备选先试一次。
+    tried: HashSet<PathId>,
     /// 因直连丢包迁出后要复测恢复，不靠首次收到保活就回去。
     recovering: bool,
     /// 只在首次建路期间按先到的单跳兜底。不能在下一轮覆盖已经做出的质量选择。
@@ -141,6 +144,7 @@ impl Review {
             waiting_since: None,
             planned: None,
             failed: Vec::new(),
+            tried: HashSet::new(),
             recovering: false,
             compared: false,
         }
@@ -161,7 +165,9 @@ impl Review {
     /// Via::Local 本身不带连接编号。对端改挂另一条会话时不能沿用前一次验证。
     pub(super) fn local_session_changed(&mut self, me: NodeId, now: Instant) {
         self.planned = None;
-        self.failed.retain(|(path, _)| !matches!(path, PathId::Relays(chain) if chain.first() == me));
+        let local_path = |path: &PathId| matches!(path, PathId::Relays(chain) if chain.first() == me);
+        self.failed.retain(|(path, _)| !local_path(path));
+        self.tried.retain(|path| !local_path(path));
         let local = |route| matches!(route, RouteKey::Relay { via: Via::Local, .. });
         if self.outgoing.as_ref().is_some_and(|r| local(r.route)) {
             self.interrupt(now);
@@ -187,10 +193,14 @@ impl Review {
         self.waiting_since = None;
         self.planned = None;
         self.failed.clear();
+        self.tried.clear();
         self.recovering = false;
     }
 
     pub(super) fn selected(&mut self, why: Option<Why>, path: Option<PathId>) {
+        if why.is_some() {
+            self.tried.clear();
+        }
         if matches!(why, Some(Why::AutoReliable { .. })) {
             self.recovering = true;
         }
@@ -218,6 +228,7 @@ impl Review {
         // 两侧收到过载通告的时间不完全一致，首次应答可能仍被旧中继丢弃。
         let backoff = if overload { EVAL_WINDOW } else { MIN_DWELL };
         self.failed.push((path, now + backoff));
+        self.tried.insert(path);
     }
 
     pub(super) fn healthy(&self, peer: &PeerState, now: Instant) -> bool {
@@ -362,6 +373,7 @@ impl View<'_> {
         let review = &mut peer.quality;
         if !peer.slot.is_active(&self.shared.clock) || peer.pin.is_some() || !self.allow_relay {
             review.interrupt(now);
+            review.tried.clear();
             review.waiting_since = None;
             review.planned = None;
             peer.standby = Default::default();
@@ -406,6 +418,10 @@ impl View<'_> {
             return;
         }
 
+        // 拓扑持续替换时也只记一轮的失败集合。候选集缩小时释放旧空间。
+        if refresh && review.tried.len() > peer.paths.candidates.len() {
+            review.tried = HashSet::new();
+        }
         let paired = can_pair && (peer.direct.loss_suspected() || review.recovering) && review.retry.is_none_or(|at| now >= at);
         let overload = auto && current.is_some_and(|p| self.overloaded(p));
         let demand = Demand { current, paired, overload };
@@ -504,7 +520,17 @@ impl View<'_> {
         {
             peer.quality.defer(path, self.now, overload);
         }
-        self.rank_probes(id, peer, candidates, preferred, current.filter(|_| overload), |c| eligible(peer, c))
+        // 几个低价候选轮流超时，第一条可能已经结束退避。先轮完其他合格候选，
+        // 都试过后再按原来的代价与 AS 规则开始下一轮。无论哪一轮都不能绕过退避。
+        let degraded = current.filter(|_| overload);
+        if !peer.quality.tried.is_empty() {
+            let untried = |c: &Candidate| !peer.quality.tried.contains(&c.path) && eligible(peer, c);
+            if let Some(target) = self.rank_probes(id, peer, candidates, preferred, degraded, untried) {
+                return Some(target);
+            }
+            peer.quality.tried.clear();
+        }
+        self.rank_probes(id, peer, candidates, preferred, degraded, |c| eligible(peer, c))
     }
 
     fn rank_probes(

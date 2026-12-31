@@ -10,8 +10,11 @@ use tokio::task::JoinHandle;
 
 use crate::runtime::Runtime;
 
+mod exchange;
 mod frr;
 mod trace;
+
+pub(crate) use exchange::Exchange;
 
 const LOCAL_INTERVAL: Duration = Duration::from_secs(1);
 const TRACE_INTERVAL: Duration = Duration::from_secs(30);
@@ -27,13 +30,6 @@ pub(crate) fn start(runtime: &Arc<Runtime>) -> Option<JoinHandle<()>> {
         return None;
     }
     Some(tokio::spawn(run(Arc::clone(runtime), trace, local)))
-}
-
-/// 暂停自动查询或走公司出口时，同时停用中继段共享，手动表仍供本机诊断。
-pub(crate) fn exchange_enabled(runtime: &Runtime) -> bool {
-    direct_egress(runtime)
-        && std::env::var_os("I3T_BGP_AUTO").is_none_or(|value| value != "0")
-        && std::env::var_os("I3T_AS_SHARE").is_none_or(|value| value != "0")
 }
 
 pub(crate) fn direct_egress(runtime: &Runtime) -> bool {
@@ -94,13 +90,14 @@ async fn query_trace(runtime: &Runtime, enabled: bool, local: bool) {
                 current.is_some_and(|t| Arc::ptr_eq(&t, &table)) && ips.contains(&ip)
             };
             // 地址、出口或前缀表变动时终止本次采集。即使取消也要保持两次主动探测之间的间隔。
-            let trace = tokio::select! {
+            tokio::select! {
                 biased;
-                () = async { while active() { tokio::time::sleep(Duration::from_secs(1)).await; } } => None,
-                result = trace::observe(ip, &table) => result,
-            };
-            if active() {
-                endpoint.as_paths().record_trace(ip, at, &table, trace);
+                () = async { while active() { tokio::time::sleep(Duration::from_secs(1)).await; } } => {},
+                result = trace::observe(ip, &table) => {
+                    if active() {
+                        endpoint.as_paths().record_trace(ip, at, &table, result);
+                    }
+                }
             }
             delay = TRACE_INTERVAL;
         }
@@ -186,6 +183,43 @@ mod tests {
         }
         assert_eq!(observed.len(), ips.len());
         assert!(observed.values().all(|&count| count >= 2), "观测过期后仍应轮到所有组内的地址");
+    }
+
+    #[test]
+    fn cancelled_slow_traces_do_not_block_faster_targets_in_alternating_assignments() {
+        // 每 10 秒上报，控制器发出满 40 秒的旧批次后，下次上报才给新批次。
+        let batches = [1, 2].map(|group| {
+            (1..=MAX_AS_SEGMENTS).map(|n| IpAddr::V4(Ipv4Addr::new(11, 0, group, u8::try_from(n).unwrap()))).collect::<Vec<_>>()
+        });
+        let paths = AsPaths::default();
+        let table = Arc::new(Origins::default());
+        let start = Instant::now();
+        let mut elapsed = Duration::from_secs(15);
+        let mut last = None;
+        let mut cancelled = Vec::new();
+        let mut fast = [false; 2];
+        while elapsed < Duration::from_secs(600) {
+            let window = elapsed.as_secs() / 50;
+            let index = usize::try_from(window % 2).unwrap();
+            let batch = &batches[index];
+            let now = start + elapsed;
+            let ip = paths.next_trace(batch, last, &table, false, now).unwrap();
+            last = Some(ip);
+            let slow = batch[..3].contains(&ip);
+            let finish = elapsed + Duration::from_secs(if slow { 24 } else { 1 });
+            let end = Duration::from_secs((window + 1) * 50);
+            if finish < end {
+                paths.record_trace(ip, now, &table, None);
+                fast[index] |= !slow;
+            } else {
+                // 本次取消不会提交结果，未试过的目标应先于它获得机会。
+                assert!(!cancelled.contains(&ip));
+                cancelled.push(ip);
+            }
+            elapsed = finish.min(end) + TRACE_INTERVAL;
+        }
+        assert!(!cancelled.is_empty());
+        assert_eq!(fast, [true, true]);
     }
 
     #[test]

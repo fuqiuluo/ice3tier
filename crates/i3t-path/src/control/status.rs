@@ -411,7 +411,9 @@ mod tests {
         let second = select(&mut window, 5, next, &peers);
         assert_eq!(second.len(), MAX_AS_REQUESTS);
         assert_eq!(second.first().unwrap().peer, node(33));
-        assert!(second.chunks_exact(2).all(|g| g[0].peer == g[1].peer));
+        let (pairs, remainder) = second.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        assert!(pairs.iter().all(|[a, b]| a.peer == b.peer));
         assert_eq!(select(&mut window, 6, next, &peers), first, "新配置不继承等待队列");
         assert!(select(&mut window, 6, next + REQUEST_WINDOW, &[]).is_empty());
         assert_eq!(select(&mut window, 6, next + REQUEST_WINDOW, &peers), first);
@@ -441,7 +443,9 @@ mod tests {
         assert_eq!(first.len(), 30, "每组三条不同的四跳链，最多十组");
         let second = pick(&mut window, start + REQUEST_WINDOW);
         assert_eq!(second[0].peer, node(11));
-        assert!(second.chunks_exact(3).all(|g| g.iter().all(|r| r.peer == g[0].peer)));
+        let (groups, remainder) = second.as_chunks::<3>();
+        assert!(remainder.is_empty());
+        assert!(groups.iter().all(|[a, b, c]| a.peer == b.peer && b.peer == c.peer));
     }
 
     #[test]

@@ -72,7 +72,9 @@ impl Control {
         for relay in relays_at {
             let Some(entry) = relays.get_mut(&relay) else { continue };
             let mut wire = LinkWire { shared, slot: &entry.slot, legs, inbound, next_conn };
+            let before = (entry.link.leg(), entry.link.rtt().is_some());
             entry.link.on_udp_frame(from, frame, now, who, &mut wire);
+            self.topology_changed |= before != (entry.link.leg(), entry.link.rtt().is_some());
         }
         self.sync_relay_targets();
         // CHALLENGE 提供了本节点 UDP 可达证据，OK 将骨干切回 UDP：立即更新本节点 relay 门控，以便接收对端随后发来的 AUTH。
@@ -115,6 +117,7 @@ impl Control {
         let Self { shared, key, relays, legs, inbound, next_conn, .. } = self;
         let Some(entry) = relays.get_mut(&relay) else { return };
         let who = Identity { me: shared.me, key };
+        let before = (entry.link.leg(), entry.link.rtt().is_some());
         let complaint = match event {
             TcpEvent::Connected(addr) => {
                 let mut wire = LinkWire { shared, slot: &entry.slot, legs, inbound, next_conn };
@@ -137,6 +140,7 @@ impl Control {
             }
             TcpEvent::Row(_) => None,
         };
+        self.topology_changed |= before != (entry.link.leg(), entry.link.rtt().is_some());
         if let Some(complaint) = complaint {
             self.on_complaint(relay, complaint, now);
         }
@@ -266,6 +270,7 @@ impl Control {
                 }
             }
             entry.state = state;
+            self.topology_changed = true;
             *attach_reviewed = None;
         }
     }

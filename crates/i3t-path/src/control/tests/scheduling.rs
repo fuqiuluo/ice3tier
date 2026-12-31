@@ -123,14 +123,149 @@ fn ordinary_waiters_take_spare_tokens_in_age_order_and_preserve_running_pairs() 
         scheduler.account(node(id), true, None, None);
     }
     let now = start + MS;
-    scheduler.account(node(8), false, None, Some(now));
-    scheduler.account(node(9), false, None, Some(start));
-    assert!(!scheduler.take_ordinary(node(7), now));
-    assert!(scheduler.take_ordinary(node(8), now));
-    assert!(scheduler.take_ordinary(node(9), now));
-    assert!(!scheduler.take_ordinary(node(7), now));
+    scheduler.account(node(8), false, None, Some(scheduler::Ordinary::Waiting(now)));
+    scheduler.account(node(9), false, None, Some(scheduler::Ordinary::Waiting(start)));
+    assert!(!scheduler.take_ordinary(node(7), now, false));
+    assert!(scheduler.take_ordinary(node(8), now, false));
+    assert!(scheduler.take_ordinary(node(9), now, false));
+    assert!(!scheduler.take_ordinary(node(7), now, false));
     for _ in 0..6 {
         assert!(scheduler.take_pair(now));
     }
     assert!(!scheduler.take_pair(now));
+}
+
+/// 128 个对端时，单包轮询虽能凑出一对样本，但在三个连续窗口里无法一直保持有效。
+/// 到 192 个对端，轮询一遍已超过大小包的十秒有效期。每个对端都应能换到更快的中继。
+#[tokio::test]
+async fn ordinary_verification_reaches_every_peer_under_sustained_demand() {
+    for count in [128, 192] {
+        let (mut harness, relay, up) = competing(count, |id| addr(&format!("203.0.113.{}:20330", id.get())));
+        let mut pending = Vec::new();
+        let mut keepalive = Vec::new();
+        let mut switched = HashSet::new();
+        for tick in 1..=1600 {
+            let now = up + tick * TICK;
+            if tick % 100 == 0 {
+                let control = &mut harness.control;
+                for (&id, peer) in &mut control.peers {
+                    // 业务活跃时间来自实际的单调时钟，模拟期间持续保持需求。
+                    peer.slot.last_demand.touch(&control.shared.clock);
+                    let policy = direct_policy(&control.shared, true, false, control.mode, &[], peer, now);
+                    for action in peer.direct.poll(now, &policy).actions {
+                        if let Action::Ping { to, nonce, size } = action {
+                            keepalive.push((id, to, nonce, size));
+                        }
+                    }
+                }
+            }
+            if tick % 100 == 5 {
+                for (id, to, nonce, size) in keepalive.drain(..) {
+                    let direct = &mut harness.control.peers.get_mut(&id).unwrap().direct;
+                    let at = now - 5 * TICK + RTT;
+                    match size {
+                        probe::Size::Small => assert!(direct.on_small_pong(to, &nonce, at).is_none()),
+                        probe::Size::Large => assert!(direct.on_large_pong(to, &nonce, at).is_none()),
+                    }
+                }
+            }
+            pending.retain(|(at, peer, pong)| {
+                if *at > now {
+                    return true;
+                }
+                harness.control.on_path_pong(*peer, pong, *at);
+                false
+            });
+            let window = tick > 5 && tick % 100 == 5;
+            harness.control.update_routes(now, window);
+            if window {
+                for (&id, peer) in &harness.control.peers {
+                    assert!(peer.direct.last_answer().is_some_and(|at| now.saturating_duration_since(at) < EVAL_WINDOW));
+                    if matches!(peer.policy_route, RouteKey::Relay { .. }) {
+                        assert!(matches!(peer.reason.cause, RouteCause::AutoFaster { .. }));
+                        switched.insert(id);
+                    }
+                }
+                if switched.len() == count as usize {
+                    break;
+                }
+            }
+            for (peer, frame) in std::mem::take(&mut *relay.sent.lock().unwrap()) {
+                let i3t_proto::Datagram::Relayed { packet, .. } = i3t_proto::Datagram::parse(&frame).unwrap() else { panic!() };
+                let ping = probe::Ping::parse(packet).unwrap();
+                let pong = harness.signed_pong(peer, ping.nonce, addr("0.0.0.0:0"), ping.size);
+                pending.push((now + 150 * MS, peer, pong));
+            }
+        }
+        assert_eq!(switched.len(), count as usize);
+    }
+}
+
+/// 成对复测中途占满六轮，普通复核的并发额度从 64 降到 16。所有普通任务持续
+/// 参与竞争，第一批结束后排队的对端要能依次完成连续三个观察窗口。
+#[tokio::test]
+async fn ordinary_slots_rotate_even_when_six_loss_checks_start_midway() {
+    use scheduler::Ordinary;
+
+    let (mut harness, relay, up) = competing(80, |id| addr(&format!("203.0.113.{}:20330", id.get())));
+    let control = &mut harness.control;
+    let mut scheduler = scheduler::Scheduler::new(up);
+    let route = RouteKey::Relay { path: RelayPath::new(&[node(ME)]).unwrap(), via: Via::Local };
+    let mut windows = HashMap::<NodeId, (Option<Instant>, u8)>::new();
+    let mut completed = HashSet::new();
+    let mut packets = 0;
+    let mut pending = std::collections::VecDeque::new();
+    for tick in 1..=2800 {
+        let now = up + tick * TICK;
+        while pending.front().is_some_and(|&(at, _)| at <= now) {
+            let (at, id) = pending.pop_front().unwrap();
+            control.peers.get_mut(&id).unwrap().standby.answered(standby::ReturnPath::Relayed, at);
+        }
+        scheduler.begin();
+        if tick >= 100 {
+            for raw in 100..106 {
+                scheduler.account(node(raw), true, None, None);
+            }
+        }
+        for (&id, peer) in &control.peers {
+            scheduler.account(id, false, None, peer.standby.request(now));
+        }
+        for (&id, peer) in &mut control.peers {
+            peer.standby.poll(Some((route, Hop::Local)), (&control.shared, &control.key, id), now, &mut scheduler);
+            if tick >= 600 && tick % 100 == 0 {
+                let sample = peer.standby.confirmed(route, now, 240.);
+                let (previous, wins) = windows.entry(id).or_default();
+                if sample.is_some() && sample != *previous {
+                    *wins += 1;
+                    if *wins == 3 {
+                        completed.insert(id);
+                    }
+                } else {
+                    *wins = 0;
+                }
+                *previous = sample;
+            }
+        }
+        if tick == 100 || tick >= 600 {
+            let serving = control.peers.values().filter(|peer| matches!(peer.standby.request(now), Some(Ordinary::Serving(_)))).count();
+            if tick == 100 {
+                assert_eq!(serving, 64);
+            } else {
+                assert!(serving <= 16);
+            }
+        }
+        for (id, _) in std::mem::take(&mut *relay.sent.lock().unwrap()) {
+            packets += 1;
+            pending.push_back((now + 150 * MS, id));
+        }
+        if tick > 100 && tick % 10 == 0 {
+            for _ in 0..6 {
+                assert!(scheduler.take_pair(now));
+                packets += 1;
+            }
+        }
+        assert!(packets <= 8 + tick * 16 / 20);
+    }
+    let missing: Vec<_> = control.peers.keys().filter(|id| !completed.contains(id)).collect();
+    assert!(missing.is_empty(), "未完成复核的对端 {missing:?}");
 }

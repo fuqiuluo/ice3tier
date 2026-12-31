@@ -20,26 +20,47 @@ const MAX_RECENT: usize = 4096;
 /// 目标会按窗口整批替换。仅按全局 IP 游标轮询会让每一批都从最小 IP 重头开始。
 /// 一轮主动探测可能长于证据的有效期，单独保留每个来源最近的尝试时间，不保留旧路径。
 #[derive(Default)]
-struct Rotation(Mutex<HashMap<IpAddr, Instant>>);
+struct Rotation(Mutex<HashMap<IpAddr, Turn>>);
+
+struct Turn {
+    started: Instant,
+    completed: bool,
+}
+
+impl Turn {
+    /// 已完成的查询从刷新期结束时开始排队，取消的查询从上次尝试时开始排队。
+    /// 每次取消都推进这个时间，不能反复排在已经等候的目标之前。
+    fn due_since(&self) -> Instant {
+        if self.completed { self.started + REFRESH } else { self.started }
+    }
+}
 
 impl Rotation {
-    fn record(&self, ip: IpAddr, at: Instant) {
+    /// 一旦开始查询就轮到下一个目标。窗口切换取消的查询没有结果，也应算作尝试。
+    fn take_due(&self, ips: &[IpAddr], last: Option<IpAddr>, at: Instant, due: impl Fn(IpAddr) -> bool) -> Option<IpAddr> {
         let mut recent = self.0.lock().expect("AS rotation lock poisoned");
+        let ip = ips
+            .iter()
+            .map(IpAddr::to_canonical)
+            .filter(|ip| Origins::is_public(*ip) && due(*ip))
+            .min_by_key(|&ip| (recent.get(&ip).map(Turn::due_since), last.is_some_and(|cursor| ip <= cursor), ip))?;
         if recent.len() == MAX_RECENT
             && !recent.contains_key(&ip)
-            && let Some((&oldest, _)) = recent.iter().min_by_key(|&(&addr, &time)| (time, addr))
+            && let Some((&oldest, _)) = recent.iter().min_by_key(|&(&addr, turn)| (turn.started, addr))
         {
             recent.remove(&oldest);
         }
-        recent.insert(ip, at);
+        recent.insert(ip, Turn { started: at, completed: false });
+        Some(ip)
     }
 
-    fn next_due(&self, ips: &[IpAddr], last: Option<IpAddr>, due: impl Fn(IpAddr) -> bool) -> Option<IpAddr> {
-        let recent = self.0.lock().expect("AS rotation lock poisoned");
-        ips.iter()
-            .copied()
-            .filter(|ip| Origins::is_public(*ip) && due(*ip))
-            .min_by_key(|&ip| (recent.get(&ip), last.is_some_and(|cursor| ip <= cursor), ip))
+    fn complete(&self, ip: IpAddr, at: Instant) {
+        let mut recent = self.0.lock().expect("AS rotation lock poisoned");
+        if let Some(turn) = recent.get_mut(&ip)
+            && turn.started == at
+        {
+            turn.completed = true;
+        }
     }
 
     fn clear(&self) {
@@ -118,7 +139,7 @@ impl AsPaths {
         if !Origins::is_public(ip) {
             return;
         }
-        order.record(ip, now);
+        order.complete(ip, now);
         let mut guard = self.published.write().expect("AS paths lock poisoned");
         let samples = &mut Arc::make_mut(&mut guard).samples;
         samples.retain(|_, s| s.bgp.as_ref().is_some_and(|b| b.fresh(now)) || s.trace.as_ref().is_some_and(|(_, t)| t.fresh(now)));
@@ -169,20 +190,21 @@ impl AsPaths {
         self.trace.clear();
     }
 
-    /// 两种采集器有各自的轮询位置，某个地址刚到期不会挡住排在后面的地址。
+    /// 选取本机查询目标并登记尝试时间。若查询取消，只推进轮转，不发布观测。
     #[must_use]
     pub fn next_bgp(&self, ips: &[IpAddr], last: Option<IpAddr>, now: Instant) -> Option<IpAddr> {
         let snapshot = self.snapshot();
-        self.bgp.next_due(ips, last, |ip| {
+        self.bgp.take_due(ips, last, now, |ip| {
             snapshot.samples.get(&ip).and_then(|s| s.bgp.as_ref()).is_none_or(|b| now.saturating_duration_since(b.at) >= REFRESH)
         })
     }
 
-    /// 已有明确 AS_PATH 就不发送 ICMP。启用 FRR 时先等本轮查询结束，只有未命中才做主动探测。
+    /// 选取主动探测目标并登记尝试时间。已有明确 AS_PATH 就不发送 ICMP。
+    /// 启用 FRR 时先等本轮查询结束，只有未命中才做主动探测。
     #[must_use]
     pub fn next_trace(&self, ips: &[IpAddr], last: Option<IpAddr>, table: &Origins, local: bool, now: Instant) -> Option<IpAddr> {
         let snapshot = self.snapshot();
-        self.trace.next_due(ips, last, |ip| {
+        self.trace.take_due(ips, last, now, |ip| {
             let sample = snapshot.samples.get(&ip);
             if local
                 && sample.and_then(|s| s.bgp.as_ref()).is_none_or(|b| now.saturating_duration_since(b.at) >= REFRESH || b.result.is_some())
@@ -410,11 +432,32 @@ mod tests {
         assert_eq!(cache.next_bgp(&ips[..1], None, now), None);
         cache.record(a, now, Some(&Arc::default()), None, None);
         assert_eq!(cache.next_bgp(&ips[..3], None, now), None);
-        assert_eq!(cache.next_bgp(&ips, None, now), Some(b));
-        assert_eq!(cache.next_bgp(&ips, Some(b), now + REFRESH), Some(b), "未测的地址先于刚到刷新时间的地址");
-        cache.record_bgp(b, now, None);
-        assert_eq!(cache.next_bgp(&ips, Some(a), now + REFRESH), Some(b));
-        assert_eq!(cache.next_bgp(&ips, Some(b), now + REFRESH), Some(a));
+        let next = now + REFRESH;
+        assert_eq!(cache.next_bgp(&ips, Some(b), next), Some(b), "未测的地址先于刚到刷新时间的地址");
+        cache.record_bgp(b, next, None);
+        assert_eq!(cache.next_bgp(&ips, Some(b), next), Some(a));
+        cache.record_bgp(a, next, None);
+        assert_eq!(cache.next_bgp(&ips, Some(a), next + REFRESH), Some(b));
+        assert_eq!(cache.next_bgp(&ips, Some(b), next + REFRESH), Some(a));
+    }
+
+    #[test]
+    fn retries_yield_to_new_targets_and_to_waiting_refreshes() {
+        let cache = AsPaths::default();
+        let a = "11.0.0.1".parse().unwrap();
+        let b = "11.0.0.2".parse().unwrap();
+        let ips = [a, b];
+        let table = Arc::new(Origins::default());
+        let start = Instant::now();
+        let query = |at| cache.next_trace(&ips, None, &table, false, at);
+        assert_eq!(query(start), Some(a));
+        let second = start + Duration::from_secs(50);
+        assert_eq!(query(second), Some(b), "取消的地址排在未尝试的地址之后");
+        cache.record_trace(b, second, &table, None);
+        let next = second + REFRESH + Duration::from_secs(1);
+        assert_eq!(query(next), Some(a), "不能让取消的目标再等一轮刷新期");
+        assert_eq!(query(next + Duration::from_secs(50)), Some(b), "再次取消后应让已过期的目标先试");
+        assert!(!cache.snapshot().samples.contains_key(&a), "取消不提交观测");
     }
 
     #[test]
@@ -423,7 +466,8 @@ mod tests {
         let now = Instant::now();
         let ips: Vec<_> = (0..=MAX_RECENT).map(|n| IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0001 + u32::try_from(n).unwrap()))).collect();
         for (n, &ip) in ips.iter().enumerate() {
-            paths.bgp.record(ip, now + Duration::from_secs(u64::try_from(n).unwrap()));
+            let at = now + Duration::from_secs(u64::try_from(n).unwrap());
+            assert_eq!(paths.next_bgp(&[ip], None, at), Some(ip));
         }
         {
             let recent = paths.bgp.0.lock().unwrap();
@@ -431,7 +475,7 @@ mod tests {
             assert!(!recent.contains_key(&ips[0]));
             assert!(recent.contains_key(ips.last().unwrap()));
         }
-        paths.trace.record(ips[1], now);
+        assert_eq!(paths.next_trace(&ips, None, &Origins::default(), false, now), Some(ips[0]));
         paths.clear();
         assert!(paths.bgp.0.lock().unwrap().is_empty());
         assert!(paths.trace.0.lock().unwrap().is_empty());

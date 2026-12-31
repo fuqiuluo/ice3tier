@@ -271,7 +271,8 @@ async fn automatic_switches_from_a_remote_relay_to_a_cheaper_reported_local_sess
     let up = start + 2 * rtt;
     harness.control.on_relay_frame(remote.addr(), &ok, up);
     harness.control.update_routes(up, true);
-    let via_remote = RouteKey::Relay { path: RelayPath::new(&[id]).unwrap(), via: Via::Udp(remote.addr()) };
+    let via_remote =
+        RouteKey::Relay { path: RelayPath::new(&[id]).unwrap(), via: Via::Udp(harness.control.relays[&id].link.udp_conn().unwrap()) };
     let via_local = RouteKey::Relay { path: RelayPath::new(&[node(ME)]).unwrap(), via: Via::Local };
     assert_eq!(harness.control.peers[&id].route, via_remote);
 

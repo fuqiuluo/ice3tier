@@ -98,7 +98,9 @@ impl View<'_> {
         let now = self.now;
         let active = peer.slot.is_active(&self.shared.clock);
         let route = peer.route;
+        let held = peer.probe.held.len();
         peer.probe.held.retain(|&(_, until)| now < until);
+        peer.paths.changed |= peer.probe.held.len() != held;
         // 备选可能在刚刚完成换路的窗口里又发过一包，下一次保活不能撞上对端验签限频。
         let apart = |at: Option<Instant>| at.is_none_or(|at| now.saturating_duration_since(at) >= LOCAL_PROBE_APART);
         let standby_clear = apart(peer.standby.last_try());

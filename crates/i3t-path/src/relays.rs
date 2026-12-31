@@ -77,6 +77,8 @@ pub(crate) struct Identity<'a> {
 
 /// [`RelayLink`] 往外发东西的出口。
 pub(crate) trait Wire {
+    /// 从控制任务分配连接编号，移除再加入同一 relay 时也不会重用。
+    fn next_conn(&mut self) -> u64;
     /// 向 relay 的 UDP 地址发一帧。
     fn udp(&mut self, to: SocketAddr, frame: &[u8]);
     /// 往到这个 relay 的 TCP 里发一帧。
@@ -153,8 +155,8 @@ pub(crate) struct RelayLink {
     udp: Session,
     /// UDP 的握手和会话用的地址：回答了这一次握手的 CHALLENGE 的那个。还没有谁回答时是 `None`，INIT 发给每个地址。
     udp_target: Option<SocketAddr>,
-    /// UDP 的会话建起来过（之后再断就是"会话没了"，不是"握手失败"）。
-    udp_established: bool,
+    /// 每次 UDP 握手成功后分配编号。同地址重连也必须重新验证转发能力。
+    udp_conn: Option<u64>,
     /// 这一轮里回答了 CHALLENGE、握手却没有走完的地址。这一轮剩下的时间里不再试。
     udp_shunned: Vec<SocketAddr>,
     /// `udp_target` 变过，收包时按地址认 relay 的表要重建（见 [`take_target_changed`](Self::take_target_changed)）。
@@ -224,7 +226,7 @@ impl RelayLink {
             wanted_since: None,
             udp: Session::new(),
             udp_target: None,
-            udp_established: false,
+            udp_conn: None,
             udp_shunned: Vec::new(),
             target_changed: false,
             tcp: None,
@@ -300,6 +302,10 @@ impl RelayLink {
         self.udp_target
     }
 
+    pub(crate) const fn udp_conn(&self) -> Option<u64> {
+        self.udp_conn
+    }
+
     /// `udp_target` 自上次问过之后变过没有。
     pub(crate) fn take_target_changed(&mut self) -> bool {
         std::mem::take(&mut self.target_changed)
@@ -348,7 +354,7 @@ impl RelayLink {
             self.failures = 0;
         } else {
             self.udp.stop();
-            self.udp_established = false;
+            self.udp_conn = None;
             self.set_target(None);
             let lingering = self.lingering.take().is_some();
             if self.retire_tcp().is_some() || lingering {
@@ -645,7 +651,7 @@ impl RelayLink {
         self.udp_reached = None;
         self.one_sided_since = None;
         self.udp.stop();
-        self.udp_established = false;
+        self.udp_conn = None;
         self.udp_shunned.clear();
         self.set_target(None);
         self.attempt = None;
@@ -847,7 +853,7 @@ impl RelayLink {
     /// 开始一次 UDP 握手：INIT 发给每个还可以试的地址。
     fn start_udp(&mut self, now: Instant, who: Identity<'_>, wire: &mut dyn Wire) {
         self.set_target(None);
-        self.udp_established = false;
+        self.udp_conn = None;
         let send = self.udp.start(now, false);
         self.send_udp(send, who, wire);
     }
@@ -895,7 +901,7 @@ impl RelayLink {
                 self.attempt = None;
                 self.failures = 0;
                 self.fell_back = false;
-                self.udp_established = true;
+                self.udp_conn = Some(wire.next_conn());
                 self.udp_shunned.clear();
                 self.session_up(now);
                 let via = self.udp_target.map(|addr| addr.to_string()).unwrap_or_default();
@@ -912,7 +918,7 @@ impl RelayLink {
             }
             Some(Event::Down { reason }) => {
                 let target = self.udp_target;
-                let established = std::mem::take(&mut self.udp_established);
+                let established = self.udp_conn.take().is_some();
                 self.set_target(None);
                 if self.tcp_link.is_some() && !established {
                     // 骨干链路使用 TCP 时后台尝试的 UDP 握手未完成：保持现状。未收到 AUTH 应答通常是因为对方尚缺乏反向 UDP 可达证据，
@@ -1247,6 +1253,7 @@ mod tests {
     /// 记下 [`RelayLink`] 想发什么。
     #[derive(Debug, Default)]
     struct Recorder {
+        conn: u64,
         udp: Vec<(SocketAddr, Frame)>,
         tcp: Vec<Frame>,
         tcp_connects: usize,
@@ -1260,6 +1267,11 @@ mod tests {
     }
 
     impl Wire for Recorder {
+        fn next_conn(&mut self) -> u64 {
+            self.conn += 1;
+            self.conn
+        }
+
         fn udp(&mut self, to: SocketAddr, frame: &[u8]) {
             self.udp.push((to, Frame::parse(frame).expect("发出去的应该是合法的会话帧")));
         }
