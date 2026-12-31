@@ -1,4 +1,5 @@
 use super::*;
+use crate::control::pacer::Stream;
 use session::{Accepted, Challenge, Frame, Pong};
 
 mod failover;
@@ -95,7 +96,7 @@ async fn a_cheaper_relay_must_forward_probes_before_taking_traffic() {
             let now = start + window * EVAL_WINDOW;
             harness.control.update_routes(now, true);
             answer(&mut harness, &probes_sent(&local)[0], now + 150 * MS);
-            let sent = now + LOCAL_PROBE_APART;
+            let sent = now + PATH_PROBE_APART;
             harness.control.update_routes(sent, false);
             let forwarded = answer_first_hop(&mut harness, &remote, sent).await;
             if window <= 12 {
@@ -158,7 +159,7 @@ async fn a_single_hop_relay_that_stops_forwarding_is_left_even_when_its_session_
             let peer = &harness.control.peers[&id];
             if in_use && dropped == MAX_TIMEOUTS {
                 assert_eq!(peer.route, wan, "{mode:?} 应切回健康直连");
-                assert!(peer.probe.suspended(via_remote, now));
+                assert!(suspended(&harness, via_remote, now));
                 break;
             }
             if in_use {
@@ -172,7 +173,7 @@ async fn a_single_hop_relay_that_stops_forwarding_is_left_even_when_its_session_
                         harness.control.update_routes(now + crate::timing::PROBE_TIMEOUT_MAX, false);
                         let peer = &harness.control.peers[&id];
                         assert!(peer.doubt);
-                        assert!(peer.probe.pending.is_none());
+                        assert_eq!(peer.health.expected_size(&ping.nonce), None);
                         assert_eq!(peer.route, via_remote);
                     }
                 } else {
@@ -204,7 +205,7 @@ async fn a_suspended_single_hop_yields_to_an_available_overloaded_relay() {
         harness.control.update_routes(now, true);
         let _ = probes_sent(&local);
         let peer = &harness.control.peers[&id];
-        if peer.probe.suspended(via_local, now) {
+        if suspended(&harness, via_local, now) {
             let view = harness.control.view(&[], now);
             assert!(view.alive(id, peer, via_remote.path().unwrap()));
             assert!(!view.alive(id, peer, via_local.path().unwrap()));
@@ -216,7 +217,7 @@ async fn a_suspended_single_hop_yields_to_an_available_overloaded_relay() {
             return;
         }
         assert_eq!(peer.route, via_local);
-        answer_first_hop(&mut harness, &remote, now + LOCAL_PROBE_APART).await;
+        answer_first_hop(&mut harness, &remote, now + PATH_PROBE_APART).await;
     }
     panic!("未暂停连续超时的中继");
 }
@@ -234,7 +235,7 @@ async fn a_new_first_hop_can_rescue_a_suspended_last_route_between_windows() {
         let now = start + window * EVAL_WINDOW;
         harness.control.update_routes(now, true);
         let _ = probes_sent(&local);
-        if harness.control.peers[&id].probe.suspended(via_local, now) {
+        if suspended(&harness, via_local, now) {
             let via_remote = connect_remote(&mut harness, &remote, &key, now + MS).await;
             harness.control.update_routes(now + TICK, false);
             assert_eq!(harness.control.peers[&id].route, via_remote);
@@ -283,7 +284,7 @@ async fn a_readded_relay_has_to_win_three_windows_on_the_new_session() {
         peer.paths.candidates = view.candidates(id, &peer);
         let new = peer.paths.candidates.iter_mut().find(|c| Some(c.path) == via_remote.path()).unwrap();
         new.quality = PathQuality::Measured { at: now, no_slower: true };
-        view.select(id, &mut peer, ctrl.mode, true);
+        view.select(id, &mut peer, true);
         assert_eq!(peer.selector.current(), if window < 5 { via_local.path() } else { via_remote.path() }, "第 {window} 窗");
         ctrl.peers.insert(id, peer);
     }
@@ -304,24 +305,25 @@ async fn replacing_a_remote_session_drops_pending_probes_and_their_backoff() {
         let at = start + EVAL_WINDOW;
         harness.control.update_routes(at, true);
         answer(&mut harness, &probes_sent(&local)[0], at + 150 * MS);
-        let sent = at + LOCAL_PROBE_APART;
+        let sent = at + PATH_PROBE_APART;
         harness.control.update_routes(sent, false);
         let pings = answer_first_hop(&mut harness, &remote, sent).await;
         let [ping] = pings.as_slice() else { panic!("应在旧会话上复核备选中继") };
-        assert_eq!(harness.control.peers[&id].standby.target(), Some(old));
+        let tested = harness.control.peers[&id].verifier.ordinary().unwrap();
+        assert_eq!(Some(tested.path), old.path());
 
         let change = if expired { sent + crate::timing::PROBE_TIMEOUT_MAX } else { sent + 150 * MS };
         harness.control.update_routes(change, false);
-        assert_eq!(harness.control.peers[&id].quality.cooling(old, change), expired);
+        assert_eq!(harness.control.peers[&id].ledger.cooling(tested, change), expired);
         let restored = Arc::clone(&harness.control.netmap);
         let mut removed = (*restored).clone();
         removed.relays.clear();
         removed.peers[0].attached.clear();
         harness.control.apply_netmap(Arc::new(removed), change);
         harness.control.update_routes(change, false);
-        let standby = &harness.control.peers[&id].standby;
-        assert!(standby.expected_size(&ping.nonce, change).is_none());
-        assert_eq!(standby.last_try(), Some(sent), "会话重建不能绕过对端级探测间隔");
+        let peer = &harness.control.peers[&id];
+        assert!(peer.verifier.expected_size(&ping.nonce, change).is_none());
+        assert_eq!(peer.pacer.last(Stream::Standby), Some(sent), "会话重建不能绕过对端级探测间隔");
 
         harness.control.apply_netmap(restored, change + TICK);
         let new = connect_remote(&mut harness, &remote, &key, change + 2 * TICK).await;
@@ -332,8 +334,8 @@ async fn replacing_a_remote_session_drops_pending_probes_and_their_backoff() {
         while now <= window + EVAL_WINDOW {
             harness.control.update_routes(now, now == window || now == window + EVAL_WINDOW);
             let peer = &harness.control.peers[&id];
-            assert!(!peer.quality.cooling(new, now));
-            if peer.standby.target() == Some(new) && peer.standby.last_try() == Some(now) {
+            assert!(!harness.control.view(&[], now).cooling(id, peer, new.path().unwrap()));
+            if peer.verifier.ordinary().is_some_and(|key| Some(key.path) == new.path()) && peer.pacer.last(Stream::Standby) == Some(now) {
                 break;
             }
             for ping in probes_sent(&local) {

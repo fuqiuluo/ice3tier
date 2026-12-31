@@ -127,6 +127,10 @@ impl Session {
         &self.estimate
     }
 
+    pub(crate) fn uplink_changed(&mut self) {
+        self.estimate.uplink_changed();
+    }
+
     pub(crate) const fn set_interval(&mut self, interval: Duration) {
         self.interval = interval;
     }

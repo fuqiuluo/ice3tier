@@ -45,7 +45,7 @@ async fn every_busy_peer_can_verify_both_sizes_even_when_demand_exceeds_the_send
         for (peer, frame) in std::mem::take(&mut *relay.sent.lock().unwrap()) {
             let i3t_proto::Datagram::Relayed { packet, .. } = i3t_proto::Datagram::parse(&frame).unwrap() else { panic!() };
             let ping = probe::Ping::parse(packet).unwrap();
-            assert_eq!(harness.control.peers[&peer].standby.expected_size(&ping.nonce, now), Some(ping.size));
+            assert_eq!(harness.control.peers[&peer].verifier.expected_size(&ping.nonce, now), Some(ping.size));
             let pong = harness.signed_pong(peer, ping.nonce, addr("0.0.0.0:0"), ping.size);
             harness.control.on_path_pong(peer, &pong, now + 260 * MS);
             sent.entry(peer).or_default().push((now, ping.size));
@@ -89,27 +89,27 @@ async fn pending_loss_checks_only_preempt_speed_verification_once_admitted() {
                 scheduler.account(node(n), true, None, None);
             }
         }
-        control.view(&[], retry).poll_quality(id, &mut peer, &control.key, &mut scheduler, true, false);
-        assert!(!peer.quality.running());
-        assert_eq!(peer.quality.waiting_since, full.then_some(retry));
+        control.view(&[], retry).poll_verifier(id, &mut peer, &control.key, &mut scheduler);
+        assert!(!peer.verifier.in_round());
+        assert_eq!(peer.verifier.queued(), full.then_some(retry));
         let pings = probes_sent(&relay);
         assert_eq!(pings.len(), 1, "普通复核应继续发包");
-        assert_eq!(peer.standby.expected_size(&pings[0].nonce, retry), Some(probe::Size::Large));
+        assert_eq!(peer.verifier.expected_size(&pings[0].nonce, retry), Some(probe::Size::Large));
 
         if full {
             // 名额释放时及时启动复测，无需等到下个评估窗口，也不再接受备用探测的旧回包。
-            let route = peer.standby.target().unwrap();
+            let tested = peer.verifier.ordinary().unwrap();
             let now = retry + delay;
             scheduler.begin();
-            scheduler.account(id, false, peer.quality.waiting_since, None);
-            control.view(&[], now).poll_quality(id, &mut peer, &control.key, &mut scheduler, true, false);
-            assert!(peer.standby.target().is_none());
+            scheduler.account(id, false, peer.verifier.queued(), None);
+            control.view(&[], now).poll_verifier(id, &mut peer, &control.key, &mut scheduler);
+            assert!(peer.verifier.ordinary().is_none());
             if delay == TICK {
-                assert!(peer.quality.running());
-                assert!(matches!(socket.probe().await, Some(probe::Frame::Quality(_))));
+                assert!(peer.verifier.in_round());
+                assert!(matches!(socket.probe().await, Some(probe::Frame::Round(_))));
             } else {
-                assert!(!peer.quality.running());
-                assert!(peer.quality.cooling(route, now));
+                assert!(!peer.verifier.in_round());
+                assert!(peer.ledger.cooling(tested, now));
             }
         }
     }
@@ -210,16 +210,17 @@ async fn ordinary_slots_rotate_even_when_six_loss_checks_start_midway() {
     let (mut harness, relay, up) = competing(80, |id| addr(&format!("203.0.113.{}:20330", id.get())));
     let control = &mut harness.control;
     let mut scheduler = scheduler::Scheduler::new(up);
-    let route = RouteKey::Relay { path: RelayPath::new(&[node(ME)]).unwrap(), via: Via::Local };
     let mut windows = HashMap::<NodeId, (Option<Instant>, u8)>::new();
     let mut completed = HashSet::new();
     let mut packets = 0;
-    let mut pending = std::collections::VecDeque::new();
+    let mut pending = std::collections::VecDeque::<(Instant, NodeId, Nonce)>::new();
     for tick in 1..=2800 {
         let now = up + tick * TICK;
-        while pending.front().is_some_and(|&(at, _)| at <= now) {
-            let (at, id) = pending.pop_front().unwrap();
-            control.peers.get_mut(&id).unwrap().standby.answered(standby::ReturnPath::Relayed, at);
+        while pending.front().is_some_and(|&(at, ..)| at <= now) {
+            let (at, id, nonce) = pending.pop_front().unwrap();
+            let peer = control.peers.get_mut(&id).unwrap();
+            let (key, size, sent) = peer.verifier.answered(&nonce, at).unwrap();
+            peer.ledger.answered(key, size, crate::estimate::ReturnPath::Relayed, sent, at);
         }
         scheduler.begin();
         if tick >= 100 {
@@ -228,12 +229,15 @@ async fn ordinary_slots_rotate_even_when_six_loss_checks_start_midway() {
             }
         }
         for (&id, peer) in &control.peers {
-            scheduler.account(id, false, None, peer.standby.request(now));
+            scheduler.account(id, false, None, peer.verifier.request(now));
         }
-        for (&id, peer) in &mut control.peers {
-            peer.standby.poll(Some((route, Hop::Local)), (&control.shared, &control.key, id), now, &mut scheduler);
+        let mut peers = std::mem::take(&mut control.peers);
+        let view = control.view(&[], now);
+        for (&id, peer) in &mut peers {
+            let key = view.local_key(id, peer).unwrap();
+            view.poll_ordinary(id, peer, &control.key, &mut scheduler, Some(key));
             if tick >= 600 && tick % 100 == 0 {
-                let sample = peer.standby.confirmed(route, now, 240.);
+                let sample = peer.ledger.confirmed(key, now, 240., None);
                 let (previous, wins) = windows.entry(id).or_default();
                 if sample.is_some() && sample != *previous {
                     *wins += 1;
@@ -246,17 +250,19 @@ async fn ordinary_slots_rotate_even_when_six_loss_checks_start_midway() {
                 *previous = sample;
             }
         }
+        control.peers = peers;
         if tick == 100 || tick >= 600 {
-            let serving = control.peers.values().filter(|peer| matches!(peer.standby.request(now), Some(Ordinary::Serving(_)))).count();
+            let serving = control.peers.values().filter(|peer| matches!(peer.verifier.request(now), Some(Ordinary::Serving(_)))).count();
             if tick == 100 {
                 assert_eq!(serving, 64);
             } else {
                 assert!(serving <= 16);
             }
         }
-        for (id, _) in std::mem::take(&mut *relay.sent.lock().unwrap()) {
+        for (id, frame) in std::mem::take(&mut *relay.sent.lock().unwrap()) {
             packets += 1;
-            pending.push_back((now + 150 * MS, id));
+            let i3t_proto::Datagram::Relayed { packet, .. } = i3t_proto::Datagram::parse(&frame).unwrap() else { panic!() };
+            pending.push_back((now + 150 * MS, id, probe::Ping::parse(packet).unwrap().nonce));
         }
         if tick > 100 && tick % 10 == 0 {
             for _ in 0..6 {

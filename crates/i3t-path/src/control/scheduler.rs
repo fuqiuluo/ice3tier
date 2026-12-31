@@ -131,10 +131,6 @@ impl Scheduler {
         (ahead < slots).then_some(self.running + urgent + ahead)
     }
 
-    pub(super) fn can_send_ordinary(&mut self, id: NodeId, now: Instant, continuing: bool) -> bool {
-        self.reserve(id, now, continuing).is_some_and(|reserved| self.budget.has_spare(now, reserved))
-    }
-
     pub(super) fn take_ordinary(&mut self, id: NodeId, now: Instant, continuing: bool) -> bool {
         if !self.reserve(id, now, continuing).is_some_and(|reserved| self.budget.take_spare(now, reserved)) {
             return false;

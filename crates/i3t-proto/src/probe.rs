@@ -57,21 +57,19 @@
 //!   每个序号只回答一次，所以重放一个 TPING 引不出第二个 TPONG。TPING 不小于同序号的 TPONG。
 //! - 签名的用途标签和普通的探测不同，两种帧互相拿去冒充没有用。
 //!
-//! # 选路的质量复测
+//! # 成对复测
 //!
-//! ```text
-//! 0x12 请求 / 0x13 应答 | 来源 4 | 目的 4 | 轮次 8 | 序号 1 | 去程经中继 1 | 接收掩码 8 | 签名 64 | 大包填充到 1200 字节
-//! ```
-//!
-//! 同一轮分别记录直连和中继的去程收包情况。序号 0～59 对应接收掩码从低到高的 60 位，偶数发大包，奇数发小包。
-//! 序号 60～63 只查询掩码，均用小包。请求的掩码为零，应答带回同一路径本轮已收到的样本，长度与请求相同。
-//! 去程标志在应答中原样返回，不表示应答实际走的路。请求与应答分开签名，收发双方须核对节点、轮次和序号。
+//! `0x12`、`0x13` 见 [`RoundFrame`]。
 
 use std::net::SocketAddr;
 
 use crate::datagram::{MAX_RELAY_HOPS, RelayPath};
 use crate::node::NodeId;
 use crate::session::{self, MAX_ADDR_LEN, NONCE_LEN, Nonce, SIGNATURE_LEN};
+
+mod round;
+
+pub use round::{ROUND_SAMPLES, RoundFrame, RoundStep};
 
 pub const KIND_PING: u8 = 0x08;
 pub const KIND_PONG: u8 = 0x09;
@@ -462,98 +460,6 @@ fn put_path(buf: &mut Vec<u8>, path: Option<RelayPath>) {
     }
 }
 
-/// 选路复测的一次请求或应答。由接收方按来源、轮次和去程路径分别记录收到的样本。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QualityProbe {
-    pub src: NodeId,
-    pub dst: NodeId,
-    /// 发起复测的一方为这轮选择的随机数。
-    pub round: u64,
-    /// 0～59 是样本，60～63 只查询本轮接收掩码。
-    pub seq: u8,
-    /// 请求是否经中继发出。应答原样抄回。
-    pub relayed: bool,
-    /// 请求为 `None`，应答为 `Some(接收掩码)`，仅低 60 位有效。
-    pub received: Option<u64>,
-    pub signature: [u8; SIGNATURE_LEN],
-}
-
-impl QualityProbe {
-    /// 小包长度，请求和应答均为 91 字节。
-    pub const LEN: usize = HEAD_LEN + 2 + 8 + SIGNATURE_LEN;
-    /// 每条路径一轮可采集的样本数。
-    pub const SAMPLES: u8 = 60;
-    /// 每条路径一轮可用的序号总数（含查询）。
-    pub const SEQUENCES: u8 = 64;
-
-    fn head(&self) -> Head {
-        Head { src: self.src, dst: self.dst, nonce: self.round.to_be_bytes() }
-    }
-
-    fn put_tail(&self, buf: &mut Vec<u8>) {
-        buf.push(self.seq);
-        buf.push(u8::from(self.relayed));
-        buf.extend_from_slice(&self.received.unwrap_or_default().to_be_bytes());
-    }
-
-    /// 序号决定请求与应答的长度，不能通过增减填充冒充另一种大小。
-    const fn frame_len(seq: u8) -> usize {
-        if seq < Self::SAMPLES && seq.is_multiple_of(2) { LARGE_LEN } else { Self::LEN }
-    }
-
-    #[must_use]
-    pub const fn purpose(&self) -> &'static str {
-        if self.received.is_some() { "quality-pong" } else { "quality-ping" }
-    }
-
-    /// 类型由用途标签区分，除签名和填充外的所有字段参与签名。
-    #[must_use]
-    pub fn signed_message(&self) -> Vec<u8> {
-        let mut message = self.head().signed_message(Self::LEN - HEAD_LEN - SIGNATURE_LEN);
-        self.put_tail(&mut message);
-        message
-    }
-
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let len = Self::frame_len(self.seq);
-        let mut bytes = Vec::with_capacity(len);
-        let kind = if self.received.is_some() { KIND_QUALITY_PONG } else { KIND_QUALITY_PING };
-        self.head().put(kind, &mut bytes);
-        self.put_tail(&mut bytes);
-        bytes.extend_from_slice(&self.signature);
-        bytes.resize(len, 0);
-        bytes
-    }
-
-    /// 只校验帧格式。验签、核对实际路径和去重由路径层完成。
-    #[must_use]
-    pub fn parse(datagram: &[u8]) -> Option<Self> {
-        let kind = *datagram.first()?;
-        let (head, rest) = Head::take(datagram, kind)?;
-        let (&[seq, relayed], rest) = rest.split_first_chunk::<2>()?;
-        if seq >= Self::SEQUENCES || relayed > 1 || datagram.len() != Self::frame_len(seq) {
-            return None;
-        }
-        let (&mask, rest) = rest.split_first_chunk::<8>()?;
-        let mask = u64::from_be_bytes(mask);
-        let received = match kind {
-            KIND_QUALITY_PING if mask == 0 => None,
-            KIND_QUALITY_PONG if mask >> Self::SAMPLES == 0 => Some(mask),
-            _ => return None,
-        };
-        Some(Self {
-            src: head.src,
-            dst: head.dst,
-            round: u64::from_be_bytes(head.nonce),
-            seq,
-            relayed: relayed == 1,
-            received,
-            signature: *rest.first_chunk::<SIGNATURE_LEN>()?,
-        })
-    }
-}
-
 /// 任意一种探测帧。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Frame {
@@ -561,7 +467,7 @@ pub enum Frame {
     Pong(Pong),
     TestPing(TestPing),
     TestPong(TestPong),
-    Quality(QualityProbe),
+    Round(RoundFrame),
 }
 
 impl Frame {
@@ -573,7 +479,7 @@ impl Frame {
             KIND_PONG => Pong::parse(datagram).map(Self::Pong),
             KIND_TEST_PING => TestPing::parse(datagram).map(Self::TestPing),
             KIND_TEST_PONG => TestPong::parse(datagram).map(Self::TestPong),
-            KIND_QUALITY_PING | KIND_QUALITY_PONG => QualityProbe::parse(datagram).map(Self::Quality),
+            KIND_QUALITY_PING | KIND_QUALITY_PONG => RoundFrame::parse(datagram).map(Self::Round),
             _ => None,
         }
     }
@@ -586,7 +492,7 @@ impl Frame {
             | Self::Pong(Pong { src, dst, .. })
             | Self::TestPing(TestPing { src, dst, .. })
             | Self::TestPong(TestPong { src, dst, .. })
-            | Self::Quality(QualityProbe { src, dst, .. }) => Ends { src: *src, dst: *dst },
+            | Self::Round(RoundFrame { src, dst, .. }) => Ends { src: *src, dst: *dst },
         }
     }
 }
@@ -709,73 +615,6 @@ mod tests {
         assert_eq!(Ping::parse(&[0x09; 100]), None);
         assert_eq!(Frame::parse(&[]), None);
         assert_eq!(Frame::parse(&[0x07; 100]), None);
-    }
-
-    fn quality_request() -> QualityProbe {
-        QualityProbe {
-            src: node(1),
-            dst: node(2),
-            round: 0x0102_0304_0506_0708,
-            seq: 59,
-            relayed: true,
-            received: None,
-            signature: SIGNATURE,
-        }
-    }
-
-    #[test]
-    fn quality_probes_sign_the_round_sequence_route_and_mask() {
-        let request = quality_request();
-        let reply = QualityProbe { src: request.dst, dst: request.src, received: Some((1 << 59) | 1), ..request };
-        let bytes = request.to_bytes();
-        assert_eq!(&bytes[..19], [0x12, 0, 0, 0, 1, 0, 0, 0, 2, 1, 2, 3, 4, 5, 6, 7, 8, 59, 1]);
-        assert_eq!(&bytes[19..27], [0; 8]);
-        assert_eq!(&bytes[27..], SIGNATURE);
-        assert_eq!(request.signed_message(), &bytes[1..27]);
-        let bytes = reply.to_bytes();
-        assert_eq!(bytes[0], 0x13);
-        assert_eq!(&bytes[19..27], [8, 0, 0, 0, 0, 0, 0, 1]);
-        assert_eq!(reply.signed_message(), &bytes[1..27]);
-        assert_ne!(request.purpose(), reply.purpose());
-        assert_ne!(request.purpose(), Ping::PURPOSE);
-        assert_ne!(reply.purpose(), TestPong::PURPOSE);
-        assert_ne!(request.signed_message(), QualityProbe { relayed: false, ..request }.signed_message());
-        assert_ne!(reply.signed_message(), QualityProbe { received: Some(0), ..reply }.signed_message());
-    }
-
-    #[test]
-    fn quality_queries_are_small_and_replies_match_the_request_size() {
-        for seq in 0..64 {
-            let expected = if seq < 60 && seq % 2 == 0 { 1200 } else { 91 };
-            for relayed in [false, true] {
-                for received in [None, Some(0), Some((1 << 60) - 1)] {
-                    let probe = QualityProbe { seq, relayed, received, ..quality_request() };
-                    let mut frame = probe.to_bytes();
-                    assert_eq!(frame.len(), expected);
-                    assert_eq!(Frame::parse(&frame), Some(Frame::Quality(probe)));
-                    assert_eq!(Frame::Quality(probe).ends(), Ends { src: probe.src, dst: probe.dst });
-                    assert_eq!(Frame::parse(&frame[..expected - 1]), None);
-                    frame.push(0);
-                    assert_eq!(Frame::parse(&frame), None);
-                    frame.resize(if expected == 1200 { 91 } else { 1200 }, 0);
-                    assert_eq!(Frame::parse(&frame), None, "大小包不能互换");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn quality_probes_reject_out_of_range_fields() {
-        let request = quality_request();
-        for (offset, byte) in [(0, KIND_TEST_PING), (4, 0), (8, 0), (17, 64), (17, 255), (18, 2), (26, 1)] {
-            let mut bad = request.to_bytes();
-            bad[offset] = byte;
-            assert_eq!(QualityProbe::parse(&bad), None, "位置 {offset}，字节 {byte}");
-        }
-        for bit in 60..64 {
-            let reply = QualityProbe { received: Some(1 << bit), ..request };
-            assert_eq!(Frame::parse(&reply.to_bytes()), None);
-        }
     }
 
     fn test_ping(path: Option<RelayPath>) -> TestPing {

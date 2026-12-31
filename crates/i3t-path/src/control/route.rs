@@ -19,6 +19,7 @@ use super::{PeerState, RelayEntry};
 use crate::SessionLeg;
 use crate::cost::Segment;
 use crate::diag::HopSource;
+use crate::identity::{Key, LinkId, Uplink};
 use crate::matrix::Matrix;
 use crate::relays::Leg;
 use crate::routing::{self, Candidate, Destination, DirectLink, Entry, Graph, PathId, Why};
@@ -106,6 +107,12 @@ pub(super) struct View<'a> {
     pub(super) allow_direct: bool,
     pub(super) allow_relay: bool,
     pub(super) max_hops: usize,
+    /// 本节点现在的选路模式。
+    pub(super) mode: RoutingMode,
+    pub(super) uplink: Uplink,
+    /// 入口会话、骨干、relay 的状态、netmap、上联网络变过几次，和现在是第几个评估窗口。候选过没过时看它们。
+    pub(super) topology: u64,
+    pub(super) window: u64,
     pub(super) now: Instant,
 }
 
@@ -162,9 +169,10 @@ impl View<'_> {
 
     /// 没有挂靠报告时主动采样。回切直连后继续测曾经用过的本机会话，避免实测过期后又按旧报告比价。
     pub(super) fn needs_local_probe(&self, id: NodeId, peer: &PeerState) -> bool {
-        let comparing = self.allow_direct && peer.direct.active().is_some() && peer.paths.local.measured().last_answer().is_some();
-        (comparing || !peer.attached.iter().any(|a| a.relay == self.shared.me))
-            && peer.paths.local.session().is_some_and(|session| self.shared_tcp(id, session.leg).is_none())
+        let Some(key) = self.local_key(id, peer) else { return false };
+        let LinkId::Local(session) = key.link else { return false };
+        let comparing = self.allow_direct && peer.direct.active().is_some() && peer.local.measured(key, peer.direct.link()).is_some();
+        (comparing || !peer.attached.iter().any(|a| a.relay == self.shared.me)) && self.shared_tcp(id, session.leg).is_none()
     }
 
     /// 骨干连接双向复用时，双方会话走的确实是同一条 TCP。即使 TCP 还没拆，已切到 UDP 的保活也不能借来比价。
@@ -179,16 +187,19 @@ impl View<'_> {
         Some((link.quality(self.now)?.segment(), link.last_answer()?))
     }
 
+    /// 对端此刻在本节点 relay 上的会话的身份。
+    pub(super) fn local_key(&self, id: NodeId, peer: &PeerState) -> Option<Key> {
+        self.identity(id, peer, PathId::Relays(RelayPath::new(&[self.shared.me]).ok()?))
+    }
+
     fn measured_local_leg(&self, id: NodeId, peer: &PeerState) -> Option<(Segment, Instant)> {
-        let theirs = self.shared.local_relay.get()?.session_id(id)?;
+        let key = self.local_key(id, peer)?;
+        let LinkId::Local(theirs) = key.link else { return None };
         if let Some(sample) = self.shared_tcp(id, theirs.leg) {
             return Some(sample);
         }
-        if Some(theirs) != peer.paths.local.session() {
-            return None;
-        }
         // 对端沿自己的路回答。这个值包含实际回程，不能用它推算单向损耗。
-        let measured = peer.paths.local.measured();
+        let measured = peer.local.measured(key, peer.direct.link())?;
         let quality = if theirs.leg == SessionLeg::Udp { measured.quality(self.now) } else { measured.over_tcp(self.now) }?;
         Some((quality.segment(), measured.last_answer()?))
     }
@@ -224,6 +235,11 @@ impl View<'_> {
             Some(Leg::Tcp) => self.legs.contains_key(&relay),
             None => false,
         }
+    }
+
+    /// 这条路刚测过、没有通过，还在退避。
+    pub(super) fn cooling(&self, id: NodeId, peer: &PeerState, path: PathId) -> bool {
+        self.identity(id, peer, path).is_some_and(|key| peer.ledger.cooling(key, self.now))
     }
 
     /// 自动模式建路或故障时的选择：直连可用就走直连；否则经一个 relay，按 [`relay_candidates`] 的顺序取第一个现在能用的。
@@ -341,8 +357,7 @@ impl View<'_> {
         let doubtful = |candidate: &Candidate| match candidate.path {
             PathId::Direct(_) => false,
             PathId::Relays(path) => {
-                peer.probe.held_path(candidate.path, self.now, || self.route_key(id, peer, candidate.path))
-                    || peer.unattached.iter().any(|(relay, _)| *relay == path.last())
+                self.is_suspended(id, peer, candidate.path) || peer.unattached.iter().any(|(relay, _)| *relay == path.last())
             }
         };
         if found.iter().any(|candidate| !doubtful(candidate)) {
@@ -380,6 +395,22 @@ impl View<'_> {
         Some(self.binding(id, peer, path)?.key())
     }
 
+    /// 这条路此刻的证据身份。现在走不通时没有。
+    pub(super) fn identity(&self, id: NodeId, peer: &PeerState, path: PathId) -> Option<Key> {
+        let link = match self.binding(id, peer, path)? {
+            Binding::Direct(_) => peer.direct.link()?,
+            Binding::Local(_) => LinkId::Local(self.shared.local_relay.get()?.session_id(id)?),
+            Binding::Udp { conn, .. } => LinkId::Remote(conn),
+            Binding::Tcp { leg, .. } => LinkId::Remote(leg.conn),
+        };
+        Some(Key { path, link, uplink: self.uplink })
+    }
+
+    /// 最近连续没有回答，暂时不选。
+    pub(super) fn is_suspended(&self, id: NodeId, peer: &PeerState, path: PathId) -> bool {
+        self.identity(id, peer, path).is_some_and(|key| peer.ledger.suspended(key, self.now))
+    }
+
     /// 将逻辑路径解析为收发路径使用的转发条目。若当前不可达（直连未验证或到首个 relay 无会话）则返回 `None`。
     pub(super) fn resolve(&self, id: NodeId, peer: &PeerState, path: PathId) -> Option<(RouteKey, Hop)> {
         let binding = self.binding(id, peer, path)?;
@@ -402,7 +433,9 @@ impl View<'_> {
 
     /// 现在选定的路是不是还能走。不能走了要立刻重新选，不等评估窗口。
     pub(super) fn alive(&self, id: NodeId, peer: &PeerState, path: PathId) -> bool {
-        let Some(route) = self.route_key(id, peer, path) else { return false };
+        if self.route_key(id, peer, path).is_none() || self.is_suspended(id, peer, path) {
+            return false;
+        }
         let PathId::Relays(path) = path else { return true };
         let relays = path.as_slice();
         let last = path.last();
@@ -413,7 +446,6 @@ impl View<'_> {
             && relays
                 .windows(2)
                 .all(|pair| !self.is_broken(pair[0], pair[1]) && self.matrix.links_from(pair[0], self.now).any(|(to, _)| to == pair[1]))
-            && !peer.probe.suspended(route, self.now)
             && !peer.unattached.iter().any(|(relay, _)| *relay == path.last())
     }
 }
@@ -558,7 +590,7 @@ pub(super) fn explain(
             },
         ),
         Why::AutoReliable { direct_lost, relay_lost } => {
-            let probes = u32::from(i3t_proto::probe::QualityProbe::SAMPLES);
+            let probes = u32::from(i3t_proto::probe::ROUND_SAMPLES);
             Reason::new(
                 format!("自动选路：{probes} 个去程探测中，直连丢失 {direct_lost} 个，中继丢失 {relay_lost} 个，切换到{to}"),
                 RouteCause::AutoReliable { previous: from.to_route(), direct_lost, relay_lost, probes },
@@ -881,14 +913,20 @@ mod tests {
             slot: PeerSlot::new(node(2)),
             route: RouteKey::None,
             doubt: true,
-            paths: crate::control::registry::Registry::new(),
+            paths: Default::default(),
+            ledger: Default::default(),
+            pacer: Default::default(),
+            health: Default::default(),
+            local: crate::control::local::LocalSampler::new(),
+            verifier: Default::default(),
+            receiver: crate::control::round::Receiver::new(Instant::now()),
+            quality_probes: false,
+            replied: None,
             stranger_budget: crate::budget::Budget::new(1.0, 1.0, Instant::now()),
             hint: None,
             unattached: Vec::new(),
-            probe: Default::default(),
+            refusals: 0,
             selector: Selector::default(),
-            standby: Default::default(),
-            quality: super::super::quality::Review::new(Instant::now()),
             reason: Reason::no_route_yet(),
             switched: None,
             first_route: None,

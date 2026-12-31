@@ -688,7 +688,7 @@ impl Paths {
                     return Verdict::Drop;
                 }
                 match frame {
-                    probe::Frame::Ping(_) | probe::Frame::Pong(_) | probe::Frame::Quality(_) => Verdict::Control(Inbound::Probe(frame)),
+                    probe::Frame::Ping(_) | probe::Frame::Pong(_) | probe::Frame::Round(_) => Verdict::Control(Inbound::Probe(frame)),
                     probe::Frame::TestPing(TestPing { test, .. }) | probe::Frame::TestPong(TestPong { test, .. })
                         if self.shared.expects_test(test, src) =>
                     {
@@ -714,7 +714,7 @@ impl Paths {
     /// 测试探测只有属于一个打开着的、和 `peer` 之间的测试时才交，帧里写的来源也要就是 `peer`。
     fn relayed_probe(&self, peer: NodeId, frame: probe::Frame) -> Option<Inbound> {
         match frame {
-            probe::Frame::Ping(_) | probe::Frame::Pong(_) | probe::Frame::Quality(_) => {
+            probe::Frame::Ping(_) | probe::Frame::Pong(_) | probe::Frame::Round(_) => {
                 (frame.ends().src == peer && frame.ends().dst == self.shared.me).then_some(Inbound::PathProbe { peer, frame })
             }
             probe::Frame::TestPing(TestPing { test, src, .. }) | probe::Frame::TestPong(TestPong { test, src, .. }) => {

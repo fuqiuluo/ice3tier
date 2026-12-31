@@ -28,11 +28,11 @@ async fn a_silent_local_relay_cannot_trap_traffic_after_a_reliability_switch() {
                 }
             }
             ctrl.update_routes(sent, tick % 100 == 0);
-            let peer = &ctrl.peers[&id];
+            let peer = &harness.control.peers[&id];
             if peer.route != local {
                 assert_eq!(peer.route, RouteKey::Direct(socket.addr()));
                 assert_eq!(probes, MAX_TIMEOUTS);
-                assert!(peer.probe.suspended(local, sent));
+                assert!(suspended(&harness, local, sent));
                 assert!(matches!(peer.reason.cause, RouteCause::Failover { hint: RouteHint::PathProbeSilent, .. }));
                 back = Some(sent);
                 break;
@@ -41,8 +41,8 @@ async fn a_silent_local_relay_cannot_trap_traffic_after_a_reliability_switch() {
                 let peer = &harness.control.peers[&id];
                 probes += 1;
                 // 本机会话上的同一个 PING 同时检查转发能力并提供 RTT。
-                assert_eq!(peer.paths.local.expected_size(&ping.nonce), Some(ping.size));
-                assert_eq!(peer.probe.pending, Some((ping.nonce, sent)));
+                assert_eq!(peer.local.expected_size(&ping.nonce), Some(ping.size));
+                assert_eq!(peer.health.expected_size(&ping.nonce), Some(ping.size));
                 if probes > lost {
                     let pong = harness.signed_pong(id, ping.nonce, addr("0.0.0.0:0"), ping.size);
                     harness.control.on_path_pong(id, &pong, sent + 45 * MS);
@@ -71,13 +71,13 @@ async fn a_silent_last_route_keeps_probing_until_forwarding_resumes() {
         assert_eq!(peer.route, local);
         let pings = probes_sent(&relay);
         let [ping] = pings.as_slice() else { panic!("应只有一份保活") };
-        if peer.probe.suspended(local, sent) {
+        if suspended(&harness, local, sent) {
             assert!(peer.doubt, "仍在暂停期，不能当作已恢复并补发暂存包");
             let pong = harness.signed_pong(id, ping.nonce, addr("0.0.0.0:0"), ping.size);
             harness.control.on_path_pong(id, &pong, sent + 40 * MS);
             harness.control.update_routes(sent + 40 * MS, false);
             let peer = &harness.control.peers[&id];
-            assert!(!peer.probe.suspended(local, sent + 40 * MS));
+            assert!(!suspended(&harness, local, sent + 40 * MS));
             assert!(!peer.doubt);
             assert_eq!(peer.hint, None);
             return;
@@ -106,9 +106,9 @@ async fn a_signed_reply_on_a_different_return_path_only_confirms_forwarding() {
         let pong = harness.signed_pong(id, ping.nonce, addr("0.0.0.0:0"), ping.size);
         harness.control.on_pong(addr("203.0.113.2:20330"), &pong, sent + 40 * MS);
         let peer = &harness.control.peers[&id];
-        assert_eq!(peer.probe.pending, None);
-        assert!(!peer.probe.suspended(peer.route, sent));
-        assert!(peer.paths.local.measured().last_answer().is_none());
+        assert_eq!(peer.health.expected_size(&ping.nonce), None);
+        assert!(!suspended(&harness, peer.route, sent));
+        assert!(peer.local.measured(peer.local.key().unwrap(), peer.direct.link()).is_none());
         assert!(peer.direct.active().is_none());
     }
 }
@@ -125,24 +125,24 @@ async fn persistent_failure_of_the_only_relay_does_not_rebuild_candidates_every_
         harness.control.update_routes(start, true);
         let local = harness.control.peers[&id].route;
         assert!(matches!(local, RouteKey::Relay { via: Via::Local, .. }));
-        let mut suspended = false;
+        let mut silent = false;
         for window in 1..=6 {
-            let before = harness.control.peers[&id].paths.refreshes;
+            let before = harness.control.peers[&id].paths.generation();
             for tick in 1..=100 {
                 let now = start + (window - 1) * EVAL_WINDOW + tick * TICK;
                 harness.control.update_routes(now, tick == 100);
                 let _ = probes_sent(&relay);
                 let peer = &harness.control.peers[&id];
                 assert_eq!(peer.route, local);
-                if !suspended && peer.probe.suspended(local, now) {
-                    assert_eq!(peer.paths.refreshes, before + 1, "首次失效应立即重新枚举");
-                    suspended = true;
+                if !silent && suspended(&harness, local, now) {
+                    assert_eq!(peer.paths.generation(), before + 1, "首次失效应立即重新枚举");
+                    silent = true;
                 }
             }
             if matches!(window, 2 | 5 | 6) {
-                assert_eq!(harness.control.peers[&id].paths.refreshes, before + 1, "{mode:?} 第 {window} 窗只需枚举一次");
+                assert_eq!(harness.control.peers[&id].paths.generation(), before + 1, "{mode:?} 第 {window} 窗只需枚举一次");
             }
         }
-        assert!(suspended);
+        assert!(silent);
     }
 }

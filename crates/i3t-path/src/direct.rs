@@ -34,6 +34,7 @@ use i3t_underlay::ifaddr;
 
 use crate::budget::Budget;
 use crate::estimate::{Estimate, Quality, Train};
+use crate::identity::LinkId;
 use crate::report::{DirectFailureCause, DirectKind, DirectState, DirectStatus};
 use crate::timing::{MAX_TIMEOUTS, PROBE_INTERVAL, PUNCH_ATTEMPT, PUNCH_BACKOFF, PUNCH_IDLE_RETRY, PUNCH_VOLLEYS, Rtt, SILENCE};
 use crate::vnet::Guard;
@@ -201,10 +202,16 @@ struct Pending {
 #[derive(Debug)]
 struct Active {
     addr: SocketAddr,
+    /// 第几次验证。
+    link: LinkId,
     rtt: Rtt,
     /// 最近一次得到回答。
     confirmed: Instant,
+    /// 换网之后有没有回答过，最近一次是什么时候。换网前的回答说明不了现在的网络。
+    answered: Option<Instant>,
     last_probe: Instant,
+    /// 不等间隔，下次推进就发保活。
+    ask_now: bool,
     /// 本轮保活及重试的随机数和发送时刻，最多 MAX_TIMEOUTS 个。任一应答匹配即结束整轮。
     awaiting: Vec<(Nonce, Instant)>,
     /// 同一轮保活始终使用同一种大小。
@@ -219,14 +226,17 @@ struct Active {
 }
 
 impl Active {
-    fn new(addr: SocketAddr, sample: Duration, punched: bool, now: Instant) -> Self {
+    fn new(addr: SocketAddr, link: LinkId, sample: Duration, punched: bool, now: Instant) -> Self {
         let mut estimate = Estimate::new();
         estimate.sample(sample, now);
         Self {
             addr,
+            link,
             rtt: Rtt::new(sample),
             confirmed: now,
+            answered: Some(now),
             last_probe: now,
+            ask_now: false,
             awaiting: Vec::with_capacity(usize::from(MAX_TIMEOUTS)),
             ping_size: Size::Large,
             estimate,
@@ -266,6 +276,8 @@ pub(crate) struct DirectPath {
     candidates: Vec<Candidate>,
     pending: VecDeque<Pending>,
     active: Option<Active>,
+    /// 已经用到第几个编号（[`LinkId::Direct`]）。
+    links: u64,
     punch: Punch,
     last_request: Option<Instant>,
     /// 最近一次从对端收到打洞信令。
@@ -293,6 +305,7 @@ impl DirectPath {
             candidates: Vec::new(),
             pending: VecDeque::new(),
             active: None,
+            links: 0,
             punch: Punch::Idle,
             last_request: None,
             signalled: None,
@@ -339,9 +352,31 @@ impl DirectPath {
         self.active.as_ref().and_then(|active| active.estimate.quality(now))
     }
 
-    /// 当前地址验证通过或收到保活应答的最近时刻。探测包列只更新质量，不替保活续期。
+    /// 当前地址验证通过或收到保活应答的最近时刻。探测包列只更新质量，不替保活续期。换网后还没有回答过时没有。
     pub(crate) fn last_answer(&self) -> Option<Instant> {
-        self.active.as_ref().map(|active| active.confirmed)
+        self.active.as_ref().and_then(|active| active.answered)
+    }
+
+    /// 在用的直连是第几次验证的。同一个地址断开后重新验证、换网之后都是新的编号，以前的测量不再算它的。
+    pub(crate) fn link(&self) -> Option<LinkId> {
+        self.active.as_ref().map(|active| active.link)
+    }
+
+    fn next_link(&mut self) -> LinkId {
+        self.links += 1;
+        LinkId::Direct(self.links)
+    }
+
+    /// 本节点换网了：在用的地址照常用，但延迟和丢包从头测，并且马上问一次它还通不通。
+    pub(crate) fn uplink_changed(&mut self) {
+        let link = self.next_link();
+        let Some(active) = &mut self.active else { return };
+        active.link = link;
+        active.answered = None;
+        active.awaiting.clear();
+        active.estimate = Estimate::new();
+        active.train = Train::new();
+        active.ask_now = true;
     }
 
     /// 丢包率的样本够不够。地址每次验证通过后统计都从头开始，样本不够时没看到丢包不等于没有丢包。
@@ -607,6 +642,7 @@ impl DirectPath {
             active.rtt.update(sample);
             active.estimate.sample(sample, now);
             active.confirmed = now;
+            active.answered = Some(now);
             active.awaiting.clear();
             active.ping_size = size.alternate();
             if let Some(candidate) = self.candidate_mut(from) {
@@ -652,7 +688,8 @@ impl DirectPath {
                     candidate.addr == from && candidate.unsolicited.is_some_and(|at| now.saturating_duration_since(at) < PENDING_TTL)
                 });
                 self.pending.retain(|pending| pending.addr != from);
-                self.active = Some(Active::new(from, sample, answered.coordinated && !unsolicited, now));
+                let link = self.next_link();
+                self.active = Some(Active::new(from, link, sample, answered.coordinated && !unsolicited, now));
                 self.punch = Punch::Idle;
                 self.failure = None;
                 Some(Change::Up { addr: from })
@@ -702,12 +739,13 @@ impl DirectPath {
                 // 超时之后不等下一个探测间隔，立刻再问。
                 true
             }
-            None => since_probe >= PROBE_INTERVAL || (policy.silent && since_probe >= SILENCE),
+            None => active.ask_now || since_probe >= PROBE_INTERVAL || (policy.silent && since_probe >= SILENCE),
         };
         if due {
             let nonce = i3t_underlay::random_bytes();
             active.awaiting.push((nonce, now));
             active.last_probe = now;
+            active.ask_now = false;
             step.actions.push(Action::Ping { to: active.addr, nonce, size: active.ping_size });
         } else if let Some((nonce, size)) = active.train.poll(now, policy.train, active.rtt.probe_timeout(), &mut active.estimate) {
             step.actions.push(Action::Ping { to: active.addr, nonce, size });
