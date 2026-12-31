@@ -11,7 +11,6 @@ use i3t_proto::{NodeId, probe::QualityProbe};
 
 use super::route::{RouteKey, Via, View};
 use super::scheduler::Scheduler;
-use super::topology::probe_target;
 use super::{Control, LOCAL_PROBE_APART, PeerState};
 use crate::budget::Budget;
 use crate::routing::{Candidate, PathId, PathQuality, Why};
@@ -117,7 +116,7 @@ enum Check {
 }
 
 /// 两类复测的准入条件不同，各自轮转。先试完仍有资格且本轮未失败的候选，
-/// 再从头按代价和 AS 重叠度选择。换轮不清除退避。
+/// 再从头按代价选择。换轮不清除退避。
 fn rotate<T>(peer: &mut PeerState, check: Check, pick: impl Fn(&PeerState) -> Option<T>) -> Option<T> {
     let choice = pick(peer);
     let tried = &mut peer.quality.tried;
@@ -127,6 +126,12 @@ fn rotate<T>(peer: &mut PeerState, check: Check, pick: impl Fn(&PeerState) -> Op
     let before = tried.len();
     tried.retain(|&(kind, _)| kind != check);
     if tried.len() == before { None } else { pick(peer) }
+}
+
+/// 正在复核的候选只要还合格就继续测它，否则取代价最低的合格候选。候选已按代价排好序。
+fn pick_target(candidates: &[Candidate], preferred: Option<PathId>, eligible: impl Fn(&Candidate) -> bool) -> Option<&Candidate> {
+    let kept = preferred.and_then(|path| candidates.iter().find(|c| c.path == path && eligible(c)));
+    kept.or_else(|| candidates.iter().find(|c| eligible(c)))
 }
 
 pub(super) struct Review {
@@ -517,7 +522,7 @@ impl View<'_> {
         let preferred = current.filter(|p| matches!(p, PathId::Relays(_)));
         rotate(peer, Check::Paired, |peer| {
             let direct = peer.paths.candidates.iter().find(|c| c.path == PathId::Direct(addr))?;
-            self.rank_probes(id, peer, &peer.paths.candidates, preferred, current, |c| {
+            self.probe_target(id, peer, &peer.paths.candidates, preferred, |c| {
                 let recovery = peer.quality.recovering && Some(c.path) == current;
                 matches!(c.path, PathId::Relays(_))
                     && c.settled
@@ -567,30 +572,22 @@ impl View<'_> {
         {
             peer.quality.defer(Check::Ordinary, route, self.now, overload);
         }
-        let degraded = current.filter(|_| overload);
         rotate(peer, Check::Ordinary, |peer| {
-            self.rank_probes(id, peer, &peer.paths.candidates[..end], preferred.and_then(RouteKey::path), degraded, |c| {
+            self.probe_target(id, peer, &peer.paths.candidates[..end], preferred.and_then(RouteKey::path), |c| {
                 eligible(peer, c) && self.untried(id, peer, c.path, Check::Ordinary)
             })
         })
     }
 
-    fn rank_probes(
+    fn probe_target(
         &self,
         id: NodeId,
         peer: &PeerState,
         candidates: &[Candidate],
         preferred: Option<PathId>,
-        degraded: Option<PathId>,
         eligible: impl Fn(&Candidate) -> bool,
     ) -> Option<(RouteKey, Hop)> {
-        let observations = degraded.map(|_| self.shared.as_paths.snapshot());
-        let relay = probe_target(candidates, preferred, degraded, eligible, |p| {
-            let snapshot = observations.as_ref()?;
-            let first = snapshot.path(self.next_hop_ip(id, p)?, self.origins, self.now)?;
-            Some(snapshot.evidence(first, p, self.shared.me, id, self.version, self.now))
-        })?;
-        self.resolve(id, peer, relay.path)
+        self.resolve(id, peer, pick_target(candidates, preferred, eligible)?.path)
     }
 
     fn send_pair(&self, id: NodeId, review: &mut Review, key: &NodeKey, scheduler: &mut Scheduler, addr: SocketAddr, hop: &Hop) {

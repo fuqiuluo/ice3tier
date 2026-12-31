@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -96,8 +96,6 @@ impl Binding<'_> {
 
 /// 选路时看到的、这一刻的全部状态。
 pub(super) struct View<'a> {
-    pub(super) version: u64,
-    pub(super) origins: Option<&'a crate::origins::Origins>,
     pub(super) shared: &'a Arc<Shared>,
     pub(super) relays: &'a HashMap<NodeId, RelayEntry>,
     pub(super) legs: &'a HashMap<NodeId, TcpLegHandle>,
@@ -112,16 +110,6 @@ pub(super) struct View<'a> {
 }
 
 impl View<'_> {
-    /// 本地能直接观察的下一跳。无法据此推断后续骨干或对端的回程。
-    pub(super) fn next_hop_ip(&self, peer: NodeId, path: PathId) -> Option<IpAddr> {
-        let addr = match path {
-            PathId::Direct(addr) => addr,
-            PathId::Relays(chain) if chain.first() == self.shared.me => return self.shared.local_relay.get()?.session_ip(peer),
-            PathId::Relays(chain) => self.relays.get(&chain.first())?.link.remote_addr()?,
-        };
-        Some(addr.ip())
-    }
-
     /// 这个 relay 通知过自己不是正常服务的状态。
     fn avoided(&self, relay: NodeId) -> bool {
         self.relays.get(&relay).is_some_and(|entry| entry.state != RelayState::Serving)

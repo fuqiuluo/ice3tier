@@ -50,6 +50,7 @@ use ipnet::Ipv4Net;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use self::route::{Reason, RouteKey, Via, View, explain, relay_in_use};
+use crate::RouteChange;
 use crate::backbone::{Accepted, Gate};
 use crate::budget::Budget;
 use crate::diag::{
@@ -63,7 +64,6 @@ use crate::table::{self, Hop, PeerSlot, RelaySlot, Shared, Table};
 use crate::tcp::{self, TcpEvent, TcpLegHandle};
 use crate::timing::{EVAL_WINDOW, PEER_ACTIVE, TICK};
 use crate::vnet::{Guard, is_own_virtual_ip};
-use crate::{Origins, RouteChange};
 
 mod active;
 mod backbone;
@@ -77,7 +77,6 @@ mod scheduler;
 mod selection;
 mod standby;
 mod status;
-mod topology;
 
 /// 多久重新看一次本机的网卡地址。
 const LOCAL_ADDRESS_REFRESH: Duration = Duration::from_secs(5);
@@ -195,13 +194,12 @@ pub(crate) enum Inbound {
     },
 }
 
-/// 控制任务的事件队列和最新的本地 BGP 前缀表。
+/// 控制任务的事件队列。
 #[derive(Debug)]
 pub(crate) struct Queues {
     pub(crate) ctrl: mpsc::Receiver<Ctrl>,
     pub(crate) from_relays: mpsc::Receiver<Ctrl>,
     pub(crate) from_peers: mpsc::Receiver<Ctrl>,
-    pub(crate) origins: watch::Receiver<Option<Arc<Origins>>>,
 }
 
 struct PeerState {
@@ -301,7 +299,6 @@ impl RowGate {
 }
 
 pub(crate) struct Control {
-    origins: Option<Arc<Origins>>,
     shared: Arc<Shared>,
     key: Arc<NodeKey>,
     netmap: Arc<Netmap>,
@@ -355,7 +352,6 @@ pub(crate) struct Control {
     row_gates: HashMap<NodeId, RowGate>,
     next_conn: u64,
     status_refreshed: Option<Instant>,
-    as_window: status::RequestWindow,
     /// 手上的骨干矩阵。
     matrix: Matrix,
     /// relay 报告不可达的骨干链路（前驱至后继节点）及其回避截止时刻；两个节点 ID 相同表示该 relay 拒绝转发任何多级路径。
@@ -468,8 +464,6 @@ impl Control {
             row_gates: HashMap::new(),
             next_conn: 1,
             status_refreshed: None,
-            as_window: Default::default(),
-            origins: None,
             matrix: Matrix::default(),
             broken: Vec::new(),
             topology_changed: false,
@@ -489,13 +483,10 @@ impl Control {
     }
 
     pub(crate) async fn run(mut self, queues: Queues, mut netmap: watch::Receiver<Arc<Netmap>>) {
-        let Queues { mut ctrl, mut from_relays, mut from_peers, mut origins } = queues;
+        let Queues { mut ctrl, mut from_relays, mut from_peers } = queues;
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut netmap_open = true;
-        // 前缀表可能有上百万条，解析不能阻塞收发、会话建立或首次选路。
-        let mut loading =
-            std::env::var_os("I3T_BGP_ROUTES").filter(|file| !file.is_empty()).map(|_| tokio::task::spawn_blocking(Origins::from_env));
         loop {
             // 探测包列的间隔比定时器细：有列在发的时候按它们自己的时刻醒，只推进它们。
             let train_wake = self.trains.iter().map(TrainRun::wake_at).min();
@@ -543,23 +534,8 @@ impl Control {
                 }
                 self.handle(message, now);
             }
-            // 每批只取最新的一份，随这一轮选路一起发布。主动替换或清除后，忽略还没读完的启动文件。
-            if origins.has_changed().unwrap_or(false) {
-                loading = None;
-                let latest = origins.borrow_and_update().clone();
-                self.replace_origins(latest);
-            } else if loading.as_ref().is_some_and(tokio::task::JoinHandle::is_finished)
-                && let Some(task) = loading.take()
-            {
-                self.replace_origins(task.await.unwrap_or_default().map(Arc::new));
-            }
             self.poll(Instant::now());
         }
-    }
-
-    fn replace_origins(&mut self, table: Option<Arc<Origins>>) {
-        self.origins = table;
-        self.status_refreshed = None;
     }
 
     fn handle(&mut self, message: Ctrl, now: Instant) {
@@ -575,9 +551,7 @@ impl Control {
             Ctrl::Frame { from, frame: Inbound::Probe(probe::Frame::Ping(ping)) } => self.on_ping(from, &ping, now),
             Ctrl::Frame { from, frame: Inbound::Probe(probe::Frame::Pong(pong)) } => self.on_pong(from, &pong, now),
             Ctrl::Frame { from, frame: Inbound::AddrReply(reply) } => {
-                let previous = self.addr_query.observations(now).find(|o| o.observer == from).map(|o| o.observed);
                 if let Some(observation) = self.addr_query.handle_reply(from, &reply, now) {
-                    self.shared.as_paths.observe_egress(previous, Some(observation.observed));
                     tracing::debug!(observer = %from, observed = %observation.observed, "已收到地址查询应答");
                 }
             }
@@ -875,10 +849,6 @@ impl Control {
             self.local_checked = off_vnet(&sampled, self.vnet_address());
             let local = outside_overlay(sampled, &self.netmap);
             if local != self.local_candidates {
-                // 网卡地址已按 IP 排序。仅本地端口或 NAT 映射端口变化不影响 AS 路径。
-                if self.local_refreshed.is_some() && local.iter().map(SocketAddr::ip).ne(self.local_candidates.iter().map(SocketAddr::ip)) {
-                    self.shared.as_paths.clear();
-                }
                 // 本机接口地址变更通常意味着网络环境切换：网关可能变更，需重新申请端口映射。首次采集地址不视为变更。
                 if let (Some(mapper), true) = (&self.portmap, self.local_refreshed.is_some()) {
                     mapper.network_changed();
@@ -944,8 +914,6 @@ impl Control {
         let entries = self.entries(now);
         let Self { shared, key, relays, legs, peers, matrix, broken, allow_direct, allow_relay, mode, max_hops, scheduler, .. } = self;
         let view = View {
-            version: self.netmap.version,
-            origins: self.origins.as_deref(),
             shared,
             relays,
             legs,
@@ -1316,65 +1284,6 @@ mod tests {
         });
         let ids: Vec<u32> = eager_direct(&picky, EAGER_DIRECT_PEERS).iter().map(|id| id.get()).collect();
         assert_eq!(ids, [5]);
-    }
-
-    #[tokio::test]
-    async fn replacing_or_clearing_origins_refreshes_the_selected_route_without_switching_it() {
-        use crate::direct::Action;
-
-        let mut control = Harness::new(&[(2, &[])]).control;
-        let peer = node(2);
-        let now = Instant::now();
-        let endpoint = addr("[::ffff:8.8.8.8]:20330");
-        let direct = RouteKey::Direct(endpoint);
-        let local = RouteKey::Relay { path: RelayPath::new(&[node(ME)]).unwrap(), via: Via::Local };
-        let disconnected = RouteKey::Relay { path: RelayPath::new(&[node(3)]).unwrap(), via: Via::Udp(1) };
-        for route in [RouteKey::None, local, disconnected, direct] {
-            control.peers.get_mut(&peer).unwrap().route = route;
-            control.publish_status(now);
-            let status = control.shared.status.lock().unwrap();
-            assert!(!status.needs_origins);
-            assert!(status.reports[0].next_hop_ip.is_none());
-        }
-
-        // 只在内存里模拟小包和大包的往返。仅有候选地址，或已验证但尚未选用，均不参与诊断。
-        let verify = |control: &mut Control, addr, start| {
-            let link = &mut control.peers.get_mut(&peer).unwrap().direct;
-            let Some(Action::Ping { nonce, .. }) = link.on_ping(addr, probe::Size::Small, start) else { panic!("应发起验证") };
-            let Some(Action::Ping { nonce, .. }) = link.on_small_pong(addr, &nonce, start + MS) else { panic!("应验证大包") };
-            let up = start + 2 * MS;
-            link.on_large_pong(addr, &nonce, up).unwrap();
-            up
-        };
-        let now = verify(&mut control, endpoint, now);
-        control.peers.get_mut(&peer).unwrap().route = RouteKey::None;
-        assert!(control.report(peer, &control.peers[&peer], now).next_hop_ip.is_none());
-        control.update_routes(now, true);
-        assert_eq!(control.peers[&peer].route, direct);
-        let evaluated = control.evaluated;
-        for (routes, asn) in [(Some("8.8.8.0/24 15169"), Some(15169)), (Some("8.0.0.0/8 42"), Some(42)), (None, None)] {
-            control.replace_origins(routes.map(|data| Arc::new(Origins::parse(data.as_bytes()).unwrap())));
-            assert!(control.status_refreshed.is_none());
-            assert_eq!(control.evaluated, evaluated);
-            control.publish_status(now);
-            let status = control.shared.status.lock().unwrap();
-            assert!(status.needs_origins);
-            assert_eq!(status.reports[0].route, direct.to_route());
-            let ip = endpoint.ip().to_canonical();
-            assert_eq!(status.reports[0].next_hop_ip, Some(ip));
-            assert!(serde_json::to_value(&status.reports[0]).unwrap().get("next_hop_ip").is_none());
-            assert_eq!(status.reports[0].origin.as_ref().map(|o| o.asn), asn);
-            assert_eq!(status.origins.as_ref().and_then(|table| table.origin_asn(ip)), asn);
-        }
-        let lan = addr("192.168.1.2:20330");
-        let now = verify(&mut control, lan, now);
-        assert!(control.report(peer, &control.peers[&peer], now).next_hop_ip.is_none(), "旧路径已失效");
-        control.update_routes(now, true);
-        assert_eq!(control.peers[&peer].route, RouteKey::Direct(lan));
-        control.publish_status(now);
-        let status = control.shared.status.lock().unwrap();
-        assert!(status.reports[0].next_hop_ip.is_none());
-        assert!(!status.needs_origins);
     }
 
     #[tokio::test]

@@ -26,8 +26,6 @@ impl Control {
     /// 选路时看到的此刻的状态。`entries` 是 [`Control::entries`] 算出来的；只用来把路径落实成收发做法的时候可以是空的。
     pub(super) fn view<'a>(&'a self, entries: &'a [crate::routing::Entry], now: Instant) -> View<'a> {
         View {
-            version: self.netmap.version,
-            origins: self.origins.as_deref(),
             shared: &self.shared,
             relays: &self.relays,
             legs: &self.legs,

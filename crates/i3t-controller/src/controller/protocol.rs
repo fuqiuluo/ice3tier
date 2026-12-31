@@ -8,7 +8,6 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::time::Instant;
 
 use i3t_model::admin::{LogRef, RefKind, action};
 use i3t_model::control::{
@@ -354,9 +353,6 @@ impl Inner {
             live.remote = remote;
             live.port = hello.port;
         }
-        if hello.protocol < i3t_model::control::AS_ROUTES_REVISION {
-            self.switchboard().as_report(id, hello.protocol, None, Instant::now());
-        }
         let refreshed = self.refresh(node.network, seeds, None);
         // 它会不会自己更新可能变了。重算没成也要做：自我介绍已经记下了。
         let rolled = self.roll_out();
@@ -553,9 +549,6 @@ impl Inner {
     }
 
     fn report(&mut self, id: NodeId, mut report: Report) -> Result<(), Error> {
-        if let Some(live) = self.live.get(&id) {
-            self.switchboard().as_report(id, live.protocol, report.as_routes.as_deref(), Instant::now());
-        }
         // 只依赖内存的部分先记下，存储读写失败时也不丢：上报没有确认，节点不会重发；路由表按增量上报，漏掉一份之后
         // 会一直和节点对不上，之后不带变化的上报还会把它显示成最新的。
         if let Some(live) = self.live.get_mut(&id) {

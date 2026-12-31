@@ -50,10 +50,7 @@ ice3tier connects the machines you own into one private network. Every node gets
 
 - Each pair of nodes shares a single end-to-end encrypted QUIC connection. Switching between the relay and a direct path does not break the connections on top of it.
 - Nodes authenticate each other and the controller by their Ed25519 public keys.
-- The controller distributes configuration and routing information. Nodes that are already online keep working while it is down.
-- With a public next hop or a requested public relay leg, the node downloads a prefix table from [bgp.tools](https://bgp.tools/kb/api) about once a day. Address lookups stay local. If the local FRRouting daemon on Linux or a manually supplied table provides an AS_PATH, the node skips traceroute for that address. Otherwise it can send ICMP probes to infer the path.
-- When a direct path shows signs of loss, automatic routing tests relays of similar cost that share fewer ASes with it first. In managed networks the controller shares short-lived ASN sequences for authorized relay legs without including session IPs. If a leg is missing, the node compares first hops and falls back to measured or estimated cost when needed.
-- Set `I3T_TRACEROUTE=0` to disable local ICMP probes for AS discovery, `I3T_AS_SHARE=0` to stop requesting and sharing relay legs, or `I3T_BGP_AUTO=0` to disable both along with automatic prefix downloads and FRRouting queries. These settings apply to the node after restart.
+- The controller only distributes configuration. Nodes that are already online keep working while it is down.
 
 ## Quick start
 

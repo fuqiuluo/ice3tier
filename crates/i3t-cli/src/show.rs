@@ -6,7 +6,6 @@ use std::time::Duration;
 use i3t_lang::table::{Fields, Table};
 use i3t_lang::{Lang, NONE, optional};
 use i3t_model::control::{BindCause, LaneReport, Route, VnetReport, VnetState};
-use i3t_model::local::live::{LocalBgp, Origin, TraceAs};
 use i3t_model::local::{
     DEFAULT_LANE_POOL, Identity, Link, ListenerState, LiveListener, LiveStatus, PingOutcome, PingReport, RelayName, Settings,
 };
@@ -172,7 +171,7 @@ pub fn status(live: &LiveStatus) {
     }
 
     println!("\n{}", t.routes);
-    print_table(&route_table(live));
+    route_table(live);
 }
 
 /// 虚拟网卡的状态，一行：状态本身，装着时加上防火墙规则和收发的计数。
@@ -250,7 +249,7 @@ pub fn routes(live: &LiveStatus) {
         println!("{}", t.no_peers);
         return;
     }
-    print_table(&route_table(live));
+    route_table(live);
 }
 
 /// `i3t ping` 的结果。量到了至少一个往返时返回 `true`。
@@ -305,59 +304,11 @@ fn relay_name(relays: &[RelayName], id: NodeId) -> String {
     relays.iter().find(|relay| relay.id == id.get()).map_or_else(|| format!("#{id}"), |relay| relay.name.clone())
 }
 
-fn as_path(path: &[u32]) -> String {
-    if path.is_empty() {
-        return "AS_PATH []".to_owned();
-    }
-    format!("AS_PATH {}", path.iter().map(u32::to_string).collect::<Vec<_>>().join(" "))
-}
-
-fn next_hop_bgp(origin: &Origin) -> String {
-    let source = if origin.from_bgp_tools { " [bgp.tools]" } else { "" };
-    let label = format!("{} AS{}{source}", origin.prefix, origin.asn);
-    if origin.as_path.is_empty() {
-        return label;
-    }
-    format!("{label} ({})", as_path(&origin.as_path))
-}
-
-fn trace_as(trace: &TraceAs, source_shown: bool, lang: Lang) -> String {
-    let t = &crate::texts::texts_in(lang).ui;
-    let hops = trace.hops.iter().map(|asn| asn.map_or_else(|| "?".to_owned(), |n| format!("AS{n}"))).collect::<Vec<_>>().join(" → ");
-    let status = if !trace.reached {
-        t.trace_unreached
-    } else if hops.is_empty() || trace.hops.contains(&None) {
-        t.trace_incomplete
-    } else {
-        t.trace_reached
-    };
-    let source = if trace.from_bgp_tools && !source_shown { " [bgp.tools]" } else { "" };
-    let path = if hops.is_empty() { "?" } else { &hops };
-    lang.paren(&format!("{path}{source}"), &status(&lang.ago(trace.age_secs)))
-}
-
-fn local_bgp(route: &LocalBgp, lang: Lang) -> String {
-    lang.paren(&format!("{} {}", route.prefix, as_path(&route.as_path)), &lang.ago(route.age_secs))
-}
-
-fn route_table(live: &LiveStatus) -> Table {
+fn route_table(live: &LiveStatus) {
     let (t, lang) = context();
     let codes = lang.codes();
     let name = |id: NodeId| relay_name(&live.relays, id);
-    let show_origin = live.routes.iter().any(|entry| entry.origin.is_some());
-    let show_trace = live.routes.iter().any(|entry| entry.trace_as.is_some());
-    let show_local = live.routes.iter().any(|entry| entry.local_bgp.is_some());
-    let mut header = t.routes_header.to_vec();
-    if show_origin {
-        header.push(t.routes_origin);
-    }
-    if show_trace {
-        header.push(t.routes_trace_as);
-    }
-    if show_local {
-        header.push(t.routes_local_bgp);
-    }
-    let mut table = Table::new(&header).indented(2);
+    let mut table = Table::new(&t.routes_header).indented(2);
     for entry in &live.routes {
         let since = entry.since.as_ref().map_or_else(
             || NONE.to_owned(),
@@ -367,21 +318,16 @@ fn route_table(live: &LiveStatus) -> Table {
             },
         );
         let direct = entry.direct_status.as_ref().map_or_else(|| NONE.to_owned(), codes.direct_status);
-        let mut row =
-            vec![entry.name.clone(), optional(entry.virtual_ip), (codes.route)(&entry.route, &name), optional(entry.rtt_ms), direct, since];
-        if show_origin {
-            row.push(entry.origin.as_ref().map_or_else(|| NONE.to_owned(), next_hop_bgp));
-        }
-        if show_trace {
-            let source_shown = entry.origin.as_ref().is_some_and(|origin| origin.from_bgp_tools);
-            row.push(entry.trace_as.as_ref().map_or_else(|| NONE.to_owned(), |trace| trace_as(trace, source_shown, lang)));
-        }
-        if show_local {
-            row.push(entry.local_bgp.as_ref().map_or_else(|| NONE.to_owned(), |bgp| local_bgp(bgp, lang)));
-        }
-        table.row(row);
+        table.row(vec![
+            entry.name.clone(),
+            optional(entry.virtual_ip),
+            (codes.route)(&entry.route, &name),
+            optional(entry.rtt_ms),
+            direct,
+            since,
+        ]);
     }
-    table
+    print_table(&table);
 }
 
 /// 更新的情况，一短句；节点不能自己更新时说为什么。
@@ -476,67 +422,6 @@ mod tests {
         assert_eq!(lines(&settings), ["exit-control=on", "exit-assigned=unknown", "exit-problem=unsupported"]);
         settings.exit_assigned = Some(ExitAssignment { gateway: NodeId::new(6), mode: ExitMode::Unknown });
         assert_eq!(lines(&settings), ["exit-control=on", "exit-assigned=6 (unknown)", "exit-problem=unsupported"]);
-    }
-
-    #[test]
-    fn only_show_next_hop_bgp_when_known_and_as_path_when_provided() {
-        let (t, _) = context();
-        let mut live: LiveStatus = serde_json::from_value(serde_json::json!({ "routes": [
-            { "peer": 2, "name": "nas", "route": { "via": "relay", "relays": [4, 5] },
-              "origin": { "prefix": "8.8.8.0/24", "asn": 15169, "as_path": [3356, 15169] } },
-            { "peer": 3, "name": "phone", "route": { "via": "none" } }
-        ] }))
-        .unwrap();
-        let shown = route_table(&live).to_string();
-        assert!(shown.contains(t.routes_origin));
-        assert!(!shown.contains(t.routes_trace_as) && !shown.contains(t.routes_local_bgp));
-        assert!(shown.contains("8.8.8.0/24 AS15169 (AS_PATH 3356 15169)"));
-        live.routes[0].origin.as_mut().unwrap().as_path.clear();
-        let prefix_only = route_table(&live).to_string();
-        assert!(prefix_only.contains("8.8.8.0/24 AS15169"));
-        assert!(!prefix_only.contains("AS_PATH"));
-        assert!(!prefix_only.contains("bgp.tools"));
-        live.routes[0].origin.as_mut().unwrap().from_bgp_tools = true;
-        assert!(route_table(&live).to_string().contains("8.8.8.0/24 AS15169 [bgp.tools]"));
-        live.routes[0].origin = None;
-        assert!(!route_table(&live).to_string().contains(t.routes_origin));
-    }
-
-    #[test]
-    fn traces_and_local_bgp_have_independent_columns_sources_and_ages() {
-        let (t, lang) = context();
-        let mut live: LiveStatus = serde_json::from_value(serde_json::json!({ "routes": [
-            { "peer": 2, "name": "nas", "route": { "via": "relay", "relays": [4] },
-              "origin": { "prefix": "8.8.8.0/24", "asn": 15169, "from_bgp_tools": true },
-              "trace_as": { "hops": [64500, null, 64502], "reached": false, "from_bgp_tools": true, "age_secs": 65 },
-              "local_bgp": { "prefix": "8.8.8.0/24", "as_path": [3356, 3356, 15169], "age_secs": 13 } },
-            { "peer": 3, "name": "phone", "route": { "via": "none" } }
-        ] }))
-        .unwrap();
-        let shown = route_table(&live).to_string();
-        assert!(shown.contains(t.routes_origin) && shown.contains("8.8.8.0/24 AS15169 [bgp.tools]"));
-        assert!(shown.contains(t.routes_trace_as) && shown.contains("AS64500 → ? → AS64502"));
-        assert!(shown.contains(&(t.trace_unreached)(&lang.ago(65))));
-        assert!(shown.contains(t.routes_local_bgp) && shown.contains("8.8.8.0/24 AS_PATH 3356 3356 15169"));
-        assert!(shown.contains(&lang.ago(13)));
-        assert_eq!(shown.matches("[bgp.tools]").count(), 1);
-
-        live.routes[0].origin = None;
-        live.routes[0].local_bgp = None;
-        live.routes[0].trace_as.as_mut().unwrap().reached = true;
-        let trace_only = route_table(&live).to_string();
-        assert!(trace_only.contains("AS64500 → ? → AS64502 [bgp.tools]") && trace_only.contains(&(t.trace_incomplete)(&lang.ago(65))));
-        assert!(!trace_only.contains(t.routes_origin) && !trace_only.contains("FRR") && !trace_only.contains("AS_PATH"));
-    }
-
-    #[test]
-    fn a_trace_can_reach_the_destination_or_return_no_visible_hops() {
-        let mut trace = TraceAs { hops: vec![Some(15169)], reached: true, from_bgp_tools: false, age_secs: 25 };
-        assert_eq!(trace_as(&trace, false, Lang::English), "AS15169 (reached 25s ago)");
-        assert_eq!(trace_as(&trace, false, Lang::ZhCn), "AS15169（25 秒前抵达）");
-        trace.hops.clear();
-        trace.reached = false;
-        assert_eq!(trace_as(&trace, false, Lang::English), "? (destination not reached, 25s ago)");
     }
 
     #[test]

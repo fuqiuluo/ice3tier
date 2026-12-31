@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use i3t_model::Netmap;
-use i3t_model::admin::NetworkId;
 use i3t_model::control::{BackboneRow, ExitTestResult, RouteAnswer, Signal, ToNode};
 use i3t_model::update::Version;
 use i3t_proto::NodeId;
@@ -22,8 +21,6 @@ use tokio::sync::mpsc::error::TrySendError;
 
 use super::protocol::Admitted;
 use super::routes::{PendingQuery, Reply};
-
-mod as_routes;
 
 #[derive(Debug, Default)]
 pub(crate) struct Switchboard {
@@ -43,11 +40,9 @@ pub(crate) struct Switchboard {
 #[derive(Debug)]
 struct Line {
     conn: u64,
-    network: NetworkId,
     outbox: mpsc::Sender<ToNode>,
     /// 最近一份放进这条连接的 netmap 里写着的对端。连接刚登记、netmap 还没放进去时是空的。
     peers: BTreeSet<NodeId>,
-    as_routes: as_routes::State,
 }
 
 /// 一个发布里已经取到缓存、核对过的包：平台 → 文件和它的大小。
@@ -88,9 +83,9 @@ pub(crate) enum Answer {
 
 impl Switchboard {
     /// 节点上线：`conn` 是这条连接的序号。之前的连接被顶替，它的发送队列随之关闭；发给它的查询不会再有回答。
-    pub(crate) fn connect(&mut self, node: NodeId, conn: u64, network: NetworkId, outbox: mpsc::Sender<ToNode>) {
+    pub(crate) fn connect(&mut self, node: NodeId, conn: u64, outbox: mpsc::Sender<ToNode>) {
         self.drop_queries(node);
-        self.lines.insert(node, Line { conn, network, outbox, peers: BTreeSet::new(), as_routes: as_routes::State::default() });
+        self.lines.insert(node, Line { conn, outbox, peers: BTreeSet::new() });
     }
 
     /// 节点离线：去掉它的连接，发给它的查询不会再有回答。
@@ -135,11 +130,9 @@ impl Switchboard {
     /// 把一份 netmap 放进节点的发送队列，并记下里面写着的对端：转发信令时，两个节点都收到了写着对方的 netmap 才转。
     pub(crate) fn send_netmap(&mut self, node: NodeId, netmap: Netmap) -> Result<(), Undelivered> {
         let peers = netmap.peers.iter().map(|peer| peer.id).collect();
-        let as_routes = as_routes::State::issued(&netmap);
         self.send(node, ToNode::Snapshot(Box::new(netmap)))?;
         if let Some(line) = self.lines.get_mut(&node) {
             line.peers = peers;
-            line.as_routes = as_routes;
         }
         Ok(())
     }

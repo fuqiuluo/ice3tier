@@ -407,13 +407,6 @@ impl RelayLink {
         self.tcp.as_ref().filter(|tcp| tcp.session.is_up()).map(|_| Leg::Tcp)
     }
 
-    pub(crate) fn remote_addr(&self) -> Option<SocketAddr> {
-        match self.leg()? {
-            Leg::Udp(addr) => Some(addr),
-            Leg::Tcp => self.tcp.as_ref()?.addr,
-        }
-    }
-
     /// 到它的延迟：有会话时是会话上测的。
     pub(crate) fn rtt(&self) -> Option<Rtt> {
         match self.leg()? {

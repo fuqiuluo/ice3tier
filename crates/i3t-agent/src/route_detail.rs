@@ -177,8 +177,6 @@ mod tests {
             peer: id(4),
             mode: RoutingMode::LowestCost,
             route,
-            next_hop_ip: None,
-            origin: None,
             direct,
             relay_leg: None,
             reason: "直连代价最低".to_owned(),
@@ -200,20 +198,6 @@ mod tests {
                 relay_leg: Some(RelayLeg::Udp),
             }],
         }
-    }
-
-    #[test]
-    fn local_bgp_information_stays_out_of_the_controller_report() {
-        let mut path = report(Route::Relay { relays: vec![id(9)] }, None);
-        let before = (kind(&path), detail(&path));
-        path.next_hop_ip = Some("8.8.8.8".parse().unwrap());
-        path.origin = Some(i3t_model::local::live::Origin {
-            prefix: "8.8.8.0/24".parse().unwrap(),
-            asn: 15169,
-            as_path: vec![3356, 15169],
-            from_bgp_tools: false,
-        });
-        assert_eq!((kind(&path), detail(&path)), before);
     }
 
     #[test]
