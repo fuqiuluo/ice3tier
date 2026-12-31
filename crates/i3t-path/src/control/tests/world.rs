@@ -929,7 +929,16 @@ impl World {
                 let fine = self.good.get(&0).is_some_and(|&since| now - since.max(self.odd) >= RECOVERED);
                 assert!(!fine, "{id} 离开了一直完好的直连，改走 {}（{:?}）", peer.route, peer.reason.cause);
             }
-            assert!(enough, "{id} 换到 {}（{:?}）用了过时的证据，两条路只稳定了 {span:?}", peer.route, peer.reason.cause);
+            assert!(
+                enough,
+                "{id} 换到 {}（{:?}）用了过时的证据，两条路只稳定了 {span:?}：旧路 {:?}，新路 {:?}，上联网络 {:?}，成对复测的结果 {:?}",
+                peer.route,
+                peer.reason.cause,
+                since(last.and_then(RouteKey::path)).map(|at| now - at),
+                since(peer.route.path()).map(|at| now - at),
+                now - machine.uplink.1,
+                machine.reported.map(|at| now - at),
+            );
             machine.history.push((now, peer.route, peer.reason.cause.clone()));
             let text = format!("  {id} → {}：{}", peer.route, peer.reason.text);
             machine.known = known;

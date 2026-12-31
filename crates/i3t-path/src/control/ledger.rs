@@ -131,6 +131,11 @@ impl Ledger {
         self.entry(key, now).pair = ProbePair::default();
     }
 
+    /// 凑成一对的大小包里，较早那个应答是什么时候到的。
+    pub(super) fn answered_since(&self, key: Key) -> Option<Instant> {
+        self.records.get(&key)?.pair.since()
+    }
+
     /// 大小包都按时回来过、耗时都不超过 `limit_ms` 时，返回较新那个应答的时刻。
     pub(super) fn confirmed(&self, key: Key, now: Instant, limit_ms: f64, direct: Option<LinkId>) -> Option<Instant> {
         self.records.get(&key)?.pair.confirmed(now, limit_ms, direct)

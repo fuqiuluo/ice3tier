@@ -1,5 +1,6 @@
 use super::*;
 use crate::control::pacer::Stream;
+use crate::routing::PathQuality;
 use session::{Accepted, Challenge, Frame, Pong};
 
 mod failover;
@@ -247,8 +248,6 @@ async fn a_new_first_hop_can_rescue_a_suspended_last_route_between_windows() {
 
 #[tokio::test]
 async fn a_readded_relay_has_to_win_three_windows_on_the_new_session() {
-    use crate::routing::PathQuality;
-
     let (mut harness, local) = own_relay_harness();
     let remote = Socket::new().await;
     let id = node(2);
@@ -288,6 +287,48 @@ async fn a_readded_relay_has_to_win_three_windows_on_the_new_session() {
         assert_eq!(peer.selector.current(), if window < 5 { via_local.path() } else { via_remote.path() }, "第 {window} 窗");
         ctrl.peers.insert(id, peer);
     }
+}
+
+/// 首跳之后的中继重启、骨干断过，本节点看不到会话换了编号，只看到这条路有一阵不是候选。那之前测的说的是断开以前的那条链。
+#[tokio::test]
+async fn evidence_from_before_a_path_stopped_being_a_candidate_does_not_count_when_it_is_back() {
+    let (mut harness, _local) = own_relay_harness();
+    let (remote, direct) = (Socket::new().await, Socket::new().await);
+    let id = node(2);
+    let start = Instant::now();
+    let key = configure_remote(&mut harness, &remote, RoutingMode::DirectFirst, start);
+    let mut map = (*harness.control.netmap).clone();
+    map.me.reach = None;
+    harness.control.apply_netmap(Arc::new(map), start);
+    validate(&mut harness, 2, &direct, start).await;
+    let path = connect_remote(&mut harness, &remote, &key, start).await.path().unwrap();
+    let ctrl = &mut harness.control;
+    let mut now = start + 100 * MS;
+    ctrl.update_routes(now, true);
+    let identity = |ctrl: &Control, path| ctrl.view(&[], now).identity(id, &ctrl.peers[&id], path);
+    let tested = identity(ctrl, path).unwrap();
+    let compared = identity(ctrl, PathId::Direct(direct.addr())).unwrap();
+    let ledger = &mut ctrl.peers.get_mut(&id).unwrap().ledger;
+    for size in [probe::Size::Large, probe::Size::Small] {
+        ledger.answered(tested, size, crate::estimate::ReturnPath::Relayed, now - 20 * MS, now);
+    }
+    ledger.report_loss(tested, super::super::ledger::Loss { at: now, direct: compared, direct_lost: 20, relay_lost: 0, affected: 6 });
+
+    let mut quality = |ctrl: &mut Control| {
+        now += TICK;
+        ctrl.update_routes(now, false);
+        ctrl.peers[&id].paths.candidates.iter().find(|c| c.path == path).map(|c| c.quality)
+    };
+    let before = quality(ctrl).unwrap();
+    assert!(before.reliable.is_some() && before.measured.is_some(), "{before:?}");
+    let attached = Arc::clone(&ctrl.netmap);
+    let mut detached = (*attached).clone();
+    detached.peers[0].attached.clear();
+    ctrl.apply_netmap(Arc::new(detached), start);
+    assert_eq!(quality(ctrl), None, "对端没挂在它上面，不是候选");
+    ctrl.apply_netmap(attached, start);
+    assert_eq!(quality(ctrl), Some(PathQuality::default()));
+    assert_eq!(ctrl.view(&[], start).identity(id, &ctrl.peers[&id], path), Some(tested), "首跳的会话没有变");
 }
 
 /// 旧会话在探测超时前后被替换，均不能让同地址的新会话背上 30 秒的退避。
