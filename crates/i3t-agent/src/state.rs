@@ -11,7 +11,6 @@
 //! | `local.json` | 正在运行的节点的本机状态接口在哪里、凭什么问它。节点启动时写，退出时删 |
 //! | `ports.json` | 配置端口为 0 的端口转发所分配的监听端口，按转发编号记录，重启后继续使用 |
 //! | `quota.json` | 本节点作为出口时本账期的流量用量，重启后继续累计 |
-//! | `bgp-table.txt.gz`、`bgp-attempt` | bgp.tools 全局前缀表和最近一次尝试下载的时间（文件修改时间） |
 //! | `down` | 有它就是有人用 `i3t down` 让节点停下了：Core 开着，节点不启动，直到 `i3t up`。它是开关，不是配置 |
 //! | `internet.active` | 公司出口的选择、保护范围及恢复方向，或网关、解除、待核查标记 |
 //! | `internet.lock` | Core、启动保护任务和离线恢复互斥持有的文件锁 |
@@ -38,7 +37,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::texts::texts;
 
-mod bgp;
 mod netmap;
 pub(crate) use netmap::clear_authorization;
 #[cfg(windows)]

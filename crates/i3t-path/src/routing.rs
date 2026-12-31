@@ -39,7 +39,7 @@ const SWITCH_MARGIN_MS: f64 = 5.0;
 /// ……并且至少是现在这条路的代价的这个比例，取两者里大的。
 const SWITCH_MARGIN_RATIO: f64 = 0.10;
 /// 代价和最低的相差在这个比例以内的候选算"差不多"，在它们之间按负载二选一。
-pub(crate) const NEAR_EQUAL_RATIO: f64 = 0.05;
+const NEAR_EQUAL_RATIO: f64 = 0.05;
 
 /// 一条路径是哪一条。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

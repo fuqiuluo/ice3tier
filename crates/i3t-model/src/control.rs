@@ -45,12 +45,10 @@ use serde::{Deserialize, Serialize};
 use crate::netmap::{Attachment, ExitMode, ForwardProtocol, ListenerProtocol, Netmap, Profile, RoutingMode};
 use crate::update::{Platform, SelfUpdateBlocker, SignedManifest, UpdateStatus, UpdateTiming, Version};
 
-mod as_routes;
 pub mod diag;
 pub mod exit_test;
 mod vnet;
 
-pub use as_routes::*;
 pub use diag::{TestOrder, TestReport};
 pub use exit_test::ExitTestResult;
 pub use vnet::{Firewall, NameService, RuleState, VnetCause, VnetDrops, VnetReport, VnetState};
@@ -73,13 +71,10 @@ pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 /// - 6：支持按分组下发的透明出口授权，能区分普通组网与出口专用数据帧。
 /// - 7：支持控制台选卡的公司出口及其内网和 DNS 策略。
 /// - 8：支持按出站路径反馈收包情况的质量探测。
-/// - 9：支持按实际中继会话交换短期有效的去程 AS 段。
 ///
 /// 代理的 [`lane`](crate::netmap::Proxy::lane)（只有选了 ice3proxy 的代理的流走它）没有升版：认识 ice3proxy 的旧节点拿到
 /// `always` 时照它自己的做法，把到那个对端的 TCP 流（端口转发也在内）都放到 ice3proxy 上，代理的流照样走 ice3proxy。
-pub const PROTOCOL_REVISION: u32 = 9;
-/// 支持按需查询中继去程的版本。
-pub const AS_ROUTES_REVISION: u32 = 9;
+pub const PROTOCOL_REVISION: u32 = 8;
 /// 两端均达到此版本时才下发质量探测能力。
 pub const QUALITY_PROBE_REVISION: u32 = 8;
 /// 控制台指定公司网关的网卡，支持公司内网和 DNS 代查。
@@ -221,12 +216,6 @@ pub enum ToController {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToNode {
     Snapshot(Box<Netmap>),
-    /// 绑定已下发的 netmap 版本。只存在于当前连接，空列表撤回上次的请求或观测。
-    AsRoutes {
-        version: u64,
-        targets: Vec<NodeId>,
-        legs: Vec<RelayAsLeg>,
-    },
     Signal {
         from: NodeId,
         signal: Signal,
@@ -452,9 +441,6 @@ impl GatewayInterface {
 /// 节点的定期上报，默认每 10 秒一次。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Report {
-    /// 自动选路请求的候选链和本机作为中继采集的去程。旧节点或关闭共享时不发送。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub as_routes: Option<Box<AsReport>>,
     /// 本节点当前的 UDP 候选端点：网卡地址、反射地址、端口映射。
     #[serde(default)]
     pub endpoints: Vec<SocketAddr>,

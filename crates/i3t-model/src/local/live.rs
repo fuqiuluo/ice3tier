@@ -73,15 +73,6 @@ pub struct LiveRoute {
     pub name: String,
     pub virtual_ip: Option<Ipv4Addr>,
     pub route: Route,
-    /// 本机到直连对端或首个 relay 的公网前缀与起源 AS。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<Origin>,
-    /// 根据到直连对端或首个 relay 的 traceroute 应答推测经过的 AS。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace_as: Option<TraceAs>,
-    /// 本机 FRRouting 到同一目标所选路由的前缀与 AS_PATH。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_bgp: Option<LocalBgp>,
     #[serde(default)]
     pub rtt_ms: Option<u32>,
     /// 这条路是多久之前换上的、为什么。这次启动以来没有换过时没有。
@@ -230,40 +221,6 @@ pub enum PingOutcome {
     Unknown,
 }
 
-/// 本机到一个公网地址的 BGP 路由信息。只描述该地址，不能代表整条覆盖网路径。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Origin {
-    pub prefix: ipnet::IpNet,
-    pub asn: u32,
-    /// 此记录来自自动更新的 bgp.tools 前缀表。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub from_bgp_tools: bool,
-    /// 仅在本机提供了明确的 AS 序列时有值。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub as_path: Vec<u32>,
-}
-
-/// traceroute 的公网跳点按前缀映射出的 AS 序列。相邻的相同 AS 已合并，无法判断的段保留为 `None`。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TraceAs {
-    pub hops: Vec<Option<u32>>,
-    /// 收到目标的应答时为真。即使抵达目标，途中仍可能有未知段。
-    pub reached: bool,
-    /// 跳点的前缀归属来自 bgp.tools。
-    pub from_bgp_tools: bool,
-    /// 距上次探测的秒数。
-    pub age_secs: u64,
-}
-
-/// 本机 FRRouting 选中的 BGP 路由。保留 AS_PATH 中重复的 ASN。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LocalBgp {
-    pub prefix: ipnet::IpNet,
-    pub as_path: Vec<u32>,
-    /// 距上次读取 FRRouting 选路结果的秒数。
-    pub age_secs: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,37 +234,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((status.link, status.update.status.clone(), status.routes.len()), (Link::Unknown, UpdateStatus::Unknown, 1));
-        let route = &status.routes[0];
-        assert!(route.origin.is_none() && route.trace_as.is_none() && route.local_bgp.is_none());
-        let json = serde_json::to_value(route).unwrap();
-        for field in ["origin", "trace_as", "local_bgp"] {
-            assert!(json.get(field).is_none(), "{field}");
-        }
         assert_eq!(serde_json::from_str::<LiveStatus>("{}").unwrap(), LiveStatus::default());
         assert_eq!(serde_json::to_value(Link::Online).unwrap(), "online");
-    }
-
-    #[test]
-    fn route_round_trip_preserves_unknown_trace_segments_and_distinct_bgp_paths() {
-        let json = serde_json::json!({
-            "peer": 2, "name": "nas", "route": { "via": "relay", "relays": [4] },
-            "origin": { "prefix": "8.8.8.0/24", "asn": 15169, "as_path": [3356, 15169] },
-            "trace_as": { "hops": [64500, null, 15169], "reached": true, "from_bgp_tools": false, "age_secs": 65 },
-            "local_bgp": { "prefix": "8.8.8.0/24", "as_path": [64501, 64501, 15169], "age_secs": 5 }
-        });
-        let route: LiveRoute = serde_json::from_value(json.clone()).unwrap();
-        let encoded = serde_json::to_value(route).unwrap();
-        for field in ["origin", "trace_as", "local_bgp"] {
-            assert_eq!(encoded[field], json[field]);
-        }
-    }
-
-    #[test]
-    fn an_origin_without_an_observed_as_path_only_lists_the_prefix_and_asn() {
-        let json = serde_json::json!({ "prefix": "8.8.8.0/24", "asn": 15169 });
-        let origin: Origin = serde_json::from_value(json.clone()).unwrap();
-        assert!(origin.as_path.is_empty());
-        assert_eq!(serde_json::to_value(origin).unwrap(), json);
     }
 
     #[test]

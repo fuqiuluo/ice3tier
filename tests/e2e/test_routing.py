@@ -6,9 +6,6 @@
 
 from __future__ import annotations
 
-import gzip
-import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -18,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lab as lablib  # noqa: E402
 from harness import Checks, Node, current_route, flow_routes, route_changes, shape_between, start_whoami, tail  # noqa: E402
-from lab import Host, Lab, NatKind, Shape, wait_until  # noqa: E402
+from lab import Lab, NatKind, Shape, wait_until  # noqa: E402
 
 
 def reaches(node: Node, url: str, via: Node, expect: str, timeout: float = 30) -> bool:
@@ -52,37 +49,6 @@ def waited(condition, timeout: float, what: str) -> bool:
         return False
 
 
-def automatic_bgp_cache(lab: Lab, work: Path, t: Checks) -> None:
-    """公网直连时默认使用新鲜的 BGP 缓存，关闭自动更新的节点忽略相同缓存，两端都不下载。"""
-    a = Node(lab.host("a"), work, 1)
-    d = Node(lab.host("d"), work, 2)
-    # 两个 /32 都能查到。另补足两族的唯一前缀数，让真实的完整性检查照常运行。
-    cache = a.state / "bgp-table.txt.gz"
-    with gzip.open(cache, "wt", encoding="ascii", compresslevel=1) as table:
-        table.write(f"11.0.0.0/24 64515\n{a.host.ip}/32 64512\n{d.host.ip}/32 64513\n")
-        table.writelines(f"12.{n >> 16}.{n >> 8 & 255}.{n & 255}/32 64514\n" for n in range(500_000))
-        table.writelines(f"2600:{n >> 16:x}:{n & 65535:x}::/48 64514\n" for n in range(100_000))
-    (d.state / cache.name).write_bytes(cache.read_bytes())
-    d.env["I3T_BGP_AUTO"] = "0"
-    d.start_static(d.netmap(peers=[a.as_peer()]))
-    a.start_static(a.netmap(peers=[d.as_peer()]))
-
-    wait_until(lambda: all(current_route(src, dst) == f"直连 {dst.endpoint}" for src, dst in [(a, d), (d, a)]),
-               timeout=30, what="双方公网直连")
-    label = f"{d.host.ip}/32 AS64513 [bgp.tools]"
-    loaded = waited(lambda: label in a.i3t("routes").stdout, 60, "自动读取 BGP 缓存")
-    t.check("a 显示 d 的前缀、起源 AS 和缓存来源", loaded, tail(a.read_log(), 10))
-    # 在带系统 traceroute 和 ICMP 权限的隔离测试环境启用。core 为 /24，终点更具体的 /32 应当胜出。
-    if os.environ.get("I3T_E2E_TRACE") == "1":
-        observed = waited(lambda: "AS64515 → AS64513" in a.i3t("routes").stdout, 75, "实测 core 和 d")
-        t.check("traceroute 推断与起源 AS 分开展示", observed and label in a.i3t("status").stdout, a.i3t("routes").stdout)
-    routes = d.i3t("routes", check=True).stdout
-    t.check("d 直连 a 且关闭了 BGP 缓存读取和路径诊断",
-            a.endpoint in routes and "BGP" not in routes and "AS64512" not in routes and "traceroute" not in routes, routes)
-    for node in (a, d):
-        t.check(f"{node.name} 没有尝试下载前缀表", not (node.state / "bgp-attempt").exists())
-
-
 def auto_faster_relay(lab: Lab, work: Path, t: Checks) -> None:
     """自动选路：零丢包直连也能换到明显更快的中继，优势消失后稳定回切，全程下载同一文件。"""
     web = lab.host("web")
@@ -90,14 +56,6 @@ def auto_faster_relay(lab: Lab, work: Path, t: Checks) -> None:
     relay = Node(lab.host("r"), work, 8, declare=("relay",))
     a = Node(lab.host("a"), work, 1)
     d = Node(lab.host("d"), work, 2, declare=("exit",))
-
-    # 仅给 a 一份合成路由表。直连和经中继的下一跳不同，展示也应随数据面一起变。
-    routes = work / "routes.txt"
-    routes.write_text(f"{d.host.ip}/32 64513\n{relay.host.ip}/32 64514 path=64512,64514\n")
-    a.env["I3T_BGP_ROUTES"] = str(routes)
-
-    def has_next_hop(label: str) -> bool:
-        return waited(lambda: label in a.i3t("routes").stdout, 5, "下一跳 BGP 信息")
 
     # 中继上联双向各加 15 ms，a—r 和 d—r 两段的 RTT 都是 30 ms。静态挂靠里的末段 RTT 不会跟着 tc 变，
     # 所以实验中只调整直连。两端均省略 routing，验证默认行为。没有控制器下发单向丢包探测能力。
@@ -120,7 +78,6 @@ def auto_faster_relay(lab: Lab, work: Path, t: Checks) -> None:
 
     if not t.check("两端先走健康直连", waited(both_direct, 15, "直连验证"), str([route_changes(*pair) for pair in directions])):
         return
-    t.check("直连时显示对端的起源 AS", has_next_hop(f"{d.host.ip}/32 AS64513"))
     initial = [len(route_changes(*pair)) for pair in directions]
     via = f"经 relay {relay.id}"
     # 在 HTTP 服务端限速，40 MB 足够维持 320 秒。回切后解除限速，无须等满整个时间。
@@ -130,7 +87,6 @@ def auto_faster_relay(lab: Lab, work: Path, t: Checks) -> None:
     try:
         wait_until(lambda: output.exists() and output.stat().st_size > 0 and both_direct(), timeout=10, what="直连下载开始")
         wait_until(lambda: all(current_route(*pair) == via for pair in directions), timeout=90, what="双方主动改走中继")
-        t.check("切到中继后只显示首跳的前缀与显式 AS_PATH", has_next_hop(f"{relay.host.ip}/32 AS64514 (AS_PATH 64512 64514)"))
         relayed = output.stat().st_size
         # 直连一直可用。跨过回切观察期，中继优势仍在就不能换回去。
         time.sleep(35)
@@ -140,7 +96,6 @@ def auto_faster_relay(lab: Lab, work: Path, t: Checks) -> None:
         changed = time.monotonic()
         wait_until(both_direct, timeout=150, interval=0.5, what="中继优势消失后两端回切直连")
         elapsed = time.monotonic() - changed
-        t.check("回到直连后恢复显示对端的起源 AS", has_next_hop(f"{d.host.ip}/32 AS64513"))
         t.check("直连恢复后先观察再回切", elapsed >= 29, f"{elapsed:.1f} 秒")
         t.check("两端都回切时同一次下载仍在进行", download.poll() is None and output.stat().st_size < size)
         web.shape(None)
@@ -148,7 +103,6 @@ def auto_faster_relay(lab: Lab, work: Path, t: Checks) -> None:
         with output.open("rb") as data:
             intact = all(chunk == b"x" * len(chunk) for chunk in iter(lambda: data.read(1 << 20), b""))
         t.check("两次切换期间下载不断，字节数和内容均正确", ok and output.stat().st_size == size and intact, detail)
-        t.check("手动前缀表禁用自动下载", not (a.state / "bgp-attempt").exists())
     finally:
         if download.poll() is None:
             download.kill()
@@ -176,103 +130,10 @@ def auto_directional_loss(lab: Lab, work: Path, t: Checks) -> None:
     request_peer = {**a.as_peer(attached=attached), "quality_probes": True}
     a.start_static(a.netmap(peers=[download_peer], relays=relays, proxies=[a.proxy_to(d)]))
     d.start_static(d.netmap(peers=[request_peer], relays=relays, me={"exit": {}}))
-    if _download_ready(web, a, d, t):
-        _check_directional_loss(web, a, d, relay, t, fail_relay=True)
-
-
-def as_diverse_loss(lab: Lab, work: Path, t: Checks) -> None:
-    """直连单向丢包时，优先复测并迁入能避开共享中间 AS 的近价中继。"""
-    web = lab.host("web")
-    start_whoami(web)
-    r1 = Node(lab.host("r1"), work, 8, declare=("relay",))
-    r2 = Node(lab.host("r2"), work, 9, declare=("relay",))
-    a = Node(lab.host("a"), work, 1)
-    d = Node(lab.host("d"), work, 2, declare=("exit",))
-
-    # 三条路径的第一跳都是 AS64496，三个起源也都不同。只有路径中的 AS64497 区分了共享与绕行。
-    routes = work / "routes.txt"
-    routes.write_text(f"{a.host.ip}/32 64499 path=64496,64497,64499\n"
-                      f"{r1.host.ip}/32 64500 path=64496,64497,64500\n"
-                      f"{r2.host.ip}/32 64501 path=64496,64498,64501\n")
-    for node in (a, d, r1, r2):
-        node.env["I3T_TRACEROUTE"] = "0"
-        if node is not d:
-            node.env["I3T_BGP_AUTO"] = "0"
-    d.env["I3T_BGP_ROUTES"] = str(routes)
-
-    # d 侧两条首段都不加 netem，避免 tc 的调度抖动乘以 4 后改变成本顺序。将 6 ms 差价放在静态末段。
-    # 约 241、247 ms 的两条中继相差 2.5%，都慢于 200 ms 直连，且在丢包复测允许的 300 ms 内。
-    shape_between(a.host, d.host, Shape(rtt_ms=200))
-    attached = [(r1, 240), (r2, 246)]
-    for relay, rtt in attached:
-        shape_between(a.host, relay.host, Shape(rtt_ms=rtt))
-        # 每台 relay 只服务两端，不互建骨干，候选就只有这两条单跳中继。
-        relay.start_static(relay.netmap(me={"relay": {}}, relays=[relay.as_relay()], relay_clients=[a, d]))
-        watch_quality_probes(d, relay)
-    relays = [r1.as_relay(), r2.as_relay()]
-    download_peer = {**d.as_peer(attached=[(r1, 1), (r2, 1)], exit=True), "quality_probes": True}
-    request_peer = {**a.as_peer(attached=attached), "quality_probes": True}
-    a.start_static(a.netmap(peers=[download_peer], relays=relays, proxies=[a.proxy_to(d)]))
-    d.start_static(d.netmap(peers=[request_peer], relays=relays, me={"exit": {}}))
-    if not _download_ready(web, a, d, t):
-        return
-
-    stable_since = None
-
-    def ready() -> bool:
-        nonlocal stable_since
-        status = d.i3t("status").stdout
-        near = {name: int(ms) for name, ms in re.findall(r"(r[12]) (\d+) ms", status)}
-        far = set(re.findall(r"(r[12]) \d+ ms", a.i3t("status").stdout))
-        if (f"{a.host.ip}/32 AS64499 (AS_PATH 64496 64497 64499)" not in status
-                or any(current_route(x, y) != f"直连 {y.endpoint}" for x, y in [(a, d), (d, a)])
-                or any(not (0 < near.get(r.name, 0) <= 4) or r.name not in far for r in (r1, r2))):
-            stable_since = None
-            return False
-        stable_since = stable_since or time.monotonic()
-        return time.monotonic() - stable_since >= 30
-
-    wait_until(ready, timeout=75, interval=2, what="双向直连、两端均挂靠 r1 和 r2，且首段低延迟持续 30 秒")
-    check_as_diverse_loss(web, a, d, r1, r2, t)
-    selected = d.i3t("routes").stdout
-    t.check("迁入后展示 r2 的完整 AS_PATH", f"{r2.host.ip}/32 AS64501 (AS_PATH 64496 64498 64501)" in selected, selected)
-
-
-def watch_quality_probes(d: Node, relay: Node) -> None:
-    # 只计 d 发来的单跳 QPING，UDP 头后为 9 字节的单跳中转头。切换结果本身不能证明先复测了哪条路。
-    relay.host.run("nft", "-f", "-", input=f"""
-table ip review {{
-    chain input {{
-        type filter hook input priority 0; policy accept;
-        ip saddr {d.host.ip} udp dport 20330 @th,64,8 0x01 @th,136,8 0x12 counter
-    }}
-}}
-""")
-
-
-def check_as_diverse_loss(web: Host, a: Node, d: Node, r1: Node, r2: Node, t: Checks) -> None:
-    _check_directional_loss(web, a, d, r2, t)
-
-    def probe_count(relay: Node) -> int:
-        rules = relay.host.run("nft", "list", "table", "ip", "review").stdout
-        match = re.search(r"counter packets (\d+)", rules)
-        return int(match.group(1)) if match else -1
-
-    first, second = probe_count(r1), probe_count(r2)
-    t.check(f"下载方向首轮成对复测只经过绕开 AS64497 的 r2（r1 收到 {first} 个 QPING，r2 收到 {second} 个）",
-            first == 0 and second >= 60)
-
-
-def _download_ready(web: Host, a: Node, d: Node, t: Checks) -> bool:
     url = f"http://{web.ip}/"
     if not t.check("先连通下载出口", reaches(a, url, d, d.host.ip), tail(a.read_log(), 10)):
-        return False
+        return
     wait_until(lambda: all(current_route(x, y).startswith("直连 ") for x, y in [(a, d), (d, a)]), timeout=15, what="双向直连")
-    return True
-
-
-def _check_directional_loss(web: Host, a: Node, d: Node, relay: Node, t: Checks, *, fail_relay: bool = False) -> None:
-    url = f"http://{web.ip}/"
     before = len(route_changes(d, a)), len(route_changes(a, d))
     # 只影响 d → a 的 UDP 直连。每七个普通 PING 丢一个以触发复测，保活重试仍能收到回答。
     # QPING 的序号位于 UDP 头之后的第 17 字节（从 0 数）。固定丢九个样本，跨六组，保留查询和应答。
@@ -295,7 +156,7 @@ table ip quality {{
         t.check("只有一次换路，原因是 60 个去程样本里直连丢 9 个，中继一个不丢",
                 changed and len(forward) == 1 and "直连丢失 9 个，中继丢失 0 个" in forward[0][1], str(forward))
         t.check("换路时下载仍在继续", download.poll() is None)
-        if changed and fail_relay:
+        if changed:
             # 恢复直连。中继自己的保活始终正常，只停止转发这个方向的单跳数据和端到端探测。
             a.host.run("nft", "delete", "table", "ip", "quality")
             relay.host.run("nft", "-f", "-", input=f"""
@@ -446,10 +307,8 @@ def graceful_relay_shutdown(lab: Lab, work: Path, t: Checks) -> None:
 
 
 SCENARIOS = {
-    "automatic_bgp_cache": automatic_bgp_cache,
     "auto_faster_relay": auto_faster_relay,
     "auto_directional_loss": auto_directional_loss,
-    "as_diverse_loss": as_diverse_loss,
     "lowest_cost_two_relays": lowest_cost_two_relays,
     "same_lan": same_lan,
     "graceful_relay_shutdown": graceful_relay_shutdown,

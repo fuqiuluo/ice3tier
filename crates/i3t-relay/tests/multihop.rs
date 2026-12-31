@@ -368,7 +368,6 @@ async fn a_neighbour_relay_opens_its_session_on_a_connection_this_node_dialled_a
     let Some(Frame::Ok(ok)) = Frame::parse(&next().await) else { panic!("应该回 OK") };
     common::verify_ok(&ok, &relay, neighbour.id, nonce);
     assert_eq!(relay.relay().session_leg(neighbour.id), Some(i3t_path::SessionLeg::Dialled(7)));
-    assert_eq!(i3t_path::LocalRelay::session_ip(relay.relay(), neighbour.id), Some(leg.ip()));
 
     // 骨干：经它的包写进这条 TCP；它交进来的包按它在这条 TCP 上的会话认。
     let frame = routed(node(2), a.id, &[node(ME), neighbour.id], b"over the dialled leg");
@@ -383,7 +382,6 @@ async fn a_neighbour_relay_opens_its_session_on_a_connection_this_node_dialled_a
     // 这条 TCP 没了：会话跟着关闭。
     relay.relay().leg_closed(7);
     assert_eq!(relay.relay().session_leg(neighbour.id), None);
-    assert_eq!(relay.relay().session_ip(neighbour.id), None);
 }
 
 /// 邻居 relay 拨进来、在这条 TCP 上建了会话。被测的 relay 旁边的路径层借这条 TCP 走骨干（这一段改走了 TCP），在上面反过来握手
