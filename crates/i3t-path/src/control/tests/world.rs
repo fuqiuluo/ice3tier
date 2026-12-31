@@ -16,7 +16,7 @@ use i3t_proto::probe::{RoundFrame, RoundStep};
 use i3t_proto::session::{Accepted, Challenge, Frame, Pong, RefusalReason, payload_echo};
 
 use super::*;
-use crate::identity::Key;
+use crate::identity::{Key, Uplink};
 use crate::paths::{Verdict, classify};
 use crate::table::Packets;
 
@@ -80,6 +80,8 @@ pub(super) struct Machine {
     mode: RoutingMode,
     /// 每条路此刻的身份，从什么时候开始没有变过。
     known: HashMap<PathId, (Key, Instant)>,
+    /// 现在的上联网络，和发现它的时刻。
+    uplink: (Uplink, Instant),
     /// 最近收到报告的那一轮是什么时候开始的。
     reported: Option<Instant>,
     /// 最近一次经 relay 发普通探测。
@@ -379,6 +381,7 @@ impl World {
             public,
             mode,
             known: HashMap::new(),
+            uplink: (Uplink::default(), self.now),
             reported: None,
             probed: None,
             heard: None,
@@ -895,6 +898,9 @@ impl World {
             assert!(current.as_ref().is_some_and(usable), "{id} 停在不能走的 {current:?}，{better:?} 却能走");
         }
 
+        if machine.uplink.0 != control.uplink.current() {
+            machine.uplink = (control.uplink.current(), now);
+        }
         let mut known = HashMap::new();
         let candidates = peer.paths.candidates.iter().map(|candidate| candidate.path);
         let last = machine.history.last().map(|(_, route, _)| *route);
@@ -907,7 +913,7 @@ impl World {
         let since = |path: Option<PathId>| path.and_then(|path| known.get(&path)).map(|(_, since)| *since);
         if last != Some(peer.route) && (last.is_some() || peer.route != RouteKey::None) {
             // 按质量换路时，用的证据必须都是在两条路现在这次连接、现在这个网络上测的。
-            let measured = since(last.and_then(RouteKey::path)).max(since(peer.route.path()));
+            let measured = since(last.and_then(RouteKey::path)).max(since(peer.route.path())).max(Some(machine.uplink.1));
             let span = measured.map(|since| now - since);
             let enough = match peer.reason.cause {
                 RouteCause::AutoReliable { .. } => machine.reported >= measured,

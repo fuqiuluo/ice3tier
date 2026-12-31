@@ -32,6 +32,36 @@ fn a_lossy_lan_path_is_not_left_while_it_answers() {
     assert_eq!(world.reports, 0, "局域网直连不用成对复测");
 }
 
+/// 直连的去程丢三成。经自己的 relay 走的是同一段，经 relay 3 的后一段也丢三成，都只比直连慢一点。
+/// 每条都要轮得到，直到找到不丢的（relay 4，或者对端后来改挂的 relay 5）。
+#[test]
+fn every_relay_gets_its_paired_check_until_the_clean_one_is_found() {
+    for seed in 1..=4 {
+        let mut world = World::new(seed, Shape { max_hops: 1, hosted: true, lan: false });
+        for (from, to, delay) in
+            [(A, B, 40), (B, A, 40), (A, 3, 21), (3, A, 21), (B, 3, 21), (3, B, 21), (A, 4, 22), (4, A, 22), (B, 4, 22), (4, B, 22)]
+        {
+            world.link(node(from), node(to), |link| link.delay = delay * MS);
+        }
+        world.run(Duration::from_secs(30));
+        assert!(directs(&world));
+        for from in [A, 3] {
+            world.link(node(from), node(B), |link| link.loss = 30);
+        }
+        let clean = |world: &World| {
+            let last = world.nodes[&node(A)].history.last();
+            last.is_some_and(|(_, route, cause)| {
+                matches!(route, RouteKey::Relay { path, .. } if path.first().get() >= 4) && matches!(cause, RouteCause::AutoReliable { .. })
+            })
+        };
+        let start = world.now;
+        while !clean(&world) {
+            assert!(world.now < start + Duration::from_secs(600), "十分钟都没有找到不丢包的中继");
+            world.run(Duration::from_secs(1));
+        }
+    }
+}
+
 /// 到什么时候为止的一件事，和到时候怎么恢复。
 type Undo = (Instant, Box<dyn FnOnce(&mut World)>);
 
