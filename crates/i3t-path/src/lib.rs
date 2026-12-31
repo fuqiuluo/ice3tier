@@ -116,6 +116,12 @@ pub trait LocalRelay: Send + Sync + 'static {
     /// 骨干上的一条连接要两边互相都有会话、而且走的是同一种传输（同一条 TCP）才转发得过去，本节点报矩阵时靠它判断这条连接算不算通。
     fn session_leg(&self, client: NodeId) -> Option<SessionLeg>;
 
+    /// 一次读取同一会话的绑定和代次。支持原地重绑的中继须在每次握手成功时更新代次。
+    /// 默认实现兼容只提供传输绑定的中继，只能识别绑定类别和 TCP 连接号变化。
+    fn session_id(&self, client: NodeId) -> Option<RelaySessionId> {
+        self.session_leg(client).map(|leg| RelaySessionId { leg, generation: 0 })
+    }
+
     /// 本节点的路径层拨向另一个 relay 的第 `conn` 条 TCP 上来了一帧归 relay 管的：那个 relay 在这条 TCP 上反过来和本节点的 relay
     /// 建会话的握手和保活，或者它要本节点往下转的包（见 [`backbone`]）。`addr` 是这条 TCP 的对端地址，`sender` 往这条 TCP 里写。
     fn handle_leg_frame(&self, conn: u64, addr: SocketAddr, sender: &FrameSender, frame: &[u8]);
@@ -141,6 +147,13 @@ pub enum SessionLeg {
     Accepted(u64),
     /// 本节点的路径层拨出去的一条 TCP，号是路径层编的（[`LocalRelay::handle_leg_frame`] 带过去的那个号）。
     Dialled(u64),
+}
+
+/// 本地转发会话的身份。代次仅在本机使用，即使重握后仍然绑定同一 UDP 地址，旧探测也随之失效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelaySessionId {
+    pub leg: SessionLeg,
+    pub generation: u64,
 }
 
 /// 本节点的 relay 的状态。

@@ -18,9 +18,9 @@ use crate::diag::{
 };
 use crate::relays::Leg;
 use crate::report::{CandidateReport, RelayLeg};
-pub(super) use crate::routing::lowest_cost_path;
 use crate::routing::{Candidate, PathId, Proposal, Why};
 use crate::table::{Hop, send_frame_via};
+use i3t_model::netmap::RoutingMode;
 
 impl Control {
     /// 选路时看到的此刻的状态。`entries` 是 [`Control::entries`] 算出来的；只用来把路径落实成收发做法的时候可以是空的。
@@ -380,18 +380,17 @@ impl Control {
         let peer = self.peers.get(&id)?;
         let entries = self.entries(now);
         let view = self.view(&entries, now);
-        let mut candidates = view.candidates(id, peer);
-        candidates.retain(|candidate| view.resolve(id, peer, candidate.path).is_some());
+        let candidates = view.candidates(id, peer);
         let cost_of = |path: PathId| candidates.iter().find(|candidate| candidate.path == path).map(|candidate| candidate.cost_ms);
         let me = self.shared.me;
 
         let current_chain = peer.policy_route.path().filter(|path| matches!(path, PathId::Relays(relays) if relays.as_slice().len() > 1));
-        let auto = view.automatic(id, peer, &candidates, &mut |_| 0);
+        let auto = view.propose(id, peer, &candidates, RoutingMode::DirectFirst, &mut |_| 0);
         let why = match auto {
             Proposal::Compare(_, why) | Proposal::Now(_, why) => Some(why),
             Proposal::Keep => None,
         };
-        let mut direct_first = match auto.path(peer.policy_route.path()) {
+        let mut direct_first = match auto.path(peer.selector.current()) {
             Some(path @ PathId::Direct(_)) => {
                 let reason = if peer.direct.is_lan_active() { ChoiceReason::Lan } else { ChoiceReason::Direct };
                 ModeChoice { route: path.to_route(), reason, cost_ms: cost_of(path), cheaper: None }
@@ -416,8 +415,8 @@ impl Control {
             None if matches!(peer.reason.cause, RouteCause::AutoReliable { .. }) => ChoiceReason::AutoReliable,
             _ => direct_first.reason,
         };
-        let current = peer.policy_route.path().and_then(|path| candidates.iter().find(|candidate| candidate.path == path));
-        let lowest_cost = lowest_cost_choice(&candidates, current);
+        let latency = view.propose(id, peer, &candidates, RoutingMode::LowestCost, &mut |_| 0);
+        let lowest_cost = latency_choice(&candidates, peer.selector.current(), latency);
         // 不算直连时默认模式会经的 relay：同一套规则，只是假装直连不可用。
         let without_direct = View { allow_direct: false, ..self.view(&entries, now) };
         let default_relay = match without_direct.default_route(id, peer, &candidates, current_chain) {
@@ -512,29 +511,29 @@ impl Control {
     }
 }
 
-/// 延迟优先模式从这一对现在走的路（`current`，它在候选里时）出发会选哪条：局域网直连无条件优先；
-/// 代价最低的候选比现在的路便宜得够选路器换过去（[`routing::beats_by_margin`]）就是它，不够就还是现在的路，
-/// 并带上那条更便宜的。现在的路不在候选里（没有路、断了）时选路器立刻换到最低的，不看差距。
-///
-/// 仅比较代价差距：连续评估窗口数、切换后停留期以及刚重连 relay 的稳定等待期属于时间维度条件，单次快照中无法体现。
-fn lowest_cost_choice(candidates: &[Candidate], current: Option<&Candidate>) -> ModeChoice {
-    let chosen = |candidate: &Candidate, reason| ModeChoice {
-        route: candidate.path.to_route(),
-        reason,
-        cost_ms: Some(candidate.cost_ms),
-        cheaper: None,
-    };
-    let usable: Vec<&Candidate> = candidates.iter().collect();
-    let Some(path) = lowest_cost_path(&usable, current.map(|current| current.path)) else { return ModeChoice::none() };
-    let Some(picked) = candidates.iter().find(|candidate| candidate.path == path) else { return ModeChoice::none() };
-    match candidates.first() {
-        _ if picked.lan => chosen(picked, ChoiceReason::Lan),
-        Some(cheapest) if cheapest.path != path => ModeChoice {
-            cheaper: Some(CheaperPath { route: cheapest.path.to_route(), cost_ms: cheapest.cost_ms }),
-            ..chosen(picked, ChoiceReason::WithinMargin)
-        },
-        Some(_) | None => chosen(picked, ChoiceReason::LowestCost),
+/// 只解释建议，不在诊断中重复做一次代价选路。
+fn latency_choice(candidates: &[Candidate], current: Option<PathId>, proposal: Proposal) -> ModeChoice {
+    let Some(path) = proposal.path(current) else { return ModeChoice::none() };
+    let selected = candidates.iter().find(|c| c.path == path);
+    let mut choice =
+        ModeChoice { route: path.to_route(), reason: ChoiceReason::LowestCost, cost_ms: selected.map(|c| c.cost_ms), cheaper: None };
+    if selected.is_some_and(|c| c.lan) {
+        choice.reason = ChoiceReason::Lan;
+    } else if let Some(picked) = selected {
+        if matches!(proposal, Proposal::Keep)
+            && let Some(cheapest) = candidates.first().filter(|c| c.cost_ms < picked.cost_ms)
+        {
+            choice.reason = if crate::routing::beats_by_margin(picked.cost_ms, cheapest.cost_ms) {
+                ChoiceReason::PendingVerification
+            } else {
+                ChoiceReason::WithinMargin
+            };
+            choice.cheaper = Some(CheaperPath { route: cheapest.path.to_route(), cost_ms: cheapest.cost_ms });
+        }
+    } else {
+        choice.reason = ChoiceReason::PendingVerification;
     }
+    choice
 }
 
 fn candidate_report(candidate: &Candidate, current: RouteKey) -> CandidateReport {
@@ -569,7 +568,7 @@ mod tests {
     fn direct(cost_ms: f64) -> Candidate {
         let addr: SocketAddr = "203.0.113.7:20330".parse().unwrap();
         Candidate {
-            quality: crate::routing::PathQuality::Estimated,
+            quality: crate::routing::PathQuality::Measured { at: Instant::now(), no_slower: true },
             path: PathId::Direct(addr),
             legs: Vec::new(),
             cost_ms,
@@ -582,7 +581,7 @@ mod tests {
     fn via(relay: u32, cost_ms: f64) -> Candidate {
         let path = PathId::Relays(RelayPath::new(&[NodeId::new(relay).unwrap()]).unwrap());
         Candidate {
-            quality: crate::routing::PathQuality::Estimated,
+            quality: crate::routing::PathQuality::Measured { at: Instant::now(), no_slower: true },
             path,
             legs: Vec::new(),
             cost_ms,
@@ -596,16 +595,23 @@ mod tests {
         Route::Relay { relays: vec![NodeId::new(relay).unwrap()] }
     }
 
+    fn lowest_cost_choice(candidates: &[Candidate], current: Option<&Candidate>) -> ModeChoice {
+        let mut selector = crate::routing::Selector::default();
+        selector.reset(current.map(|c| c.path));
+        latency_choice(candidates, selector.current(), selector.latency(candidates, &mut |_| 0))
+    }
+
     #[test]
-    fn the_lowest_cost_pick_for_the_route_table_follows_the_same_rule() {
-        let (on_direct, near, far) = (direct(74.3), via(3, 74.1), via(4, 20.0));
-        let path = |candidate: &Candidate| candidate.path;
-        assert_eq!(lowest_cost_path(&[&near, &on_direct], Some(path(&on_direct))), Some(path(&on_direct)), "便宜得不够：还是现在的路");
-        assert_eq!(lowest_cost_path(&[&far, &on_direct], Some(path(&on_direct))), Some(path(&far)), "便宜得够：换过去");
-        assert_eq!(lowest_cost_path(&[&near, &on_direct], None), Some(path(&near)), "现在没有路：直接取最低的");
-        let lan = Candidate { lan: true, ..direct(90.0) };
-        assert_eq!(lowest_cost_path(&[&far, &lan], Some(path(&far))), Some(path(&lan)), "局域网直连无条件优先");
-        assert_eq!(lowest_cost_path(&[], Some(path(&far))), None, "没有候选就没有路");
+    fn a_low_estimate_or_a_reopened_session_is_not_a_recommendation() {
+        let current = direct(100.0);
+        for relay in
+            [Candidate { quality: crate::routing::PathQuality::Estimated, ..via(3, 20.0) }, Candidate { settled: false, ..via(3, 20.0) }]
+        {
+            let choice = lowest_cost_choice(&[relay, current.clone()], Some(&current));
+            assert_eq!(choice.route, current.path.to_route());
+            assert_eq!(choice.reason, ChoiceReason::PendingVerification);
+            assert_eq!(choice.cheaper, Some(CheaperPath { route: relay_route(3), cost_ms: 20.0 }));
+        }
     }
 
     #[test]

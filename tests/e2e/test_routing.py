@@ -177,7 +177,7 @@ def auto_directional_loss(lab: Lab, work: Path, t: Checks) -> None:
     a.start_static(a.netmap(peers=[download_peer], relays=relays, proxies=[a.proxy_to(d)]))
     d.start_static(d.netmap(peers=[request_peer], relays=relays, me={"exit": {}}))
     if _download_ready(web, a, d, t):
-        _check_directional_loss(web, a, d, relay, t)
+        _check_directional_loss(web, a, d, relay, t, fail_relay=True)
 
 
 def as_diverse_loss(lab: Lab, work: Path, t: Checks) -> None:
@@ -271,7 +271,7 @@ def _download_ready(web: Host, a: Node, d: Node, t: Checks) -> bool:
     return True
 
 
-def _check_directional_loss(web: Host, a: Node, d: Node, relay: Node, t: Checks) -> None:
+def _check_directional_loss(web: Host, a: Node, d: Node, relay: Node, t: Checks, *, fail_relay: bool = False) -> None:
     url = f"http://{web.ip}/"
     before = len(route_changes(d, a)), len(route_changes(a, d))
     # 只影响 d → a 的 UDP 直连。每七个普通 PING 丢一个以触发复测，保活重试仍能收到回答。
@@ -295,6 +295,21 @@ table ip quality {{
         t.check("只有一次换路，原因是 60 个去程样本里直连丢 9 个，中继一个不丢",
                 changed and len(forward) == 1 and "直连丢失 9 个，中继丢失 0 个" in forward[0][1], str(forward))
         t.check("换路时下载仍在继续", download.poll() is None)
+        if changed and fail_relay:
+            # 恢复直连。中继自己的保活始终正常，只停止转发这个方向的单跳数据和端到端探测。
+            a.host.run("nft", "delete", "table", "ip", "quality")
+            relay.host.run("nft", "-f", "-", input=f"""
+table ip forwarding {{
+    chain input {{
+        type filter hook input priority 0; policy accept;
+        ip saddr {d.host.ip} udp dport 20330 @th,64,8 0x01 drop
+    }}
+}}
+""")
+            back = waited(lambda: current_route(d, a).startswith("直连 "), 20, "单跳转发失效后回到直连")
+            changes = route_changes(d, a)[before[0]:]
+            t.check("端到端探测超时后绕过停留期回切直连", back and len(changes) == 2
+                    and "端到端探测持续无响应" in changes[-1][1], str(changes))
         web.shape(None)
         ok, detail = finished_intact(download, size, timeout=60)
         t.check("丢包换路期间下载完整", ok, detail)

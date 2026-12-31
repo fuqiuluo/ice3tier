@@ -5,11 +5,15 @@ const DIRECT_RTT: Duration = Duration::from_millis(240);
 
 /// 每个评估窗口都回答一次直连保活，即使当前业务走中继也继续测直连。
 fn answer_keepalive(control: &mut Control, sent: Instant) {
+    answer_keepalive_after(control, sent, DIRECT_RTT);
+}
+
+fn answer_keepalive_after(control: &mut Control, sent: Instant, rtt: Duration) {
     let peer = control.peers.get_mut(&node(2)).unwrap();
     let policy = direct_policy(&control.shared, true, false, control.mode, &[], peer, sent);
     let step = peer.direct.poll(sent, &policy);
     let [Action::Ping { to, nonce, size }] = step.actions.as_slice() else { panic!("缺少直连保活") };
-    let now = sent + DIRECT_RTT;
+    let now = sent + rtt;
     match size {
         probe::Size::Small => assert!(peer.direct.on_small_pong(*to, nonce, now).is_none()),
         probe::Size::Large => assert!(peer.direct.on_large_pong(*to, nonce, now).is_none()),
@@ -43,7 +47,7 @@ fn answer_relay(harness: &mut Harness, relay: &OwnRelay, sent: Instant, rtt: Dur
     i3t_crypto::verify(&harness.control.key.public(), ping.size.ping_purpose(), &message, &Signature::from_bytes(ping.signature)).unwrap();
     let peer = &harness.control.peers[&ping.dst];
     assert_eq!(peer.standby.expected_size(&ping.nonce, sent), standby.then_some(ping.size));
-    assert_eq!(peer.local_leg.expected_size(&ping.nonce), (!standby).then_some(ping.size));
+    assert_eq!(peer.paths.local.expected_size(&ping.nonce), (!standby).then_some(ping.size));
     let pong = harness.signed_pong(ping.dst, ping.nonce, addr("0.0.0.0:0"), ping.size);
     harness.control.on_path_pong(ping.dst, &pong, sent + rtt);
 }
@@ -113,9 +117,9 @@ async fn automatic_confirms_a_faster_local_relay_and_returns_only_after_sustaine
     answer_relay(&mut harness, &relay, switched + 7 * EVAL_WINDOW + TICK, 232 * MS, false);
 }
 
-#[tokio::test]
-async fn one_timeout_starts_a_paired_round_but_only_two_reports_allow_a_slower_relay() {
-    let (mut harness, relay) = own_relay_harness();
+/// 首次保活超时后获得完整的双路反馈，返回查询发出时刻。尚未推进到决定是否迁移的下一窗口。
+pub(super) async fn paired_local_relay(leg: SessionLeg) -> (Harness, Arc<OwnRelay>, Socket, Instant) {
+    let (mut harness, relay) = own_relay_on(leg);
     let socket = Socket::new().await;
     let ctrl = &mut harness.control;
     let id = node(2);
@@ -195,11 +199,36 @@ async fn one_timeout_starts_a_paired_round_but_only_two_reports_allow_a_slower_r
             }
         }
     }
-    ctrl.update_routes(now + EVAL_WINDOW, true);
-    let peer = &ctrl.peers[&id];
+    (harness, relay, socket, now)
+}
+
+#[tokio::test]
+async fn one_timeout_starts_a_paired_round_but_only_two_reports_allow_a_slower_relay() {
+    let (mut harness, _relay, _socket, now) = paired_local_relay(SessionLeg::Accepted(7)).await;
+    harness.control.update_routes(now + EVAL_WINDOW, true);
+    let peer = &harness.control.peers[&node(2)];
     assert!(!peer.quality.running());
     assert!(matches!(peer.route, RouteKey::Relay { via: Via::Local, .. }));
     assert!(matches!(peer.reason.cause, RouteCause::AutoReliable { direct_lost: 6, relay_lost: 0, probes: 60, .. }));
+}
+
+#[tokio::test]
+async fn a_udp_rebind_between_windows_invalidates_the_previous_round() {
+    let (mut harness, relay, socket, now) = paired_local_relay(SessionLeg::Udp).await;
+    let ctrl = &mut harness.control;
+    // 旧会话被直接覆盖，控制任务从未见到断开。新会话度过稳定期时，上一轮证据仍在有效期内。
+    let reopened = now + 100 * MS;
+    for window in 0..=7 {
+        let elapsed = window * EVAL_WINDOW;
+        *relay.reopened.lock().unwrap() = Some(elapsed);
+        if window != 0 {
+            answer_keepalive_after(ctrl, reopened + elapsed, 30 * MS);
+        }
+        ctrl.update_routes(reopened + elapsed + 30 * MS, true);
+        let peer = &ctrl.peers[&node(2)];
+        assert_eq!(peer.route, RouteKey::Direct(socket.addr()), "新会话尚未完成复测，重握后 {elapsed:?}");
+    }
+    assert!(own_relay_candidate(&harness).settled);
 }
 
 #[tokio::test]

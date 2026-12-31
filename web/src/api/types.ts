@@ -1491,6 +1491,7 @@ export type ChoiceReason =
   | 'no_shared_relay'
   | 'lowest_cost'
   | 'within_margin'
+  | 'pending_verification'
   | 'no_path'
 
 export interface Choice {
@@ -1498,7 +1499,7 @@ export interface Choice {
   /** 一般是 `ChoiceReason`；比界面新的节点可能报别的，界面原样显示。 */
   reason: string
   cost_us: number | null
-  /** `within_margin` 时那条更便宜、但没有便宜到换路的候选。 */
+  /** 因差距不足或尚待验证而保留当前路径时，列出更便宜的候选。 */
   cheaper?: { route: Route; cost_us: number } | null
 }
 

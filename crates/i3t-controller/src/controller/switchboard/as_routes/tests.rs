@@ -208,3 +208,65 @@ fn a_slow_consumer_keeps_its_connection_and_room_for_critical_messages() {
     }
     assert_eq!(sender.try_recv().unwrap(), ToNode::Revoked);
 }
+
+#[test]
+fn more_than_128_senders_rotate_through_live_assignments_and_receive_answers() {
+    let (mut board, [_old, _peer, _unused, mut relay]) = lab();
+    let start = Instant::now();
+    let mut inboxes = Vec::new();
+    // 每个请求者只有一条经 4 的链，目标互不相同。上报顺序固定时也要轮到最后一个。
+    for index in 0..=u32::try_from(MAX_AS_SEGMENTS).unwrap() {
+        let from = 10 + index;
+        let to = 1000 + index;
+        let mut sender_map = map(1);
+        sender_map.me.id = node(from);
+        sender_map.peers.truncate(1);
+        sender_map.peers[0].id = node(to);
+        let (outbox, mut inbox) = mpsc::channel(8);
+        board.connect(node(from), 1, NetworkId(1), outbox);
+        board.send_netmap(node(from), sender_map).unwrap();
+        inbox.try_recv().unwrap();
+        let mut peer_map = map(2);
+        peer_map.me.id = node(to);
+        peer_map.peers.truncate(1);
+        peer_map.peers[0].id = node(from);
+        let (peer_outbox, _peer_inbox) = mpsc::channel(8);
+        board.connect(node(to), 1, NetworkId(1), peer_outbox);
+        board.send_netmap(node(to), peer_map).unwrap();
+        inboxes.push((from, to, inbox));
+    }
+
+    let mut answered = BTreeSet::new();
+    let mut assigned: Vec<NodeId> = Vec::new();
+    for tick in 0..=9 {
+        let now = start + Duration::from_secs(10 * tick);
+        for (from, to, inbox) in &mut inboxes {
+            reported(&mut board, *from, vec![request(*to, &[4])], vec![], now);
+            let (_, legs) = answer(inbox);
+            if !legs.is_empty() {
+                assert_eq!(legs.len(), 1);
+                assert_eq!(legs[0].path.to, node(*to));
+                answered.insert(*from);
+            }
+        }
+        let paths = assigned.iter().map(|id| segment(id.get())).collect();
+        reported(&mut board, 4, vec![], paths, now);
+        assigned = answer(&mut relay).0;
+        assert_eq!(assigned.len(), MAX_AS_SEGMENTS);
+        if tick == 0 {
+            assert!(!assigned.contains(&node(1000 + u32::try_from(MAX_AS_SEGMENTS).unwrap())));
+        }
+    }
+    assert_eq!(answered.len(), MAX_AS_SEGMENTS + 1);
+}
+
+#[test]
+fn a_popular_target_only_occupies_one_slot() {
+    let mut demand = Demand::default();
+    for sender in 10..500 {
+        demand.request(node(2), node(sender));
+    }
+    assert_eq!(demand.by_target.len(), 1);
+    assert_eq!(demand.by_target[&node(2)], node(499));
+    assert!(!demand.overflow);
+}

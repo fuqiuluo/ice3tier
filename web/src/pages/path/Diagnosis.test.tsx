@@ -377,6 +377,18 @@ describe('路径诊断：一次诊断', () => {
     expect(screen.getByTestId('pick-2-direct_first').closest('tr')).toHaveAttribute('data-testid', 'candidate-current')
   })
 
+  it('更便宜的中继还在等待验证时，仍展示当前直连', async () => {
+    const pending = structuredClone(DONE)
+    const forward = pending.route?.forward
+    if (!forward) throw new Error('缺少去程诊断')
+    forward.lowest_cost.reason = 'pending_verification'
+    setup({ 'GET /networks/1/tests': [pending], 'GET /networks/1/tests/12': pending })
+    renderWithApp(<PathPage />, { network: NETWORK, route: '/n/1/diagnosis?a=2&b=5' })
+    const lowest = await screen.findByTestId('pick-2-lowest_cost')
+    expect(lowest.closest('tr')).toHaveAttribute('data-testid', 'candidate-current')
+    expect(lowest.getAttribute('aria-label')).toContain(d.reason.pending_verification)
+  })
+
   it('两端主机：诊断时的系统、CPU、内存、连接，到对端的连接；旧版本的节点说不报', async () => {
     setup({ 'GET /networks/1/tests': [WITH_HOSTS], 'GET /networks/1/tests/12': WITH_HOSTS })
     renderWithApp(<PathPage />, { network: NETWORK, route: '/n/1/diagnosis?a=2&b=5' })

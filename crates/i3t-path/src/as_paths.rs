@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use i3t_model::control::{AS_ROUTE_TTL_SECS, AS_SAMPLE_TTL_SECS, AsSegment, AsSource, MAX_AS_SEGMENTS, RelayAsLeg};
@@ -15,26 +15,84 @@ use crate::routing::PathId;
 
 const REFRESH: Duration = Duration::from_secs(15 * 60);
 const EXPIRY: Duration = Duration::from_secs(AS_SAMPLE_TTL_SECS as u64);
+const MAX_RECENT: usize = 4096;
 
+/// 目标会按窗口整批替换。仅按全局 IP 游标轮询会让每一批都从最小 IP 重头开始。
+/// 一轮主动探测可能长于证据的有效期，单独保留每个来源最近的尝试时间，不保留旧路径。
+#[derive(Default)]
+struct Rotation(Mutex<HashMap<IpAddr, Instant>>);
+
+impl Rotation {
+    fn record(&self, ip: IpAddr, at: Instant) {
+        let mut recent = self.0.lock().expect("AS rotation lock poisoned");
+        if recent.len() == MAX_RECENT
+            && !recent.contains_key(&ip)
+            && let Some((&oldest, _)) = recent.iter().min_by_key(|&(&addr, &time)| (time, addr))
+        {
+            recent.remove(&oldest);
+        }
+        recent.insert(ip, at);
+    }
+
+    fn next_due(&self, ips: &[IpAddr], last: Option<IpAddr>, due: impl Fn(IpAddr) -> bool) -> Option<IpAddr> {
+        let recent = self.0.lock().expect("AS rotation lock poisoned");
+        ips.iter()
+            .copied()
+            .filter(|ip| Origins::is_public(*ip) && due(*ip))
+            .min_by_key(|&ip| (recent.get(&ip), last.is_some_and(|cursor| ip <= cursor), ip))
+    }
+
+    fn clear(&self) {
+        self.0.lock().expect("AS rotation lock poisoned").clear();
+    }
+}
+
+/// 每种来源独立计时。查询失败也要限频，不能重置其他来源的年龄。
 #[derive(Clone)]
-struct Sample {
+struct Attempt<T> {
     at: Instant,
-    bgp: Option<LocalBgp>,
-    trace: Option<TraceAs>,
+    result: Option<T>,
+}
+
+impl<T> Attempt<T> {
+    fn fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < EXPIRY
+    }
+
+    fn get(&self, now: Instant) -> Option<(&T, u16)> {
+        let age = now.checked_duration_since(self.at)?;
+        if age >= EXPIRY {
+            return None;
+        }
+        Some((self.result.as_ref()?, u16::try_from(age.as_secs()).ok()?))
+    }
+}
+
+#[derive(Clone, Default)]
+struct Sample {
+    bgp: Option<Attempt<LocalBgp>>,
     // 换表后不能用旧映射证明绕开了某个 AS，也不因缓存延长旧表的生命周期。
-    table: Option<Weak<Origins>>,
+    trace: Option<(Weak<Origins>, Attempt<TraceAs>)>,
 }
 
 impl Sample {
-    fn trace(&self, table: Option<&Origins>) -> Option<&TraceAs> {
-        let previous = self.table.as_ref()?;
-        std::ptr::eq(previous.as_ptr(), table?).then_some(self.trace.as_ref()?)
+    fn bgp(&self, now: Instant) -> Option<(&LocalBgp, u16)> {
+        self.bgp.as_ref()?.get(now)
+    }
+
+    fn trace(&self, table: Option<&Origins>, now: Instant) -> Option<(&TraceAs, u16)> {
+        let (previous, sample) = self.trace.as_ref()?;
+        std::ptr::eq(previous.as_ptr(), table?).then(|| sample.get(now))?
     }
 }
 
 /// 每个节点共用一份按下一跳 IP 索引的观测。没有后台采集时仍可使用本机导入的前缀表。
 #[derive(Default)]
-pub struct AsPaths(RwLock<Arc<Snapshot>>);
+pub struct AsPaths {
+    published: RwLock<Arc<Snapshot>>,
+    bgp: Rotation,
+    trace: Rotation,
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
@@ -52,19 +110,37 @@ struct Remote {
 
 impl AsPaths {
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
-        Arc::clone(&self.0.read().expect("AS paths lock poisoned"))
+        Arc::clone(&self.published.read().expect("AS paths lock poisoned"))
     }
 
-    /// 记下本次观测。失败也计入刷新间隔。调用方只传入实际连接的公网下一跳。
-    pub fn record(&self, ip: IpAddr, at: Instant, table: Option<&Arc<Origins>>, bgp: Option<LocalBgp>, trace: Option<TraceAs>) {
+    fn update(&self, ip: IpAddr, now: Instant, order: &Rotation, write: impl FnOnce(&mut Sample)) {
         let ip = ip.to_canonical();
         if !Origins::is_public(ip) {
             return;
         }
-        let mut guard = self.0.write().expect("AS paths lock poisoned");
+        order.record(ip, now);
+        let mut guard = self.published.write().expect("AS paths lock poisoned");
         let samples = &mut Arc::make_mut(&mut guard).samples;
-        samples.retain(|_, s| at.saturating_duration_since(s.at) < EXPIRY);
-        samples.insert(ip, Sample { at, bgp, trace, table: table.map(Arc::downgrade) });
+        samples.retain(|_, s| s.bgp.as_ref().is_some_and(|b| b.fresh(now)) || s.trace.as_ref().is_some_and(|(_, t)| t.fresh(now)));
+        write(samples.entry(ip).or_default());
+    }
+
+    /// 本机路由查询完成后即可发布，无需等待 ICMP。
+    pub fn record_bgp(&self, ip: IpAddr, at: Instant, result: Option<LocalBgp>) {
+        self.update(ip, at, &self.bgp, |s| s.bgp = Some(Attempt { at, result }));
+    }
+
+    /// 只使用生成本次推断的前缀表。不会覆盖同时刷新的本机路由。
+    pub fn record_trace(&self, ip: IpAddr, at: Instant, table: &Arc<Origins>, result: Option<TraceAs>) {
+        self.update(ip, at, &self.trace, |s| s.trace = Some((Arc::downgrade(table), Attempt { at, result })));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record(&self, ip: IpAddr, at: Instant, table: Option<&Arc<Origins>>, bgp: Option<LocalBgp>, trace: Option<TraceAs>) {
+        self.record_bgp(ip, at, bgp);
+        if let Some(table) = table {
+            self.record_trace(ip, at, table, trace);
+        }
     }
 
     /// 替换控制连接收到的请求和回答。断开连接时传入空列表。
@@ -82,26 +158,45 @@ impl AsPaths {
         targets.dedup();
         let remote = (valid && (!targets.is_empty() || !routes.is_empty()))
             .then(|| Arc::new(Remote { version, at: Instant::now(), targets, legs: routes }));
-        let mut guard = self.0.write().expect("AS paths lock poisoned");
+        let mut guard = self.published.write().expect("AS paths lock poisoned");
         Arc::make_mut(&mut guard).remote = remote;
     }
 
     /// 出口变化使旧观测失效。
     pub fn clear(&self) {
-        *self.0.write().expect("AS paths lock poisoned") = Arc::default();
+        *self.published.write().expect("AS paths lock poisoned") = Arc::default();
+        self.bgp.clear();
+        self.trace.clear();
     }
 
-    /// 共享首跳只测一次。轮询位置不因排在前面的几个地址到期而回退。
+    /// 两种采集器有各自的轮询位置，某个地址刚到期不会挡住排在后面的地址。
     #[must_use]
-    pub fn next_due(&self, ips: &[IpAddr], last: Option<IpAddr>, can_trace: bool, now: Instant) -> Option<IpAddr> {
+    pub fn next_bgp(&self, ips: &[IpAddr], last: Option<IpAddr>, now: Instant) -> Option<IpAddr> {
         let snapshot = self.snapshot();
-        ips.iter()
-            .copied()
-            .filter(|ip| Origins::is_public(*ip))
-            .filter(|ip| {
-                snapshot.samples.get(ip).is_none_or(|s| now.saturating_duration_since(s.at) >= REFRESH || (can_trace && s.table.is_none()))
-            })
-            .min_by_key(|&ip| (last.is_some_and(|cursor| ip <= cursor), ip))
+        self.bgp.next_due(ips, last, |ip| {
+            snapshot.samples.get(&ip).and_then(|s| s.bgp.as_ref()).is_none_or(|b| now.saturating_duration_since(b.at) >= REFRESH)
+        })
+    }
+
+    /// 已有明确 AS_PATH 就不发送 ICMP。启用 FRR 时先等本轮查询结束，只有未命中才做主动探测。
+    #[must_use]
+    pub fn next_trace(&self, ips: &[IpAddr], last: Option<IpAddr>, table: &Origins, local: bool, now: Instant) -> Option<IpAddr> {
+        let snapshot = self.snapshot();
+        self.trace.next_due(ips, last, |ip| {
+            let sample = snapshot.samples.get(&ip);
+            if local
+                && sample.and_then(|s| s.bgp.as_ref()).is_none_or(|b| now.saturating_duration_since(b.at) >= REFRESH || b.result.is_some())
+            {
+                return false;
+            }
+            if let Some((previous, trace)) = sample.and_then(|s| s.trace.as_ref())
+                && std::ptr::eq(previous.as_ptr(), table)
+                && now.saturating_duration_since(trace.at) < REFRESH
+            {
+                return false;
+            }
+            table.from_bgp_tools() || table.lookup(ip).is_none_or(|origin| origin.as_path.is_empty())
+        })
     }
 
     /// 本机诊断保留原始 AS_PATH 中的重复项、未抵达的 traceroute 和未知段。
@@ -168,21 +263,10 @@ impl Snapshot {
         Evidence { first, whole }
     }
 
-    fn fresh(&self, ip: IpAddr, now: Instant) -> Option<&Sample> {
-        self.samples.get(&ip.to_canonical()).filter(|s| now.checked_duration_since(s.at).is_some_and(|age| age < EXPIRY))
-    }
-
     fn get(&self, ip: IpAddr, table: Option<&Origins>, now: Instant) -> (Option<LocalBgp>, Option<TraceAs>) {
-        let Some(sample) = self.fresh(ip, now) else { return (None, None) };
-        let age = now.duration_since(sample.at).as_secs();
-        let mut bgp = sample.bgp.clone();
-        if let Some(route) = &mut bgp {
-            route.age_secs = age;
-        }
-        let mut trace = sample.trace(table).cloned();
-        if let Some(path) = &mut trace {
-            path.age_secs = age;
-        }
+        let Some(sample) = self.samples.get(&ip.to_canonical()) else { return (None, None) };
+        let bgp = sample.bgp(now).map(|(route, age)| LocalBgp { age_secs: age.into(), ..route.clone() });
+        let trace = sample.trace(table, now).map(|(path, age)| TraceAs { age_secs: age.into(), ..path.clone() });
         (bgp, trace)
     }
 
@@ -192,25 +276,24 @@ impl Snapshot {
 
     fn observation<'a>(&'a self, ip: IpAddr, table: Option<&'a Origins>, now: Instant) -> Option<(AsPath<'a>, u16)> {
         let ip = ip.to_canonical();
-        let sample = self.fresh(ip, now);
-        let age = || u16::try_from(now.duration_since(sample?.at).as_secs()).ok();
-        if let Some(route) = sample.and_then(|s| s.bgp.as_ref())
+        let sample = self.samples.get(&ip);
+        if let Some((route, age)) = sample.and_then(|s| s.bgp(now))
             && route.prefix.contains(&ip)
             && !route.as_path.is_empty()
         {
-            return Some((AsPath::Bgp(&route.as_path), age()?));
+            return Some((AsPath::Bgp(&route.as_path), age));
         }
         let origin = table?.lookup(ip)?;
         if !origin.as_path.is_empty() {
             // 本机手动表一直有效到表被替换。
             return Some((AsPath::Bgp(origin.as_path), 0));
         }
-        if let Some(trace) = sample.and_then(|s| s.trace(table)) {
+        if let Some((trace, age)) = sample.and_then(|s| s.trace(table, now)) {
             // 丢失的跳点可能正是与原路重合的 AS。不能让残缺或未抵达的路径因看起来更短而获益。
             if !trace.reached || trace.hops.contains(&None) || trace.hops.last() != Some(&Some(origin.asn)) {
                 return None;
             }
-            return Some((AsPath::Trace(&trace.hops), age()?));
+            return Some((AsPath::Trace(&trace.hops), age));
         }
         Some((AsPath::Origin(origin.asn), 0))
     }
@@ -323,13 +406,62 @@ mod tests {
         let b = "12.0.0.1".parse().unwrap();
         let ips = ["10.0.0.1".parse().unwrap(), a, a, b];
         let now = Instant::now();
-        assert_eq!(cache.next_due(&ips, None, true, now), Some(a));
-        assert_eq!(cache.next_due(&ips[..1], None, true, now), None);
+        assert_eq!(cache.next_bgp(&ips, None, now), Some(a));
+        assert_eq!(cache.next_bgp(&ips[..1], None, now), None);
         cache.record(a, now, Some(&Arc::default()), None, None);
-        assert_eq!(cache.next_due(&ips[..3], None, true, now), None);
-        assert_eq!(cache.next_due(&ips, None, true, now), Some(b));
-        assert_eq!(cache.next_due(&ips, Some(a), true, now + REFRESH), Some(b));
-        assert_eq!(cache.next_due(&ips, Some(b), true, now + REFRESH), Some(a));
+        assert_eq!(cache.next_bgp(&ips[..3], None, now), None);
+        assert_eq!(cache.next_bgp(&ips, None, now), Some(b));
+        assert_eq!(cache.next_bgp(&ips, Some(b), now + REFRESH), Some(b), "未测的地址先于刚到刷新时间的地址");
+        cache.record_bgp(b, now, None);
+        assert_eq!(cache.next_bgp(&ips, Some(a), now + REFRESH), Some(b));
+        assert_eq!(cache.next_bgp(&ips, Some(b), now + REFRESH), Some(a));
+    }
+
+    #[test]
+    fn rotation_evicts_old_attempts_and_forgets_them_on_egress_change() {
+        let paths = AsPaths::default();
+        let now = Instant::now();
+        let ips: Vec<_> = (0..=MAX_RECENT).map(|n| IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0001 + u32::try_from(n).unwrap()))).collect();
+        for (n, &ip) in ips.iter().enumerate() {
+            paths.bgp.record(ip, now + Duration::from_secs(u64::try_from(n).unwrap()));
+        }
+        {
+            let recent = paths.bgp.0.lock().unwrap();
+            assert_eq!(recent.len(), MAX_RECENT);
+            assert!(!recent.contains_key(&ips[0]));
+            assert!(recent.contains_key(ips.last().unwrap()));
+        }
+        paths.trace.record(ips[1], now);
+        paths.clear();
+        assert!(paths.bgp.0.lock().unwrap().is_empty());
+        assert!(paths.trace.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_and_active_sources_refresh_independently_without_extra_icmp() {
+        let cache = AsPaths::default();
+        let ip: IpAddr = "11.0.0.1".parse().unwrap();
+        let ips = [ip];
+        let origins = Arc::new(Origins::parse(&b"11.0.0.0/24 456"[..]).unwrap());
+        let manual = Origins::parse(&b"11.0.0.0/24 456 path=123,456"[..]).unwrap();
+        let start = Instant::now();
+        assert_eq!(cache.next_trace(&ips, None, &manual, false, start), None);
+        assert_eq!(cache.next_trace(&ips, None, &origins, true, start), None, "先等本机路由查询完成");
+        cache.record_bgp(ip, start, None);
+        assert_eq!(cache.next_trace(&ips, None, &origins, true, start), Some(ip));
+        let trace = TraceAs { hops: vec![Some(234), Some(456)], reached: true, from_bgp_tools: false, age_secs: 0 };
+        let trace_at = start + Duration::from_secs(10);
+        cache.record_trace(ip, trace_at, &origins, Some(trace));
+        assert_eq!(cache.next_bgp(&ips, None, start + REFRESH), Some(ip));
+        let route = LocalBgp { prefix: ipnet::IpNet::from(ip), as_path: vec![123, 456], age_secs: 0 };
+        cache.record_bgp(ip, start + REFRESH, Some(route));
+        let now = trace_at + REFRESH;
+        assert_eq!(cache.next_trace(&ips, None, &origins, true, now), None);
+        let (bgp, trace) = cache.snapshot().get(ip, Some(&origins), now);
+        assert_eq!(bgp.unwrap().age_secs, 10);
+        assert_eq!(trace.unwrap().age_secs, REFRESH.as_secs());
+        let (bgp, trace) = cache.snapshot().get(ip, Some(&origins), trace_at + EXPIRY);
+        assert!(bgp.is_some() && trace.is_none());
     }
 
     #[test]

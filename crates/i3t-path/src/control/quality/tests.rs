@@ -1,4 +1,4 @@
-use crate::as_paths::AsPath;
+use crate::as_paths::{AsPath, Evidence as AsEvidence};
 use std::io::IoSliceMut;
 use std::sync::Arc;
 
@@ -7,6 +7,7 @@ use i3t_proto::probe::{Frame, Size};
 use i3t_underlay::{RecvMeta, UdpPort};
 
 use super::*;
+use crate::control::scheduler::MAX_ROUNDS;
 use crate::control::{Ctrl, Inbound};
 use crate::direct::Action;
 use crate::table::Shared;
@@ -33,19 +34,19 @@ fn waiting_peers_get_the_next_slots_before_recently_finished_peers() {
     let mut batches = Vec::new();
     for batch in 0..3 {
         let now = start + batch * (MIN_DWELL + Duration::from_secs(1));
-        let mut rounds = Rounds::default();
+        let mut scheduler = Scheduler::new(now);
         for (id, review) in &mut reviews {
             if review.running() {
                 review.finish(now);
             }
-            rounds.account(*id, review);
+            scheduler.account(*id, review.running(), review.waiting_since, None);
         }
         let mut started = Vec::new();
         for (id, review) in &mut reviews {
             if review.retry.is_some_and(|retry| now < retry) {
                 continue;
             }
-            if rounds.admit(*id) {
+            if scheduler.start(*id) {
                 review.waiting_since = None;
                 review.outgoing = Some(Outgoing::new(relay(), now));
                 started.push(*id);
@@ -367,14 +368,85 @@ fn local_session_changes_only_invalidate_measurements_through_that_session() {
     let mut review = Review::new(now);
     review.outgoing = Some(Outgoing::new(local, now));
     review.evidence = Some(Evidence { route: local, at: now, direct_lost: 9, relay_lost: 0, affected: 4 });
-    review.local_session_changed(now);
+    review.failed = vec![(local.path().unwrap(), now + MIN_DWELL), (relay().path().unwrap(), now + MIN_DWELL)];
+    review.local_session_changed(node(1), now);
+    assert!(!review.cooling(local.path().unwrap(), now));
+    assert!(review.cooling(relay().path().unwrap(), now));
     assert!(!review.running());
     assert!(review.fresh(now).is_none());
     assert!(review.retry.is_some_and(|t| t > now));
     let mut other = Review::new(now);
     other.outgoing = Some(Outgoing::new(relay(), now));
-    other.local_session_changed(now);
+    other.local_session_changed(node(1), now);
     assert!(other.running());
+}
+
+#[tokio::test]
+async fn reopening_the_same_remote_udp_address_invalidates_the_old_loss_report() {
+    use i3t_model::netmap::{Attachment, Relay};
+    use i3t_proto::session::{Accepted, Challenge, Frame, RefusalReason, Refused};
+    use tokio::net::UdpSocket;
+
+    async fn receive(socket: &UdpSocket) -> Frame {
+        let mut buf = [0; 1400];
+        let len = tokio::time::timeout(Duration::from_secs(1), socket.recv(&mut buf)).await.unwrap().unwrap();
+        Frame::parse(&buf[..len]).unwrap()
+    }
+
+    let first = Arc::new(NodeKey::generate().unwrap());
+    let second = Arc::new(NodeKey::generate().unwrap());
+    let mut a = control(1, Arc::clone(&first), 2, &second);
+    let b = control(2, second, 1, &first);
+    let id = node(2);
+    let relay = node(3);
+    let key = NodeKey::generate().unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let route = RouteKey::Relay { path: RelayPath::new(&[relay]).unwrap(), via: Via::Udp(addr) };
+    let mut map = (*a.netmap).clone();
+    map.relays.push(Relay { id: relay, key: key.public(), name: "remote".into(), udp: vec![addr], tcp: vec![] });
+    map.peers[0].attached = vec![Attachment { relay, rtt_ms: 5, shared: false }];
+    let start = Instant::now();
+    a.apply_netmap(Arc::new(map), start);
+    verify_direct(&mut a, &b, start);
+    a.peers[&id].slot.last_demand.touch(&a.shared.clock);
+    a.update_routes(start + MS, true);
+    let direct = RouteKey::Direct(b.shared.port.local_addr());
+    assert_eq!(a.peers[&id].route, direct);
+
+    let report = |at| Evidence { route, at, direct_lost: 6, relay_lost: 0, affected: 3 };
+    for attempt in 1..=2 {
+        let begin = start + Duration::from_secs(attempt);
+        a.poll_relays(begin, &std::collections::HashSet::from([id]));
+        let Frame::Init(init) = receive(&socket).await else { panic!("应发起握手") };
+        let challenge = Frame::Challenge(Challenge { nonce: init.nonce, cookie: [3; 16] });
+        a.on_relay_frame(addr, &challenge, begin + MS);
+        let Frame::Auth(auth) = receive(&socket).await else { panic!("应回答中继质询") };
+        let observed = a.shared.port.local_addr();
+        let message = Accepted::signed_message(relay, node(1), &auth.nonce, 60, observed);
+        let signature = *key.sign(Accepted::PURPOSE, &message).as_bytes();
+        let ok = Frame::Ok(Accepted { nonce: auth.nonce, valid_for: 60, observed, signature });
+        a.on_relay_frame(addr, &ok, begin + 2 * MS);
+        if attempt == 1 {
+            // 反馈刚到、尚未选路时，首跳报告会话丢失。回显保活随机数后才重连。
+            a.peers.get_mut(&id).unwrap().quality.evidence = Some(report(begin + 3 * MS));
+            let refused = Refused { reason: RefusalReason::NoSession, node: node(1) };
+            a.on_relay_refusal(addr, &refused, &[0; 8], begin + 4 * MS);
+            let Frame::Ping(ping) = receive(&socket).await else { panic!("应核实会话") };
+            a.on_relay_refusal(addr, &refused, &ping.nonce, begin + 5 * MS);
+            assert!(a.relays[&relay].link.leg().is_none());
+        }
+    }
+    // 跳过整个稳定期。同一个入口已恢复，旧反馈尚未过期，只有重连能使它失效。
+    let now = start + Duration::from_secs(3) + crate::timing::SETTLE;
+    assert!(a.relays[&relay].link.is_settled(now));
+    assert!(a.peers[&id].quality.fresh(now).is_some());
+    a.update_routes(now, true);
+    assert_eq!(a.peers[&id].route, direct);
+    assert!(a.peers[&id].quality.fresh(now).is_none());
+    a.peers.get_mut(&id).unwrap().quality.evidence = Some(report(now));
+    a.update_routes(now + EVAL_WINDOW, true);
+    assert_eq!(a.peers[&id].route, route, "新会话的同样反馈应能触发换路");
 }
 
 #[test]

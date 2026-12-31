@@ -97,7 +97,7 @@ fn route_cause(cause: &RouteCause, names: Names<'_>) -> String {
         RouteCause::Lan => "Same LAN, direct first".to_owned(),
         RouteCause::LowestCost { candidates, cost_us } => format!("Lowest cost (candidates {candidates}){}", cost(*cost_us)),
         RouteCause::Failover { hint, candidates, cost_us } => {
-            format!("{}, switched at once to the lowest cost (candidates {candidates}){}", route_hint(*hint), cost(*cost_us))
+            format!("{}, switched immediately to an available path (candidates {candidates}){}", route_hint(*hint), cost(*cost_us))
         }
         RouteCause::Cheaper { previous, previous_cost_us, cost_us, windows } => format!(
             "Cheaper than {} (windows in a row: {windows}): {} ms, was {} ms",
@@ -131,7 +131,7 @@ const fn route_hint(hint: RouteHint) -> &'static str {
         RouteHint::RelayOverloaded => "Relay overloaded",
         RouteHint::RelayPathBroken => "Multi-relay path broken",
         RouteHint::PeerNotAttached => "Peer not attached to that relay",
-        RouteHint::PathProbeSilent => "Multi-relay path probes unanswered",
+        RouteHint::PathProbeSilent => "Relay path probes unanswered",
         RouteHint::PreferredRelayReady => "Peer's preferred relay ready",
         RouteHint::Shortcut => "Shorter relay session available",
         RouteHint::RelayUnavailable => "Previous relay unavailable",
@@ -669,6 +669,7 @@ const fn choice(code: ChoiceCode) -> &'static str {
         ChoiceCode::NoSharedRelay => "no relay serves both ends, a chain of relays",
         ChoiceCode::LowestCost => "lowest cost",
         ChoiceCode::WithinMargin => "stays: not cheaper by the switch margin",
+        ChoiceCode::PendingVerification => "Waiting for path verification",
         ChoiceCode::AutoFaster => "relay has significantly lower RTT",
         ChoiceCode::AutoReliable => "persistent loss on the direct path, relay more reliable",
         ChoiceCode::AutoReturn => "stable direct path, little benefit from the relay",

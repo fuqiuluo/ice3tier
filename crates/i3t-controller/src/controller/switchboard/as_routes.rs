@@ -2,7 +2,7 @@
 //! 授权、请求和观测都随当前连接及已下发的 netmap 生效，不落盘，也不触发新一轮 netmap 下发。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use i3t_model::Netmap;
 use i3t_model::control::{
@@ -22,9 +22,55 @@ pub(super) struct State {
     relays: BTreeSet<NodeId>,
     /// 当前允许知道末段的 (对端，挂靠中继)。隐藏端点的对端不揭示末段 AS。
     exits: BTreeSet<(NodeId, NodeId)>,
-    /// 仅用于定位请求。实际下发目标时仍以请求者最新一轮的链和双方当前的权限为准。
-    watchers: BTreeSet<NodeId>,
+    demand: Demand,
     report: Option<Snapshot>,
+}
+
+/// 同一去程段只需一名仍有权限的请求者来证明有需求。所有有权限的请求者都可取得结果。
+/// 每个中继最多保存 MAX_AS_SEGMENTS 对节点编号，不会因订阅同一目标的人数增长而扩容。
+#[derive(Debug, Default)]
+struct Demand {
+    /// 目标 → 最近一次申请这个目标的节点。下发前重新核对请求和权限。
+    by_target: BTreeMap<NodeId, NodeId>,
+    after: Option<NodeId>,
+    overflow: bool,
+    since: Option<Instant>,
+}
+
+impl Demand {
+    /// 从上次轮到的最后一个目标之后开始，走到末尾时从头继续。
+    fn last(&self) -> Option<NodeId> {
+        self.after.and_then(|id| self.by_target.range(..=id).next_back()).or_else(|| self.by_target.last_key_value()).map(|(&id, _)| id)
+    }
+
+    fn request(&mut self, to: NodeId, from: NodeId) {
+        if let Some(watcher) = self.by_target.get_mut(&to) {
+            *watcher = from;
+            return;
+        }
+        if self.by_target.len() == MAX_AS_SEGMENTS {
+            self.overflow = true;
+            let Some(last) = self.last() else { return };
+            let rank = |id| (self.after.is_some_and(|cursor| id <= cursor), id);
+            if rank(to) >= rank(last) {
+                return;
+            }
+            self.by_target.remove(&last);
+        }
+        self.by_target.insert(to, from);
+    }
+
+    /// 发出任务后至少保留几次上报，避免目标刚接到采集请求就被撤回。
+    fn issued(&mut self, now: Instant) {
+        const WINDOW: Duration = Duration::from_secs(40);
+        if self.by_target.is_empty() {
+            *self = Self::default();
+        } else if self.overflow && now.saturating_duration_since(*self.since.get_or_insert(now)) >= WINDOW {
+            self.after = self.last();
+            self.since = None;
+            self.overflow = false;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -90,24 +136,13 @@ impl Switchboard {
             })
     }
 
-    /// 反向索引也设上限。一次中继上报只查看这些请求者，不能在消息队列锁里扫描全部在线节点。
-    fn targets(&self, relay: NodeId, watchers: &mut BTreeSet<NodeId>, now: Instant) -> BTreeSet<NodeId> {
-        let mut targets = BTreeSet::new();
-        watchers.retain(|&from| {
-            let Some((report, _)) = self.lines.get(&from).and_then(|line| line.as_routes.fresh(now)) else { return false };
-            let mut needed = false;
-            for request in &report.requests {
-                let Some((_, to)) = edges(request).find(|&(r, _)| r == relay) else { continue };
-                if self.allows_chain(from, request) {
-                    needed = true;
-                    if targets.len() < MAX_AS_SEGMENTS {
-                        targets.insert(to);
-                    }
-                }
-            }
-            needed
+    /// 只核对有需求的去程段，不在消息队列锁里遍历全部在线节点。
+    fn targets(&self, relay: NodeId, demand: &mut Demand, now: Instant) -> BTreeSet<NodeId> {
+        demand.by_target.retain(|&to, from| {
+            let Some((report, _)) = self.lines.get(from).and_then(|line| line.as_routes.fresh(now)) else { return false };
+            report.requests.iter().any(|request| edges(request).any(|edge| edge == (relay, to)) && self.allows_chain(*from, request))
         });
-        targets
+        demand.by_target.keys().copied().collect()
     }
 
     pub(crate) fn as_report(&mut self, id: NodeId, protocol: u32, report: Option<&AsReport>, now: Instant) {
@@ -124,9 +159,9 @@ impl Switchboard {
             return;
         }
 
-        let mut watchers = std::mem::take(&mut scope.watchers);
+        let mut demand = std::mem::take(&mut scope.demand);
         let previous = scope.fresh(now).map(|(s, _)| s.targets.clone()).unwrap_or_default();
-        let targets = self.targets(id, &mut watchers, now);
+        let targets = self.targets(id, &mut demand, now);
         let mut paths = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for path in report.paths.iter().take(MAX_AS_SEGMENTS) {
@@ -141,9 +176,7 @@ impl Switchboard {
         let mut legs = Vec::new();
         for (relay, to) in wanted {
             let Some(line) = self.lines.get_mut(&relay) else { continue };
-            if line.as_routes.watchers.len() < MAX_AS_SEGMENTS {
-                line.as_routes.watchers.insert(id);
-            }
+            line.as_routes.demand.request(to, id);
             if legs.len() < MAX_AS_SEGMENTS
                 && let Some(leg) = line.as_routes.leg(relay, to, now)
             {
@@ -157,10 +190,11 @@ impl Switchboard {
         if space {
             let message = ToNode::AsRoutes { version: report.version, targets: targets.iter().copied().collect(), legs };
             if line.outbox.try_send(message).is_ok() {
+                demand.issued(now);
                 assigned = targets;
             }
         }
-        line.as_routes.watchers = watchers;
+        line.as_routes.demand = demand;
         line.as_routes.report = Some(Snapshot { at: now, requests, paths, targets: assigned });
     }
 }

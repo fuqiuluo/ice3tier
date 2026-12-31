@@ -1403,7 +1403,7 @@ pub enum RouteCause {
     Lan,
     /// 延迟优先：`candidates` 条候选里代价最低。`cost_us` 是它的代价，不知道时是 `null`。
     LowestCost { candidates: u32, cost_us: Option<u64> },
-    /// 延迟优先：原来的路不能用了，不等迟滞，立刻换到剩下的候选里代价最低的。
+    /// 原路径无法转发，跳过停留期并按当前模式立即切换到可用路径。
     Failover { hint: RouteHint, candidates: u32, cost_us: Option<u64> },
     /// 新的路连续 `windows` 个评估窗口都比原来的 `previous` 便宜得多。
     Cheaper { previous: Route, previous_cost_us: u64, cost_us: u64, windows: u32 },
@@ -1440,7 +1440,7 @@ pub enum RouteHint {
     RelayPathBroken,
     /// relay 说对端没有挂在它上面。
     PeerNotAttached,
-    /// 经多个 relay 的路径上端到端的探测一直没有回音。
+    /// 经中继的端到端探测持续没有回音。
     PathProbeSilent,
     /// 刚有路时先连上的不是对端排在前面的 relay，那个 relay 的会话随后也建好了。
     PreferredRelayReady,

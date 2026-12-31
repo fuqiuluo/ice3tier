@@ -102,7 +102,7 @@ impl Control {
         }
         // 对端从直连回答了本端经 relay 发的路径探测。保留实际回程，不能把这个回答当作直连保活。
         if peer.probe.pending.is_some_and(|(nonce, _)| nonce == pong.nonce)
-            || peer.local_leg.expected_size(&pong.nonce).is_some()
+            || peer.paths.local.expected_size(&pong.nonce).is_some()
             || peer.standby.expected_size(&pong.nonce, now).is_some()
         {
             self.receive_path_pong(pong.src, pong, ReturnPath::Direct(from), now);
@@ -149,6 +149,7 @@ impl Control {
         if peer.pin.is_none()
             && peer.route.path().is_some_and(|p| view.overloaded(p))
             && let Some(candidate) = peer
+                .paths
                 .candidates
                 .iter()
                 .find(|c| c.settled && !view.overloaded(c.path) && !peer.quality.cooling(c.path, now) && view.alive(id, peer, c.path))
@@ -192,26 +193,27 @@ impl Control {
         self.receive_path_pong(from, pong, ReturnPath::Relayed, now);
     }
 
-    /// 在用的多级路径、本节点的中继会话和备选路径共用普通应答的验签，各自只认自己发出的随机数。
+    /// 在用的中继路径、本节点的中继会话和备选路径共用普通应答的验签，各自只认自己发出的随机数。
     fn receive_path_pong(&mut self, from: NodeId, pong: &probe::Pong, via: ReturnPath, now: Instant) {
         let Some(peer) = self.peers.get_mut(&from) else { return };
         let path_probe = peer.probe.pending.is_some_and(|(nonce, _)| nonce == pong.nonce);
         let standby = peer.standby.expected_size(&pong.nonce, now);
+        let local = peer.paths.local.expected_size(&pong.nonce);
+        // 对端按自己的策略选择回程。带正确随机数的签名回答能确认在用路径仍在转发，
+        // 只有经已验证地址或中继返回的样本才能计入备选比价。
+        let trusted = !matches!(via, ReturnPath::Direct(addr) if peer.direct.active().is_none_or(|(active, _)| active != addr));
         let expected = if path_probe {
-            peer.probe.size
-        } else if let Some(size) = standby.or_else(|| peer.local_leg.expected_size(&pong.nonce)) {
-            // 经 relay 发出的 PING 在对端没有来源地址，PONG 的观测地址固定为 0.0.0.0:0。
-            // 若从直连回来，只采信已验证的那个对端地址。
-            if pong.observed != SocketAddr::from(([0, 0, 0, 0], 0))
-                || matches!(via, ReturnPath::Direct(addr) if peer.direct.active().is_none_or(|(active, _)| active != addr))
-            {
-                return;
-            }
-            size
+            Some(peer.probe.size)
+        } else if trusted {
+            standby.or(local)
         } else {
-            return;
+            None
         };
-        if pong.size != expected || pong.src != from || pong.dst != self.shared.me {
+        if Some(pong.size) != expected
+            || pong.src != from
+            || pong.dst != self.shared.me
+            || pong.observed != SocketAddr::from(([0, 0, 0, 0], 0))
+        {
             return;
         }
         let message = probe::Pong::signed_message(pong.src, pong.dst, &pong.nonce, pong.observed);
@@ -219,18 +221,22 @@ impl Control {
             tracing::debug!(peer = %from, "路径探测应答签名校验失败，已丢弃");
             return;
         }
+        if local.is_some() {
+            if trusted {
+                peer.paths.local.on_reply(&pong.nonce, via, now);
+            }
+            if path_probe {
+                peer.paths.local.forwarded(&pong.nonce, pong.size.alternate());
+            }
+        }
         if path_probe {
-            peer.probe.size = pong.size.alternate();
-            peer.probe.pending = None;
-            peer.probe.missed = 0;
+            peer.probe.confirmed(peer.route, pong);
             // 路径已恢复可达：清除此前因探测持续无响应且无备选路径时遗留的起因，避免后续常规切换误报为探测超时。
             if peer.hint == Some(RouteHint::PathProbeSilent) {
                 peer.hint = None;
             }
         } else if standby.is_some() {
             peer.standby.answered(via, now);
-        } else {
-            peer.local_leg.on_reply(&pong.nonce, via, now);
         }
     }
 

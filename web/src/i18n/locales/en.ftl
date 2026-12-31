@@ -2421,6 +2421,7 @@ diagnosis-reason-peer_relay = Via the peer's relay
 diagnosis-reason-no_shared_relay = No relay both sides can use; the cheapest chain of relays
 diagnosis-reason-lowest_cost = Lowest cost among candidates
 diagnosis-reason-within_margin = A cheaper path exists but not by enough to switch; stays on the current one
+diagnosis-reason-pending_verification = Waiting for a stable session and end-to-end verification
 diagnosis-reason-no_path = No usable path
 diagnosis-cheaperLine = Cheaper: { $route }, { $cost }
 diagnosis-latencyNone = Latency, jitter and loss for each path appear after a diagnosis

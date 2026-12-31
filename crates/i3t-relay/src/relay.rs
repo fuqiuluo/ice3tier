@@ -10,7 +10,7 @@ use bytes::Bytes;
 use i3t_crypto::{NodeKey, Signature};
 use i3t_model::Netmap;
 use i3t_model::control::RelayUse;
-use i3t_path::{BackboneInbox, RelayStatus, SessionLeg};
+use i3t_path::{BackboneInbox, RelaySessionId, RelayStatus, SessionLeg};
 use i3t_proto::backbone::{Link, RelayState, Row};
 use i3t_proto::datagram::{self, MAX_RELAY_HOPS, RelayHeader, RouteHeader};
 use i3t_proto::session::{self, Accepted, Auth, Challenge, Echo, Frame, Nonce, Pong, RefusalReason, Refused};
@@ -325,11 +325,13 @@ impl Relay {
     /// `client` 在本 relay 上的会话绑定在哪里；没有会话是 `None`。两个 relay 之间互相都有会话、而且在同一种传输上，骨干上才转发得过去。
     #[must_use]
     pub fn session_leg(&self, client: NodeId) -> Option<SessionLeg> {
-        Some(match self.inner.read().sessions.binding(client, Instant::now())? {
-            Binding::Udp(_) => SessionLeg::Udp,
-            Binding::Tcp { conn: TcpConn::Accepted(conn), .. } => SessionLeg::Accepted(*conn),
-            Binding::Tcp { conn: TcpConn::Dialled(conn), .. } => SessionLeg::Dialled(*conn),
-        })
+        self.session_id(client).map(|session| session.leg)
+    }
+
+    /// 传输绑定和代次来自同一次读取，避免把不同握手的结果拼成一个会话。
+    #[must_use]
+    pub fn session_id(&self, client: NodeId) -> Option<RelaySessionId> {
+        self.inner.read().sessions.session_id(client, Instant::now())
     }
 
     /// `client` 在本 relay 上是不是有走 UDP 的会话。
@@ -419,6 +421,10 @@ impl i3t_path::LocalRelay for Relay {
 
     fn session_leg(&self, client: NodeId) -> Option<SessionLeg> {
         Self::session_leg(self, client)
+    }
+
+    fn session_id(&self, client: NodeId) -> Option<RelaySessionId> {
+        Self::session_id(self, client)
     }
 
     fn handle_leg_frame(&self, conn: u64, addr: SocketAddr, sender: &FrameSender, frame: &[u8]) {
