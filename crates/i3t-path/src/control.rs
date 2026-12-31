@@ -515,11 +515,71 @@ impl Control {
     fn waits(&self, now: Instant) -> Vec<crate::timing::Wait> {
         use crate::timing::Wait;
 
-        let mut waits: Vec<Wait> = self.relays.values().flat_map(|entry| entry.link.waits(now)).collect();
-        waits.extend(self.broken.iter().map(|&(_, _, until)| Wait { what: "不通的骨干", until, longest: UNATTACHED_HOLD }));
-        let cooling = self.relays.values().map(|entry| entry.cooling_until);
-        waits.extend(cooling.filter_map(|until| Wait::limit("过载过的中继", until, OVERLOAD_HOLD * 2, now)));
-        waits.extend(self.probing.map(|(_, started)| Wait::from("试一次中继的会话", started, PROBE_LIMIT + ATTACH_REVIEW)));
+        // 写着 `_` 的没有要等的事：netmap 里的内容和配置、地址、额度和节奏、按输入重算的、只用来对外公布的。
+        let Self {
+            shared: _,
+            key: _,
+            netmap: _,
+            allow_direct: _,
+            allow_relay: _,
+            dial_out_only: _,
+            mode: _,
+            max_hops: _,
+            // 每个对端另外检查（[`PeerState::waits`]）。
+            peers: _,
+            relays,
+            legs: _,
+            inbound: _,
+            gates: _,
+            relay_by_addr: _,
+            attached: _,
+            shared_relays: _,
+            attach_reviewed,
+            probing,
+            published_attachments: _,
+            addr_query: _,
+            local_candidates: _,
+            local_checked: _,
+            local_refreshed: _,
+            local_dirty: _,
+            vnet: _,
+            endpoints: _,
+            public_addresses: _,
+            mapping_varies: _,
+            verify_budget: _,
+            scheduler: _,
+            round_verifies: _,
+            uplink: _,
+            row_gates: _,
+            next_conn: _,
+            status_refreshed: _,
+            matrix: _,
+            broken,
+            topology: _,
+            links: _,
+            evaluated,
+            window: _,
+            rows_sent: _,
+            own_state: _,
+            sessions_seen: _,
+            rows_linked: _,
+            portmap: _,
+            windows,
+            // 和它所在的主动测试一起结束。
+            trains: _,
+            attempts,
+        } = self;
+        let mut waits: Vec<Wait> = Vec::new();
+        for RelayEntry { link, slot: _, state: _, cooling_until } in relays.values() {
+            waits.extend(link.waits(now));
+            waits.extend(Wait::limit("过载过的中继", *cooling_until, OVERLOAD_HOLD * 2, now));
+        }
+        waits.extend(broken.iter().map(|&(_, _, until)| Wait { what: "不通的骨干", until, longest: UNATTACHED_HOLD }));
+        waits.extend(probing.map(|(_, started)| Wait::from("试一次中继的会话", started, PROBE_LIMIT + ATTACH_REVIEW)));
+        waits.extend(evaluated.map(|at| Wait::from("下一个评估窗口", at, EVAL_WINDOW)));
+        waits.extend(attach_reviewed.map(|at| Wait::from("重新评估挂靠", at, ATTACH_REVIEW)));
+        waits.extend(windows.values().map(|test| Wait { what: "主动测试", until: test.until, longest: crate::diag::MAX_TEST_WINDOW }));
+        waits.extend(attempts.iter().map(|attempt| Wait::from("主动测试的直连尝试", attempt.started, attempt.deadline - attempt.started)));
         waits
     }
 

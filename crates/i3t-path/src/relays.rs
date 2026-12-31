@@ -55,12 +55,12 @@ use crate::attach::{Event, Send, Session, Step};
 use crate::backbone::Gate;
 use crate::estimate::{Estimate, Quality};
 use crate::identity::{Sent, Uplink};
-#[cfg(test)]
-use crate::timing::Wait;
 use crate::timing::{
     BACKBONE_RETRY_MAX, DIAL_DEFER, ESTIMATE_TTL, KNOCK_GAP, OFFER_RETRY, ONE_SIDED_GRACE, PROBE_INTERVAL, RELAY_RETRY_MAX, RELAY_SURVEY,
     RETURN_PROBATION, Rtt, SETTLE, UDP_HEAD_START, UDP_RETRY, backbone_udp_retry, udp_evidence_ttl,
 };
+#[cfg(test)]
+use crate::timing::{HANDSHAKE_RETRY, HANDSHAKE_TRIES, TCP_HANDSHAKE_STEP, TICK, Wait};
 
 /// 挂靠几个 relay。
 pub(crate) const ATTACH_COUNT: usize = 2;
@@ -1170,12 +1170,80 @@ impl RelayLink {
         genuine
     }
 
-    /// 到这个 relay 的会话在等的事，和下一次询问延迟。
+    /// 到这个 relay 的会话在等的事、重连和切回 UDP 的时刻，和下一次询问延迟。
     #[cfg(test)]
     pub(crate) fn waits(&self, now: Instant) -> Vec<Wait> {
-        let mut waits = self.udp.waits(now);
-        waits.extend(self.tcp.iter().flat_map(|leg| leg.session.waits(now)));
-        waits.extend(Wait::limit("下一次询问中继的延迟", Some(self.next_survey), RELAY_SURVEY, now));
+        // 写着 `_` 的没有要等的事：netmap 里的内容、身份、配置、测量结果和试出来的结果（各自的有效期在读的时候看）。
+        let Self {
+            id: _,
+            key: _,
+            udp_addrs,
+            tcp_addrs: _,
+            own: _,
+            wanted,
+            wanted_since: _,
+            udp,
+            udp_target: _,
+            udp_conn: _,
+            udp_shunned: _,
+            target_changed: _,
+            tcp,
+            tcp_good: _,
+            tcp_bad: _,
+            tcp_measured: _,
+            uplink: _,
+            fell_back: _,
+            steadiness: _,
+            attempt,
+            retry_at,
+            failures: _,
+            udp_retry_at,
+            observed: _,
+            // 没有回答的，下一次询问时换掉。
+            survey: _,
+            surveyed: _,
+            next_survey,
+            probe_interval: _,
+            training: _,
+            tried: _,
+            seen: _,
+            sightings: _,
+            backbone: _,
+            tcp_link,
+            one_sided_since,
+            spoiled_offer,
+            udp_reached: _,
+            returned: _,
+            backbone_retry: _,
+            knock_answered,
+            lingering,
+        } = self;
+        let mut waits = udp.waits(now);
+        if let Some(TcpLeg { session, connected, started, addr: _, established: _, adopted: _ }) = tcp {
+            waits.extend(session.waits(now));
+            waits.extend((!connected).then(|| Wait::from("连中继的 TCP", *started, TCP_CONNECT_TIMEOUT)));
+        }
+        waits.extend(Wait::limit("下一次询问中继的延迟", Some(*next_survey), RELAY_SURVEY, now));
+        waits.extend(Wait::limit("失败过的那条借来的 TCP", spoiled_offer.map(|(_, at)| at + OFFER_RETRY), OFFER_RETRY, now));
+        waits.extend(Wait::limit("再回应一次敲门", knock_answered.map(|at| at + KNOCK_GAP), KNOCK_GAP, now));
+        waits.extend(one_sided_since.map(|since| Wait::from("等对方也用 UDP", since, ONE_SIDED_GRACE)));
+        waits.extend(lingering.map(|since| Wait::from("等对方放下 TCP", since, ONE_SIDED_GRACE)));
+
+        // 每个地址各握一次手（INIT 和 AUTH 两步），TCP 上另有连接和两步握手。
+        let udp_handshakes = HANDSHAKE_RETRY * u32::from(HANDSHAKE_TRIES) * 2 * u32::try_from(udp_addrs.len()).unwrap();
+        let whole = udp_handshakes + TCP_CONNECT_TIMEOUT + TCP_HANDSHAKE_STEP * 2;
+        waits.extend(attempt.map(|started| Wait::from("连中继的一次尝试", started, whole)));
+        // 没有会话也没有在试的，一定定好了什么时候再试。改走 TCP 时是当场重来，由下一次推进开始。
+        if *wanted && attempt.is_none() && self.leg().is_none() {
+            waits.push(Wait { what: "再连一次中继", until: *retry_at + TICK, longest: RELAY_RETRY_MAX * 6 / 5 + TICK });
+        }
+        if !udp.is_up() {
+            if let Some(TcpLink { since: _, must_dial: _, next_try }) = tcp_link {
+                waits.push(Wait { what: "骨干在后台试 UDP", until: *next_try, longest: BACKBONE_RETRY_MAX });
+            } else if self.leg().is_some() && udp.is_idle() && self.has_udp() {
+                waits.push(Wait { what: "从 TCP 切回 UDP", until: *udp_retry_at, longest: UDP_RETRY });
+            }
+        }
         waits
     }
 
@@ -1380,6 +1448,7 @@ mod tests {
         fn poll(&mut self, at: Duration) {
             let who = Identity { me: self.me, key: &self.node_key };
             self.link.poll(self.start + at, who, false, false, None, &mut self.wire);
+            Wait::check(self.link.waits(self.start + at), self.start + at, &"到 relay 的联系");
         }
 
         /// relay 从本节点最近一次发往的那个地址回答。
@@ -1527,6 +1596,7 @@ mod tests {
         fn poll_as_relay(&mut self, at: Duration, backbone: Backbone) {
             let who = Identity { me: self.me, key: &self.node_key };
             self.link.poll(self.start + at, who, false, false, Some(backbone), &mut self.wire);
+            Wait::check(self.link.waits(self.start + at), self.start + at, &"到 relay 的联系");
         }
 
         /// 本节点是 relay：从 `from` 到 `to` 每 50ms 推进一次，relay 照常回答 UDP 和 TCP 上的保活。返回最后推进到的时刻。
@@ -2121,9 +2191,9 @@ mod tests {
         assert_eq!(setup.link.leg(), Some(Leg::Udp(addr(LAN))));
         assert!(setup.link.take_target_changed());
 
+        setup.poll(UDP_HEAD_START + 50 * MS);
         setup.poll(PROBE_INTERVAL + 10 * MS);
         assert!(matches!(setup.wire.udp.last(), Some((to, Frame::Ping(_))) if *to == addr(LAN)), "保活只走在用的地址");
-        setup.poll(UDP_HEAD_START + 50 * MS);
         assert!(setup.wire.tcp.iter().all(|frame| !matches!(frame, Frame::Auth(_))), "UDP 通了，TCP 从来没有走到 AUTH");
     }
 

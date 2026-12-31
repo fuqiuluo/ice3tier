@@ -1022,11 +1022,7 @@ impl World {
         let control = &machine.control;
         let peer = control.peers.values().next().unwrap();
         let policy = direct_policy(&control.shared, control.allow_direct, control.dial_out_only, control.mode, &[], peer, now);
-        for wait in control.waits(now).into_iter().chain(peer.waits(policy.wanted, now)) {
-            let Wait { what, until, longest } = wait;
-            assert!(until > now, "{id}：“{what}”早该结束了，超过了 {:?}", now - until);
-            assert!(until - now <= longest, "{id}：“{what}”还要等 {:?}，说好最多 {longest:?}", until - now);
-        }
+        Wait::check(control.waits(now).into_iter().chain(peer.waits(policy.wanted, now)), now, &id);
 
         // 只有一个对端，额度和名额总是够的，要做的复核马上就能做。
         let waiting = peer.verifier.queued().or(match peer.verifier.request(now) {

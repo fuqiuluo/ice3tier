@@ -710,11 +710,43 @@ impl DirectPath {
     /// `wanted` 同 [`Policy::wanted`]：不需要直连时在用的地址不再保活，等得太久就丢掉。
     #[cfg(test)]
     pub(crate) fn waits(&self, wanted: bool, now: Instant) -> Vec<Wait> {
+        // 写着 `_` 的没有要等的事：候选地址（各自的有效期在读的时候看）、身份、配置和额度、只给界面看的记录。
+        let Self {
+            candidates: _,
+            pending,
+            active,
+            uplink: _,
+            links: _,
+            punch,
+            last_request: _,
+            signalled: _,
+            requested: _,
+            same_nat: _,
+            signal_volley: _,
+            sighting_probes: _,
+            loopback: _,
+            attempted: _,
+            failure: _,
+            guard: _,
+        } = self;
         let mut waits: Vec<Wait> =
-            self.pending.iter().map(|pending| Wait::from("候选地址的验证", pending.sent.at, PENDING_TTL + TICK)).collect();
-        if let Some(active) = &self.active {
-            // 没有列出来的都是测量结果和这个地址的身份。
-            let Active { rtt, confirmed, awaiting, train, .. } = active;
+            pending.iter().map(|pending| Wait::from("候选地址的验证", pending.sent.at, PENDING_TTL + TICK)).collect();
+        if let Some(active) = active {
+            // 写着 `_` 的都是测量结果和这个地址的身份。
+            let Active {
+                addr: _,
+                link: _,
+                rtt,
+                confirmed,
+                answered: _,
+                last_probe: _,
+                awaiting,
+                ping_size: _,
+                estimate: _,
+                train,
+                punched: _,
+                since: _,
+            } = active;
             if wanted {
                 waits.extend(awaiting.last().map(|(_, sent)| Wait::from("直连的保活", sent.at, rtt.probe_timeout())));
                 waits.extend(train.waits(rtt.probe_timeout(), now));
@@ -722,10 +754,12 @@ impl DirectPath {
                 waits.push(Wait::from("不用的直连", *confirmed, STALE + TICK));
             }
         }
-        waits.extend(match self.punch {
+        waits.extend(match *punch {
             Punch::Idle => None,
-            Punch::Attempt { started, .. } => Some(Wait::from("一次打洞", started, PUNCH_ATTEMPT)),
-            Punch::Backoff { until, .. } => Some(Wait { what: "打洞的退避", until, longest: PUNCH_BACKOFF[PUNCH_BACKOFF.len() - 1] }),
+            Punch::Attempt { round: _, started, volleys: _ } => Some(Wait::from("一次打洞", started, PUNCH_ATTEMPT)),
+            Punch::Backoff { round: _, until } => {
+                Some(Wait { what: "打洞的退避", until, longest: PUNCH_BACKOFF[PUNCH_BACKOFF.len() - 1] })
+            }
             Punch::Exhausted { retry_at } => Some(Wait { what: "下一轮打洞", until: retry_at, longest: PUNCH_IDLE_RETRY }),
         });
         waits
