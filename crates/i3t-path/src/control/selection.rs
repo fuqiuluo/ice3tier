@@ -3,9 +3,8 @@
 use i3t_model::netmap::RoutingMode;
 use i3t_proto::NodeId;
 
-use super::route::View;
+use super::route::{RouteKey, Via, View};
 use super::{PeerState, random_below};
-use crate::relays::Leg;
 use crate::routing::{Automatic, Candidate, PathId, Proposal, Why};
 
 impl View<'_> {
@@ -27,8 +26,16 @@ impl View<'_> {
             {
                 Proposal::Keep
             }
-            RoutingMode::LowestCost if candidates.is_empty() => Proposal::Now(self.direct_first(id, peer), Why::Default),
-            RoutingMode::LowestCost => peer.selector.latency(candidates, pick),
+            RoutingMode::LowestCost => {
+                // 估价列表可能为继续探测而保留暂停的旧路。有可用的未测单跳时，先用它恢复转发。
+                if !candidates.iter().any(|c| self.alive(id, peer, c.path)) {
+                    let single = self.direct_first(id, peer);
+                    if candidates.is_empty() || single.is_some_and(|path| self.alive(id, peer, path)) {
+                        return Proposal::Now(single, Why::Default);
+                    }
+                }
+                peer.selector.latency(candidates, pick)
+            }
         }
     }
 
@@ -42,14 +49,9 @@ impl View<'_> {
         let proposal = self.propose(id, peer, &peer.paths.candidates, mode, &mut random_below);
         // 选路器按逻辑路径累计连胜。即使中继链没变，任一侧更换入口会话也必须重新计数。
         if window && let Proposal::Compare(target, _) = proposal {
-            let connection = |path| {
-                let PathId::Relays(chain) = path else { return None };
-                let first = chain.first();
-                let link = &self.relays.get(&first)?.link;
-                match link.leg()? {
-                    Leg::Udp(_) => link.udp_conn(),
-                    Leg::Tcp => self.legs.get(&first).map(|leg| leg.conn),
-                }
+            let connection = |path| match self.route_key(id, peer, path)? {
+                RouteKey::Relay { via: Via::Udp(conn) | Via::Tcp(conn), .. } => Some(conn),
+                _ => None,
             };
             let sessions = [current.and_then(connection), connection(target)];
             if sessions != peer.paths.comparison {

@@ -47,9 +47,9 @@ pub use contract::{
 pub use endpoint::{Endpoint, EndpointConfig, EndpointError, UdpSeen};
 pub use i3t_path::diag::{self, MAX_PIN, MAX_TEST_PROBES, MAX_TEST_WINDOW};
 pub use i3t_path::{
-    AsPaths, BackboneLink, BackboneRow, CandidateReport, ChoiceReason, DirectAttempt, DirectFailure, DirectFailureCause, DirectKind,
-    DirectState, DirectStatus, HopReport, HopSource, LatencySummary, LegReport, ModeChoice, Origins, PathReport, RelayLeg, RouteChange,
-    RouteDecision, RoutePin, Side, TestGuard, TestPath, TestSpec, TrainError, TrainReport, TrainSpec,
+    AsPaths, AsQuery, BackboneLink, BackboneRow, CandidateReport, ChoiceReason, DirectAttempt, DirectFailure, DirectFailureCause,
+    DirectKind, DirectState, DirectStatus, HopReport, HopSource, LatencySummary, LegReport, ModeChoice, Origins, PathReport, RelayLeg,
+    RouteChange, RouteDecision, RoutePin, Side, TestGuard, TestPath, TestSpec, TrainError, TrainReport, TrainSpec,
 };
 pub use i3t_relay::{DropReason, RelayCounters, TcpHandoff};
 pub use i3t_underlay::{Direction, PacketFilter};

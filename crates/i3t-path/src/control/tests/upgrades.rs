@@ -1,6 +1,7 @@
 use super::*;
 use session::{Accepted, Challenge, Frame, Pong};
 
+mod failover;
 mod rotation;
 
 /// 同一 UDP 会话上，转发给对端的探测与中继自己的保活分别应答。
@@ -285,5 +286,61 @@ async fn a_readded_relay_has_to_win_three_windows_on_the_new_session() {
         view.select(id, &mut peer, ctrl.mode, true);
         assert_eq!(peer.selector.current(), if window < 5 { via_local.path() } else { via_remote.path() }, "第 {window} 窗");
         ctrl.peers.insert(id, peer);
+    }
+}
+
+/// 旧会话在探测超时前后被替换，均不能让同地址的新会话背上 30 秒的退避。
+#[tokio::test]
+async fn replacing_a_remote_session_drops_pending_probes_and_their_backoff() {
+    for expired in [false, true] {
+        let (mut harness, local) = own_relay_harness();
+        let remote = Socket::new().await;
+        let id = node(2);
+        let start = Instant::now();
+        let key = configure_remote(&mut harness, &remote, RoutingMode::LowestCost, start);
+        harness.control.update_routes(start, true);
+        answer(&mut harness, &probes_sent(&local)[0], start + 150 * MS);
+        let old = connect_remote(&mut harness, &remote, &key, start + 150 * MS).await;
+        let at = start + EVAL_WINDOW;
+        harness.control.update_routes(at, true);
+        answer(&mut harness, &probes_sent(&local)[0], at + 150 * MS);
+        let sent = at + LOCAL_PROBE_APART;
+        harness.control.update_routes(sent, false);
+        let pings = answer_first_hop(&mut harness, &remote, sent).await;
+        let [ping] = pings.as_slice() else { panic!("应在旧会话上复核备选中继") };
+        assert_eq!(harness.control.peers[&id].standby.target(), Some(old));
+
+        let change = if expired { sent + crate::timing::PROBE_TIMEOUT_MAX } else { sent + 150 * MS };
+        harness.control.update_routes(change, false);
+        assert_eq!(harness.control.peers[&id].quality.cooling(old, change), expired);
+        let restored = Arc::clone(&harness.control.netmap);
+        let mut removed = (*restored).clone();
+        removed.relays.clear();
+        removed.peers[0].attached.clear();
+        harness.control.apply_netmap(Arc::new(removed), change);
+        harness.control.update_routes(change, false);
+        let standby = &harness.control.peers[&id].standby;
+        assert!(standby.expected_size(&ping.nonce, change).is_none());
+        assert_eq!(standby.last_try(), Some(sent), "会话重建不能绕过对端级探测间隔");
+
+        harness.control.apply_netmap(restored, change + TICK);
+        let new = connect_remote(&mut harness, &remote, &key, change + 2 * TICK).await;
+        assert_eq!(old.path(), new.path());
+        assert_ne!(old, new);
+        let mut now = change + 3 * TICK;
+        let window = at + EVAL_WINDOW;
+        while now <= window + EVAL_WINDOW {
+            harness.control.update_routes(now, now == window || now == window + EVAL_WINDOW);
+            let peer = &harness.control.peers[&id];
+            assert!(!peer.quality.cooling(new, now));
+            if peer.standby.target() == Some(new) && peer.standby.last_try() == Some(now) {
+                break;
+            }
+            for ping in probes_sent(&local) {
+                answer(&mut harness, &ping, now + 150 * MS);
+            }
+            now += TICK;
+        }
+        assert!(now <= window + EVAL_WINDOW, "新会话迟迟未获复核，旧探测已超时={expired}");
     }
 }

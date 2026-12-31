@@ -35,6 +35,11 @@ impl Standby {
         self.last_try
     }
 
+    /// 取消旧会话的探测、配对和排队名额，保留对端级发包间隔。
+    pub(super) fn cancel(&mut self) {
+        *self = Self { last_try: self.last_try, ..Self::default() };
+    }
+
     fn due(&self, now: Instant) -> bool {
         self.last_try.is_none_or(|at| now.saturating_duration_since(at) >= INTERVAL)
     }
@@ -64,7 +69,8 @@ impl Standby {
         let route = target.as_ref().map(|(route, _)| *route);
         if route != self.route || self.expired(now) {
             // 换路或停测后，旧应答不能验证新候选。切换目标也不能绕过探测间隔。
-            *self = Self { route, last_try: self.last_try, ..Self::default() };
+            self.cancel();
+            self.route = route;
         }
         let Some((RouteKey::Relay { .. }, hop)) = target else { return };
         if !self.due(now) {

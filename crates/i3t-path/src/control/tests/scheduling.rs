@@ -109,7 +109,7 @@ async fn pending_loss_checks_only_preempt_speed_verification_once_admitted() {
                 assert!(matches!(socket.probe().await, Some(probe::Frame::Quality(_))));
             } else {
                 assert!(!peer.quality.running());
-                assert!(peer.quality.cooling(route.path().unwrap(), now));
+                assert!(peer.quality.cooling(route, now));
             }
         }
     }

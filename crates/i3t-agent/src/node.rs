@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use i3t_access::{Access, LocalEntry, SharedRoutes};
-use i3t_conn::{Endpoint, EndpointConfig};
+use i3t_conn::{AsPaths, Endpoint, EndpointConfig};
 use i3t_exit::{Exit, Os, Outbound, QuotaState};
 use i3t_model::Netmap;
 use i3t_model::control::{ExitClientReport, ExitProblem, Hello, PerformanceReport, SelfUpdate};
@@ -406,8 +406,13 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
 
     let outcome = match controller {
         Some(controller) => {
-            let watch_exit =
-                tokio::spawn(report_when_the_exit_changes(state.clone(), exit_problem, exit_client_tx, Arc::clone(&report_now)));
+            let watch_exit = tokio::spawn(report_when_the_exit_changes(
+                state.clone(),
+                exit_problem,
+                exit_client_tx,
+                Arc::clone(&report_now),
+                Arc::clone(&endpoint),
+            ));
             let mut link = ControlLink::spawn(LinkSetup {
                 controller,
                 key,
@@ -747,6 +752,7 @@ async fn report_when_the_exit_changes(
     mut problem: watch::Receiver<Option<ExitProblem>>,
     exit: watch::Sender<ExitClientReport>,
     report_now: Arc<Notify>,
+    endpoint: Arc<Endpoint>,
 ) {
     let mut tick = tokio::time::interval(EXIT_CHECK);
     loop {
@@ -758,19 +764,24 @@ async fn report_when_the_exit_changes(
         let problem = *problem.borrow_and_update();
         let selected = exit.borrow().gateway.is_some();
         let progress = crate::vnet::client_progress(&state, selected);
-        if exit.send_if_modified(|exit| update_exit_report(exit, progress, problem)) {
+        if exit.send_if_modified(|exit| update_exit_report(exit, progress, problem, endpoint.as_paths())) {
             report_now.notify_one();
         }
     }
 }
 
-fn update_exit_report(exit: &mut ExitClientReport, progress: Option<(&str, bool)>, problem: Option<ExitProblem>) -> bool {
+fn update_exit_report(exit: &mut ExitClientReport, progress: Option<(&str, bool)>, problem: Option<ExitProblem>, paths: &AsPaths) -> bool {
     let changed = std::mem::replace(&mut exit.problem, problem) != problem;
     if let Some((phase, routed)) = progress
         && (exit.phase != phase || exit.routed != routed)
     {
+        let direct = crate::as_path::is_direct(exit);
         phase.clone_into(&mut exit.phase);
         exit.routed = routed;
+        // 在公布新出口状态前撤销旧代次，不依赖采集器能否在两次查询之间观察到这次切换。
+        if direct != crate::as_path::is_direct(exit) {
+            paths.clear();
+        }
         return true;
     }
     changed
@@ -836,14 +847,28 @@ mod tests {
 
     #[test]
     fn a_change_in_tunnel_permission_alone_triggers_a_report() {
+        let paths = AsPaths::default();
         let mut exit = ExitClientReport { phase: "protected".into(), ..ExitClientReport::default() };
-        assert!(!update_exit_report(&mut exit, Some(("protected", false)), None));
-        assert!(update_exit_report(&mut exit, Some(("protected", true)), None));
+        assert!(!update_exit_report(&mut exit, Some(("protected", false)), None, &paths));
+        assert!(update_exit_report(&mut exit, Some(("protected", true)), None, &paths));
         assert!(exit.routed);
-        assert!(!update_exit_report(&mut exit, None, None), "巡检占着锁，沿用上一次的状态");
+        assert!(!update_exit_report(&mut exit, None, None, &paths), "巡检占着锁，沿用上一次的状态");
         assert!(exit.routed);
-        assert!(update_exit_report(&mut exit, Some(("protected", false)), None));
+        assert!(update_exit_report(&mut exit, Some(("protected", false)), None, &paths));
         assert!(!exit.routed);
+    }
+
+    #[test]
+    fn uplink_is_invalidated_even_when_exit_protection_ends_before_the_next_query() {
+        let paths = AsPaths::default();
+        let mut exit = ExitClientReport { phase: "off".into(), ..ExitClientReport::default() };
+        let query = paths.next_bgp(&["11.0.0.2".parse().unwrap()], None, std::time::Instant::now()).unwrap();
+        assert!(!update_exit_report(&mut exit, Some(("off", false)), None, &paths));
+        assert!(paths.is_current(&query));
+        assert!(update_exit_report(&mut exit, Some(("protected", false)), None, &paths));
+        assert!(!paths.is_current(&query));
+        assert!(update_exit_report(&mut exit, Some(("off", false)), None, &paths));
+        assert!(!paths.is_current(&query));
     }
 
     fn enabled_everything() -> Netmap {
