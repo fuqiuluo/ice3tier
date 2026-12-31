@@ -31,8 +31,9 @@ use i3t_proto::backbone::LinkQuality;
 use i3t_proto::datagram::RelayPath;
 
 use crate::cost::{self, Segment};
+use crate::identity::Key;
 use crate::matrix::Matrix;
-use crate::timing::{MAX_DWELL, MIN_DWELL, SWITCH_WINDOWS};
+use crate::timing::{EVIDENCE_TTL, MAX_DWELL, MIN_DWELL, SWITCH_WINDOWS};
 
 /// 新的路至少要便宜这么多毫秒……
 const SWITCH_MARGIN_MS: f64 = 5.0;
@@ -343,21 +344,69 @@ impl Candidate {
 
 /// 自动模式的额外输入。路径身份和会话有效性已由控制任务核对。
 pub(crate) struct Automatic<'a> {
-    /// 初次建路、启动时首选会话就绪或当前路不可达。保留可用但还没有 RTT 的会话。
+    /// 直接采用这个默认选择，不和现在的路比较：现在的路不能走了，或者还在建路。
     pub(crate) immediate: Option<Option<PathId>>,
+    /// 直连此刻好到可以回去。
     pub(crate) healthy: bool,
     pub(crate) overloaded: &'a dyn Fn(PathId) -> bool,
+}
+
+/// 现在没有走直连的话，是怎么离开的。它决定直连怎么才能回去，只在换路的那一刻改变。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Detour {
+    /// 走着直连，或者从建路以来还没有走过直连、也没有按质量选过路。直连一通就用。
+    #[default]
+    Startup,
+    /// 直连断过，或者中继明显更好。直连要持续够好一段时间才回去。
+    Departed,
+    /// 直连丢包。还要有成对复测证明不丢了。
+    Lossy,
+}
+
+impl Detour {
+    fn after(self, from: Option<PathId>, to: Option<PathId>, why: Why) -> Self {
+        if !matches!(to, Some(PathId::Relays(_))) {
+            return Self::Startup;
+        }
+        match (self, why) {
+            (_, Why::AutoReliable { .. }) => Self::Lossy,
+            (Self::Startup, Why::AutoFaster { .. } | Why::Cheaper { .. }) => Self::Departed,
+            _ if matches!(from, Some(PathId::Direct(_))) => Self::Departed,
+            (detour, _) => detour,
+        }
+    }
+}
+
+/// 比较的一方：哪条路的哪一次连接，最近一份证据是什么时候的。
+pub(crate) type Side = (Key, Option<Instant>);
+
+/// 对同一条更好的路的连续观察。
+///
+/// 两边的身份都不变才算同一次观察。一个窗口里没有等到新的证据只是没有进展，不推翻已经看到的；
+/// 相邻两份证据隔得太久，中间就不能算是连续看着的，从头开始。
+#[derive(Debug)]
+struct Trial {
+    sides: [Key; 2],
+    since: Instant,
+    seen: [Instant; 2],
+    wins: u8,
+}
+
+impl Trial {
+    /// 看到的证据覆盖了多久。
+    fn span(&self) -> Duration {
+        self.seen[0].min(self.seen[1]).saturating_duration_since(self.since)
+    }
 }
 
 /// 一个对端共用一份换路状态，规则改变时只保留仍可用的当前路径。
 #[derive(Debug, Default)]
 pub(crate) struct Selector {
     current: Option<PathId>,
+    detour: Detour,
     switched: Option<Instant>,
     dwell: Duration,
-    challenger: Option<(PathId, u8)>,
-    samples: Option<(Instant, Instant)>,
-    recovery: Option<Instant>,
+    trial: Option<Trial>,
 }
 
 impl Selector {
@@ -365,61 +414,57 @@ impl Selector {
         self.current
     }
 
-    pub(crate) fn reset(&mut self, current: Option<PathId>) {
-        *self = Self { current, ..Self::default() };
+    pub(crate) const fn detour(&self) -> Detour {
+        self.detour
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.challenger = None;
-        self.samples = None;
-        self.recovery = None;
+    /// 选路规则变了。`direct`：直连此刻可用。放着可用的直连没走，说明是按质量选的，不能当作还在建路。
+    pub(crate) fn reset(&mut self, current: Option<PathId>, direct: bool) {
+        let detour = if direct && matches!(current, Some(PathId::Relays(_))) { Detour::Departed } else { Detour::Startup };
+        *self = Self { current, detour, ..Self::default() };
     }
 
-    /// 默认模式把能否切换和目标代价分开判断。没有证据证明备选更好时仍能用原路。
+    /// 自动模式的决定，从上到下第一条适用的算数：
+    ///
+    /// 1. 现在的路不能走了，或者还在建路：用默认顺序选的。
+    /// 2. 局域网直连通着就用它，不和中继比较，也不因为丢包离开。
+    /// 3. 在用的中继过载：马上换到健康的直连，没有的话换到验证过的别的中继。
+    /// 4. 走着直连：中继证实更可靠，或者明显更快，才离开。
+    /// 5. 走着中继：直连健康、中继又没有明显优势，就回直连；不然看有没有更便宜的中继。
     pub(crate) fn automatic(&self, candidates: &[Candidate], auto: &Automatic<'_>, pick: &mut dyn FnMut(usize) -> usize) -> Proposal {
         if let Some(route) = auto.immediate {
             return Proposal::Now(route, Why::Default);
         }
         let Some(current) = self.current else { return Proposal::Keep };
         let direct = candidates.iter().find(|c| matches!(c.path, PathId::Direct(_)));
-        let available = |c: &&Candidate| c.settled && matches!(c.path, PathId::Relays(_)) && !(auto.overloaded)(c.path);
+        if let Some(lan) = direct.filter(|c| c.lan && (c.path == current || auto.healthy)) {
+            return if lan.path == current { Proposal::Keep } else { Proposal::Now(Some(lan.path), Why::Lan) };
+        }
+        let relays: Vec<_> =
+            candidates.iter().filter(|c| c.settled && matches!(c.path, PathId::Relays(_)) && !(auto.overloaded)(c.path)).collect();
         if (auto.overloaded)(current) {
             let replacement =
-                direct.filter(|_| auto.healthy).or_else(|| candidates.iter().filter(available).find(|c| c.quality.measured_at().is_some()));
+                direct.filter(|_| auto.healthy).or_else(|| relays.iter().copied().find(|c| c.quality.measured_at().is_some()));
             return replacement.map_or(Proposal::Keep, |c| Proposal::Now(Some(c.path), Why::AutoOverload));
         }
         let Some(old) = candidates.iter().find(|c| c.path == current) else { return Proposal::Keep };
         if matches!(current, PathId::Direct(_)) {
-            if let Some(relay) = candidates
-                .iter()
-                .filter(available)
-                .find(|c| matches!(c.quality, PathQuality::Reliable { .. }) && c.reliable_alternative_to(old))
-                && let PathQuality::Reliable { direct_lost, relay_lost } = relay.quality
-            {
-                return Proposal::Compare(relay.path, Why::AutoReliable { direct_lost, relay_lost });
+            for relay in relays.iter().filter(|c| c.reliable_alternative_to(old)) {
+                if let PathQuality::Reliable { direct_lost, relay_lost } = relay.quality {
+                    return Proposal::Compare(relay.path, Why::AutoReliable { direct_lost, relay_lost });
+                }
             }
-            if old.lan {
-                return Proposal::Keep;
-            }
-            if let Some(relay) = candidates
-                .iter()
-                .filter(available)
-                .find(|c| matches!(c.quality, PathQuality::Measured { no_slower: true, .. }) && c.faster_than(old))
-            {
-                return Proposal::Compare(relay.path, Why::AutoFaster { from_ms: old.rtt_ms(), to_ms: relay.rtt_ms() });
-            }
-            return Proposal::Keep;
+            let faster = relays.iter().find(|c| matches!(c.quality, PathQuality::Measured { no_slower: true, .. }) && c.faster_than(old));
+            return faster.map_or(Proposal::Keep, |relay| {
+                Proposal::Compare(relay.path, Why::AutoFaster { from_ms: old.rtt_ms(), to_ms: relay.rtt_ms() })
+            });
         }
-        if let Some(d) = direct.filter(|_| auto.healthy) {
-            if d.lan {
-                return Proposal::Now(Some(d.path), Why::Lan);
-            }
-            if d.rtt_ms() - old.rtt_ms() <= 10.0_f64.max(d.rtt_ms() * 0.1) || old.cost_ms >= d.cost_ms {
-                return Proposal::Compare(d.path, Why::AutoReturn);
-            }
+        if let Some(d) = direct.filter(|_| auto.healthy)
+            && (d.rtt_ms() - old.rtt_ms() <= 10.0_f64.max(d.rtt_ms() * 0.1) || old.cost_ms >= d.cost_ms)
+        {
+            return Proposal::Compare(d.path, Why::AutoReturn);
         }
-        let others: Vec<_> = candidates.iter().filter(available).collect();
-        self.cheaper(old, &others, pick)
+        self.cheaper(old, &relays, pick)
     }
 
     fn cheaper(&self, current: &Candidate, candidates: &[&Candidate], pick: &mut dyn FnMut(usize) -> usize) -> Proposal {
@@ -429,8 +474,8 @@ impl Selector {
             .filter(|candidate| candidate.quality.measured_at().is_some() && candidate.cheaper_than(current))
             .collect();
         let near = near_best(&cheaper);
-        let previous = self.challenger.and_then(|(path, _)| near.iter().copied().find(|c| c.path == path));
-        let Some(best) = previous.or_else(|| two_choice(&near, pick)) else { return Proposal::Keep };
+        let observed = self.trial.as_ref().and_then(|trial| near.iter().copied().find(|c| c.path == trial.sides[1].path));
+        let Some(best) = observed.or_else(|| two_choice(&near, pick)) else { return Proposal::Keep };
         Proposal::Compare(best.path, Why::Cheaper { from_ms: current.cost_ms, to_ms: best.cost_ms })
     }
 
@@ -451,73 +496,52 @@ impl Selector {
         Proposal::Now(chosen, why)
     }
 
-    /// 窗口之间只处理紧急迁移。比较用双方的新样本，不能把同一份测量连续读三次。
-    pub(crate) fn apply(
-        &mut self,
-        now: Instant,
-        proposal: Proposal,
-        window: bool,
-        sample: impl Fn(PathId) -> Option<Instant>,
-    ) -> Option<Why> {
+    /// 提交一个建议，返回换路了没有、为什么。`sides` 是比较的两边：现在的路和建议的路。
+    ///
+    /// 窗口之间只处理必须马上换的。比较在每个窗口最多推进一步，要两边都有新的证据，不能把同一份测量连着读几次。
+    pub(crate) fn apply(&mut self, now: Instant, proposal: Proposal, window: bool, sides: Option<[Side; 2]>) -> Option<Why> {
         let (path, why) = match proposal {
-            Proposal::Now(target, why) => {
-                self.clear();
-                return self.switch_to(target, why, now);
-            }
+            Proposal::Now(target, why) => return self.switch_to(target, why, now),
             _ if !window => return None,
             Proposal::Keep => {
-                self.clear();
+                self.trial = None;
                 return None;
             }
             Proposal::Compare(path, why) => (path, why),
         };
+        let proven = match why {
+            // 收包掩码已覆盖六组独立样本，不必再等三个窗口。
+            Why::AutoReliable { .. } => true,
+            Why::AutoReturn => self.observe(sides?, now)?.span() >= MIN_DWELL,
+            _ => self.observe(sides?, now)?.wins >= SWITCH_WINDOWS,
+        };
         let dwelled = self.switched.is_none_or(|at| now.saturating_duration_since(at) >= self.dwell);
-        // 收包掩码已覆盖六组独立样本，不必再等三个窗口。
-        if !matches!(why, Why::AutoReliable { .. }) {
-            if self.challenger.is_none_or(|(id, _)| id != path) {
-                self.clear();
-            }
-            let Some((a, b)) = self.current.and_then(&sample).zip(sample(path)) else {
-                self.clear();
-                return None;
-            };
-            if [a, b].iter().any(|t| now.saturating_duration_since(*t) > crate::timing::EVAL_WINDOW * 2) {
-                self.clear();
-                return None;
-            }
-            // 休眠或长时间停测后，不能用一次新应答补足中间缺失的连续观察。
-            if self.samples.is_some_and(|(x, y)| now.saturating_duration_since(x.max(y)) > crate::timing::EVAL_WINDOW * 2) {
-                self.clear();
-            }
-            if self.samples.is_some_and(|(old_a, old_b)| a <= old_a || b <= old_b) {
-                return None;
-            }
-            self.samples = Some((a, b));
-            let wins = self.challenger.map_or(1, |(_, n)| n.saturating_add(1));
-            self.challenger = Some((path, wins));
-            if why == Why::AutoReturn {
-                let since = *self.recovery.get_or_insert(now);
-                if now.saturating_duration_since(since) < MIN_DWELL {
-                    return None;
-                }
-            } else if wins < SWITCH_WINDOWS {
-                return None;
-            }
-        }
-        if !dwelled {
-            return None;
-        }
-        self.clear();
-        self.switch_to(Some(path), why, now)
+        if proven && dwelled { self.switch_to(Some(path), why, now) } else { None }
     }
 
-    #[cfg(test)]
-    fn choose(&mut self, now: Instant, candidates: &[Candidate], window: bool, pick: &mut dyn FnMut(usize) -> usize) -> Option<Why> {
-        let proposal = self.latency(candidates, pick);
-        self.apply(now, proposal, window, |_| Some(now))
+    /// 两边都有新的证据时把观察推进一步。没有进展时返回 `None`，已经看到的留着。
+    fn observe(&mut self, sides: [Side; 2], now: Instant) -> Option<&Trial> {
+        let [(old, a), (new, b)] = sides;
+        self.trial.take_if(|trial| trial.sides != [old, new]);
+        let seen = [a?, b?];
+        if seen.iter().any(|at| now.saturating_duration_since(*at) > EVIDENCE_TTL) {
+            return None;
+        }
+        let gap = |trial: &Trial| (0..2).map(|i| seen[i].saturating_duration_since(trial.seen[i])).max().unwrap_or_default();
+        self.trial.take_if(|trial| gap(trial) > EVIDENCE_TTL);
+        match &mut self.trial {
+            Some(trial) if (0..2).any(|i| seen[i] <= trial.seen[i]) => return None,
+            Some(trial) => {
+                trial.seen = seen;
+                trial.wins = trial.wins.saturating_add(1);
+            }
+            None => self.trial = Some(Trial { sides: [old, new], since: seen[0].min(seen[1]), seen, wins: 1 }),
+        }
+        self.trial.as_ref()
     }
 
     fn switch_to(&mut self, path: Option<PathId>, why: Why, now: Instant) -> Option<Why> {
+        self.trial = None;
         if self.current == path {
             return None;
         }
@@ -526,6 +550,7 @@ impl Selector {
             self.dwell = if again_soon { (self.dwell * 2).min(MAX_DWELL) } else { MIN_DWELL };
             self.switched = Some(now);
         }
+        self.detour = self.detour.after(self.current, path, why);
         self.current = path;
         Some(why)
     }
@@ -558,6 +583,7 @@ mod tests {
     use i3t_proto::backbone::{Link, RelayState, Row};
 
     use super::*;
+    use crate::identity::{LinkId, Uplink};
     use crate::timing::EVAL_WINDOW;
 
     const A: u32 = 1;
@@ -823,6 +849,22 @@ mod tests {
         }
     }
 
+    fn side(path: PathId, link: u64, at: Instant) -> Side {
+        (Key { path, link: LinkId::Remote(link), uplink: Uplink::default() }, Some(at))
+    }
+
+    impl Selector {
+        /// 当作两边都刚得到新的证据。
+        fn fresh(&self, proposal: Proposal, now: Instant) -> Option<[Side; 2]> {
+            self.current.zip(proposal.path(None)).map(|(old, new)| [side(old, 0, now), side(new, 0, now)])
+        }
+
+        fn choose(&mut self, now: Instant, candidates: &[Candidate], window: bool, pick: &mut dyn FnMut(usize) -> usize) -> Option<Why> {
+            let proposal = self.latency(candidates, pick);
+            self.apply(now, proposal, window, self.fresh(proposal, now))
+        }
+    }
+
     fn measured(path: PathId, rtt: f64, loss: f64, load: u8) -> Candidate {
         let leg = Leg { from: node(A), to: node(D), segment: segment(rtt, loss) };
         let hops = usize::from(matches!(path, PathId::Relays(_)));
@@ -848,66 +890,145 @@ mod tests {
                 paths[1].quality = PathQuality::Reliable { direct_lost: 9, relay_lost: 0 };
             }
             let mut selector = Selector::default();
-            selector.reset(Some(initial));
+            selector.reset(Some(initial), true);
             let auto = Automatic { immediate: None, healthy: loss == 0., overloaded: &|p| p == r && load >= 95 };
             let mut switched = None;
             for i in 1..=16 {
                 let now = start + EVAL_WINDOW * i;
                 let action = selector.automatic(&paths, &auto, &mut first);
-                if selector.apply(now, action, true, |_| Some(now)).is_some() {
+                if selector.apply(now, action, true, selector.fresh(action, now)).is_some() {
                     assert!(switched.replace(i).is_none(), "稳定输入不能触发反向切换");
                 }
             }
             assert_eq!((selector.current(), switched), (Some(expected), when), "{paths:?}");
-            selector.reset(Some(initial));
+            selector.reset(Some(initial), true);
             windows_until_switch(&mut selector, start, &paths, 10);
             assert_eq!(selector.current(), Some(latency), "{paths:?}");
         }
     }
 
     #[test]
-    fn only_new_samples_advance_the_challenge_and_reset_discards_previous_wins() {
+    fn only_evidence_that_is_newer_on_both_sides_advances_a_comparison() {
         let (d, r) = (PathId::Direct(addr()), relays(&[B]));
-        let paths = [measured(d, 240., 0., 0), measured(r, 150., 0., 0)];
+        let mut paths = [measured(d, 240., 0., 0), measured(r, 150., 0., 0)];
         let mut s = Selector::default();
-        s.reset(Some(d));
+        s.reset(Some(d), true);
         let auto = Automatic { immediate: None, healthy: true, overloaded: &|_| false };
-        let mut paths = paths;
         paths[1].quality = PathQuality::Estimated;
         assert!(matches!(s.automatic(&paths, &auto, &mut first), Proposal::Keep));
         paths[1].quality = PathQuality::Measured { at: Instant::now(), no_slower: true };
         let action = s.automatic(&paths, &auto, &mut first);
         let start = Instant::now();
-        for i in 0..3 {
-            let now = start + EVAL_WINDOW * i;
-            assert_eq!(s.apply(now, action, true, |path| Some(if path == r { start } else { now })), None);
-        }
-        assert_eq!(s.challenger, Some((r, 1)));
-        let later = start + EVAL_WINDOW * 3;
-        assert_eq!(s.apply(later, action, true, |_| Some(later)), None);
-        s.reset(Some(d));
-        assert_eq!(s.apply(later + EVAL_WINDOW, action, true, |_| Some(later + EVAL_WINDOW)), None);
-        assert_eq!(s.challenger, Some((r, 1)));
-        assert_eq!(s.apply(later + EVAL_WINDOW * 3, action, true, |_| Some(later)), None);
-        assert!(s.challenger.is_none());
+        let at = |window: u32| start + EVAL_WINDOW * window;
+        let mut step = |now: u32, relay: Option<u32>| {
+            s.apply(at(now), action, true, Some([side(d, 0, at(now)), (side(r, 0, start).0, relay.map(at))]))
+        };
+        assert_eq!(step(0, Some(0)), None);
+        assert_eq!((step(1, Some(0)), step(2, None)), (None, None), "同一份测量不能连着算几次");
+        assert_eq!(step(3, Some(3)), None, "中间没有新证据，已经看到的还算数");
+        assert!(matches!(step(4, Some(4)), Some(Why::AutoFaster { .. })));
     }
 
     #[test]
-    fn a_long_sampling_gap_restarts_direct_recovery() {
+    fn a_comparison_starts_over_when_either_side_reconnects_or_the_watch_was_interrupted() {
         let (d, r) = (PathId::Direct(addr()), relays(&[B]));
-        let mut s = Selector::default();
-        s.reset(Some(r));
+        let action = Proposal::Compare(r, Why::AutoFaster { from_ms: 240., to_ms: 150. });
+        let start = Instant::now();
+        let at = |window: u32| start + EVAL_WINDOW * window;
+        // 每一项是第几个窗口、两边的连接编号。
+        let windows = |steps: &[(u32, u64, u64)]| {
+            let mut s = Selector::default();
+            s.reset(Some(d), true);
+            let mut step = |&(window, old, new): &(u32, u64, u64)| {
+                s.apply(at(window), action, true, Some([side(d, old, at(window)), side(r, new, at(window))])).is_some()
+            };
+            steps.iter().position(&mut step)
+        };
+        assert_eq!(windows(&[(0, 1, 1), (1, 1, 1), (2, 1, 1)]), Some(2));
+        assert_eq!(windows(&[(0, 1, 1), (1, 1, 1), (2, 1, 2), (3, 1, 2), (4, 1, 2)]), Some(4), "备选重建了会话");
+        assert_eq!(windows(&[(0, 1, 1), (1, 1, 1), (2, 2, 1), (3, 2, 1), (4, 2, 1)]), Some(4), "现在的路重新验证过");
+        assert_eq!(windows(&[(0, 1, 1), (3, 1, 1), (6, 1, 1)]), Some(2), "隔 15 秒还算连续");
+        assert_eq!(windows(&[(0, 1, 1), (1, 1, 1), (5, 1, 1), (6, 1, 1), (7, 1, 1)]), Some(4), "机器休眠过");
+    }
+
+    /// 回到直连要看 30 秒。其间某一次应答来得晚，错过了一个窗口，不能从头再来。
+    #[test]
+    fn direct_recovery_takes_thirty_seconds_of_evidence_even_if_one_answer_is_late() {
+        let (d, r) = (PathId::Direct(addr()), relays(&[B]));
         let action = Proposal::Compare(d, Why::AutoReturn);
         let start = Instant::now();
-        assert_eq!(s.apply(start, action, true, |_| Some(start)), None);
-        let resumed = start + MIN_DWELL;
-        for i in 0..6 {
-            let now = resumed + EVAL_WINDOW * i;
-            assert_eq!(s.apply(now, action, true, |_| Some(now)), None);
-            assert_eq!(s.current(), Some(r));
+        for late in [None, Some(3)] {
+            let mut s = Selector::default();
+            s.reset(Some(r), true);
+            let returned = (0..20u32).find(|&i| {
+                let now = start + EVAL_WINDOW * i;
+                let answered = if late == Some(i) { now - EVAL_WINDOW } else { now };
+                s.apply(now, action, true, Some([side(r, 0, now), side(d, 0, answered)])).is_some()
+            });
+            assert_eq!(returned, Some(6), "{late:?}");
         }
-        let now = resumed + MIN_DWELL;
-        assert_eq!(s.apply(now, action, true, |_| Some(now)), Some(Why::AutoReturn));
+        let mut s = Selector::default();
+        s.reset(Some(r), true);
+        let quiet = |i: u32| if i < 2 { i } else { i + 4 };
+        let returned = (0..20u32).find(|&i| {
+            let now = start + EVAL_WINDOW * quiet(i);
+            s.apply(now, action, true, Some([side(r, 0, now), side(d, 0, now)])).is_some()
+        });
+        assert_eq!(returned, Some(8), "中间断了 25 秒，从头看");
+    }
+
+    /// 怎么离开直连决定怎么回去。每一项是从哪里、到哪里、为什么，和之后的状态。
+    #[test]
+    fn how_the_direct_path_was_left_is_remembered_until_it_is_back() {
+        let (d, r, other) = (Some(PathId::Direct(addr())), Some(relays(&[B])), Some(relays(&[C])));
+        let cheaper = Why::Cheaper { from_ms: 100., to_ms: 50. };
+        let lossy = Why::AutoReliable { direct_lost: 9, relay_lost: 0 };
+        let cases: [&[(Option<PathId>, Why, Detour)]; 6] = [
+            &[(r, Why::Default, Detour::Startup), (other, Why::Default, Detour::Startup), (d, Why::Default, Detour::Startup)],
+            &[(r, Why::Default, Detour::Startup), (other, cheaper, Detour::Departed), (r, Why::AutoOverload, Detour::Departed)],
+            &[(d, Why::Default, Detour::Startup), (r, Why::Default, Detour::Departed), (d, Why::AutoReturn, Detour::Startup)],
+            &[
+                (d, Why::Default, Detour::Startup),
+                (r, lossy, Detour::Lossy),
+                (other, cheaper, Detour::Lossy),
+                (r, Why::Default, Detour::Lossy),
+            ],
+            &[
+                (d, Why::Default, Detour::Startup),
+                (r, lossy, Detour::Lossy),
+                (None, Why::NoPath, Detour::Startup),
+                (r, Why::First, Detour::Startup),
+            ],
+            &[(d, Why::Lan, Detour::Startup), (r, Why::Failover, Detour::Departed)],
+        ];
+        for steps in cases {
+            let mut s = Selector::default();
+            for &(to, why, expected) in steps {
+                s.switch_to(to, why, Instant::now());
+                assert_eq!(s.detour(), expected, "{steps:?}");
+            }
+        }
+        let mut s = Selector::default();
+        s.reset(r, true);
+        assert_eq!(s.detour(), Detour::Departed, "放着可用的直连没走");
+        s.reset(r, false);
+        assert_eq!(s.detour(), Detour::Startup);
+    }
+
+    #[test]
+    fn a_lan_path_is_never_left_for_a_relay_and_is_taken_as_soon_as_it_answers() {
+        let (d, r) = (PathId::Direct(addr()), relays(&[B]));
+        let mut paths = [measured(d, 30., 15., 0), measured(r, 1., 0., 0)];
+        paths[0].lan = true;
+        paths[1].quality = PathQuality::Reliable { direct_lost: 30, relay_lost: 0 };
+        let mut auto = Automatic { immediate: None, healthy: false, overloaded: &|_| false };
+        let mut s = Selector::default();
+        s.reset(Some(d), true);
+        assert!(matches!(s.automatic(&paths, &auto, &mut first), Proposal::Keep), "丢包也不离开");
+        s.reset(Some(r), true);
+        assert!(matches!(s.automatic(&paths, &auto, &mut first), Proposal::Keep), "还没有回答");
+        auto.healthy = true;
+        assert!(matches!(s.automatic(&paths, &auto, &mut first), Proposal::Now(Some(path), Why::Lan) if path == d));
     }
 
     #[test]
@@ -916,14 +1037,14 @@ mod tests {
         let paths = [measured(d, 240., 0., 0), measured(r, 20., 0., 98)];
         let mut s = Selector::default();
         let mut auto = Automatic { immediate: None, healthy: false, overloaded: &|p| p == r };
-        s.reset(Some(d));
+        s.reset(Some(d), true);
         assert!(matches!(s.automatic(&paths, &auto, &mut first), Proposal::Keep));
-        s.reset(Some(r));
+        s.reset(Some(r), true);
         assert!(matches!(s.automatic(&paths[1..], &auto, &mut first), Proposal::Keep));
         assert!(matches!(s.automatic(&paths, &auto, &mut first), Proposal::Keep));
         auto.healthy = true;
         let action = s.automatic(&paths, &auto, &mut first);
-        assert_eq!(s.apply(Instant::now(), action, false, |_| None), Some(Why::AutoOverload));
+        assert_eq!(s.apply(Instant::now(), action, false, None), Some(Why::AutoOverload));
         assert_eq!(s.current(), Some(d));
     }
 

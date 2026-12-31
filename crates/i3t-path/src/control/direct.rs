@@ -5,12 +5,14 @@ use std::time::Instant;
 
 use i3t_crypto::Signature;
 use i3t_model::control::{RouteHint, Signal};
+use i3t_proto::probe::RoundFrame;
 use i3t_proto::{NodeId, PublicKey, probe};
 use i3t_underlay::lan::Sighting;
 
-use super::standby::ReturnPath;
+use super::verify::signed;
 use super::{Control, PATH_PING_MIN_GAP, direct_policy, observed_is_mine};
 use crate::direct::{Action, Change};
+use crate::estimate::{Answer, ReturnPath};
 use crate::vnet::is_own_virtual_ip;
 
 impl Control {
@@ -101,11 +103,13 @@ impl Control {
             return;
         }
         // 对端从直连回答了本端经 relay 发的路径探测。保留实际回程，不能把这个回答当作直连保活。
-        if peer.probe.pending.is_some_and(|(nonce, _)| nonce == pong.nonce)
-            || peer.paths.local.expected_size(&pong.nonce).is_some()
-            || peer.standby.expected_size(&pong.nonce, now).is_some()
+        if peer.health.expected_size(&pong.nonce).is_some()
+            || peer.local.expected_size(&pong.nonce).is_some()
+            || peer.verifier.expected_size(&pong.nonce, now).is_some()
         {
-            self.receive_path_pong(pong.src, pong, ReturnPath::Direct(from), now);
+            let verified = peer.direct.active().is_some_and(|(active, _)| active == from);
+            let via = peer.direct.link().filter(|_| verified).map(ReturnPath::Direct);
+            self.receive_path_pong(pong.src, pong, via, now);
             return;
         }
         // 先看它是不是在回答本端发过的 PING，是才值得验签名。
@@ -170,11 +174,11 @@ impl Control {
         if ping.src != from || ping.dst != me {
             return;
         }
-        if peer.probe.answered.is_some_and(|at| now.saturating_duration_since(at) < PATH_PING_MIN_GAP) {
+        if peer.replied.is_some_and(|at| now.saturating_duration_since(at) < PATH_PING_MIN_GAP) {
             return;
         }
         // 验签名之前就记下：这个间隔限的是验签名的次数，签名不对的也算一次。
-        peer.probe.answered = Some(now);
+        peer.replied = Some(now);
         let message = probe::Ping::signed_message(ping.src, ping.dst, &ping.nonce);
         if i3t_crypto::verify(&peer.key, ping.size.ping_purpose(), &message, &Signature::from_bytes(ping.signature)).is_err() {
             tracing::debug!(peer = %from, "路径探测签名校验失败，已丢弃");
@@ -190,26 +194,19 @@ impl Control {
 
     /// 经中继回来的路径探测应答，`from` 为中转头里的来源。
     pub(super) fn on_path_pong(&mut self, from: NodeId, pong: &probe::Pong, now: Instant) {
-        self.receive_path_pong(from, pong, ReturnPath::Relayed, now);
+        self.receive_path_pong(from, pong, Some(ReturnPath::Relayed), now);
     }
 
     /// 在用的中继路径、本节点的中继会话和备选路径共用普通应答的验签，各自只认自己发出的随机数。
-    fn receive_path_pong(&mut self, from: NodeId, pong: &probe::Pong, via: ReturnPath, now: Instant) {
+    ///
+    /// 对端按自己的策略选择回程。带正确随机数的签名回答就能确认在用的路仍在转发；只有经已验证地址或中继返回的样本
+    /// 才能计入比价。`via` 是 `None`：从没有验证过的地址直接回来的。
+    fn receive_path_pong(&mut self, from: NodeId, pong: &probe::Pong, via: Option<ReturnPath>, now: Instant) {
         let Some(peer) = self.peers.get_mut(&from) else { return };
-        let path_probe = peer.probe.pending.is_some_and(|(nonce, _)| nonce == pong.nonce);
-        let standby = peer.standby.expected_size(&pong.nonce, now);
-        let local = peer.paths.local.expected_size(&pong.nonce);
-        // 对端按自己的策略选择回程。带正确随机数的签名回答能确认在用路径仍在转发，
-        // 只有经已验证地址或中继返回的样本才能计入备选比价。
-        let trusted = !matches!(via, ReturnPath::Direct(addr) if peer.direct.active().is_none_or(|(active, _)| active != addr));
-        let expected = if path_probe {
-            Some(peer.probe.size)
-        } else if trusted {
-            standby.or(local)
-        } else {
-            None
-        };
-        if Some(pong.size) != expected
+        let in_use = peer.health.expected_size(&pong.nonce);
+        let local = peer.local.expected_size(&pong.nonce);
+        let standby = peer.verifier.expected_size(&pong.nonce, now);
+        if Some(pong.size) != in_use.or(via.and(local.or(standby)))
             || pong.src != from
             || pong.dst != self.shared.me
             || pong.observed != SocketAddr::from(([0, 0, 0, 0], 0))
@@ -221,22 +218,73 @@ impl Control {
             tracing::debug!(peer = %from, "路径探测应答签名校验失败，已丢弃");
             return;
         }
-        if local.is_some() {
-            if trusted {
-                peer.paths.local.on_reply(&pong.nonce, via, now);
+        if in_use.is_some() {
+            peer.health.confirmed();
+            if let Some(key) = peer.health.watched() {
+                peer.ledger.resume(key);
             }
-            if path_probe {
-                peer.paths.local.forwarded(&pong.nonce, pong.size.alternate());
-            }
-        }
-        if path_probe {
-            peer.probe.confirmed(peer.route, pong);
             // 路径已恢复可达：清除此前因探测持续无响应且无备选路径时遗留的起因，避免后续常规切换误报为探测超时。
             if peer.hint == Some(RouteHint::PathProbeSilent) {
                 peer.hint = None;
             }
-        } else if standby.is_some() {
-            peer.standby.answered(via, now);
+        }
+        if let (Some(_), Some(key)) = (local, peer.local.key()) {
+            match via.map(|via| (via, peer.local.on_reply(&pong.nonce, via, now))) {
+                Some((via, Answer::Timely { size, sent })) => peer.ledger.answered(key, size, via, sent, now),
+                Some((_, Answer::Late)) => peer.ledger.unanswered(key, now),
+                Some((_, Answer::Unexpected)) => {}
+                None => peer.local.forwarded(&pong.nonce),
+            }
+        } else if let Some(via) = via
+            && let Some((key, size, sent)) = peer.verifier.answered(&pong.nonce, now)
+        {
+            peer.ledger.answered(key, size, via, sent, now);
+        }
+    }
+
+    /// 成对复测的一帧。请求和应答共用验签额度，都先做便宜的核对再验签。
+    pub(super) fn on_round(&mut self, from: SocketAddr, relayed: bool, frame: &RoundFrame, now: Instant) {
+        if frame.dst != self.shared.me || !self.allow_direct || !self.allow_relay || (!relayed && self.guard().covers(from.ip())) {
+            return;
+        }
+        let Some(peer) = self.peers.get_mut(&frame.src) else { return };
+        if !peer.quality_probes || (!relayed && !peer.direct.sources(now).any(|source| source == from)) {
+            return;
+        }
+        let request = frame.step.is_request();
+        let expected = if request {
+            peer.receiver.expects(&frame.step, relayed)
+        } else {
+            peer.verifier.round_mut().is_some_and(|round| round.expects(&frame.step))
+        };
+        if !expected {
+            return;
+        }
+        let own = peer.receiver.take(now);
+        let reply = if !own || !self.round_verifies.take(now) {
+            peer.receiver.skipped(&frame.step, own)
+        } else {
+            let signature = Signature::from_bytes(frame.signature);
+            if i3t_crypto::verify(&peer.key, frame.purpose(), &frame.signed_message(), &signature).is_err() {
+                tracing::debug!(peer = %frame.src, "成对复测的签名校验失败，已丢弃");
+                return;
+            }
+            if request {
+                peer.receiver.on_request(&frame.step)
+            } else {
+                if let Some(round) = peer.verifier.round_mut()
+                    && let Some((outcome, loss)) = round.on_reply(&frame.step, now)
+                {
+                    if let Some(loss) = loss {
+                        peer.ledger.report_loss(round.relay, loss);
+                    }
+                    peer.verifier.finish(&mut peer.ledger, outcome, false, now);
+                }
+                None
+            }
+        };
+        if let Some(reply) = reply {
+            self.reply_probe(frame.src, &signed(self.shared.me, frame.src, &self.key, reply).to_bytes(), now);
         }
     }
 

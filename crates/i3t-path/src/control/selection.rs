@@ -1,13 +1,67 @@
-//! 诊断和实际选路使用同一份候选与准入规则。只有提交建议时推进窗口和停留计时。
+//! 从此刻的候选和证据里决定走哪条路。诊断和实际选路用同一套规则，只有提交建议时才推进连续观察和停留计时。
+
+use std::time::Instant;
 
 use i3t_model::netmap::RoutingMode;
 use i3t_proto::NodeId;
 
-use super::route::{RouteKey, Via, View};
+use super::route::View;
 use super::{PeerState, random_below};
-use crate::routing::{Automatic, Candidate, PathId, Proposal, Why};
+use crate::routing::{Automatic, Candidate, Detour, PathId, PathQuality, Proposal, Why};
+use crate::timing::EVIDENCE_TTL;
 
 impl View<'_> {
+    /// 把账本里属于各条候选此刻身份的证据写到候选上。首跳保活和挂靠报告可以估价，不能确认完整的备选转发链。
+    pub(super) fn assess(&self, id: NodeId, peer: &PeerState, candidates: &mut [Candidate]) {
+        let now = self.now;
+        let link = peer.direct.link();
+        let direct = candidates.iter().find(|c| matches!(c.path, PathId::Direct(_)));
+        let limit = direct.map(Candidate::rtt_ms);
+        let direct = direct.and_then(|c| self.identity(id, peer, c.path));
+        for c in candidates {
+            c.quality = PathQuality::Estimated;
+            if matches!(c.path, PathId::Direct(_)) {
+                if let Some(at) = self.direct_answer(peer) {
+                    c.quality = PathQuality::Measured { at, no_slower: true };
+                }
+                continue;
+            }
+            let Some(key) = self.identity(id, peer, c.path) else { continue };
+            if !c.settled || peer.ledger.cooling(key, now) || !self.alive(id, peer, c.path) {
+                continue;
+            }
+            if let Some(loss) = direct.and_then(|direct| peer.ledger.loss(key, direct, now)).filter(|loss| loss.relay_is_reliable()) {
+                c.quality = PathQuality::Reliable { direct_lost: loss.direct_lost, relay_lost: loss.relay_lost };
+            } else if let Some(at) = peer.ledger.confirmed(key, now, f64::INFINITY, link) {
+                let no_slower = limit.is_some_and(|limit| peer.ledger.confirmed(key, now, limit, link).is_some());
+                c.quality = PathQuality::Measured { at, no_slower };
+            }
+        }
+    }
+
+    /// 直连最近一次按时的回答，太久以前的不算。
+    fn direct_answer(&self, peer: &PeerState) -> Option<Instant> {
+        peer.direct.last_answer().filter(|at| self.now.saturating_duration_since(*at) <= EVIDENCE_TTL)
+    }
+
+    /// 直连好到可以离开中继回去。
+    ///
+    /// 只看此刻的证据：最近有回答，没有在丢保活，并且丢包不多。局域网直连不看丢包。因为丢包离开的，要有成对复测证明恢复了；
+    /// 别的情况下包列的统计就够，但样本不够时没看到丢包不等于没有丢包。
+    fn direct_is_healthy(&self, id: NodeId, peer: &PeerState) -> bool {
+        if peer.direct.in_doubt() || self.direct_answer(peer).is_none() {
+            return false;
+        }
+        if peer.direct.is_lan_active() {
+            return true;
+        }
+        let key = peer.direct.active().and_then(|(addr, _)| self.identity(id, peer, PathId::Direct(addr)));
+        match key.and_then(|key| peer.ledger.latest_loss(key, self.now)) {
+            Some(loss) => loss.direct_is_clean(),
+            None => peer.selector.detour() != Detour::Lossy && peer.direct.loss_measured() && !peer.direct.loss_suspected(),
+        }
+    }
+
     pub(super) fn propose(
         &self,
         id: NodeId,
@@ -18,7 +72,15 @@ impl View<'_> {
     ) -> Proposal {
         let current = peer.selector.current();
         match mode {
-            RoutingMode::DirectFirst => self.automatic(id, peer, candidates, pick),
+            RoutingMode::DirectFirst => {
+                let fallback = self.default_route(id, peer, candidates, current);
+                let auto = Automatic {
+                    immediate: self.takes_default(id, peer, fallback).then_some(fallback),
+                    healthy: self.direct_is_healthy(id, peer),
+                    overloaded: &|path| self.overloaded(path),
+                };
+                peer.selector.automatic(candidates, &auto, pick)
+            }
             // 单跳会话在测出 RTT 之前也能发包。测量暂缺不能造成断路。
             RoutingMode::LowestCost
                 if !candidates.iter().any(|c| c.lan || Some(c.path) == current)
@@ -39,59 +101,42 @@ impl View<'_> {
         }
     }
 
-    pub(super) fn select(&self, id: NodeId, peer: &mut PeerState, mode: RoutingMode, window: bool) -> Option<Why> {
+    /// 自动选路此刻是不是直接采用默认顺序选的 `fallback`，不和现在的路比较：现在的路不能走了，或者还在建路。
+    ///
+    /// 建路时直连一通就用。中继会话前后脚建立时，头一秒里按对端的顺序换到首选的那个；TCP 会话可能更晚才建立，
+    /// 所以只要还没有按质量选过路，能直接交给对端的会话就取代经第三方的绕行。
+    fn takes_default(&self, id: NodeId, peer: &PeerState, fallback: Option<PathId>) -> bool {
+        let Some(current) = peer.selector.current().filter(|&path| self.alive(id, peer, path)) else { return true };
+        let (PathId::Relays(old), Some(new)) = (current, fallback) else { return false };
+        if fallback == Some(current) {
+            return false;
+        }
+        let startup = peer.selector.detour() == Detour::Startup;
+        let PathId::Relays(new) = new else { return startup };
+        let endpoint = |relay| relay == id || relay == self.shared.me;
+        let shorter = new.as_slice().len() == 1 && (old.as_slice().len() > 1 || (!endpoint(old.first()) && endpoint(new.first())));
+        let settling = super::route::relay_in_use(peer, self.now).is_none();
+        (settling || (startup && shorter)) && !self.overloaded(current) && !self.overloaded(PathId::Relays(new))
+    }
+
+    /// `window`：这一轮是不是一个评估窗口的开始。比较只在窗口开始时推进，窗口之间只处理必须马上换的。
+    pub(super) fn select(&self, id: NodeId, peer: &mut PeerState, window: bool) -> Option<Why> {
         let current = peer.selector.current();
-        let other = match mode {
+        let other = match self.mode {
             RoutingMode::DirectFirst => RoutingMode::LowestCost,
             RoutingMode::LowestCost => RoutingMode::DirectFirst,
         };
         peer.other_mode = Some(self.propose(id, peer, &peer.paths.candidates, other, &mut |_| 0).path(current));
-        let proposal = self.propose(id, peer, &peer.paths.candidates, mode, &mut random_below);
-        // 选路器按逻辑路径累计连胜。即使中继链没变，任一侧更换入口会话也必须重新计数。
-        if window && let Proposal::Compare(target, _) = proposal {
-            let connection = |path| match self.route_key(id, peer, path)? {
-                RouteKey::Relay { via: Via::Udp(conn) | Via::Tcp(conn), .. } => Some(conn),
-                _ => None,
-            };
-            let sessions = [current.and_then(connection), connection(target)];
-            if sessions != peer.paths.comparison {
-                peer.selector.clear();
-                peer.paths.comparison = sessions;
+        let proposal = self.propose(id, peer, &peer.paths.candidates, self.mode, &mut random_below);
+        let sides = match (current, proposal) {
+            (Some(current), Proposal::Compare(target, _)) => {
+                let measured = peer.paths.candidates.iter().find(|c| c.path == target).and_then(|c| c.quality.measured_at());
+                self.identity(id, peer, current)
+                    .zip(self.identity(id, peer, target))
+                    .map(|(old, new)| [(old, self.measured_at(peer, current)), (new, measured)])
             }
-        }
-        let from = current.and_then(|path| self.measured_at(peer, path));
-        let to = match proposal {
-            Proposal::Compare(path, _) => peer.paths.candidates.iter().find(|c| c.path == path).and_then(|c| c.quality.measured_at()),
             _ => None,
         };
-        let why = peer.selector.apply(self.now, proposal, window, |path| if Some(path) == current { from } else { to });
-        peer.quality.selected(why, peer.selector.current());
-        why
-    }
-
-    fn automatic(&self, id: NodeId, peer: &PeerState, candidates: &[Candidate], pick: &mut dyn FnMut(usize) -> usize) -> Proposal {
-        let current = peer.selector.current();
-        let direct = candidates.iter().find(|c| matches!(c.path, PathId::Direct(_)));
-        let fallback = self.default_route(id, peer, candidates, current);
-        let broken = current.is_none_or(|p| !self.alive(id, peer, p));
-        let mut immediate = broken.then_some(fallback);
-        if let Some(PathId::Relays(path)) = current {
-            let start = super::route::relay_in_use(peer, self.now).is_none();
-            // TCP 会话可能在启动宽限期后才建立。建路时一旦能直接交给对端的会话，
-            // 就不再经第三方绕行。已按质量选出的路径仍按正常门槛比较。
-            let endpoint = |relay| relay == id || relay == self.shared.me;
-            let shortcut = !peer.quality.compared
-                && matches!(fallback, Some(PathId::Relays(p)) if p.as_slice().len() == 1
-                    && (path.as_slice().len() > 1 || (!endpoint(path.first()) && endpoint(p.first()))));
-            if (start || shortcut || (!peer.quality.compared && direct.is_some()))
-                && fallback != current
-                && fallback.is_some_and(|p| !self.overloaded(p))
-                && !current.is_some_and(|p| self.overloaded(p))
-            {
-                immediate = Some(fallback);
-            }
-        }
-        let auto = Automatic { immediate, healthy: peer.quality.healthy(peer, self.now), overloaded: &|p| self.overloaded(p) };
-        peer.selector.automatic(candidates, &auto, pick)
+        peer.selector.apply(self.now, proposal, window, sides)
     }
 }

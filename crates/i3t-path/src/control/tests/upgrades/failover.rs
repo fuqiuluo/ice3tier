@@ -39,11 +39,11 @@ async fn an_available_unmeasured_session_rescues_a_suspended_last_route_in_both_
             now += EVAL_WINDOW;
             harness.control.update_routes(now, true);
             let _ = probes_sent(&local);
-            if harness.control.peers[&id].probe.suspended(old, now) {
+            if suspended(&harness, old, now) {
                 break;
             }
         }
-        assert!(harness.control.peers[&id].probe.suspended(old, now));
+        assert!(suspended(&harness, old, now));
         let ready = connect_unmeasured(&mut harness, &remote, &key, now + TICK).await;
         harness.control.update_routes(ready, false);
         let peer = &harness.control.peers[&id];
@@ -75,7 +75,7 @@ async fn empty_snapshots_wait_for_a_window_new_demand_or_a_topology_change() {
     c.update_routes(begin, false);
     assert_eq!(c.peers[&node(2)].route, route, "首跳建立时及时恢复");
     assert_eq!(c.entries(begin).len(), 1);
-    let count = |c: &Control| (4..132).map(|raw| c.peers[&node(raw)].paths.refreshes).sum::<usize>();
+    let count = |c: &Control| (4..132).map(|raw| c.peers[&node(raw)].paths.generation()).sum::<u64>();
     let before = count(c);
     for tick in 1..=100 {
         c.update_routes(begin + tick * TICK, tick == 100);

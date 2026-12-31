@@ -35,6 +35,10 @@ impl Control {
             allow_direct: self.allow_direct,
             allow_relay: self.allow_relay,
             max_hops: self.max_hops,
+            mode: self.mode,
+            uplink: self.uplink.current(),
+            topology: self.topology,
+            window: self.window,
             now,
         }
     }
@@ -595,7 +599,7 @@ mod tests {
 
     fn lowest_cost_choice(candidates: &[Candidate], current: Option<&Candidate>) -> ModeChoice {
         let mut selector = crate::routing::Selector::default();
-        selector.reset(current.map(|c| c.path));
+        selector.reset(current.map(|c| c.path), false);
         latency_choice(candidates, selector.current(), selector.latency(candidates, &mut |_| 0))
     }
 

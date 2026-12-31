@@ -20,7 +20,7 @@
 //! | `0x0d` | 经多个 relay 转发的包 | 本模块 |
 //! | `0x0e` | 骨干矩阵的一行，也是 relay 的过载和下线通知 | [`crate::backbone`] |
 //! | `0x11` | 封好的网络包：虚拟网卡的 IP 包，单独加密，不进 QUIC | [`crate::sealed`] |
-//! | `0x12`、`0x13` | 选路质量复测请求与应答 | [`crate::probe`] |
+//! | `0x12`、`0x13` | 成对复测的请求与应答 | [`crate::probe`] |
 //!
 //! [`Datagram::parse`] 单次调用即可区分上述各类数据报。其余首字节为未知帧类型，数据报直接丢弃且不回应。
 //!
@@ -479,10 +479,9 @@ mod tests {
         assert_eq!(Datagram::parse(&ping.to_bytes()), Ok(Datagram::Probe(probe::Frame::Ping(ping))));
         let pong = probe::Pong { size: probe::Size::Small, src: node(2), dst: node(1), nonce, observed, signature: [4; 64] };
         assert_eq!(Datagram::parse(&pong.to_bytes()), Ok(Datagram::Probe(probe::Frame::Pong(pong))));
-        for received in [None, Some(0)] {
-            let quality =
-                probe::QualityProbe { src: node(1), dst: node(2), round: 7, seq: 61, relayed: false, received, signature: [4; 64] };
-            assert_eq!(Datagram::parse(&quality.to_bytes()), Ok(Datagram::Probe(probe::Frame::Quality(quality))));
+        for step in [probe::RoundStep::Open { round: 7 }, probe::RoundStep::Unknown { token: 7 }] {
+            let round = probe::RoundFrame { src: node(1), dst: node(2), step, signature: [4; 64] };
+            assert_eq!(Datagram::parse(&round.to_bytes()), Ok(Datagram::Probe(probe::Frame::Round(round))));
         }
 
         let query = addr::Query { nonce };

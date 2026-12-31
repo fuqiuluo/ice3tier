@@ -128,6 +128,9 @@ pub(crate) const TRAIN_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) const TRAIN_PROBES: u8 = 10;
 /// 延迟优先模式多久比较一次候选路径的代价（评估窗口）。
 pub(crate) const EVAL_WINDOW: Duration = Duration::from_secs(5);
+/// 一份端到端证据多久之内还有效，也是连续观察里相邻两份证据最多隔多久。三个窗口：应答迟到、错过一个窗口时，
+/// 已经累计的观察不作废。
+pub(crate) const EVIDENCE_TTL: Duration = Duration::from_secs(15);
 /// 新的路要连续几个评估窗口都更优才换过去。
 pub(crate) const SWITCH_WINDOWS: u8 = 3;
 /// 因为代价换过一次路之后至少停留多久。

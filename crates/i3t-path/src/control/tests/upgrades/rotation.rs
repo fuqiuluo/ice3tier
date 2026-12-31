@@ -1,4 +1,5 @@
 use super::*;
+use crate::control::pacer::Stream;
 
 async fn forwarded(socket: &Socket) -> probe::Ping {
     let mut buf = [0; 2048];
@@ -60,12 +61,12 @@ async fn overload_tries_every_eligible_path_before_retrying_failed_ones() {
             return;
         }
         assert_eq!(path.first(), node(3));
-        let standby = peer.standby.target().filter(|_| peer.standby.last_try() == Some(now));
-        if peer.probe.last_sent == Some(now) {
+        let standby = peer.verifier.ordinary().filter(|_| peer.pacer.last(Stream::Standby) == Some(now));
+        if peer.pacer.last(Stream::InUse) == Some(now) {
             let ping = forwarded(&relays[&path.first()].0).await;
             answer(&mut harness, &ping, now + 30 * MS);
         }
-        if let Some(RouteKey::Relay { path, .. }) = standby {
+        if let Some(PathId::Relays(path)) = standby.map(|key| key.path) {
             tried.push(path.first());
             let ping = forwarded(&relays[&path.first()].0).await;
             if path.first() == node(7) {

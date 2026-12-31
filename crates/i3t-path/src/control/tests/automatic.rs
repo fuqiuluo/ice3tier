@@ -1,5 +1,6 @@
 use super::*;
 use crate::direct::Action;
+use i3t_proto::probe::{RoundFrame, RoundStep};
 
 const DIRECT_RTT: Duration = Duration::from_millis(240);
 
@@ -46,8 +47,8 @@ fn answer_relay(harness: &mut Harness, relay: &OwnRelay, sent: Instant, rtt: Dur
     let message = probe::Ping::signed_message(ping.src, ping.dst, &ping.nonce);
     i3t_crypto::verify(&harness.control.key.public(), ping.size.ping_purpose(), &message, &Signature::from_bytes(ping.signature)).unwrap();
     let peer = &harness.control.peers[&ping.dst];
-    assert_eq!(peer.standby.expected_size(&ping.nonce, sent), standby.then_some(ping.size));
-    assert_eq!(peer.paths.local.expected_size(&ping.nonce), (!standby).then_some(ping.size));
+    assert_eq!(peer.verifier.expected_size(&ping.nonce, sent), standby.then_some(ping.size));
+    assert_eq!(peer.local.expected_size(&ping.nonce), (!standby).then_some(ping.size));
     let pong = harness.signed_pong(ping.dst, ping.nonce, addr("0.0.0.0:0"), ping.size);
     harness.control.on_path_pong(ping.dst, &pong, sent + rtt);
 }
@@ -117,8 +118,46 @@ async fn automatic_confirms_a_faster_local_relay_and_returns_only_after_sustaine
     answer_relay(&mut harness, &relay, switched + 7 * EVAL_WINDOW + TICK, 232 * MS, false);
 }
 
-/// 首次保活超时后获得完整的双路反馈，返回查询发出时刻。尚未推进到决定是否迁移的下一窗口。
-pub(super) async fn paired_local_relay(leg: SessionLeg) -> (Harness, Arc<OwnRelay>, Socket, Instant) {
+/// 对端 2 对成对复测的一步的回答。
+pub(super) fn answer_round(harness: &mut Harness, from: SocketAddr, step: RoundStep, now: Instant) {
+    let id = node(2);
+    let frame = verify::signed(id, node(ME), &harness.keys[&id], step);
+    harness.control.on_round(from, true, &frame, now);
+}
+
+/// 刚在直连和经本机中继的会话上各发出一份的那一步，核对签名。
+pub(super) async fn round_steps(harness: &Harness, socket: &Socket, relay: &OwnRelay) -> [RoundStep; 2] {
+    let Some(probe::Frame::Round(direct)) = socket.probe().await else { panic!("直连上应有一份") };
+    let frames = std::mem::take(&mut *relay.sent.lock().unwrap());
+    let [(_, frame)] = frames.as_slice() else { panic!("中继上应有一份，实际 {} 份", frames.len()) };
+    let i3t_proto::Datagram::Relayed { packet, .. } = i3t_proto::Datagram::parse(frame).unwrap() else { panic!() };
+    [direct, RoundFrame::parse(packet).unwrap()].map(|frame| {
+        assert_eq!((frame.src, frame.dst), (node(ME), node(2)));
+        let signature = Signature::from_bytes(frame.signature);
+        i3t_crypto::verify(&harness.control.key.public(), frame.purpose(), &frame.signed_message(), &signature).unwrap();
+        frame.step
+    })
+}
+
+/// 直连此刻该发的保活。
+fn ask(control: &mut Control, now: Instant) -> (Nonce, probe::Size) {
+    let peer = control.peers.get_mut(&node(2)).unwrap();
+    let policy = direct_policy(&control.shared, true, false, control.mode, &[], peer, now);
+    let step = peer.direct.poll(now, &policy);
+    let [Action::Ping { nonce, size, .. }] = step.actions.as_slice() else { panic!("缺少直连保活") };
+    (*nonce, *size)
+}
+
+fn answer_direct(control: &mut Control, endpoint: SocketAddr, (nonce, size): (Nonce, probe::Size), now: Instant) {
+    let direct = &mut control.peers.get_mut(&node(2)).unwrap().direct;
+    match size {
+        probe::Size::Small => assert!(direct.on_small_pong(endpoint, &nonce, now).is_none()),
+        probe::Size::Large => assert!(direct.on_large_pong(endpoint, &nonce, now).is_none()),
+    }
+}
+
+/// 直连 30 ms、经本机中继 45 ms，直连刚丢了一个保活、已经重发，成对复测刚开始。返回那一刻和重发的保活。
+pub(super) async fn suspicious_direct(leg: SessionLeg) -> (Harness, Arc<OwnRelay>, Socket, Instant, (Nonce, probe::Size)) {
     let (mut harness, relay) = own_relay_on(leg);
     let socket = Socket::new().await;
     let ctrl = &mut harness.control;
@@ -137,77 +176,69 @@ pub(super) async fn paired_local_relay(leg: SessionLeg) -> (Harness, Arc<OwnRela
     let up = start + 60 * MS;
     direct.on_large_pong(endpoint, &nonce, up).unwrap();
     ctrl.update_routes(up, true);
-    let wan = RouteKey::Direct(endpoint);
-    assert_eq!(ctrl.peers[&id].route, wan);
-    assert!(!ctrl.peers[&id].quality.running());
-    let ask = |control: &mut Control, now| {
-        let peer = control.peers.get_mut(&id).unwrap();
-        let policy = direct_policy(&control.shared, true, false, control.mode, &[], peer, now);
-        let step = peer.direct.poll(now, &policy);
-        let [Action::Ping { nonce, size, .. }] = step.actions.as_slice() else { panic!() };
-        (*nonce, *size)
-    };
-    let answer = |control: &mut Control, (nonce, size): (Nonce, probe::Size), sent| {
-        let direct = &mut control.peers.get_mut(&id).unwrap().direct;
-        match size {
-            probe::Size::Small => assert!(direct.on_small_pong(endpoint, &nonce, sent + 30 * MS).is_none()),
-            probe::Size::Large => assert!(direct.on_large_pong(endpoint, &nonce, sent + 30 * MS).is_none()),
-        }
-    };
+    assert_eq!(ctrl.peers[&id].route, RouteKey::Direct(endpoint));
+    assert!(!ctrl.peers[&id].verifier.in_round());
     let sent = up + PROBE_INTERVAL;
     ask(ctrl, sent);
     let begin = sent + crate::timing::PROBE_TIMEOUT_MIN;
     let retry = ask(ctrl, begin);
-    let count = probe::QualityProbe::SAMPLES;
-    let mut round = None;
-    let mut now = begin;
-    for seq in 0..=count {
-        let at = if seq == count { now + crate::timing::PROBE_TIMEOUT_MAX } else { begin + u32::from(seq) * 500 * MS };
-        now = at;
-        ctrl.update_routes(now, seq % 10 == 0);
-        assert_eq!(ctrl.peers[&id].route, wan);
-        assert!(ctrl.peers[&id].quality.running());
-        let Some(probe::Frame::Quality(d)) = socket.probe().await else { panic!("应有直连样本 {seq}") };
-        let frames = std::mem::take(&mut *relay.sent.lock().unwrap());
-        assert_eq!(frames.len(), 1);
-        let i3t_proto::Datagram::Relayed { packet, .. } = i3t_proto::Datagram::parse(&frames[0].1).unwrap() else { panic!() };
-        let r = probe::QualityProbe::parse(packet).unwrap();
-        assert_eq!((d.seq, r.seq, d.relayed, r.relayed), (seq, seq, false, true));
-        for p in [d, r] {
-            assert_eq!(p.round, *round.get_or_insert(d.round));
-            i3t_crypto::verify(&ctrl.key.public(), p.purpose(), &p.signed_message(), &Signature::from_bytes(p.signature)).unwrap();
-        }
-        if seq == 0 {
-            answer(ctrl, retry, now);
-        } else if seq % 10 == 0 {
-            let keepalive = ask(ctrl, now);
-            answer(ctrl, keepalive, now);
-        }
-        if seq == count {
-            // 去程在三个时段各丢两包。两份查询都经中继回来，不能把回程混进统计。
-            let all = (1u64 << count) - 1;
-            for p in [d, r] {
-                let mask = if p.relayed { all } else { all & !(3 | (3 << 10) | (3 << 20)) };
-                let mut reply = probe::QualityProbe { src: id, dst: node(ME), received: Some(mask), ..p };
-                reply.signature = *harness.keys[&id].sign(reply.purpose(), &reply.signed_message()).as_bytes();
-                ctrl.on_quality(endpoint, true, &reply, now + 40 * MS);
-                if !p.relayed {
-                    assert!(ctrl.peers[&id].quality.running());
-                    ctrl.update_routes(now + 40 * MS, true);
-                    assert_eq!(ctrl.peers[&id].route, wan);
-                }
-            }
+    ctrl.update_routes(begin, true);
+    assert!(ctrl.peers[&id].verifier.in_round());
+    (harness, relay, socket, begin, retry)
+}
+
+/// 首次保活超时后完成一轮成对复测：直连的去程在三个时段各丢两个，中继一个没丢。返回报告到达的时刻，
+/// 尚未推进到决定是否迁移的下一窗口。
+pub(super) async fn paired_local_relay(leg: SessionLeg) -> (Harness, Arc<OwnRelay>, Socket, Instant) {
+    const TOKEN: u64 = 7;
+    let (mut harness, relay, socket, begin, retry) = suspicious_direct(leg).await;
+    let (id, endpoint) = (node(2), socket.addr());
+    let wan = RouteKey::Direct(endpoint);
+    answer_direct(&mut harness.control, endpoint, retry, begin + 30 * MS);
+    let [RoundStep::Open { round }, RoundStep::Open { round: copy }] = round_steps(&harness, &socket, &relay).await else {
+        panic!("先请求开始一轮")
+    };
+    assert_eq!(round, copy);
+    harness.control.update_routes(begin + TICK, false);
+    assert!(relay.sent.lock().unwrap().is_empty(), "对端答应之前不发样本");
+    answer_round(&mut harness, endpoint, RoundStep::Accept { round, token: TOKEN }, begin + TICK);
+
+    let first = begin + 2 * TICK;
+    let mut now = first;
+    for seq in 0..probe::ROUND_SAMPLES {
+        now = first + u32::from(seq) * 500 * MS;
+        let window = seq != 0 && seq % 10 == 0;
+        harness.control.update_routes(now, window);
+        assert_eq!(harness.control.peers[&id].route, wan);
+        let steps = round_steps(&harness, &socket, &relay).await;
+        assert_eq!(steps, [false, true].map(|relayed| RoundStep::Sample { token: TOKEN, seq, relayed }));
+        if window {
+            let keepalive = ask(&mut harness.control, now);
+            answer_direct(&mut harness.control, endpoint, keepalive, now + 30 * MS);
         }
     }
+    now += crate::timing::PROBE_TIMEOUT_MAX;
+    harness.control.update_routes(now - TICK, false);
+    assert!(relay.sent.lock().unwrap().is_empty(), "等最后一对样本也到了再问");
+    harness.control.update_routes(now, true);
+    assert_eq!(round_steps(&harness, &socket, &relay).await, [RoundStep::Query { token: TOKEN }; 2]);
+    let all = (1u64 << probe::ROUND_SAMPLES) - 1;
+    // 报告经中继回来，不能把回程混进统计。
+    now += 40 * MS;
+    assert!(harness.control.peers[&id].verifier.in_round());
+    answer_round(&mut harness, endpoint, RoundStep::Report { token: TOKEN, direct: all & !(3 | (3 << 10) | (3 << 20)), relayed: all }, now);
+    assert!(!harness.control.peers[&id].verifier.in_round());
+    harness.control.update_routes(now, false);
+    assert_eq!(harness.control.peers[&id].route, wan, "窗口之间不比较");
     (harness, relay, socket, now)
 }
 
 #[tokio::test]
-async fn one_timeout_starts_a_paired_round_but_only_two_reports_allow_a_slower_relay() {
+async fn one_timeout_starts_a_paired_round_whose_report_allows_a_slower_relay() {
     let (mut harness, _relay, _socket, now) = paired_local_relay(SessionLeg::Accepted(7)).await;
     harness.control.update_routes(now + EVAL_WINDOW, true);
     let peer = &harness.control.peers[&node(2)];
-    assert!(!peer.quality.running());
+    assert!(!peer.verifier.in_round());
     assert!(matches!(peer.route, RouteKey::Relay { via: Via::Local, .. }));
     assert!(matches!(peer.reason.cause, RouteCause::AutoReliable { direct_lost: 6, relay_lost: 0, probes: 60, .. }));
 }

@@ -1,7 +1,7 @@
 //! 到 relay 的会话和挂靠：按地址认 relay、交给它的帧和 TCP 事件、relay 的抱怨和状态通知、挂靠谁、和谁保持会话。
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,7 @@ use i3t_proto::session::{Echo, Refused};
 use i3t_proto::{NodeId, session};
 
 use super::route::{RouteKey, relay_candidates};
+use super::uplink::Observer;
 use super::{
     ATTACH_REVIEW, Control, DRAIN_HOLD, InboundLeg, LinkWire, OVERLOAD_HOLD, PROBE_AGAIN, PROBE_LIMIT, PeerState, RelayEntry,
     UNATTACHED_HOLD,
@@ -67,6 +68,7 @@ impl Control {
             return;
         }
         // 交给有这个地址的每一个 relay：只有在等这个随机数的那个会认它（OK 还要验签名）。
+        let mut sightings = Vec::with_capacity(relays_at.len());
         let Self { shared, key, relays, legs, inbound, next_conn, .. } = self;
         let who = Identity { me: shared.me, key };
         for relay in relays_at {
@@ -74,11 +76,24 @@ impl Control {
             let mut wire = LinkWire { shared, slot: &entry.slot, legs, inbound, next_conn };
             let before = (entry.link.leg(), entry.link.rtt().is_some());
             entry.link.on_udp_frame(from, frame, now, who, &mut wire);
-            self.topology_changed |= before != (entry.link.leg(), entry.link.rtt().is_some());
+            self.topology += u64::from(before != (entry.link.leg(), entry.link.rtt().is_some()));
+            sightings.push((relay, entry.link.take_sightings()));
         }
+        self.sync_uplink(sightings, now);
         self.sync_relay_targets();
         // CHALLENGE 提供了本节点 UDP 可达证据，OK 将骨干切回 UDP：立即更新本节点 relay 门控，以便接收对端随后发来的 AUTH。
         self.sync_gates();
+    }
+
+    /// 看看各个 relay 刚报上来的本节点地址是不是说明换网了。
+    fn sync_uplink(&mut self, sightings: impl IntoIterator<Item = (NodeId, [Option<IpAddr>; 2])>, now: Instant) {
+        for (relay, [udp, tcp]) in sightings {
+            for (observer, ip) in [(Observer::RelayUdp(relay), udp), (Observer::RelayTcp(relay), tcp)] {
+                if ip.is_some_and(|ip| self.uplink.observed(observer, ip, now)) {
+                    self.uplink_changed();
+                }
+            }
+        }
     }
 
     pub(super) fn on_relay_refusal(&mut self, from: SocketAddr, refused: &Refused, echo: &Echo, now: Instant) {
@@ -140,7 +155,9 @@ impl Control {
             }
             TcpEvent::Row(_) => None,
         };
-        self.topology_changed |= before != (entry.link.leg(), entry.link.rtt().is_some());
+        self.topology += u64::from(before != (entry.link.leg(), entry.link.rtt().is_some()));
+        let sightings = entry.link.take_sightings();
+        self.sync_uplink([(relay, sightings)], now);
         if let Some(complaint) = complaint {
             self.on_complaint(relay, complaint, now);
         }
@@ -213,6 +230,7 @@ impl Control {
                 }
                 tracing::info!(%relay, %next, "relay 报告多级路径不可达，暂停使用该骨干链路");
                 self.broken.push((relay, next, until));
+                self.topology += 1;
                 for peer in self.peers.values_mut().filter(|peer| on_route(peer)) {
                     peer.hint = Some(RouteHint::RelayPathBroken);
                 }
@@ -225,6 +243,7 @@ impl Control {
         let Some(state) = self.peers.get_mut(&peer) else { return };
         state.unattached.retain(|(id, _)| *id != relay);
         state.unattached.push((relay, now + UNATTACHED_HOLD));
+        state.refusals += 1;
         state.hint = Some(RouteHint::PeerNotAttached);
     }
 
@@ -270,7 +289,7 @@ impl Control {
                 }
             }
             entry.state = state;
-            self.topology_changed = true;
+            self.topology += 1;
             *attach_reviewed = None;
         }
     }

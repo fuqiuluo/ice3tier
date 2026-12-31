@@ -10,6 +10,7 @@
 //! | `routing` | 候选路径的穷举、代价的比较、延迟优先模式的迟滞 |
 //! | `cost` | 一条路径的代价怎么算 |
 //! | `estimate` | 一段链路的延迟、抖动和丢包估计，探测包列 |
+//! | `identity` | 一份测量测的是哪条路：路径、首跳连接的编号、上联网络的编号 |
 //! | `matrix` | 骨干延迟矩阵在节点一侧的存放 |
 //! | `direct` | 到一个对端的直连：候选地址、验证、打洞的重试、保活 |
 //! | `attach` | 节点一侧的中转会话：握手、保活 |
@@ -38,6 +39,7 @@ mod cost;
 pub mod diag;
 mod direct;
 mod estimate;
+mod identity;
 mod matrix;
 pub mod paths;
 mod relays;
@@ -130,7 +132,7 @@ pub trait LocalRelay: Send + Sync + 'static {
 }
 
 /// 一个会话在本节点的 relay 上绑定在哪里（[`LocalRelay::session_leg`]）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionLeg {
     Udp,
     /// relay 接进来的一条 TCP，号是 relay 编的（就是它在 [`BackboneInbox`] 里报的那个号）。
@@ -140,7 +142,7 @@ pub enum SessionLeg {
 }
 
 /// 本地转发会话的身份。代次仅在本机使用，即使重握后仍然绑定同一 UDP 地址，旧探测也随之失效。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RelaySessionId {
     pub leg: SessionLeg,
     pub generation: u64,

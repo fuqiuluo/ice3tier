@@ -193,6 +193,8 @@ pub(crate) struct RelayLink {
     tried: Option<(TryOutcome, Instant)>,
     /// 它最近看到的本节点的 IP：UDP 和 TCP 上的会话应答里都有。TCP 上的那个不能当直连的候选端点，但出口地址就是它。
     seen: Option<(IpAddr, Instant)>,
+    /// UDP 和 TCP 上刚报上来、还没有被取走的本节点 IP，见 [`take_sightings`](Self::take_sightings)。
+    sightings: [Option<IpAddr>; 2],
     /// 本节点是 relay 时最近一次 [`poll`](Self::poll) 交进来的骨干上的情况；不是时是 `None`。
     backbone: Option<Backbone>,
     /// 骨干链路已切换为 TCP 模式。
@@ -247,6 +249,7 @@ impl RelayLink {
             training: false,
             tried: None,
             seen: None,
+            sightings: [None; 2],
             backbone: None,
             tcp_link: None,
             one_sided_since: None,
@@ -487,6 +490,26 @@ impl RelayLink {
     /// 它最近看到的本节点的 IP。有会话时随保活的应答刷新；会话没了之后照旧是最后看到的那个，过了估计的有效期就不算。
     pub(crate) fn seen_as(&self, now: Instant) -> Option<IpAddr> {
         self.seen.filter(|(_, at)| now.saturating_duration_since(*at) < ESTIMATE_TTL).map(|(ip, _)| ip)
+    }
+
+    /// 上次取走之后，它在 UDP 和 TCP 上新报上来的本节点 IP。用来判断换网，所以每次应答只给一次，不能拿旧的反复比。
+    pub(crate) fn take_sightings(&mut self) -> [Option<IpAddr>; 2] {
+        std::mem::take(&mut self.sightings)
+    }
+
+    fn sighted(&mut self, observed: SocketAddr, over_tcp: bool, now: Instant) {
+        let ip = observed.ip().to_canonical();
+        self.seen = Some((ip, now));
+        self.sightings[usize::from(over_tcp)] = Some(ip);
+    }
+
+    /// 本节点换网了：这段链路从头测。会话照旧，断没断由它自己的保活判断。
+    pub(crate) fn uplink_changed(&mut self) {
+        self.udp.uplink_changed();
+        if let Some(tcp) = &mut self.tcp {
+            tcp.session.uplink_changed();
+        }
+        self.tcp_measured.uplink_changed();
     }
 
     /// 未保持会话时每分钟一次的 UDP 探测本次未收到响应（UDP 不可达，TCP 尚未尝试）。
@@ -889,7 +912,7 @@ impl RelayLink {
         match step.event {
             Some(Event::Up { observed }) => {
                 self.observed = Some((observed, now));
-                self.seen = Some((observed.ip().to_canonical(), now));
+                self.sighted(observed, false, now);
                 self.tried = Some((TryOutcome::Udp, now));
                 self.attempt = None;
                 self.failures = 0;
@@ -949,7 +972,7 @@ impl RelayLink {
         }
         match step.event {
             Some(Event::Up { observed }) => {
-                self.seen = Some((observed.ip().to_canonical(), now));
+                self.sighted(observed, true, now);
                 if !self.udp.is_up() {
                     self.tried = Some((TryOutcome::Tcp, now));
                 }
@@ -1020,7 +1043,7 @@ impl RelayLink {
             Frame::Pong(pong) => {
                 if let Some(observed) = self.udp.on_pong(pong, now) {
                     self.observed = Some((observed, now));
-                    self.seen = Some((observed.ip().to_canonical(), now));
+                    self.sighted(observed, false, now);
                 }
             }
             // 错误帧要和它回显的字节一起看，见 [`on_udp_refusal`](Self::on_udp_refusal)。
@@ -1085,7 +1108,7 @@ impl RelayLink {
             Frame::Pong(pong) => {
                 // TCP 上看到的地址是那条 TCP 的，不是 UDP 的候选端点，不记成 `observed`；出口地址照样是它。
                 if let Some(observed) = tcp.session.on_pong(pong, now) {
-                    self.seen = Some((observed.ip().to_canonical(), now));
+                    self.sighted(observed, true, now);
                 }
                 Step::default()
             }

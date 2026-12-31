@@ -29,15 +29,14 @@
 //! 等价链路每 10 分钟切换两三次；4 分钟窗口下每 10 分钟不足一次，且在链路真实劣化四成后约 50 秒内即可完成切换。
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use i3t_proto::probe::Size;
 use i3t_proto::session::Nonce;
 
-use crate::RelaySessionId;
 use crate::cost::Segment;
-use crate::timing::{ESTIMATE_TTL, EVAL_WINDOW, PROBE_TIMEOUT_MAX, Rtt, TRAIN_INTERVAL, TRAIN_PROBES};
+use crate::identity::LinkId;
+use crate::timing::{ESTIMATE_TTL, EVIDENCE_TTL, PROBE_TIMEOUT_MAX, Rtt, TRAIN_INTERVAL, TRAIN_PROBES};
 
 /// 丢包率按最近这么多个探测算。一组探测包列是 10 个，所以大约是最近四组。
 const LOSS_WINDOW: usize = 40;
@@ -63,6 +62,8 @@ pub(crate) struct Estimate {
     recent: VecDeque<(Instant, Duration)>,
     /// 最近一次得到回答的时刻。
     answered: Option<Instant>,
+    /// 换网之后还没有得到过回答。
+    outdated: bool,
 }
 
 /// 某一时刻读出来的估计值。
@@ -88,7 +89,13 @@ impl Quality {
 
 impl Estimate {
     pub(crate) const fn new() -> Self {
-        Self { rtt: None, jitter: Duration::ZERO, outcomes: VecDeque::new(), recent: VecDeque::new(), answered: None }
+        Self { rtt: None, jitter: Duration::ZERO, outcomes: VecDeque::new(), recent: VecDeque::new(), answered: None, outdated: false }
+    }
+
+    /// 本节点换网了：丢包从头统计。延迟先沿用旧的，它还要用来定探测的超时，下一个样本直接取代它。
+    pub(crate) fn uplink_changed(&mut self) {
+        self.outcomes.clear();
+        self.outdated = true;
     }
 
     /// 一个探测得到了回答，往返用了 `rtt`。
@@ -114,6 +121,11 @@ impl Estimate {
     }
 
     fn measure(&mut self, rtt: Duration, now: Instant) {
+        if std::mem::take(&mut self.outdated) {
+            self.rtt = None;
+            self.jitter = Duration::ZERO;
+            self.recent.clear();
+        }
         match &mut self.rtt {
             Some(smoothed) => {
                 let deviation = smoothed.get().abs_diff(rtt);
@@ -264,10 +276,10 @@ impl Train {
     }
 }
 
-/// 普通 PONG 能识别直连回程的地址，中继回程只能知道类别。
+/// 对端的回答从哪里回来。对端自己选回程，直连一侧记下当时那次验证的编号，直连断开或重新验证之后就不再是同一条回程。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReturnPath {
-    Direct(SocketAddr),
+    Direct(LinkId),
     Relayed,
 }
 
@@ -276,36 +288,63 @@ struct Sample {
     at: Instant,
     rtt: Duration,
     via: ReturnPath,
+    size: Size,
 }
 
-/// 本机会话探测和备用中继复核采用相同的大小包判据。发送方只在按时应答后交替大小，超时后清空记录。
-#[derive(Debug, Default, PartialEq, Eq)]
+/// 同一条中继路径上最近的一大一小两个按时的应答。本机会话采样和备选复核用同一份记录、同一个判据。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProbePair {
     previous: Option<Sample>,
     latest: Option<Sample>,
 }
 
 impl ProbePair {
-    pub(crate) fn record(&mut self, via: ReturnPath, sent: Instant, at: Instant) {
-        self.previous = self.latest;
-        self.latest = Some(Sample { at, rtt: at.saturating_duration_since(sent), via });
+    pub(crate) fn record(&mut self, size: Size, via: ReturnPath, sent: Instant, at: Instant) {
+        let sample = Sample { at, rtt: at.saturating_duration_since(sent), via, size };
+        // 同一种大小连着来两次时只留新的，另一种大小的那个照旧。
+        if self.latest.is_some_and(|latest| latest.size != size) {
+            self.previous = self.latest;
+        }
+        self.latest = Some(sample);
     }
 
-    /// 样本不足时继续等。两种大小的回程要一致，往返耗时都不能超过上限。
-    pub(crate) fn comparison(&self, now: Instant, limit_ms: f64) -> Option<bool> {
+    /// 大小包都有了没有，够不够好：回程一致，往返耗时都不超过 `limit_ms`。样本不全、过期，或者当时的回程已经不在了，
+    /// 就是还没有结论。`direct` 是直连此刻的编号。
+    pub(crate) fn comparison(&self, now: Instant, limit_ms: f64, direct: Option<LinkId>) -> Option<bool> {
         let (previous, latest) = (self.previous?, self.latest?);
-        if now < latest.at || now.checked_duration_since(previous.at)? > EVAL_WINDOW * 2 {
+        let gone = |sample: Sample| matches!(sample.via, ReturnPath::Direct(link) if Some(link) != direct);
+        if now < latest.at || now.saturating_duration_since(previous.at) > EVIDENCE_TTL || gone(previous) || gone(latest) {
             return None;
         }
         Some(previous.via == latest.via && previous.rtt.max(latest.rtt).as_secs_f64() * 1000.0 <= limit_ms)
     }
 
-    pub(crate) fn confirmed(&self, now: Instant, limit_ms: f64) -> Option<Instant> {
-        self.comparison(now, limit_ms)?.then_some(self.latest?.at)
+    pub(crate) fn confirmed(&self, now: Instant, limit_ms: f64, direct: Option<LinkId>) -> Option<Instant> {
+        self.comparison(now, limit_ms, direct)?.then_some(self.latest?.at)
     }
 }
 
-/// 串行发送的端到端探测采样器：同一时刻最多允许一个待应答探测，前次发出间隔 `interval` 后再发下一个。
+/// [`Sampler::poll`] 的结果。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Polled {
+    /// 在等的那个超时了。
+    pub(crate) expired: bool,
+    /// 该发的下一个。
+    pub(crate) nonce: Option<Nonce>,
+}
+
+/// 一个回答对 [`Sampler`] 意味着什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// 按时回答了刚发的那个。
+    Timely { size: Size, sent: Instant },
+    /// 超时之后才到，只补一个延迟样本。
+    Late,
+    /// 不是在回答它发过的探测。
+    Unexpected,
+}
+
+/// 串行发送的端到端探测采样器：同一时刻最多允许一个待应答探测。
 ///
 /// 本节点通过自己的中继会话测量到对端的路径（见 `control::route`）。因对端对该类探测存在频率限制（同一对端每 200 毫秒一次），
 /// 不宜如 [`Train`] 连续发送；未收到应答亦不计为丢包（可能被对端限频丢弃），迟到应答仍计入延迟样本。
@@ -316,81 +355,51 @@ pub(crate) struct Sampler {
     pending: Option<(Nonce, Instant)>,
     /// 超时了、还在等迟到的回答的那些，借 [`Train`] 的记账。
     late: Train,
-    sent: Option<Instant>,
-    session: Option<RelaySessionId>,
     via: Option<ReturnPath>,
-    pair: ProbePair,
 }
 
 impl Sampler {
-    pub(crate) const fn last_sent(&self) -> Option<Instant> {
-        self.sent
-    }
-
     pub(crate) const fn new() -> Self {
-        Self {
-            size: Size::Large,
-            estimate: Estimate::new(),
-            pending: None,
-            late: Train::new(),
-            sent: None,
-            session: None,
-            via: None,
-            pair: ProbePair { previous: None, latest: None },
-        }
-    }
-
-    /// 会话断开或此前的直连回程已失效，旧路径的延迟、应答和在途探测都不能再用。换路不绕开限频。
-    /// 返回会话本身是否变更。单独的回程变化只影响本采样器。
-    pub(crate) fn bind(&mut self, session: Option<RelaySessionId>, active: Option<SocketAddr>) -> bool {
-        let changed = session != self.session;
-        if changed || matches!(self.via, Some(ReturnPath::Direct(addr)) if Some(addr) != active) {
-            *self = Self { session, sent: self.sent, ..Self::new() };
-        }
-        changed
-    }
-
-    pub(crate) const fn session(&self) -> Option<RelaySessionId> {
-        self.session
+        Self { size: Size::Large, estimate: Estimate::new(), pending: None, late: Train::new(), via: None }
     }
 
     fn timeout(&self) -> Duration {
         self.estimate.rtt().map_or(PROBE_TIMEOUT_MAX, Rtt::probe_timeout)
     }
 
-    pub(crate) fn confirmed(&self, now: Instant, limit_ms: f64) -> Option<Instant> {
-        if self.pending.is_some_and(|(_, sent)| now.saturating_duration_since(sent) >= self.timeout()) {
-            return None;
-        }
-        self.pair.confirmed(now, limit_ms)
-    }
-
     pub(crate) const fn size(&self) -> Size {
         self.size
     }
 
-    pub(crate) const fn measured(&self) -> &Estimate {
-        &self.estimate
+    /// 在现在的回程上测到的。对端当时从直连回答、而那条直连已经不在了的话，这份估计说的是另一条路，不能再用。
+    pub(crate) fn measured(&self, direct: Option<LinkId>) -> Option<&Estimate> {
+        match self.via? {
+            ReturnPath::Direct(link) if Some(link) != direct => None,
+            ReturnPath::Direct(_) | ReturnPath::Relayed => Some(&self.estimate),
+        }
     }
 
-    /// 推进一步：在等的那个超时了就转去等它迟到的回答；该发下一个了就返回它的随机数。`wanted` 为假时不发新的。
-    pub(crate) fn poll(&mut self, now: Instant, wanted: bool, interval: Duration) -> Option<Nonce> {
+    /// 推进一步：在等的那个超时了就转去等它迟到的回答；`send` 为真、又没有在等的，就给出下一个的随机数。
+    pub(crate) fn poll(&mut self, now: Instant, send: bool) -> Polled {
         let timeout = self.timeout();
-        if let Some((nonce, sent)) = self.pending.filter(|(_, sent)| now.saturating_duration_since(*sent) >= timeout) {
+        let mut polled = Polled::default();
+        if let Some((nonce, sent)) = self.pending.take_if(|(_, sent)| now.saturating_duration_since(*sent) >= timeout) {
             self.late.overdue((nonce, self.size), sent);
-            self.pending = None;
-            self.pair = ProbePair::default();
+            polled.expired = true;
         }
         // 只为了扔掉等得太久的那些；它不在列里，不会发新的。
         self.late.poll(now, false, timeout, &mut self.estimate);
-        let due = self.pending.is_none() && self.sent.is_none_or(|at| now.saturating_duration_since(at) >= interval);
-        if !wanted || !due {
-            return None;
+        if send && self.pending.is_none() {
+            let nonce: Nonce = i3t_underlay::random_bytes();
+            self.pending = Some((nonce, now));
+            polled.nonce = Some(nonce);
         }
-        let nonce: Nonce = i3t_underlay::random_bytes();
-        self.pending = Some((nonce, now));
-        self.sent = Some(now);
-        Some(nonce)
+        polled
+    }
+
+    /// 刚给出的那个没能发出去，不等它的回答。
+    pub(crate) fn unsent(&mut self) {
+        self.pending = None;
     }
 
     /// 在等这个随机数的哪种回答（包括迟到的）。
@@ -398,44 +407,39 @@ impl Sampler {
         if self.pending.is_some_and(|(pending, _)| pending == *nonce) { Some(self.size) } else { self.late.expected_size(nonce) }
     }
 
-    /// 签名应答已确认在用路径仍能转发。回程未验证或采样超时时不补比价证据，
-    /// 但下次保活仍须交替大小，避免只用小包判断转发能力。
-    pub(crate) fn forwarded(&mut self, nonce: &Nonce, next: Size) {
-        if self.pending.is_some_and(|(sent, _)| sent == *nonce) {
-            self.pending = None;
-            self.pair = ProbePair::default();
+    /// 回答确认了这条路还在转发，但回程没有验证过，延迟不能用。下一个照样换一种大小，避免只用小包判断转发能力。
+    pub(crate) fn forwarded(&mut self, nonce: &Nonce) {
+        if self.pending.take_if(|(sent, _)| sent == nonce).is_some() {
+            self.size = self.size.alternate();
         }
-        self.size = next;
     }
 
-    /// 一个回答到了。是在回答本 sampler 发的探测时记一个样本，返回 `true`。
-    pub(crate) fn on_reply(&mut self, nonce: &Nonce, via: ReturnPath, now: Instant) -> bool {
+    /// 一个验过签名的回答到了。
+    pub(crate) fn on_reply(&mut self, nonce: &Nonce, via: ReturnPath, now: Instant) -> Answer {
         if let Some((_, sent)) = self.pending.filter(|(pending, _)| pending == nonce) {
             let rtt = now.saturating_duration_since(sent);
             let on_time = now >= sent && rtt < self.timeout();
             self.pending = None;
             if self.via != Some(via) {
                 self.estimate = Estimate::new();
-                self.pair = ProbePair::default();
                 self.late.clear();
                 self.via = Some(via);
             }
-            if on_time {
-                self.size = self.size.alternate();
-                self.pair.record(via, sent, now);
-            } else {
-                self.pair = ProbePair::default();
-            }
             self.estimate.measure(rtt, now);
-            return true;
+            if !on_time {
+                return Answer::Late;
+            }
+            let size = self.size;
+            self.size = size.alternate();
+            return Answer::Timely { size, sent };
         }
         // 迟到应答只补同一回程的延迟，不能把回程切回旧地址或补足有效样本。
         if self.via.is_some_and(|current| current != via) {
-            return false;
+            return Answer::Unexpected;
         }
-        let Some(size) = self.late.expected_size(nonce) else { return false };
+        let Some(size) = self.late.expected_size(nonce) else { return Answer::Unexpected };
         self.via = Some(via);
-        self.late.on_reply(&(*nonce, size), now, &mut self.estimate)
+        if self.late.on_reply(&(*nonce, size), now, &mut self.estimate) { Answer::Late } else { Answer::Unexpected }
     }
 }
 
@@ -697,75 +701,68 @@ mod tests {
         assert_eq!(estimate.over_tcp(later).unwrap().rtt, 100 * MS);
     }
 
+    const DIRECT: LinkId = LinkId::Direct(1);
+
+    fn send(sampler: &mut Sampler, now: Instant) -> Nonce {
+        sampler.poll(now, true).nonce.unwrap()
+    }
+
     #[test]
-    fn the_sampler_keeps_one_probe_in_flight_and_sends_the_next_after_the_interval() {
+    fn the_sampler_keeps_one_probe_in_flight() {
         let start = Instant::now();
-        let interval = Duration::from_secs(5);
         let mut sampler = Sampler::new();
-        assert_eq!(sampler.poll(start, false, interval), None, "不需要的时候不发");
-        let first = sampler.poll(start, true, interval).unwrap();
+        assert_eq!(sampler.poll(start, false), Polled::default(), "不需要的时候不发");
+        let first = send(&mut sampler, start);
         assert!(sampler.expected_size(&first).is_some());
-        assert_eq!(sampler.poll(start + 100 * MS, true, interval), None, "一次只有一个在等回答");
-        assert!(sampler.on_reply(&first, ReturnPath::Relayed, start + 260 * MS));
-        assert!(!sampler.on_reply(&first, ReturnPath::Relayed, start + 270 * MS), "同一个回答只算一次");
-        assert_eq!(sampler.poll(start + 300 * MS, true, interval), None, "间隔没到");
-        assert!(sampler.poll(start + interval, true, interval).is_some());
-        let quality = sampler.measured().over_tcp(start + interval).unwrap();
+        assert_eq!(sampler.poll(start + 100 * MS, true), Polled::default(), "一次只有一个在等回答");
+        let answer = sampler.on_reply(&first, ReturnPath::Relayed, start + 260 * MS);
+        assert_eq!(answer, Answer::Timely { size: Size::Large, sent: start });
+        assert_eq!(sampler.on_reply(&first, ReturnPath::Relayed, start + 270 * MS), Answer::Unexpected, "同一个回答只算一次");
+        send(&mut sampler, start + 5000 * MS);
+        assert_eq!(sampler.size(), Size::Small, "大小包交替");
+        let quality = sampler.measured(None).unwrap().over_tcp(start + 5000 * MS).unwrap();
         assert_eq!(quality.rtt, 260 * MS);
-        assert!(!sampler.on_reply(&[0; 8], ReturnPath::Relayed, start + interval), "不是它发的");
+        assert_eq!(sampler.on_reply(&[0; 8], ReturnPath::Relayed, start + 5000 * MS), Answer::Unexpected, "不是它发的");
     }
 
     #[test]
-    fn sampler_confirms_both_sizes_only_on_one_session_and_return_path() {
-        let session = |generation| Some(RelaySessionId { leg: crate::SessionLeg::Accepted(7), generation });
+    fn an_estimate_belongs_to_the_return_path_it_was_measured_on() {
         let start = Instant::now();
         let mut sampler = Sampler::new();
-        let addr = "203.0.113.9:20330".parse().unwrap();
-        assert!(sampler.bind(session(1), Some(addr)));
-        let direct = ReturnPath::Direct(addr);
-        for (i, via, rtt) in [(0, ReturnPath::Relayed, 100 * MS), (1, direct, 200 * MS), (2, direct, 100 * MS)] {
-            let sent = start + EVAL_WINDOW * i;
-            let nonce = sampler.poll(sent, true, EVAL_WINDOW).unwrap();
-            let at = sent + rtt;
-            assert!(sampler.on_reply(&nonce, via, at));
-            if i == 1 {
-                assert_eq!(sampler.measured().over_tcp(at).unwrap().rtt, rtt, "回程变化后不沿用旧 RTT");
-            }
-            assert_eq!(sampler.confirmed(at, 200.0), (i == 2).then_some(at));
-        }
-        let latest = start + 2 * EVAL_WINDOW + 100 * MS;
-        assert_eq!(sampler.confirmed(latest, 175.0), None, "平均值达标但前一次应答超出上限");
-        assert!(!sampler.bind(session(1), Some(addr)));
-        let expires = start + 3 * EVAL_WINDOW + 200 * MS;
-        assert_eq!(sampler.confirmed(expires, 200.0), Some(latest));
-        assert_eq!(sampler.confirmed(expires + MS, 200.0), None);
-        assert!(!sampler.bind(session(1), None));
-        assert_eq!(sampler.confirmed(latest, 200.0), None);
-        assert_eq!(sampler.measured().last_answer(), None);
-        let nonce = sampler.poll(expires, true, EVAL_WINDOW).unwrap();
-        assert!(sampler.bind(session(2), None));
-        assert!(!sampler.on_reply(&nonce, ReturnPath::Relayed, expires + MS), "旧会话上的探测已作废");
-    }
-
-    #[test]
-    fn timeout_invalidates_a_sampler_pair_even_before_poll_or_after_a_late_reply() {
-        let start = Instant::now();
-        let mut sampler = Sampler::new();
-        let answer = |s: &mut Sampler, sent| {
-            let nonce = s.poll(sent, true, EVAL_WINDOW).unwrap();
-            let at = sent + 20 * MS;
-            assert!(s.on_reply(&nonce, ReturnPath::Relayed, at));
-            s.confirmed(at, 25.0)
+        let answer = |sampler: &mut Sampler, at: Instant, via, rtt| {
+            let nonce = send(sampler, at);
+            assert!(matches!(sampler.on_reply(&nonce, via, at + rtt), Answer::Timely { .. }));
         };
-        assert!(answer(&mut sampler, start).is_none());
-        assert!(answer(&mut sampler, start + EVAL_WINDOW).is_some());
-        let sent = start + 2 * EVAL_WINDOW;
-        let nonce = sampler.poll(sent, true, EVAL_WINDOW).unwrap();
-        assert_eq!(sampler.confirmed(sent + 400 * MS, 25.0), None);
-        sampler.poll(sent + 400 * MS, false, EVAL_WINDOW);
-        assert!(sampler.on_reply(&nonce, ReturnPath::Relayed, sent + 500 * MS));
-        assert!(answer(&mut sampler, sent + EVAL_WINDOW).is_none());
-        assert!(answer(&mut sampler, sent + 2 * EVAL_WINDOW).is_some());
+        answer(&mut sampler, start, ReturnPath::Relayed, 100 * MS);
+        assert!(sampler.measured(None).is_some());
+        let later = start + 5000 * MS;
+        answer(&mut sampler, later, ReturnPath::Direct(DIRECT), 200 * MS);
+        let measured = sampler.measured(Some(DIRECT)).unwrap();
+        assert_eq!(measured.over_tcp(later + 200 * MS).unwrap().rtt, 200 * MS, "回程变化后不沿用旧 RTT");
+        assert!(sampler.measured(None).is_none(), "直连断开后，经它回来的测量不能再用");
+        assert!(sampler.measured(Some(LinkId::Direct(2))).is_none(), "同一个地址重新验证之后也不行");
+    }
+
+    #[test]
+    fn a_pair_needs_both_sizes_recently_over_one_living_return_path() {
+        let start = Instant::now();
+        let at = |ms: u32| start + ms * MS;
+        let direct = ReturnPath::Direct(DIRECT);
+        let mut pair = ProbePair::default();
+        pair.record(Size::Large, ReturnPath::Relayed, at(0), at(100));
+        assert_eq!(pair.comparison(at(100), 200.0, None), None, "只有一个样本");
+        pair.record(Size::Large, ReturnPath::Relayed, at(1000), at(1100));
+        assert_eq!(pair.comparison(at(1100), 200.0, None), None, "两个都是大包");
+        pair.record(Size::Small, direct, at(5000), at(5200));
+        assert_eq!(pair.comparison(at(5200), 200.0, Some(DIRECT)), Some(false), "回程不一致");
+        pair.record(Size::Large, direct, at(10_000), at(10_100));
+        assert_eq!(pair.confirmed(at(10_100), 200.0, Some(DIRECT)), Some(at(10_100)));
+        assert_eq!(pair.confirmed(at(10_100), 175.0, Some(DIRECT)), None, "平均值达标但前一次应答超出上限");
+        assert_eq!(pair.comparison(at(10_100), 200.0, None), None, "回程的直连断了，不是「不够好」而是没有结论");
+        assert_eq!(pair.comparison(at(10_100), 200.0, Some(LinkId::Direct(2))), None);
+        let expires = at(5200) + EVIDENCE_TTL;
+        assert_eq!(pair.confirmed(expires, 200.0, Some(DIRECT)), Some(at(10_100)));
+        assert_eq!(pair.confirmed(expires + MS, 200.0, Some(DIRECT)), None);
     }
 
     #[test]
@@ -773,18 +770,28 @@ mod tests {
         let start = Instant::now();
         let interval = Duration::from_secs(5);
         let mut sampler = Sampler::new();
-        let first = sampler.poll(start, true, interval).unwrap();
+        let first = send(&mut sampler, start);
         sampler.on_reply(&first, ReturnPath::Relayed, start + 250 * MS);
-        let stalled = sampler.poll(start + interval, true, interval).unwrap();
-        // 等了超时（这里是延迟的 4 倍，1 秒）还没有回答：转去等它迟到的回答。下一个照样按间隔发。
-        assert_eq!(sampler.poll(start + interval + Duration::from_secs(1), true, interval), None);
+        let stalled = send(&mut sampler, start + interval);
+        // 等了超时（这里是延迟的 4 倍，1 秒）还没有回答：转去等它迟到的回答。
+        assert_eq!(sampler.poll(start + interval + Duration::from_secs(1), false), Polled { expired: true, nonce: None });
         assert!(sampler.expected_size(&stalled).is_some());
-        let next = sampler.poll(start + interval * 2, true, interval).unwrap();
+        let next = send(&mut sampler, start + interval * 2);
         // 迟到 1.2 秒的回答记一个样本；对端频率上限挡掉的那种永远不来，也不算丢包。
-        assert!(sampler.on_reply(&stalled, ReturnPath::Relayed, start + interval + 1200 * MS));
-        let measured = sampler.measured();
+        assert_eq!(sampler.on_reply(&stalled, ReturnPath::Relayed, start + interval + 1200 * MS), Answer::Late);
+        let measured = sampler.measured(None).unwrap();
         assert_eq!(measured.over_tcp(start + interval * 2).unwrap().rtt, (250 * MS + 1200 * MS) / 2);
         assert_eq!(measured.quality(start + interval * 2).map(|quality| (quality.lost, quality.probes)), Some((0, 0)));
         assert!(sampler.expected_size(&next).is_some());
+    }
+
+    #[test]
+    fn an_answer_after_the_timeout_is_late_even_before_the_next_poll() {
+        let start = Instant::now();
+        let mut sampler = Sampler::new();
+        let first = send(&mut sampler, start);
+        assert!(matches!(sampler.on_reply(&first, ReturnPath::Relayed, start + 20 * MS), Answer::Timely { .. }));
+        let slow = send(&mut sampler, start + 5000 * MS);
+        assert_eq!(sampler.on_reply(&slow, ReturnPath::Relayed, start + 5400 * MS), Answer::Late);
     }
 }
