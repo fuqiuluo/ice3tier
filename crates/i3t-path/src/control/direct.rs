@@ -141,7 +141,26 @@ impl Control {
         }
     }
 
-    /// 对端经 relay 发来的端到端路径探测：验签名，然后从本节点到它的那条路回答。
+    /// 如果两端的业务都在等对方先离开过载中继，复核的回包也可能一直被限流。
+    /// 仅为已验签的探测应答选一条正常回程，不修改业务路由，不绕过固定路径。
+    pub(super) fn reply_probe(&self, id: NodeId, frame: &[u8], now: Instant) {
+        let Some(peer) = self.peers.get(&id) else { return };
+        let view = self.view(&[], now);
+        if peer.pin.is_none()
+            && peer.route.path().is_some_and(|p| view.overloaded(p))
+            && let Some(candidate) = peer
+                .candidates
+                .iter()
+                .find(|c| c.settled && !view.overloaded(c.path) && !peer.quality.cooling(c.path, now) && view.alive(id, peer, c.path))
+            && let Some((_, hop)) = view.resolve(id, peer, candidate.path)
+            && crate::table::send_frame_via(&self.shared, id, &hop, frame)
+        {
+            return;
+        }
+        peer.slot.send_frame(&self.shared, frame);
+    }
+
+    /// 对端经 relay 发来的端到端路径探测：验签名，然后由本节点选择回程。
     ///
     /// 回答走的是本节点自己选的路，不是探测来的那条路（每个节点只为自己发出的包选路），所以回答到了只说明对端的路是通的。
     pub(super) fn on_path_ping(&mut self, from: NodeId, ping: &probe::Ping, now: Instant) {
@@ -165,7 +184,7 @@ impl Control {
         let message = probe::Pong::signed_message(me, from, &ping.nonce, observed);
         let signature = *self.key.sign(ping.size.pong_purpose(), &message).as_bytes();
         let pong = probe::Pong { size: ping.size, src: me, dst: from, nonce: ping.nonce, observed, signature };
-        peer.slot.send_frame(&self.shared, &pong.to_bytes());
+        self.reply_probe(from, &pong.to_bytes(), now);
     }
 
     /// 经中继回来的路径探测应答，`from` 为中转头里的来源。
@@ -180,7 +199,7 @@ impl Control {
         let standby = peer.standby.expected_size(&pong.nonce, now);
         let expected = if path_probe {
             peer.probe.size
-        } else if let Some(size) = standby {
+        } else if let Some(size) = standby.or_else(|| peer.local_leg.expected_size(&pong.nonce)) {
             // 经 relay 发出的 PING 在对端没有来源地址，PONG 的观测地址固定为 0.0.0.0:0。
             // 若从直连回来，只采信已验证的那个对端地址。
             if pong.observed != SocketAddr::from(([0, 0, 0, 0], 0))
@@ -188,8 +207,6 @@ impl Control {
             {
                 return;
             }
-            size
-        } else if let Some(size) = peer.local_leg.expected_size(&pong.nonce) {
             size
         } else {
             return;
@@ -213,7 +230,7 @@ impl Control {
         } else if standby.is_some() {
             peer.standby.answered(via, now);
         } else {
-            peer.local_leg.on_reply(&pong.nonce, now);
+            peer.local_leg.on_reply(&pong.nonce, via, now);
         }
     }
 

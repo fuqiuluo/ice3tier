@@ -4,6 +4,7 @@
 //! 这些都是某一时刻的快照，由控制任务定期刷新；[`crate::Paths::path_reports`] 等方法读的就是最近的一份。
 
 use i3t_model::control::{Route, RouteCause};
+use i3t_model::local::live::Origin;
 use i3t_model::netmap::RoutingMode;
 use i3t_proto::NodeId;
 use i3t_proto::backbone::RelayState;
@@ -120,6 +121,12 @@ pub struct PathReport {
     pub mode: RoutingMode,
     /// 现在走的路。每个方向由发送方自己选，这是本节点发往对端的方向。
     pub route: Route,
+    /// 已验证且正在使用的公网下一跳，仅供本进程诊断使用。
+    #[serde(skip)]
+    pub next_hop_ip: Option<std::net::IpAddr>,
+    /// 本机前缀表中当前下一跳的 BGP 信息，限本机诊断使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
     /// 现在走直连时，它是怎么建立起来的。
     pub direct: Option<DirectKind>,
     /// 经 relay 转发时，本节点到首个 relay 的传输方式（UDP 或 TCP）；不经 relay 或首个 relay 为本节点自身时为 `None`。

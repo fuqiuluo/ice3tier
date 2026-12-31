@@ -221,6 +221,7 @@ impl Runtime {
             .take(MAX_LOCAL_ADDRESSES)
             .collect();
         Report {
+            as_routes: crate::as_path::exchange_enabled(self).then(|| self.endpoint.as_report()).flatten(),
             endpoints: self.endpoint.endpoints(),
             local_addresses: Some(local_addresses),
             internet_interfaces: Vec::new(),

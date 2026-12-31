@@ -436,6 +436,8 @@ pub(crate) type SignalHook = Arc<dyn Fn(NodeId, &Signal) + Send + Sync>;
 /// 收发路径和控制任务共用的全部状态。
 pub(crate) struct Shared {
     pub(crate) me: NodeId,
+    /// 后台采集的首跳 AS 路径。本机诊断与质量复测读同一份数据。
+    pub(crate) as_paths: crate::AsPaths,
     pub(crate) port: Arc<UdpPort>,
     pub(crate) clock: Clock,
     pub(crate) table: RwLock<Table>,
@@ -507,6 +509,7 @@ impl Shared {
         let (inbound, inbound_rx) = mpsc::channel(16);
         let shared = Arc::new(Self {
             me,
+            as_paths: Default::default(),
             port,
             clock: Clock::new(),
             table: RwLock::new(Table::default()),

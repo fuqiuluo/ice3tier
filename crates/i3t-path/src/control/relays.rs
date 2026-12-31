@@ -327,10 +327,16 @@ impl Control {
             // 能通到活跃对端的 relay 都连着（对端自己是 relay 的话也包括它）：走 relay 时要经它们，走直连时它们是随时能退回去的备用路。
             for (&id, peer) in self.peers.iter().filter(|(id, _)| active.contains(id)) {
                 wanted.extend(relay_candidates(self.shared.me, id, peer, None));
+                // 多跳入口不一定在对端的挂靠表里。即便首跳 RTT 排名下降，也须先完成换路再释放会话。
+                if let RouteKey::Relay { path, .. } = peer.policy_route
+                    && path.as_slice().len() <= self.max_hops
+                {
+                    wanted.insert(path.first());
+                }
             }
         }
         if self.allow_relay && self.max_hops > 1 && !active.is_empty() {
-            // 两种模式的多级路径都从离本节点最近的几个 relay 进。只连这几个，探测量才有上限。
+            // 新增备选入口只取最近的几个 relay，限制探测量。
             let mut nearest: Vec<(Duration, NodeId)> =
                 self.relays.iter().filter_map(|(&id, entry)| Some((entry.link.estimate(now)?, id))).collect();
             nearest.sort_unstable();

@@ -1,19 +1,104 @@
 //! 对外公布的状态：路由表、挂靠、给界面的路径报告、骨干矩阵、试过的 relay。
 
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use i3t_model::control::{MAX_RELAY_TRIES, RelayTry, Route, RouteEntry};
-use i3t_model::netmap::Attachment;
+use i3t_model::control::{AsRequest, MAX_AS_REQUESTS, MAX_RELAY_TRIES, RelayTry, Route, RouteEntry};
+use i3t_model::netmap::{Attachment, RoutingMode};
 use i3t_proto::NodeId;
 use i3t_proto::backbone::LinkQuality;
 
-use super::route::{RouteKey, Via};
+use super::route::{RouteKey, Via, View};
 use super::{Control, MAX_REPORTED_CANDIDATES, PeerState};
 use crate::Status;
 use crate::relays::Leg;
 use crate::report::{Alternative, BackboneLink, BackboneRow, CandidateReport, LegReport, PathReport, RelayLeg};
-use crate::routing::PathId;
+use crate::routing::{Candidate, NEAR_EQUAL_RATIO, PathId};
 use crate::timing::Rtt;
+
+/// 同一个公网入口后面可能分叉。首段只采一次，下游请求仍须带上各自的中继链。
+fn competing_hops(
+    candidates: &[Candidate],
+    direct: Option<&Candidate>,
+    mut usable: impl FnMut(PathId) -> Option<IpAddr>,
+    mut collect: impl FnMut(PathId, IpAddr),
+) {
+    let mut eligible = candidates
+        .iter()
+        .filter(|c| matches!(c.path, PathId::Relays(_)) && c.settled && direct.is_none_or(|d| c.reliable_alternative_to(d)))
+        .peekable();
+    let mut limit = None;
+    let mut first = None;
+    while let Some(candidate) = eligible.next() {
+        // 候选已经按代价排序。无竞争者或超出近似等价范围时，不再解析转发条目。
+        if limit.is_none() && eligible.peek().is_none() || limit.is_some_and(|max| candidate.cost_ms > max) {
+            break;
+        }
+        let Some(ip) = usable(candidate.path) else { continue };
+        if limit.is_none() {
+            limit = Some(candidate.cost_ms * (1. + NEAR_EQUAL_RATIO));
+            first = Some((candidate.path, ip));
+            continue;
+        }
+        if let Some((path, addr)) = first.take() {
+            collect(path, addr);
+        }
+        collect(candidate.path, ip);
+    }
+}
+
+impl View<'_> {
+    fn alternative_hops(&self, id: NodeId, peer: &PeerState, hops: &mut BTreeSet<IpAddr>, requests: &mut Vec<AsRequest>) {
+        if !self.allow_relay || peer.pin.is_some() || !peer.slot.is_active(&self.shared.clock) {
+            return;
+        }
+        let Some(current) = peer.route.path() else { return };
+        let direct = match current {
+            // 要在直连出现丢包前备好资料，成对复测开始后不会因排序变化重选。
+            PathId::Direct(_) if peer.quality.enabled => {
+                let Some(d) = peer.candidates.iter().find(|c| c.path == current && !c.lan) else { return };
+                Some(d)
+            }
+            PathId::Relays(_) if self.overloaded(current) => None,
+            _ => return,
+        };
+        let mut requested_current = false;
+        let mut request = |path| {
+            if let PathId::Relays(chain) = path
+                && chain.first() != self.shared.me
+                && chain.as_slice() != [id]
+                && requests.len() < MAX_AS_REQUESTS
+            {
+                requests.push(AsRequest { peer: id, relays: chain.as_slice().to_vec() });
+            }
+        };
+        competing_hops(
+            &peer.candidates,
+            direct,
+            |path| {
+                let PathId::Relays(chain) = path else { return None };
+                if peer.quality.cooling(path, self.now)
+                    || self.overloaded(path)
+                    || (chain.first() != self.shared.me && !self.relays.get(&chain.first())?.link.is_settled(self.now))
+                {
+                    return None;
+                }
+                let ip = self.next_hop_ip(id, path)?.to_canonical();
+                (crate::Origins::is_public(ip) && self.alive(id, peer, path)).then_some(ip)
+            },
+            |path, ip| {
+                hops.insert(ip);
+                if !requested_current {
+                    request(current);
+                    requested_current = true;
+                }
+                request(path);
+            },
+        );
+    }
+}
 
 impl Control {
     /// 汇总本节点探测过的各 relay 可达状态并上报给 controller。按已建立会话、可达、不可达排序，最多返回 [`MAX_RELAY_TRIES`] 条。
@@ -38,7 +123,7 @@ impl Control {
         let mut routes: Vec<RouteEntry> = self
             .peers
             .iter()
-            .map(|(&id, peer)| RouteEntry { peer: id, route: peer.route.to_route(), rtt_ms: self.route_rtt_ms(id, peer) })
+            .map(|(&id, peer)| RouteEntry { peer: id, route: peer.route.to_route(), rtt_ms: self.route_rtt_ms(id, peer, now) })
             .collect();
         routes.sort_unstable_by_key(|entry| entry.peer);
         let own = self.attached.iter().map(|id| (id, false));
@@ -51,7 +136,20 @@ impl Control {
             .collect();
         attached.sort_by_key(|attachment| attachment.rtt_ms);
 
-        let mut reports: Vec<PathReport> = self.peers.iter().map(|(&id, peer)| self.report(id, peer, now)).collect();
+        let view = self.view(&[], now);
+        let mut alternative_hops = BTreeSet::new();
+        let mut as_requests = Vec::new();
+        let mut reports: Vec<PathReport> = self
+            .peers
+            .iter()
+            .map(|(&id, peer)| {
+                let report = self.report(id, peer, now);
+                if self.mode == RoutingMode::DirectFirst && report.next_hop_ip.is_some() {
+                    view.alternative_hops(id, peer, &mut alternative_hops, &mut as_requests);
+                }
+                report
+            })
+            .collect();
         reports.sort_unstable_by_key(|report| report.peer);
         let mut backbone: Vec<BackboneRow> = self
             .matrix
@@ -75,6 +173,11 @@ impl Control {
             .collect();
         backbone.sort_unstable_by_key(|row| row.relay);
         let status = Status {
+            version: self.netmap.version,
+            as_requests,
+            needs_origins: reports.iter().any(|report| report.next_hop_ip.is_some()),
+            alternative_hops: alternative_hops.into_iter().collect(),
+            origins: self.origins.clone(),
             routes,
             endpoints: self.endpoints.clone(),
             public_addresses: self.public_addresses.clone(),
@@ -84,19 +187,32 @@ impl Control {
             backbone,
             relay_tries: self.relay_tries(now),
         };
-        *self.shared.status.lock().expect("path status mutex poisoned") = status;
+        let previous = {
+            let mut published = self.shared.status.lock().expect("path status mutex poisoned");
+            std::mem::replace(&mut *published, status)
+        };
+        // 快照持有旧表的引用。带显式 AS 路径的大表可能需逐条释放，放到锁外的阻塞池。
+        if let Some(old) = previous.origins
+            && self.origins.as_ref().is_none_or(|table| !Arc::ptr_eq(table, &old))
+        {
+            tokio::task::spawn_blocking(move || drop(old));
+        }
     }
 
     /// 现在这条路上的往返延迟。
-    pub(super) fn route_rtt_ms(&self, id: NodeId, peer: &PeerState) -> Option<u32> {
-        self.path_rtt_ms(id, peer, peer.route.path()?)
+    pub(super) fn route_rtt_ms(&self, id: NodeId, peer: &PeerState, now: Instant) -> Option<u32> {
+        self.path_rtt_ms(id, peer, peer.route.path()?, now)
     }
 
     /// 一条路径上的往返延迟，和路由表里现在这条路的算法一样。
-    pub(super) fn path_rtt_ms(&self, id: NodeId, peer: &PeerState, path: PathId) -> Option<u32> {
+    pub(super) fn path_rtt_ms(&self, id: NodeId, peer: &PeerState, path: PathId, now: Instant) -> Option<u32> {
         match path {
             PathId::Direct(_) => peer.direct.active().map(|(_, rtt)| rtt.millis()),
             PathId::Relays(path) => match *path.as_slice() {
+                [relay] if relay == self.shared.me => {
+                    let (segment, _) = self.view(&[], now).local_leg(id, peer)?;
+                    Some(Rtt::new(Duration::try_from_secs_f64(segment.rtt_ms / 1000.0).ok()?).millis())
+                }
                 // 经一个 relay 的延迟是两段之和：本节点到 relay 是自己测的，relay 到对端是对端上报的。
                 [relay] => {
                     let near = self.relays.get(&relay).and_then(|entry| entry.link.rtt()).map(|rtt| rtt.millis());
@@ -121,6 +237,16 @@ impl Control {
     /// 给界面看的：到这个对端考虑过哪些路、现在走哪条、为什么。
     pub(super) fn report(&self, id: NodeId, peer: &PeerState, now: Instant) -> PathReport {
         let current = peer.route.path();
+        let next_hop_ip = current.and_then(|path| {
+            let view = self.view(&[], now);
+            // 只认仍能解析为同一转发条目的路径，防止直连失效或中继重连后沿用旧地址。
+            let (resolved, _) = view.resolve(id, peer, path)?;
+            if resolved != peer.route {
+                return None;
+            }
+            let ip = view.next_hop_ip(id, path)?.to_canonical();
+            crate::Origins::is_public(ip).then_some(ip)
+        });
         let candidates = peer
             .candidates
             .iter()
@@ -154,6 +280,8 @@ impl Control {
             peer: id,
             mode: self.mode,
             route: peer.route.to_route(),
+            next_hop_ip,
+            origin: next_hop_ip.and_then(|ip| self.origins.as_ref()?.lookup(ip)).map(crate::origins::OriginRef::to_owned),
             direct: matches!(peer.route, RouteKey::Direct(_)).then(|| peer.direct.kind()).flatten(),
             relay_leg: match peer.route {
                 RouteKey::Relay { via: Via::Udp(_), .. } => Some(RelayLeg::Udp),
@@ -166,9 +294,56 @@ impl Control {
             direct_status: peer.direct.status(now),
             alternative: peer.other_mode.filter(|other| *other != current).map(|other| Alternative {
                 route: other.map_or(Route::None, PathId::to_route),
-                rtt_ms: other.and_then(|path| self.path_rtt_ms(id, peer, path)),
+                rtt_ms: other.and_then(|path| self.path_rtt_ms(id, peer, path, now)),
             }),
             candidates,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use i3t_proto::datagram::RelayPath;
+
+    use super::*;
+    use crate::routing::PathQuality;
+
+    #[test]
+    fn only_usable_near_ties_warrant_collecting_as_paths_even_with_a_shared_first_hop() {
+        let node = |id| NodeId::new(id).unwrap();
+        let relay = |id, rtt, cost_ms| Candidate {
+            path: PathId::Relays(RelayPath::new(&[node(id)]).unwrap()),
+            quality: PathQuality::Estimated,
+            legs: vec![crate::routing::Leg { from: node(1), to: node(id), segment: crate::Segment::from_rtt_ms(rtt) }],
+            cost_ms,
+            load_percent: 0,
+            lan: false,
+            settled: true,
+        };
+        let direct = Candidate { path: PathId::Direct("8.8.8.8:80".parse().unwrap()), ..relay(2, 30., 35.) };
+        let mut routes =
+            [relay(3, 51., 60.), relay(4, 40., 80.), relay(5, 40., 90.), relay(6, 42., 100.), relay(7, 42., 105.), relay(8, 42., 106.)];
+        routes[1].settled = false;
+        let a = "1.1.1.1".parse().unwrap();
+        let b = "9.9.9.9".parse().unwrap();
+        let mut hops = BTreeSet::new();
+        competing_hops(
+            &routes,
+            Some(&direct),
+            |path| match path {
+                p if p == routes[2].path => None,
+                p if p == routes[3].path => Some(a),
+                p if p == routes[4].path => Some(b),
+                _ => panic!("延迟超标、未稳定或超出同档的中继不用解析"),
+            },
+            |_, ip| {
+                hops.insert(ip);
+            },
+        );
+        assert_eq!(hops, BTreeSet::from([a, b]));
+        competing_hops(&routes[3..4], None, |_| panic!("只有一个候选"), |_, _| panic!());
+        let mut requested = Vec::new();
+        competing_hops(&routes[3..], None, |_| Some(a), |path, _| requested.push(path));
+        assert_eq!(requested, [routes[3].path, routes[4].path]);
     }
 }

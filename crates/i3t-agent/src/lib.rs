@@ -22,7 +22,9 @@
 //!
 //! 节点更新的验签、取包、替换和回退在 `i3t-update` 里，这里只是把它接到长连接和数据面上。
 
+mod as_path;
 mod assigned;
+mod bgp;
 pub mod config;
 pub mod control;
 pub mod daemon;

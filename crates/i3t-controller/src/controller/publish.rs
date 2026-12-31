@@ -438,7 +438,7 @@ impl Inner {
 
     /// 节点上线：登记它的连接。之前的连接被顶替，它的发送队列随之关闭，那条连接自己会结束。返回被顶替的连接。
     pub(crate) fn go_online(&mut self, node: NodeId, live: Live, outbox: mpsc::Sender<ToNode>) -> Option<Live> {
-        self.switchboard().connect(node, live.conn, outbox);
+        self.switchboard().connect(node, live.conn, live.network, outbox);
         self.live.insert(node, live)
     }
 

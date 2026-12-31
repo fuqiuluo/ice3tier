@@ -332,6 +332,7 @@ impl Node {
                     self.send(ToController::Ack { version }).await;
                 }
                 ToNode::Signal { .. }
+                | ToNode::AsRoutes { .. }
                 | ToNode::Revoked
                 | ToNode::Rejected { .. }
                 | ToNode::Update { .. }

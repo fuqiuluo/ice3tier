@@ -10,6 +10,7 @@ description = "ice3tier 的节点装配层：本地状态、连 controller、把
 
 [dependencies]
 anyhow.workspace = true
+flate2 = "1.1.11"
 gethostname = "1.1.0"
 i3t-access = { path = "../i3t-access" }
 i3t-conn = { path = "../i3t-conn" }
@@ -39,6 +40,7 @@ toml = "1.2.1"
 toml_edit = "0.25.19"
 tracing.workspace = true
 tracing-subscriber.workspace = true
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 
 [lints]
 workspace = true
@@ -52,4 +54,4 @@ tokio = { workspace = true, features = ["test-util"] }
 libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_SystemServices"] }
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_SystemServices", "Win32_System_SystemInformation"] }

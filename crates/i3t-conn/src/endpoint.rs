@@ -1,7 +1,7 @@
 //! 一个节点的数据面：把 UDP 端口、路径层、relay 角色和 QUIC 装在一起。
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
 use i3t_crypto::NodeKey;
@@ -9,8 +9,8 @@ use i3t_model::Netmap;
 use i3t_model::control::{RouteEntry, Signal};
 use i3t_model::netmap::{Attachment, Congestion};
 use i3t_path::{
-    BackboneRow, DirectAttempt, HopReport, PathConfig, PathReport, Paths, RouteChange, RouteDecision, RoutePin, Side, TestGuard, TestPath,
-    TestSpec, TrainError, TrainReport, TrainSpec,
+    AsPaths, BackboneRow, DirectAttempt, HopReport, Origins, PathConfig, PathReport, Paths, RouteChange, RouteDecision, RoutePin, Side,
+    TestGuard, TestPath, TestSpec, TrainError, TrainReport, TrainSpec,
 };
 use i3t_proto::NodeId;
 use i3t_proto::flow::Recipient;
@@ -250,10 +250,45 @@ impl Endpoint {
         self.paths.relay_tries()
     }
 
+    /// 有竞争机会的中继链和受请求的已认证会话去程，见 [`Paths::as_report`]。
+    #[must_use]
+    pub fn as_report(&self) -> Option<Box<i3t_model::control::AsReport>> {
+        self.paths.as_report()
+    }
+
+    /// 公网下一跳或受请求的公网中继会话需要前缀表，见 [`Paths::needs_origins`]。
+    #[must_use]
+    pub fn needs_origins(&self) -> bool {
+        self.paths.needs_origins()
+    }
+
+    /// 本机采集的 AS 路径，见 [`Paths::as_paths`]。
+    #[must_use]
+    pub fn as_paths(&self) -> &AsPaths {
+        self.paths.as_paths()
+    }
+
+    /// 取本机已生效的 BGP 表、当前公网下一跳与可比的备选中继首跳，见 [`Paths::origin_snapshot`]。
+    #[must_use]
+    pub fn origin_snapshot(&self) -> (Option<Arc<Origins>>, Vec<IpAddr>) {
+        self.paths.origin_snapshot()
+    }
+
+    /// 更新本地 BGP 前缀表，传 `None` 清除。路由任务异步应用最新的一份，见 [`Paths::replace_origins`]。
+    pub fn replace_origins(&self, table: Option<Arc<Origins>>) {
+        self.paths.replace_origins(table);
+    }
+
     /// 到每个对端考虑过哪些路径、各自测到的代价，以及为什么选了现在这条。给路由视图和路径诊断用。
     #[must_use]
     pub fn path_reports(&self) -> Vec<PathReport> {
         self.paths.path_reports()
+    }
+
+    /// 同一快照里的路径报告和本机 BGP 表，见 [`Paths::reports_with_origins`]。
+    #[must_use]
+    pub fn reports_with_origins(&self) -> (Vec<PathReport>, Option<Arc<Origins>>) {
+        self.paths.reports_with_origins()
     }
 
     /// 同 [`path_reports`](Self::path_reports)，只取一个对端的；这个对端不在 netmap 里时是 `None`。
