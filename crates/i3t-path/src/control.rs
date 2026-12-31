@@ -1008,8 +1008,8 @@ impl Control {
             view.poll_health(id, peer, key);
             let refresh = view.refresh_paths(id, peer);
             if window {
-                let candidates = &peer.paths.candidates;
-                peer.ledger.prune(now, |key| candidates.iter().any(|c| c.path == key.path));
+                let candidates: Vec<_> = peer.paths.candidates.iter().filter_map(|c| view.identity(id, peer, c.path)).collect();
+                peer.ledger.prune(now, |key| candidates.contains(&key));
             }
             view.poll_verifier(id, peer, key, scheduler);
             let mut why = None;

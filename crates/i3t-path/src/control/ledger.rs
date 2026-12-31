@@ -18,7 +18,7 @@ use crate::timing::{EVAL_WINDOW, MIN_DWELL};
 const HOLD: Duration = Duration::from_secs(20);
 /// 一轮成对复测的结果多久之内有效。
 const LOSS_TTL: Duration = Duration::from_secs(60);
-/// 不再是候选、这么久又没有动过的记录可以丢掉。
+/// 不属于任何候选此刻身份、这么久又没有动过的记录可以丢掉。
 const KEEP: Duration = Duration::from_secs(120);
 /// 本机发不出去时先等多久，连续发生时加倍到多久为止。
 const UNSENT_MIN: Duration = Duration::from_secs(5);
@@ -107,6 +107,11 @@ impl Ledger {
 
     pub(super) const fn holds(&self) -> u64 {
         self.holds
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.records.len()
     }
 
     fn entry(&mut self, key: Key, now: Instant) -> &mut Record {
@@ -214,7 +219,7 @@ impl Ledger {
         self.records.get(&key)?.attempts[check as usize].map(|attempt| attempt.ended)
     }
 
-    /// 丢掉不再是候选、也很久没有动过的记录。
+    /// 丢掉很久没有动过、也不属于任何候选此刻身份的记录。路还是候选、身份换过的，旧身份的也要丢。
     pub(super) fn prune(&mut self, now: Instant, is_candidate: impl Fn(Key) -> bool) {
         self.records.retain(|&key, record| record.touched.is_some_and(|at| now.saturating_duration_since(at) < KEEP) || is_candidate(key));
     }
