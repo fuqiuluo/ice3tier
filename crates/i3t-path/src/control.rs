@@ -1485,6 +1485,8 @@ mod tests {
         let mut harness = Harness::new(&[(2, &[primary.addr(), spare.addr()])]);
         let start = Instant::now();
         validate(&mut harness, 2, &primary, start).await;
+        // 不等流量就试直连的时刻是随机的，正好是 0 时，应用 netmap 的那一刻就已经问过每个地址：先收掉，下面只数反向验证。
+        spare.drain().await;
         let small = harness.ping(2, [1; 8]);
         harness.control.on_ping(spare.addr(), &small, start);
         let (_, reverse) = spare.drain().await;

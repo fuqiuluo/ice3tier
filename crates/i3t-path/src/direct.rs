@@ -1120,6 +1120,39 @@ mod tests {
     }
 
     #[test]
+    fn an_address_validated_in_part_before_a_network_change_is_validated_from_the_start() {
+        let start = Instant::now();
+        let peer = addr("203.0.113.7:20330");
+        let mut path = DirectPath::new(HERE);
+        path.set_reported(&[peer], start);
+        let asked = |path: &mut DirectPath, at: Instant| {
+            let [(to, nonce)] = pings(&path.poll(at, &policy(&[])).actions)[..] else { panic!("应该向唯一的候选发一个 PING") };
+            assert_eq!(to, peer);
+            nonce
+        };
+
+        // 小包还没回答就换了网。
+        let before = asked(&mut path, start);
+        path.uplink_changed(Uplink(1));
+        assert!(!path.expects_pong(peer, &before, Size::Small), "不为它验签");
+        assert_eq!(path.on_small_pong(peer, &before, start + 10 * MS), None, "它说的是以前的网络，不接着发大包");
+        let small = asked(&mut path, start + 10 * MS);
+        assert_ne!(small, before, "换网之后马上从头问起");
+
+        // 大包还没回答又换了网。
+        let Some(Action::Ping { nonce: large, size: Size::Large, .. }) = path.on_small_pong(peer, &small, start + 20 * MS) else {
+            panic!("应继续验证大包")
+        };
+        path.uplink_changed(Uplink(2));
+        assert!(!path.expects_pong(peer, &large, Size::Large), "不为它验签");
+        assert_eq!(path.on_large_pong(peer, &large, start + 30 * MS), None);
+        assert_eq!(path.active(), None, "以前的网络里的往返不能让它在现在的网络里启用");
+
+        let small = asked(&mut path, start + 30 * MS);
+        assert_eq!(path.verify(peer, &small, start + 50 * MS), Some(Change::Up { addr: peer }), "在现在的网络里重新验证通过");
+    }
+
+    #[test]
     fn an_attempt_sends_three_volleys_and_then_backs_off_on_the_documented_schedule() {
         let start = Instant::now();
         let peer = addr("203.0.113.7:20330");
