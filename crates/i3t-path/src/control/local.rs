@@ -5,18 +5,21 @@ use std::time::Instant;
 use i3t_proto::probe::Size;
 use i3t_proto::session::Nonce;
 
-use crate::estimate::{Answer, Estimate, Polled, ReturnPath, Sampler};
-use crate::identity::{Key, LinkId};
+use crate::estimate::{Answer, Estimate, ReturnPath, Sampler};
+use crate::identity::{Key, LinkId, Uplink};
+#[cfg(test)]
+use crate::timing::Wait;
 
 #[derive(Debug)]
 pub(super) struct LocalSampler {
     key: Option<Key>,
+    /// 测的是 `key` 那一次会话、那个上联网络。
     sampler: Sampler,
 }
 
 impl LocalSampler {
     pub(super) const fn new() -> Self {
-        Self { key: None, sampler: Sampler::new() }
+        Self { key: None, sampler: Sampler::new(Uplink(0)) }
     }
 
     /// 在测哪一次会话。迟到的应答也记在它名下。
@@ -29,12 +32,29 @@ impl LocalSampler {
         if self.key == Some(key) { self.sampler.measured(direct) } else { None }
     }
 
-    /// 推进一步。会话换了就从头测。
-    pub(super) fn poll(&mut self, key: Key, now: Instant, send: bool) -> Polled {
-        if self.key != Some(key) {
-            *self = Self { key: Some(key), sampler: Sampler::new() };
+    /// 现在的会话是 `key`，没有会话是 `None`：换了就从头测，在等的那些全部作废。
+    fn follow(&mut self, key: Option<Key>) {
+        if self.key != key {
+            *self = Self { key, sampler: Sampler::new(key.map_or(Uplink(0), |key| key.uplink)) };
         }
-        self.sampler.poll(now, send)
+    }
+
+    /// 在等的那个超时了没有。没有会话也要推进：会话没了，等的那些就不会再有结果。
+    pub(super) fn expire(&mut self, key: Option<Key>, now: Instant) -> bool {
+        self.follow(key);
+        self.sampler.expire(now)
+    }
+
+    /// 没有在等的，就给出下一个的随机数。
+    pub(super) fn ask(&mut self, key: Key, now: Instant) -> Option<Nonce> {
+        self.follow(Some(key));
+        self.sampler.ask(now)
+    }
+
+    #[cfg(test)]
+    pub(super) fn waits(&self, now: Instant) -> Vec<Wait> {
+        let Self { key: _, sampler } = self;
+        sampler.waits(now)
     }
 
     pub(super) const fn size(&self) -> Size {
@@ -66,7 +86,6 @@ mod tests {
     use i3t_proto::datagram::RelayPath;
 
     use super::*;
-    use crate::identity::Uplink;
     use crate::routing::PathId;
     use crate::{RelaySessionId, SessionLeg};
 
@@ -80,15 +99,17 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_millis(20);
         let mut local = LocalSampler::new();
-        let nonce = local.poll(key(1, 0), now, true).nonce.unwrap();
+        let nonce = local.ask(key(1, 0), now).unwrap();
         assert!(matches!(local.on_reply(&nonce, ReturnPath::Relayed, later), Answer::Timely { .. }));
         assert!(local.measured(key(1, 0), None).is_some());
         for other in [key(2, 0), key(1, 1)] {
             assert!(local.measured(other, None).is_none());
         }
-        let stale = local.poll(key(1, 0), later, true).nonce.unwrap();
-        local.poll(key(2, 0), later, false);
+        let stale = local.ask(key(1, 0), later).unwrap();
+        assert!(!local.expire(Some(key(2, 0)), later), "作废不是超时");
         assert_eq!(local.expected_size(&stale), None, "旧会话上的探测已作废");
         assert!(local.measured(key(1, 0), None).is_none());
+        local.ask(key(2, 0), later).unwrap();
+        assert!(!local.expire(None, later) && local.waits(later).is_empty(), "会话没了，不留着没有人处理的探测");
     }
 }

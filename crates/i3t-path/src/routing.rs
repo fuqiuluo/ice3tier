@@ -33,7 +33,9 @@ use i3t_proto::datagram::RelayPath;
 use crate::cost::{self, Segment};
 use crate::identity::Key;
 use crate::matrix::Matrix;
-use crate::timing::{EVIDENCE_TTL, MAX_DWELL, MIN_DWELL, SWITCH_WINDOWS};
+#[cfg(test)]
+use crate::timing::Wait;
+use crate::timing::{EVIDENCE_TTL, MAX_DWELL, MIN_DWELL, RECHECK_LIMIT, SWITCH_WINDOWS};
 
 /// 新的路至少要便宜这么多毫秒……
 const SWITCH_MARGIN_MS: f64 = 5.0;
@@ -76,6 +78,8 @@ pub(crate) struct PathQuality {
     pub(crate) measured: Option<Measured>,
     /// 成对复测证明去程比直连可靠。不能拿来冒充一次新的 RTT 测量。
     pub(crate) reliable: Option<Reliable>,
+    /// 成对复测证明直连比它可靠得多。再快也不为了提速换过去。
+    pub(crate) lossier: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,12 +99,12 @@ pub(crate) struct Reliable {
 impl PathQuality {
     #[cfg(test)]
     pub(crate) fn measured(at: Instant, no_slower: bool) -> Self {
-        Self { measured: Some(Measured { at, no_slower }), reliable: None }
+        Self { measured: Some(Measured { at, no_slower }), ..Self::default() }
     }
 
     #[cfg(test)]
     pub(crate) fn reliable(direct_lost: u32, relay_lost: u32) -> Self {
-        Self { measured: None, reliable: Some(Reliable { direct_lost, relay_lost }) }
+        Self { reliable: Some(Reliable { direct_lost, relay_lost }), ..Self::default() }
     }
 
     pub(crate) fn measured_at(self) -> Option<Instant> {
@@ -373,17 +377,18 @@ pub(crate) enum Detour {
     Startup,
     /// 直连断过，或者中继明显更好。直连要持续够好一段时间才回去。
     Departed,
-    /// 直连丢包。还要有成对复测证明不丢了。
-    Lossy,
+    /// 直连丢包。还要有成对复测证明不丢了。`checked`：最近一次成对复测的时刻，还没有测过就是离开的时刻；
+    /// 再也测不了、太久没有测成的，按 [`Departed`](Self::Departed) 处理（见 [`Selector::review`]）。
+    Lossy { checked: Instant },
 }
 
 impl Detour {
-    fn after(self, from: Option<PathId>, to: Option<PathId>, why: Why) -> Self {
+    fn after(self, from: Option<PathId>, to: Option<PathId>, why: Why, now: Instant) -> Self {
         if !matches!(to, Some(PathId::Relays(_))) {
             return Self::Startup;
         }
         match (self, why) {
-            (_, Why::AutoReliable { .. }) => Self::Lossy,
+            (_, Why::AutoReliable { .. }) => Self::Lossy { checked: now },
             (Self::Startup, Why::AutoFaster { .. } | Why::Cheaper { .. }) => Self::Departed,
             _ if matches!(from, Some(PathId::Direct(_))) => Self::Departed,
             (detour, _) => detour,
@@ -433,10 +438,36 @@ impl Selector {
         self.detour
     }
 
+    #[cfg(test)]
+    pub(crate) fn waits(&self, now: Instant) -> Vec<Wait> {
+        // 连续观察只有凑够了才起作用，中断太久、路或者身份变了就从头来，不会挡住别的。
+        let Self { current: _, detour, switched, dwell, trial: _ } = self;
+        let mut waits: Vec<Wait> = Wait::limit("换路之后的停留", switched.map(|at| at + *dwell), MAX_DWELL, now).into_iter().collect();
+        match detour {
+            // 直连一通就用；持续够好一段时间就回去。都不等别的。
+            Detour::Startup | Detour::Departed => {}
+            Detour::Lossy { checked } => waits.push(Wait::from("成对复测证明直连恢复", *checked, RECHECK_LIMIT)),
+        }
+        waits
+    }
+
     /// 选路规则变了。`direct`：直连此刻可用。放着可用的直连没走，说明是按质量选的，不能当作还在建路。
     pub(crate) fn reset(&mut self, current: Option<PathId>, direct: bool) {
         let detour = if direct && matches!(current, Some(PathId::Relays(_))) { Detour::Departed } else { Detour::Startup };
         *self = Self { current, detour, ..Self::default() };
+    }
+
+    /// 推进换路状态自己的期限，在每一轮决定之前调用。
+    ///
+    /// 因为丢包离开直连之后，要成对复测证明恢复了才回去。这个条件得一直有机会满足：`pairing` 是假的（对端不再支持、
+    /// 换了模式、不许用直连或者中继）就永远等不到；`checked`（现在的直连最近一次测成的时刻）太久没有更新，说明一直测不成。
+    /// 这两种情况下退回一般的条件：包列的丢包率正常，并且持续够好一段时间。
+    pub(crate) fn review(&mut self, now: Instant, pairing: bool, latest: Option<Instant>) {
+        let Detour::Lossy { checked } = &mut self.detour else { return };
+        *checked = latest.map_or(*checked, |at| at.max(*checked));
+        if !pairing || now.saturating_duration_since(*checked) >= RECHECK_LIMIT {
+            self.detour = Detour::Departed;
+        }
     }
 
     /// 自动模式的决定，从上到下第一条适用的算数：
@@ -469,7 +500,9 @@ impl Selector {
                     return Proposal::Compare(relay.path, Why::AutoReliable { direct_lost, relay_lost });
                 }
             }
-            let faster = relays.iter().find(|c| c.quality.measured.is_some_and(|measured| measured.no_slower) && c.faster_than(old));
+            let faster =
+                |c: &&&Candidate| c.quality.measured.is_some_and(|measured| measured.no_slower) && !c.quality.lossier && c.faster_than(old);
+            let faster = relays.iter().find(faster);
             return faster.map_or(Proposal::Keep, |relay| {
                 Proposal::Compare(relay.path, Why::AutoFaster { from_ms: old.rtt_ms(), to_ms: relay.rtt_ms() })
             });
@@ -574,7 +607,7 @@ impl Selector {
             self.dwell = if again_soon { (self.dwell * 2).min(MAX_DWELL) } else { MIN_DWELL };
             self.switched = Some(now);
         }
-        self.detour = self.detour.after(self.current, path, why);
+        self.detour = self.detour.after(self.current, path, why, now);
         self.current = path;
         Some(why)
     }
@@ -1019,19 +1052,16 @@ mod tests {
         let (d, r, other) = (Some(PathId::Direct(addr())), Some(relays(&[B])), Some(relays(&[C])));
         let cheaper = Why::Cheaper { from_ms: 100., to_ms: 50. };
         let lossy = Why::AutoReliable { direct_lost: 9, relay_lost: 0 };
+        let now = Instant::now();
+        let still = Detour::Lossy { checked: now };
         let cases: [&[(Option<PathId>, Why, Detour)]; 6] = [
             &[(r, Why::Default, Detour::Startup), (other, Why::Default, Detour::Startup), (d, Why::Default, Detour::Startup)],
             &[(r, Why::Default, Detour::Startup), (other, cheaper, Detour::Departed), (r, Why::AutoOverload, Detour::Departed)],
             &[(d, Why::Default, Detour::Startup), (r, Why::Default, Detour::Departed), (d, Why::AutoReturn, Detour::Startup)],
+            &[(d, Why::Default, Detour::Startup), (r, lossy, still), (other, cheaper, still), (r, Why::Default, still)],
             &[
                 (d, Why::Default, Detour::Startup),
-                (r, lossy, Detour::Lossy),
-                (other, cheaper, Detour::Lossy),
-                (r, Why::Default, Detour::Lossy),
-            ],
-            &[
-                (d, Why::Default, Detour::Startup),
-                (r, lossy, Detour::Lossy),
+                (r, lossy, still),
                 (None, Why::NoPath, Detour::Startup),
                 (r, Why::First, Detour::Startup),
             ],
@@ -1040,7 +1070,7 @@ mod tests {
         for steps in cases {
             let mut s = Selector::default();
             for &(to, why, expected) in steps {
-                s.switch_to(to, why, Instant::now());
+                s.switch_to(to, why, now);
                 assert_eq!(s.detour(), expected, "{steps:?}");
             }
         }
@@ -1049,6 +1079,31 @@ mod tests {
         assert_eq!(s.detour(), Detour::Departed, "放着可用的直连没走");
         s.reset(r, false);
         assert_eq!(s.detour(), Detour::Startup);
+    }
+
+    /// 因为丢包离开之后要等成对复测。复测做不了、或者太久没有做成，就不能一直等下去。
+    #[test]
+    fn a_path_left_for_its_losses_stops_waiting_for_a_recheck_that_cannot_come() {
+        let start = Instant::now();
+        let left = || {
+            let mut s = Selector::default();
+            s.reset(Some(PathId::Direct(addr())), true);
+            s.switch_to(Some(relays(&[B])), Why::AutoReliable { direct_lost: 9, relay_lost: 0 }, start);
+            s
+        };
+        let mut s = left();
+        s.review(start + EVAL_WINDOW, false, None);
+        assert_eq!(s.detour(), Detour::Departed, "对端不再支持");
+
+        let mut s = left();
+        s.review(start + RECHECK_LIMIT - EVAL_WINDOW, true, None);
+        assert_eq!(s.detour(), Detour::Lossy { checked: start });
+        // 测成过一次，从那时候重新算。
+        let checked = start + RECHECK_LIMIT / 2;
+        s.review(start + RECHECK_LIMIT, true, Some(checked));
+        assert_eq!(s.detour(), Detour::Lossy { checked });
+        s.review(checked + RECHECK_LIMIT, true, None);
+        assert_eq!(s.detour(), Detour::Departed);
     }
 
     #[test]

@@ -49,8 +49,8 @@ use i3t_underlay::{AddrQuery, ifaddr};
 use ipnet::Ipv4Net;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use self::route::{Reason, RouteKey, Via, View, explain, relay_in_use};
-use crate::RouteChange;
+use self::route::{Reason, RouteKey};
+use self::turn::rebuild_direct;
 use crate::backbone::{Accepted, Gate};
 use crate::budget::Budget;
 use crate::diag::{
@@ -59,8 +59,8 @@ use crate::diag::{
 use crate::direct::{DirectPath, Policy};
 use crate::matrix::Matrix;
 use crate::relays::{RelayLink, Wire};
-use crate::routing::{PathId, Selector, Why};
-use crate::table::{self, Hop, PeerSlot, RelaySlot, Shared, Table};
+use crate::routing::{PathId, Selector};
+use crate::table::{self, Clock, Hop, PeerSlot, RelaySlot, Shared};
 use crate::tcp::{self, TcpEvent, TcpLegHandle};
 use crate::timing::{EVAL_WINDOW, PEER_ACTIVE, TICK};
 use crate::vnet::{Guard, is_own_virtual_ip};
@@ -79,6 +79,7 @@ mod route;
 mod scheduler;
 mod selection;
 mod status;
+mod turn;
 mod uplink;
 mod verify;
 
@@ -268,6 +269,68 @@ struct PeerState {
     signalled: Option<Instant>,
 }
 
+impl PeerState {
+    /// 到各个对端的直连要重新试了。不等流量就试的那些错开，不在同一刻一起发；正在用的照旧马上试。
+    fn spread_eager(&mut self, clock: &Clock, now: Instant) {
+        if self.eager_from.is_some() && self.direct.active().is_none() && !self.slot.is_active(clock) {
+            self.eager_from = Some(now + crate::relays::jitter(EAGER_SPREAD));
+        }
+    }
+
+    /// 它的各个状态机在等的事（见 [`Wait`](crate::timing::Wait)）。`wanted` 同 [`Policy::wanted`]。
+    #[cfg(test)]
+    fn waits(&self, wanted: bool, now: Instant) -> Vec<crate::timing::Wait> {
+        use crate::timing::Wait;
+
+        // 写着 `_` 的没有要等的事：netmap 里的内容、此刻走的路和它的原因、按需重算的候选、额度和节奏。
+        let Self {
+            key: _,
+            attached: _,
+            endpoints: _,
+            is_relay: _,
+            dial_out_only: _,
+            direct,
+            slot: _,
+            route: _,
+            doubt: _,
+            paths: _,
+            ledger,
+            pacer: _,
+            health,
+            local,
+            verifier,
+            receiver: _,
+            quality_probes: _,
+            replied: _,
+            stranger_budget: _,
+            hint: _,
+            unattached,
+            refusals: _,
+            selector,
+            reason: _,
+            switched: _,
+            first_route: _,
+            pin,
+            pinned: _,
+            policy_route: _,
+            other_mode: _,
+            eager_from,
+            signalled,
+        } = self;
+        let mut waits = direct.waits(wanted, now);
+        waits.extend(ledger.waits(now));
+        waits.extend(health.waits());
+        waits.extend(local.waits(now));
+        waits.extend(verifier.waits(now));
+        waits.extend(selector.waits(now));
+        waits.extend(unattached.iter().map(|&(_, until)| Wait { what: "中继说对端没有挂靠", until, longest: UNATTACHED_HOLD }));
+        waits.extend(pin.as_ref().map(|pin| Wait { what: "固定的路", until: pin.until, longest: crate::diag::MAX_PIN }));
+        waits.extend(Wait::limit("错开的直连尝试", *eager_from, EAGER_SPREAD, now));
+        waits.extend(Wait::limit("陪对端打洞", signalled.map(|at| at + PEER_ACTIVE), PEER_ACTIVE, now));
+        waits
+    }
+}
+
 /// 一次正在进行的直连尝试（主动测试）。
 #[derive(Debug)]
 struct Attempt {
@@ -447,6 +510,19 @@ impl Wire for LinkWire<'_> {
 }
 
 impl Control {
+    /// 到各个 relay 的会话和 relay 说过的限制在等的事（见 [`Wait`](crate::timing::Wait)）。
+    #[cfg(test)]
+    fn waits(&self, now: Instant) -> Vec<crate::timing::Wait> {
+        use crate::timing::Wait;
+
+        let mut waits: Vec<Wait> = self.relays.values().flat_map(|entry| entry.link.waits(now)).collect();
+        waits.extend(self.broken.iter().map(|&(_, _, until)| Wait { what: "不通的骨干", until, longest: UNATTACHED_HOLD }));
+        let cooling = self.relays.values().map(|entry| entry.cooling_until);
+        waits.extend(cooling.filter_map(|until| Wait::limit("过载过的中继", until, OVERLOAD_HOLD * 2, now)));
+        waits.extend(self.probing.map(|(_, started)| Wait::from("试一次中继的会话", started, PROBE_LIMIT + ATTACH_REVIEW)));
+        waits
+    }
+
     pub(crate) fn new(shared: Arc<Shared>, key: Arc<NodeKey>, netmap: Arc<Netmap>, addr_servers: Vec<SocketAddr>) -> Self {
         let now = Instant::now();
         // 端口绑在未指定地址上的才是真的节点（测试里的节点绑在回环的具体地址上）：只有它们自动去找网关要端口映射。
@@ -582,7 +658,7 @@ impl Control {
                 if let Some(observation) = self.addr_query.handle_reply(from, &reply, now) {
                     tracing::debug!(observer = %from, observed = %observation.observed, "已收到地址查询应答");
                     if self.uplink.observed(uplink::Observer::Server(from), observation.observed.ip(), now) {
-                        self.uplink_changed();
+                        self.uplink_changed(now);
                     }
                 }
             }
@@ -689,6 +765,7 @@ impl Control {
         let local = self.shared.port.local_addr();
         // 新建的对端先带着此刻的保护范围；这份 netmap 换了网段的话，下面的 `sync_vnet` 把所有对端一起改过来。
         let guard = self.guard();
+        let uplink = self.uplink.current();
         let eager = eager_direct(&netmap, eager_direct_limit());
         for info in &netmap.peers {
             if info.id == me {
@@ -704,7 +781,7 @@ impl Control {
                     endpoints: Vec::new(),
                     is_relay: false,
                     dial_out_only: false,
-                    direct: DirectPath::for_port(local, guard),
+                    direct: DirectPath::for_port(local, guard, uplink),
                     slot,
                     route: RouteKey::None,
                     doubt: true,
@@ -737,7 +814,7 @@ impl Control {
                 // 换了密钥就是另一个身份：以前验证过的地址、测过的路和没做完的复核全部作废。
                 tracing::info!(peer = %info.id, "对端公钥已变更，重新验证其直连地址");
                 peer.key = info.key;
-                peer.direct = DirectPath::for_port(local, guard);
+                peer.direct = DirectPath::for_port(local, guard, uplink);
                 peer.ledger = ledger::Ledger::default();
                 peer.health = health::Monitor::default();
                 peer.local = local::LocalSampler::new();
@@ -776,7 +853,7 @@ impl Control {
         let own = self.own_addresses();
         for info in netmap.relays.iter().filter(|relay| relay.id != me) {
             let entry = self.relays.entry(info.id).or_insert_with(|| RelayEntry {
-                link: RelayLink::new(info, now),
+                link: RelayLink::new(info, uplink, now),
                 slot: RelaySlot::new(info.id),
                 state: RelayState::Serving,
                 cooling_until: None,
@@ -905,7 +982,7 @@ impl Control {
             }
             self.local_refreshed = Some(now);
             if self.uplink.local(self.local_candidates.iter().map(SocketAddr::ip)) {
-                self.uplink_changed();
+                self.uplink_changed(now);
             }
         }
         // 只有公网上的观察点才拿来判断"映射出来的端口是否随对端变化"。
@@ -944,193 +1021,25 @@ impl Control {
             let clock = &self.shared.clock;
             for peer in self.peers.values_mut() {
                 peer.direct.local_changed();
-                // 不等流量就试的那些也要按新的端点重试，同样错开，不在同一刻一起发。正在用的照旧马上试。
-                if peer.eager_from.is_some() && peer.direct.active().is_none() && !peer.slot.is_active(clock) {
-                    peer.eager_from = Some(now + crate::relays::jitter(EAGER_SPREAD));
-                }
+                peer.spread_eager(clock, now);
             }
         }
     }
 
     /// 换网了。在用的路照常转发，但以前测到的都不再说明现在的网络：证据按新的编号另记，延迟和丢包从头测，在用的马上问一次。
-    fn uplink_changed(&mut self) {
+    /// 还在等的那些探测记着它们是在以前的网络里发的，之后回答了还是超时了都不算（[`Sent`](crate::identity::Sent)）。
+    fn uplink_changed(&mut self, now: Instant) {
         tracing::info!("本节点的上联网络变了，重新测量到各个对端的路径");
+        let uplink = self.uplink.current();
         for peer in self.peers.values_mut() {
-            peer.direct.uplink_changed();
+            peer.direct.uplink_changed(uplink);
+            peer.spread_eager(&self.shared.clock, now);
         }
         for entry in self.relays.values_mut() {
-            entry.link.uplink_changed();
+            entry.link.uplink_changed(uplink, now);
         }
+        self.addr_query.uplink_changed();
         self.topology += 1;
-    }
-
-    /// 重新看一遍到每个对端走哪条路，把变化写进收发路径上的表。`window`：这一轮是不是一个评估窗口的开始。
-    /// 返回有没有变化。
-    fn update_routes(&mut self, now: Instant, window: bool) -> bool {
-        self.window += u64::from(window);
-        let held = self.broken.len();
-        self.broken.retain(|(_, _, until)| now < *until);
-        self.topology += u64::from(self.broken.len() != held);
-        self.sync_links();
-        let entries = self.entries(now);
-        let Self { shared, key, relays, legs, peers, matrix, broken, allow_direct, allow_relay, mode, max_hops, scheduler, .. } = self;
-        let view = View {
-            shared,
-            relays,
-            legs,
-            matrix,
-            broken,
-            entries: &entries,
-            allow_direct: *allow_direct,
-            allow_relay: *allow_relay,
-            max_hops: *max_hops,
-            mode: *mode,
-            uplink: self.uplink.current(),
-            topology: self.topology,
-            window: self.window,
-            now,
-        };
-        let mut claims_changed = false;
-        scheduler.begin();
-        for (&id, peer) in peers.iter_mut() {
-            claims_changed |= view.sync_bindings(peer);
-            view.retain_run(id, peer);
-            scheduler.account(id, peer.verifier.in_round(), peer.verifier.queued(), peer.verifier.request(now));
-        }
-        if claims_changed {
-            rebuild_direct(&mut shared.table_mut(), peers);
-        }
-        let mut announcements = Vec::new();
-        for (&id, peer) in peers.iter_mut() {
-            let refused = peer.unattached.len();
-            peer.unattached.retain(|(_, until)| now < *until);
-            peer.refusals += u64::from(peer.unattached.len() != refused);
-            view.poll_health(id, peer, key);
-            let refresh = view.refresh_paths(id, peer);
-            if window {
-                let candidates: Vec<_> = peer.paths.candidates.iter().filter_map(|c| view.identity(id, peer, c.path)).collect();
-                peer.ledger.prune(now, |key| candidates.contains(&key));
-            }
-            view.poll_verifier(id, peer, key, scheduler);
-            let mut why = None;
-            if refresh {
-                why = view.select(id, peer, window);
-                // 过载没有引起换路，就不能算到以后别的换路头上。
-                if why.is_none() && *mode == RoutingMode::DirectFirst && peer.hint == Some(RouteHint::RelayOverloaded) {
-                    peer.hint = None;
-                }
-            }
-            let path = peer.selector.current();
-            let (policy_key, policy_hop) = path.and_then(|path| view.resolve(id, peer, path)).unwrap_or((RouteKey::None, Hop::None));
-            peer.policy_route = policy_key;
-            if peer.pin.is_some_and(|pin| now >= pin.until) {
-                tracing::info!(peer = %id, "主动测试的固定路由已到期，自动解除");
-                peer.pin = None;
-            }
-            // 若固定路径当前不可达（直连失效或首个 relay 会话断开），则仍按常规选路规则转发，确保尽量保持连通。
-            let pinned = peer.pin.and_then(|pin| {
-                let path = match pin.path {
-                    TestPath::Direct => PathId::Direct(peer.direct.active()?.0),
-                    TestPath::Relays(relays) => PathId::Relays(relays),
-                };
-                view.resolve(id, peer, path)
-            });
-            let was_pinned = peer.pinned;
-            peer.pinned = pinned.is_some();
-            let (key, hop) = pinned.unwrap_or((policy_key, policy_hop));
-            let suspended = |path| view.is_suspended(id, peer, PathId::Relays(path));
-            let forwarding_doubt = |path| key == peer.route && (peer.health.in_doubt() || suspended(path));
-            let doubt = match key {
-                RouteKey::None => true,
-                RouteKey::Direct(_) => peer.direct.in_doubt(),
-                RouteKey::Relay { path, via: Via::Local } => forwarding_doubt(path),
-                RouteKey::Relay { path, via: Via::Udp(_) | Via::Tcp(_) } => {
-                    forwarding_doubt(path) || relays.get(&path.first()).is_some_and(|entry| entry.link.in_doubt())
-                }
-            };
-            let changed = key != peer.route;
-            // 可疑的路又通了，或者换了一条路（包括从没有路到有路）：把攒着的包补发出去。
-            let restored = key != RouteKey::None && (changed || (peer.doubt && !doubt));
-            if changed {
-                // 刚有路时先连上的一个 relay 换成对端排在前面的另一个；从一串 relay 换到一个不算这一种（那是少绕了路）。
-                if matches!((peer.route, key), (RouteKey::Relay { path, .. }, RouteKey::Relay { .. }) if path.as_slice().len() == 1)
-                    && *mode == RoutingMode::DirectFirst
-                    && relay_in_use(peer, now).is_none()
-                    && peer.hint.is_none()
-                {
-                    peer.hint = Some(RouteHint::PreferredRelayReady);
-                }
-                let hint = peer.hint.take();
-                let reason = if peer.pinned {
-                    Reason::new(format!("主动测试暂时把路固定在{key}"), RouteCause::TestPinned)
-                } else if was_pinned {
-                    Reason::new(format!("主动测试结束，回到选路规则选的{key}"), RouteCause::TestEnded)
-                } else {
-                    explain(id, *mode, why.unwrap_or(Why::Default), key, peer.route, &peer.paths.candidates, hint)
-                };
-                peer.slot.set_hop(hop);
-                peer.reason.clone_from(&reason);
-                peer.switched = Some(now);
-                if peer.route == RouteKey::None {
-                    peer.first_route = Some(now);
-                }
-                announcements.push((id, key, reason));
-                peer.route = key;
-            }
-            if doubt != peer.doubt {
-                peer.slot.set_doubt(doubt);
-                peer.doubt = doubt;
-            }
-            if restored {
-                peer.slot.flush(shared, now);
-            }
-        }
-        let changed = !announcements.is_empty();
-        for (id, key, reason) in announcements {
-            self.announce(id, key, reason);
-        }
-        changed
-    }
-
-    /// 每一次换路都记一条带原因的日志，并且通知订阅的人。
-    fn announce(&self, peer: NodeId, key: RouteKey, reason: Reason) {
-        let route = key.to_route();
-        tracing::info!(%peer, path = %key, reason = reason.text.as_str(), "到对端的路变了");
-        // 没有人订阅时发送会失败，那就是没有人要听。
-        let _subscribers = self.shared.changes.send(RouteChange { peer, route, reason: reason.text, cause: reason.cause });
-        self.shared.route_changed.notify_waiters();
-    }
-}
-
-/// 按每个对端认领的来源地址重建收包表里的直连部分。
-///
-/// 同一个地址可能被几个对端认领：重放的 PING、网络里的恶意成员自己签的 PING，都能让一个对端认领别的对端在用的地址。
-/// 所以不能每个对端各改各的条目（那样后来的会覆盖先来的，过期时又会把别人的条目删掉）。按这个顺序归属：
-///
-/// 1. 正在把它当作直连地址用的对端（它的保活一直在证明这个地址）；
-/// 2. 原来就登记着、现在还认领它的对端；
-/// 3. 编号最小的那个。
-fn rebuild_direct(table: &mut Table, peers: &HashMap<NodeId, PeerState>) {
-    let previous = std::mem::take(&mut table.direct);
-    let mut ordered: Vec<(&NodeId, &PeerState)> = peers.iter().collect();
-    ordered.sort_unstable_by_key(|(id, _)| **id);
-    let claims = |id: NodeId, addr: &SocketAddr| peers.get(&id).is_some_and(|peer| peer.paths.sources.contains(addr));
-    for (_, peer) in &ordered {
-        if let Some(addr) = peer.paths.active.filter(|addr| peer.paths.sources.contains(addr)) {
-            table.direct.entry(addr).or_insert_with(|| Arc::clone(&peer.slot));
-        }
-    }
-    for &(&id, peer) in &ordered {
-        for addr in &peer.paths.sources {
-            if let Some(owner) = table.direct.get(addr) {
-                if owner.id != id {
-                    tracing::debug!(%addr, owner = %owner.id, claimant = %id, "多个对端声明同一条直连地址，仅保留归属对端");
-                }
-                continue;
-            }
-            let owner = previous.get(addr).filter(|owner| claims(owner.id, addr)).unwrap_or(&peer.slot);
-            table.direct.insert(*addr, Arc::clone(owner));
-        }
     }
 }
 
@@ -1267,6 +1176,7 @@ mod tests {
     use i3t_proto::probe::{TestPing, TestPong};
     use i3t_proto::session::Nonce;
 
+    use super::route::Via;
     use super::*;
     use crate::SessionLeg;
     use crate::relays::Complaint;
@@ -1555,9 +1465,17 @@ mod tests {
     async fn validate(harness: &mut Harness, peer: u32, socket: &Socket, now: Instant) {
         let ping = harness.ping(peer, [peer.to_be_bytes()[3]; 8]);
         harness.control.on_ping(socket.addr(), &ping, now);
-        let reverse = socket.ping().await;
-        let pong = harness.pong(peer, reverse.nonce, harness.me());
-        harness.answer_both(socket, &pong, now).await;
+        // 不等流量就试直连的时刻是随机的，在这之前可能已经发出过一个小包：每个都回答，直到等来大包。
+        let large = loop {
+            let asked = socket.ping().await;
+            if asked.size == probe::Size::Large {
+                break asked;
+            }
+            let pong = harness.pong(peer, asked.nonce, harness.me());
+            harness.control.on_pong(socket.addr(), &pong, now);
+        };
+        let pong = harness.signed_pong(node(peer), large.nonce, harness.me(), large.size);
+        harness.control.on_pong(socket.addr(), &pong, now);
         assert_eq!(harness.control.peers[&node(peer)].direct.active().map(|(addr, _)| addr), Some(socket.addr()));
     }
 
@@ -2045,7 +1963,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_peer_that_lists_this_node_among_its_relays_is_taken_at_its_word_and_not_probed() {
+    async fn a_peer_that_lists_this_node_among_its_relays_is_taken_at_its_word_and_not_sampled() {
         let (mut harness, relay) = own_relay_harness();
         let mut netmap = (*harness.control.netmap).clone();
         netmap.peers[0].attached = vec![Attachment { relay: node(ME), rtt_ms: 120, shared: false }];
@@ -2054,7 +1972,10 @@ mod tests {
         harness.control.update_routes(start, true);
         let candidate = own_relay_candidate(&harness);
         assert!((candidate.cost_ms - 121.0).abs() < 1e-6 && candidate.settled, "{candidate:?}");
-        assert!(probes_sent(&relay).is_empty(), "对端在这个会话上测着，不用另外探测");
+        let peer = &harness.control.peers[&node(2)];
+        assert!(!harness.control.view(&[], start).needs_local_probe(node(2), peer), "对端在这个会话上测着，不用另外采样");
+        // 选了这条路，马上验证它转发不转发；这一份之后就按在用的路的间隔来。
+        assert_eq!(probes_sent(&relay).len(), 1);
         let hops = harness.control.hops(node(2), TestPath::Relays(RelayPath::new(&[node(ME)]).unwrap()), start);
         assert_eq!((hops.len(), hops[0].rtt_ms, hops[0].source), (1, Some(120.0), crate::diag::HopSource::Reported));
     }

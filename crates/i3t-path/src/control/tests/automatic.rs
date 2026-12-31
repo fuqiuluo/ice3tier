@@ -73,10 +73,8 @@ async fn automatic_confirms_a_faster_local_relay_and_returns_only_after_sustaine
     harness.control.update_routes(up, true);
     assert_eq!(harness.control.peers[&node(2)].route, wan);
 
-    // 第一窗之前复核大小包，此后每窗至少一个新应答。直连两次落后时仍须保留业务。
-    let first = up + Duration::from_secs(1);
-    harness.control.update_routes(first, false);
-    answer_relay(&mut harness, &relay, first, 150 * MS, true);
+    // 选好直连的那一步就开始复核备选，第一窗之前大小包都有了，此后每窗至少一个新应答。直连两次落后时仍须保留业务。
+    answer_relay(&mut harness, &relay, up, 150 * MS, true);
     for window in 1..=3 {
         let sent = up + window * EVAL_WINDOW;
         let probe = sent - Duration::from_secs(1);
@@ -307,8 +305,9 @@ async fn automatic_switches_from_a_remote_relay_to_a_cheaper_reported_local_sess
     let via_local = RouteKey::Relay { path: RelayPath::new(&[node(ME)]).unwrap(), via: Via::Local };
     assert_eq!(harness.control.peers[&id].route, via_remote);
 
-    // 第一窗只有一个大小的应答。收齐大小包后，才开始累计连续三窗的实测优势。
-    for window in 1..=4 {
+    // 选好路的那一步就开始采样。第一窗收齐大小包，从它起累计连续三窗的实测优势。
+    answer_relay(&mut harness, &local, up, 20 * MS, false);
+    for window in 1..=3 {
         let sent = up + window * EVAL_WINDOW;
         harness.control.poll_relays(sent, &active);
         harness.control.update_routes(sent, false);
@@ -317,7 +316,7 @@ async fn automatic_switches_from_a_remote_relay_to_a_cheaper_reported_local_sess
         let pong = Frame::Pong(Pong { nonce: ping.nonce, size: ping.size, observed });
         harness.control.on_relay_frame(remote.addr(), &pong, sent + rtt);
         harness.control.update_routes(sent + rtt, true);
-        assert_eq!(harness.control.peers[&id].route, if window == 4 { via_local } else { via_remote });
+        assert_eq!(harness.control.peers[&id].route, if window == 3 { via_local } else { via_remote });
     }
     assert!(matches!(harness.control.peers[&id].reason.cause, RouteCause::Cheaper { windows: 3, .. }));
 }

@@ -30,6 +30,11 @@ fn competing(count: u32, endpoint: impl Fn(NodeId) -> SocketAddr) -> (Harness, A
     let up = start + 2 * RTT;
     control.update_routes(up, true);
     assert!(control.peers.values().all(|p| matches!(p.route, RouteKey::Direct(_))));
+    // 选好路的那一步就开始复核备选。各个测试从 `up` 之后重新开始，自己决定第一个探测什么时候发。
+    relay.sent.lock().unwrap().clear();
+    for peer in control.peers.values_mut() {
+        (peer.verifier, peer.pacer) = Default::default();
+    }
     (harness, relay, up)
 }
 
@@ -60,8 +65,11 @@ async fn every_busy_peer_can_verify_both_sizes_even_when_demand_exceeds_the_send
     }
 }
 
+/// 成对复测排队时、进行时，普通复核都照常推进，两种测的是同一条中继也一样。只有普通复核没有等到应答，才两种都停。
 #[tokio::test]
-async fn pending_loss_checks_only_preempt_speed_verification_once_admitted() {
+async fn loss_checks_and_speed_verification_proceed_side_by_side() {
+    use super::ledger::Check;
+
     for (jitter, full, delay) in [(6., false, TICK), (0., true, TICK), (0., true, crate::timing::PROBE_TIMEOUT_MAX)] {
         let socket = Socket::new().await;
         let (mut harness, relay, up) = competing(1, |_| socket.addr());
@@ -89,7 +97,7 @@ async fn pending_loss_checks_only_preempt_speed_verification_once_admitted() {
                 scheduler.account(node(n), true, None, None);
             }
         }
-        control.view(&[], retry).poll_verifier(id, &mut peer, &control.key, &mut scheduler);
+        control.view(&[], retry).send_checks(id, &mut peer, &control.key, &mut scheduler);
         assert!(!peer.verifier.in_round());
         assert_eq!(peer.verifier.queued(), full.then_some(retry));
         let pings = probes_sent(&relay);
@@ -97,19 +105,24 @@ async fn pending_loss_checks_only_preempt_speed_verification_once_admitted() {
         assert_eq!(peer.verifier.expected_size(&pings[0].nonce, retry), Some(probe::Size::Large));
 
         if full {
-            // 名额释放时及时启动复测，无需等到下个评估窗口，也不再接受备用探测的旧回包。
+            // 名额释放时及时启动复测，无需等到下个评估窗口。
             let tested = peer.verifier.ordinary().unwrap();
             let now = retry + delay;
+            let view = control.view(&[], now);
+            view.expire_checks(id, &mut peer);
             scheduler.begin();
-            scheduler.account(id, false, peer.verifier.queued(), None);
-            control.view(&[], now).poll_verifier(id, &mut peer, &control.key, &mut scheduler);
-            assert!(peer.verifier.ordinary().is_none());
+            scheduler.account(id, false, peer.verifier.queued(), peer.verifier.request(now));
+            view.send_checks(id, &mut peer, &control.key, &mut scheduler);
             if delay == TICK {
                 assert!(peer.verifier.in_round());
                 assert!(matches!(socket.probe().await, Some(probe::Frame::Round(_))));
+                assert_eq!(peer.verifier.ordinary(), Some(tested), "两种复核可以同时测一条路");
+                assert_eq!(peer.verifier.expected_size(&pings[0].nonce, now), Some(probe::Size::Large), "已经发出去的照样等");
             } else {
-                assert!(!peer.verifier.in_round());
-                assert!(peer.ledger.cooling(tested, now));
+                assert!(!peer.verifier.in_round() && peer.verifier.ordinary().is_none());
+                for check in [Check::Ordinary, Check::Paired] {
+                    assert!(peer.ledger.cooling(tested, check, now), "这条路不通，两种都不用测");
+                }
             }
         }
     }
@@ -235,7 +248,7 @@ async fn ordinary_slots_rotate_even_when_six_loss_checks_start_midway() {
         let view = control.view(&[], now);
         for (&id, peer) in &mut peers {
             let key = view.local_key(id, peer).unwrap();
-            view.poll_ordinary(id, peer, &control.key, &mut scheduler, Some(key));
+            view.send_ordinary(id, peer, &control.key, &mut scheduler, Some(key));
             if tick >= 600 && tick % 100 == 0 {
                 let sample = peer.ledger.confirmed(key, now, 240., None);
                 let (previous, wins) = windows.entry(id).or_default();
@@ -274,4 +287,54 @@ async fn ordinary_slots_rotate_even_when_six_loss_checks_start_midway() {
     }
     let missing: Vec<_> = control.peers.keys().filter(|id| !completed.contains(id)).collect();
     assert!(missing.is_empty(), "未完成复核的对端 {missing:?}");
+}
+
+/// 直连 240 ms、经本机中继 150 ms，中继已经赢了两个窗口。第三个窗口开始的那一步，最近发给它的探测正好超时。
+/// 超时要先记进账本，再拿账本去做决定：这一步不能换过去，之后它不再应答也不能换。
+#[tokio::test]
+async fn a_relay_whose_probe_times_out_as_the_window_starts_is_not_chosen_in_that_step() {
+    for lost in [false, true] {
+        let (mut harness, relay, up) = competing(1, |_| addr("203.0.113.2:20330"));
+        let id = node(2);
+        // 普通复核从 `first` 起每 3 秒一个；窗口从 `first` + 3.5 秒起每 5 秒一个，第三个窗口离第五个探测正好是一次超时。
+        let first = up + TICK;
+        let timeout = crate::timing::PROBE_TIMEOUT_MAX;
+        let last = first + Duration::from_secs(12);
+        let windows = [last + timeout - 2 * EVAL_WINDOW, last + timeout - EVAL_WINDOW, last + timeout];
+        let mut asked = Vec::new();
+        let mut now = up;
+        while now < last + timeout {
+            now += TICK;
+            let ctrl = &mut harness.control;
+            let window = windows.contains(&now);
+            if window || now == first {
+                let sent = now - RTT;
+                let policy = direct_policy(&ctrl.shared, true, false, ctrl.mode, &[], &ctrl.peers[&id], sent);
+                for action in ctrl.peers.get_mut(&id).unwrap().direct.poll(sent, &policy).actions {
+                    let Action::Ping { to, nonce, size } = action else { continue };
+                    let direct = &mut ctrl.peers.get_mut(&id).unwrap().direct;
+                    match size {
+                        probe::Size::Small => assert!(direct.on_small_pong(to, &nonce, now).is_none()),
+                        probe::Size::Large => assert!(direct.on_large_pong(to, &nonce, now).is_none()),
+                    }
+                }
+            }
+            ctrl.update_routes(now, window);
+            if now < last + timeout {
+                assert!(matches!(ctrl.peers[&id].route, RouteKey::Direct(_)), "才赢了两个窗口");
+            }
+            for ping in probes_sent(&relay) {
+                asked.push(now);
+                if !(lost && now >= last) {
+                    let pong = harness.signed_pong(id, ping.nonce, addr("0.0.0.0:0"), ping.size);
+                    harness.control.on_path_pong(id, &pong, now + 150 * MS);
+                }
+            }
+        }
+        // 换过去的那一步马上又验证一次新的路，不算在复核里。
+        asked.retain(|&at| at < last + timeout);
+        assert_eq!(asked.last(), Some(&last), "探测的时刻变了，这个测试要跟着调整：{asked:?}");
+        let route = harness.control.peers[&id].route;
+        assert_eq!(matches!(route, RouteKey::Relay { .. }), !lost, "超时={lost}，走 {route}");
+    }
 }

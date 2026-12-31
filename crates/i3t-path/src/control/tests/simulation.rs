@@ -62,6 +62,92 @@ fn every_relay_gets_its_paired_check_until_the_clean_one_is_found() {
     }
 }
 
+/// 直连往返 240 ms，还一直丢一点包，所以总有成对复测可做。唯一的中继快得多，也丢一点，成对复测每次都说它不比直连可靠。
+/// 它是因为快才该用的：成对复测不能让它的普通复核永远轮不到，也不能替它退避。
+#[test]
+fn a_much_faster_relay_is_taken_even_while_loss_checks_keep_running() {
+    for seed in 1..=6 {
+        let mut world = World::new(seed, Shape { max_hops: 1, hosted: false, lan: false });
+        for relay in [4, 5] {
+            world.hide(node(relay), true);
+        }
+        world.run(Duration::from_secs(20));
+        assert!(directs(&world));
+        for (from, to) in [(A, B), (B, A)] {
+            world.link(node(from), node(to), |link| (link.loss, link.delay) = (8, 120 * MS));
+        }
+        world.link(node(3), node(B), |link| link.loss = 6);
+        let limit = world.now + Duration::from_secs(300);
+        while !matches!(world.nodes[&node(A)].history.last(), Some((_, RouteKey::Relay { .. }, RouteCause::AutoFaster { .. }))) {
+            assert!(world.now < limit, "种子 {seed}：五分钟都没有换到明显更快的中继");
+            world.run(Duration::from_secs(1));
+        }
+    }
+}
+
+/// 因为丢包离开直连之后，成对复测做不了了：对端换成了不支持的版本，或者帧根本到不了。直连好了照样要能回去。
+#[test]
+fn a_path_left_for_its_losses_is_taken_back_even_if_it_can_no_longer_be_rechecked() {
+    for (seed, unsupported) in [(1, true), (2, true), (3, false), (4, false)] {
+        let mut world = World::new(seed, Shape { max_hops: 1, hosted: false, lan: false });
+        world.run(Duration::from_secs(20));
+        world.link(node(A), node(B), |link| link.loss = 15);
+        let reliable = |world: &World| {
+            matches!(world.nodes[&node(A)].history.last(), Some((_, RouteKey::Relay { .. }, RouteCause::AutoReliable { .. })))
+        };
+        while !reliable(&world) {
+            assert!(world.elapsed() < 600., "直连一直丢包，却没有换到不丢的中继");
+            world.run(Duration::from_secs(1));
+        }
+        if unsupported {
+            world.pairing(false);
+        } else {
+            world.mute(true);
+        }
+        world.link(node(A), node(B), |link| link.loss = 0);
+        let limit = world.now + Duration::from_secs(if unsupported { 120 } else { 600 });
+        while !directs(&world) {
+            assert!(world.now < limit, "直连早就不丢包了，却回不去：不支持复测={unsupported}");
+            world.run(Duration::from_secs(1));
+        }
+    }
+}
+
+/// 应答在路上要走半秒多，本机的网卡却隔几秒就变一次：每次换网时都有各种探测还没有等到应答，它们随后都会到。
+/// [`World`] 核对每一个这样的应答都不改变此刻读得到的测量。
+#[test]
+fn answers_to_probes_from_before_a_network_change_do_not_measure_the_new_network() {
+    for (seed, hosted) in [(1, false), (2, true)] {
+        let mut world = World::new(seed, Shape { max_hops: 2, hosted, lan: false });
+        world.run(Duration::from_secs(20));
+        for (from, to) in [(A, B), (B, A), (A, 3), (3, A), (B, 3), (3, B)] {
+            world.link(node(from), node(to), |link| link.delay = 300 * MS);
+        }
+        world.link(node(A), node(B), |link| link.loss = 15);
+        for _ in 0..60 {
+            let id = node(A + world.rng.below(2));
+            world.add_interface(id);
+            let pause = world.rng.below(9000);
+            world.run(pause * MS);
+        }
+        assert!(world.stale >= 60, "没有碰到多少换网之前的应答，等于没有检查：{}", world.stale);
+    }
+}
+
+/// 到对端的去程断了，它在本机中继上的会话过一阵也没了。这时沿会话发的采样还有没得到应答的：不会再有结果了，不能一直留着。
+#[test]
+fn samples_in_flight_end_with_the_session_they_were_sent_on() {
+    let mut world = World::new(1, Shape { max_hops: 1, hosted: true, lan: false });
+    world.set_mode(node(A), RoutingMode::LowestCost);
+    world.run(Duration::from_secs(20));
+    let waiting = |world: &World| !world.nodes[&node(A)].control.peers[&node(B)].local.waits(world.now).is_empty();
+    world.link(node(A), node(B), |link| link.up = false);
+    world.run(Duration::from_secs(10));
+    assert!(waiting(&world), "一直没有采样，等于没有检查");
+    world.run(Duration::from_secs(60));
+    assert!(!waiting(&world));
+}
+
 /// 到什么时候为止的一件事，和到时候怎么恢复。
 type Undo = (Instant, Box<dyn FnOnce(&mut World)>);
 
@@ -75,7 +161,7 @@ fn disturb(world: &mut World, undo: &mut Vec<Undo>) {
     let to = if from == id { peer } else { id };
     let until = world.now + world.rng.secs(3, 90);
     let mut later = |back: Box<dyn FnOnce(&mut World)>| undo.push((until, back));
-    match world.rng.below(16) {
+    match world.rng.below(19) {
         0 => world.restart_relay(relay),
         1 => {
             world.forwarding(relay, false);
@@ -133,10 +219,54 @@ fn disturb(world: &mut World, undo: &mut Vec<Undo>) {
             world.link(relay, id, |link| link.up = false);
             later(Box::new(move |world| world.link(relay, id, |link| link.up = true)));
         }
-        _ => {
+        15 => {
             world.hide(relay, true);
             later(Box::new(move |world| world.hide(relay, false)));
         }
+        16 => world.add_interface(id),
+        17 => {
+            world.mute(true);
+            if world.rng.below(2) == 0 {
+                later(Box::new(|world| world.mute(false)));
+            }
+        }
+        _ => {
+            world.pairing(false);
+            // 有时候一直不恢复。
+            if world.rng.below(2) == 0 {
+                later(Box::new(|world| world.pairing(true)));
+            }
+        }
+    }
+}
+
+/// 一切正常之后，最久多久两边都回到直连。换路后的停留最长八分钟；等的时候可能先换到更便宜的中继，又从头停留一次。
+const RETURN: Duration = Duration::from_secs(2 * crate::timing::MAX_DWELL.as_secs() + 120);
+
+/// 直连变得很慢，还可能一直丢一点包：经中继明显更快，两边最后都要换过去。之后一切复原，还要回得来。
+fn improve(world: &mut World) {
+    let loss = world.rng.below(3) * 4;
+    let only = World::relays()[world.rng.below(3) as usize];
+    for relay in World::relays() {
+        world.hide(relay, relay != only);
+    }
+    for (from, to) in [(A, B), (B, A)] {
+        world.link(node(from), node(to), |link| (link.loss, link.delay) = (loss, 120 * MS));
+        world.link(only, node(to), |link| link.loss = loss / 2);
+    }
+    let relayed =
+        |world: &World| world.nodes.values().all(|machine| matches!(machine.history.last(), Some((_, RouteKey::Relay { .. }, _))));
+    // 一直在丢包，中途偶尔会连丢三个保活、退回去重新停留，所以比 `RETURN` 再多给一次。
+    let limit = world.now + RETURN + crate::timing::MAX_DWELL;
+    while !relayed(world) {
+        assert!(world.now < limit, "中继 {only} 一直明显更快，却没有换过去");
+        world.run(Duration::from_secs(5));
+    }
+    world.heal();
+    let limit = world.now + RETURN;
+    while !directs(world) {
+        assert!(world.now < limit, "直连复原之后没有回去");
+        world.run(Duration::from_secs(5));
     }
 }
 
@@ -158,11 +288,14 @@ fn shake(seed: u64) -> usize {
         world.tick();
     }
     world.heal();
-    // 反复换路之后停留期最长八分钟，再加上回切要看的半分钟。
-    let limit = world.now + crate::timing::MAX_DWELL + Duration::from_secs(120);
+    // 成对复测可能从此做不了，也要在这么久之内回去。
+    let limit = world.now + RETURN;
     while !directs(&world) || world.settled() < Duration::from_secs(60) {
         assert!(world.now < limit, "恢复之后没有都回到直连并且停在那里");
         world.run(Duration::from_secs(5));
+    }
+    if !shape.lan && seed.is_multiple_of(4) {
+        improve(&mut world);
     }
     let built = world.builds();
     world.run(Duration::from_secs(30));

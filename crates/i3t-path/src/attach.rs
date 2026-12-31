@@ -6,6 +6,9 @@
 //! relay 的 ERROR 帧不带签名，伪造来源地址的一方也可冒充发送。因此仅在回显内容匹配时采信（格式见
 //! [`i3t_proto::session`]）：指示无会话的错误帧须回显待响应保活 PING 的随机数；指示路径不可达的错误帧
 //! 须回显本次会话握手的随机数。若指示无会话但回显无法核对（relay 响应中继帧时只能如此），仅作提示：立即发送 PING 核实。
+//!
+//! 等着回答的每一帧都记着它是在哪个上联网络里发的（[`Sent`]）。换网之后，以前发的那些不再等：握手从头来，保活马上重问一次，
+//! 迟到的回答不算样本，里面报的本节点地址也不算。会话本身照旧，还通不通由新网络里的保活判断。
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -14,6 +17,9 @@ use i3t_proto::probe::Size;
 use i3t_proto::session::{Accepted, Challenge, Cookie, Echo, Nonce, Pong};
 
 use crate::estimate::{Estimate, Quality, Train};
+use crate::identity::{Sent, Uplink};
+#[cfg(test)]
+use crate::timing::Wait;
 use crate::timing::{HANDSHAKE_RETRY, HANDSHAKE_TRIES, MAX_TIMEOUTS, PROBE_INTERVAL, Rtt, SILENCE, TCP_HANDSHAKE_STEP};
 
 /// 回显无法匹配的“无会话”错误帧触发核实 PING 的最小间隔。真实 relay 对中继帧返回错误帧的频率本就为每秒一次；
@@ -50,7 +56,7 @@ enum State {
     Idle,
     AwaitChallenge {
         nonce: Nonce,
-        sent: Instant,
+        sent: Sent,
         tries: u8,
         hold: bool,
     },
@@ -62,14 +68,14 @@ enum State {
     AwaitOk {
         nonce: Nonce,
         cookie: Cookie,
-        sent: Instant,
+        sent: Sent,
         tries: u8,
     },
     Up {
         /// 握手时的随机数。relay 回给会话主人的错误帧回显它。
         nonce: Nonce,
         last_ping: Instant,
-        awaiting: Option<(Nonce, Instant)>,
+        awaiting: Option<(Nonce, Sent)>,
         missed: u8,
     },
 }
@@ -95,11 +101,11 @@ pub(crate) struct Session {
 
 impl Session {
     /// 走 UDP 的会话。
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(uplink: Uplink) -> Self {
         Self {
             state: State::Idle,
             ping_size: Size::Large,
-            estimate: Estimate::new(),
+            estimate: Estimate::new(uplink),
             train: Train::new(),
             training: false,
             interval: PROBE_INTERVAL,
@@ -127,8 +133,9 @@ impl Session {
         &self.estimate
     }
 
-    pub(crate) fn uplink_changed(&mut self) {
-        self.estimate.uplink_changed();
+    /// 换网了：从头测。在等回答的那些由下一次 [`poll`](Self::poll) 重新发。
+    pub(crate) fn uplink_changed(&mut self, uplink: Uplink) {
+        self.estimate.uplink_changed(uplink);
     }
 
     pub(crate) const fn set_interval(&mut self, interval: Duration) {
@@ -168,14 +175,14 @@ impl Session {
     /// 以验证连通性，但暂不发送 AUTH。因为 relay 对每个节点仅保留一个会话，后完成的握手会覆盖前者，防止 TCP 抢先导致流量走 TCP。
     pub(crate) fn start(&mut self, now: Instant, hold: bool) -> Send {
         let nonce: Nonce = i3t_underlay::random_bytes();
-        self.state = State::AwaitChallenge { nonce, sent: now, tries: 1, hold };
+        self.state = State::AwaitChallenge { nonce, sent: self.estimate.stamp(now), tries: 1, hold };
         Send::Init { nonce }
     }
 
     /// 停在 cookie 那一步的握手可以继续了。返回要发的 AUTH；不在那一步时返回 `None`。
     pub(crate) fn release(&mut self, now: Instant) -> Option<Send> {
         let State::Held { nonce, cookie } = self.state else { return None };
-        self.state = State::AwaitOk { nonce, cookie, sent: now, tries: 1 };
+        self.state = State::AwaitOk { nonce, cookie, sent: self.estimate.stamp(now), tries: 1 };
         Some(Send::Auth { nonce, cookie })
     }
 
@@ -187,53 +194,50 @@ impl Session {
 
     pub(crate) fn on_challenge(&mut self, challenge: &Challenge, now: Instant) -> Step {
         let State::AwaitChallenge { nonce, sent, tries, hold } = self.state else { return Step::default() };
-        if challenge.nonce != nonce {
+        if challenge.nonce != nonce || !self.estimate.covers(sent) {
             return Step::default();
         }
         // 握手的第一个往返顺便当一个延迟样本。重发过的话分不清这是在回答哪一个 INIT，就不取样。
         if tries == 1 {
-            self.estimate.sample(now.saturating_duration_since(sent), now);
+            self.estimate.sample(sent, now);
         }
         if hold {
             self.state = State::Held { nonce, cookie: challenge.cookie };
             return Step { send: None, event: Some(Event::Held) };
         }
-        self.state = State::AwaitOk { nonce, cookie: challenge.cookie, sent: now, tries: 1 };
+        self.state = State::AwaitOk { nonce, cookie: challenge.cookie, sent: self.estimate.stamp(now), tries: 1 };
         Step { send: Some(Send::Auth { nonce, cookie: challenge.cookie }), event: None }
     }
 
     /// 这个 OK 是不是在回答本会话发出去的 AUTH。是的话外面要先验它的签名，再交给 [`on_ok`](Self::on_ok)。
     pub(crate) fn expects_ok(&self, ok: &Accepted) -> bool {
-        matches!(self.state, State::AwaitOk { nonce, .. } if nonce == ok.nonce)
+        matches!(self.state, State::AwaitOk { nonce, sent, .. } if nonce == ok.nonce && self.estimate.covers(sent))
     }
 
     /// 签名已经验过的 OK。
     pub(crate) fn on_ok(&mut self, ok: &Accepted, now: Instant) -> Step {
         let State::AwaitOk { nonce, sent, tries, .. } = self.state else { return Step::default() };
-        if nonce != ok.nonce {
+        if !self.expects_ok(ok) {
             return Step::default();
         }
         // 握手的第二个往返同样可以当延迟样本，重发过就不取。
         if tries == 1 {
-            self.estimate.sample(now.saturating_duration_since(sent), now);
+            self.estimate.sample(sent, now);
         }
-        // 两步都重发过的话还不知道延迟：不等保活间隔，马上量一次。
-        let last_ping = if self.rtt().is_some() { now } else { now.checked_sub(self.interval).unwrap_or(now) };
         self.ping_size = Size::Large;
-        self.state = State::Up { nonce, last_ping, awaiting: None, missed: 0 };
+        self.state = State::Up { nonce, last_ping: now, awaiting: None, missed: 0 };
         Step { send: None, event: Some(Event::Up { observed: ok.observed }) }
     }
 
-    /// 处理 PONG 帧。返回 relay 观察到的本节点地址；随机数或包大小不匹配时返回 `None`。
+    /// 处理 PONG 帧。返回 relay 观察到的本节点地址；随机数或包大小不匹配、或者回答的是换网之前的 PING 时返回 `None`。
     pub(crate) fn on_pong(&mut self, pong: &Pong, now: Instant) -> Option<SocketAddr> {
         let State::Up { nonce: session, last_ping, awaiting, .. } = self.state else { return None };
         match awaiting {
             Some((nonce, sent)) if pong.nonce == nonce => {
-                if pong.size != self.ping_size {
+                if pong.size != self.ping_size || !self.estimate.sample(sent, now) {
                     return None;
                 }
                 self.ping_size = self.ping_size.alternate();
-                self.estimate.sample(now.saturating_duration_since(sent), now);
                 self.state = State::Up { nonce: session, last_ping, awaiting: None, missed: 0 };
                 Some(pong.observed)
             }
@@ -261,18 +265,39 @@ impl Session {
         }
         self.checked = Some(now);
         let ping: Nonce = i3t_underlay::random_bytes();
-        self.state = State::Up { nonce, last_ping: last_ping.max(now), awaiting: Some((ping, now)), missed };
+        self.state = State::Up { nonce, last_ping: last_ping.max(now), awaiting: Some((ping, self.estimate.stamp(now))), missed };
         Step { send: Some(Send::Ping { nonce: ping, size: self.ping_size }), event: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waits(&self, now: Instant) -> Vec<Wait> {
+        let Self { state, ping_size: _, estimate, train, training: _, interval: _, checked, reliable } = self;
+        let step = if *reliable { TCP_HANDSHAKE_STEP } else { HANDSHAKE_RETRY };
+        let timeout = estimate.rtt().map_or(crate::timing::PROBE_TIMEOUT_MAX, Rtt::probe_timeout);
+        let mut waits = train.waits(timeout, now);
+        waits.extend(Wait::limit("再核对一次会话", checked.map(|at| at + NO_SESSION_CHECK_GAP), NO_SESSION_CHECK_GAP, now));
+        waits.extend(match state {
+            // 停在 cookie 那一步的，由外面决定什么时候继续或者放弃。
+            State::Idle | State::Held { .. } => None,
+            State::AwaitChallenge { sent, .. } | State::AwaitOk { sent, .. } => Some(Wait::from("中继的握手", sent.at, step)),
+            State::Up { awaiting, .. } => awaiting.map(|(_, sent)| Wait::from("中继会话的保活", sent.at, timeout)),
+        });
+        waits
     }
 
     /// 推进定时器。`urgent` 表示近期持续经该 relay 发包但一段时间内未收到任何回包。
     pub(crate) fn poll(&mut self, now: Instant, urgent: bool) -> Step {
         match self.state {
             State::Idle | State::Held { .. } => Step::default(),
+            // 握手的这一步是换网之前发的：从头握手，重发的次数也重新数。
+            State::AwaitChallenge { sent, hold, .. } if !self.estimate.covers(sent) => {
+                Step { send: Some(self.start(now, hold)), event: None }
+            }
+            State::AwaitOk { sent, .. } if !self.estimate.covers(sent) => Step { send: Some(self.start(now, false)), event: None },
             State::AwaitChallenge { nonce, sent, tries, hold } => match self.retry(sent, tries, now) {
                 Retry::Wait => Step::default(),
                 Retry::Again => {
-                    self.state = State::AwaitChallenge { nonce, sent: now, tries: tries + 1, hold };
+                    self.state = State::AwaitChallenge { nonce, sent: self.estimate.stamp(now), tries: tries + 1, hold };
                     Step { send: Some(Send::Init { nonce }), event: None }
                 }
                 Retry::GiveUp => self.fail("握手无响应"),
@@ -280,7 +305,7 @@ impl Session {
             State::AwaitOk { nonce, cookie, sent, tries } => match self.retry(sent, tries, now) {
                 Retry::Wait => Step::default(),
                 Retry::Again => {
-                    self.state = State::AwaitOk { nonce, cookie, sent: now, tries: tries + 1 };
+                    self.state = State::AwaitOk { nonce, cookie, sent: self.estimate.stamp(now), tries: tries + 1 };
                     Step { send: Some(Send::Auth { nonce, cookie }), event: None }
                 }
                 Retry::GiveUp => self.fail("握手确认阶段无响应"),
@@ -295,25 +320,29 @@ impl Session {
         urgent: bool,
         session: Nonce,
         last_ping: Instant,
-        awaiting: Option<(Nonce, Instant)>,
+        awaiting: Option<(Nonce, Sent)>,
         missed: u8,
     ) -> Step {
         let since_ping = now.saturating_duration_since(last_ping);
         let timeout = self.rtt().map_or(crate::timing::PROBE_TIMEOUT_MAX, Rtt::probe_timeout);
         let (due, missed) = match awaiting {
-            Some((_, sent)) if now.saturating_duration_since(sent) < timeout => (false, missed),
+            // 换网之前发的：等不等得到都说明不了现在的网络，连同之前连续没有回答的次数一起不算。
+            Some((_, sent)) if !self.estimate.covers(sent) => (true, 0),
+            Some((_, sent)) if sent.waited(now) < timeout => (false, missed),
             // 超时之后不等下一个保活间隔，立刻再问。它的回答要是迟到了（走 TCP 时常见：TCP 在重传），照样记下延迟。
             Some((nonce, sent)) => {
-                self.estimate.lost();
+                self.estimate.lost(sent);
                 self.train.overdue((nonce, self.ping_size), sent);
                 (true, missed + 1)
             }
+            // 这个网络里还什么都没有量到：刚换过网，或者握手两步都重发过。不等保活间隔，马上量一次。
+            None if self.estimate.last_answer().is_none() => (true, missed),
             None => (since_ping >= self.interval || (urgent && since_ping >= SILENCE), missed),
         };
         if missed >= MAX_TIMEOUTS {
             // 走在 TCP 里的：最早那个没有回答的探测等了多久就是这一次停顿至少多长，它的回答再也不会来了（见 `crate::estimate`）。
             if let Some(sent) = self.train.oldest_overdue().filter(|_| self.reliable) {
-                self.estimate.stalled(now.saturating_duration_since(sent), now);
+                self.estimate.stalled(sent, now);
             }
             return self.fail("保活连续无响应");
         }
@@ -323,13 +352,13 @@ impl Session {
             return Step { send: probe.map(|(nonce, size)| Send::Ping { nonce, size }), event: None };
         }
         let nonce: Nonce = i3t_underlay::random_bytes();
-        self.state = State::Up { nonce: session, last_ping: now, awaiting: Some((nonce, now)), missed };
+        self.state = State::Up { nonce: session, last_ping: now, awaiting: Some((nonce, self.estimate.stamp(now))), missed };
         Step { send: Some(Send::Ping { nonce, size: self.ping_size }), event: None }
     }
 
     /// 决定当前握手步骤发送后的等待与重试策略：UDP 按间隔重发直至达到上限后放弃；TCP 不重发，仅延长等待超时。
-    fn retry(&self, sent: Instant, tries: u8, now: Instant) -> Retry {
-        let waited = now.saturating_duration_since(sent);
+    fn retry(&self, sent: Sent, tries: u8, now: Instant) -> Retry {
+        let waited = sent.waited(now);
         if self.reliable {
             return if waited < TCP_HANDSHAKE_STEP { Retry::Wait } else { Retry::GiveUp };
         }
@@ -363,6 +392,7 @@ mod tests {
 
     const MS: Duration = Duration::from_millis(1);
     const COOKIE: Cookie = [7; COOKIE_LEN];
+    const HERE: Uplink = Uplink(0);
 
     fn observed() -> SocketAddr {
         "203.0.113.7:4000".parse().unwrap()
@@ -375,7 +405,7 @@ mod tests {
     /// 握手成功的会话，返回它和成功的时刻。
     fn established() -> (Session, Instant) {
         let start = Instant::now();
-        let mut session = Session::new();
+        let mut session = Session::new(HERE);
         let Send::Init { nonce } = session.start(start, false) else { panic!("握手从 INIT 开始") };
         session.on_challenge(&Challenge { nonce, cookie: COOKIE }, start + 20 * MS);
         let up = start + 40 * MS;
@@ -386,7 +416,7 @@ mod tests {
     #[test]
     fn the_handshake_goes_init_challenge_auth_ok() {
         let start = Instant::now();
-        let mut session = Session::new();
+        let mut session = Session::new(HERE);
         assert!(session.is_idle());
         let Send::Init { nonce } = session.start(start, false) else { panic!("握手从 INIT 开始") };
         assert!(!session.is_idle() && !session.is_up());
@@ -411,7 +441,7 @@ mod tests {
     #[test]
     fn each_handshake_step_is_retried_and_then_given_up() {
         let start = Instant::now();
-        let mut session = Session::new();
+        let mut session = Session::new(HERE);
         let Send::Init { nonce } = session.start(start, false) else { panic!("握手从 INIT 开始") };
         assert_eq!(session.poll(start + HANDSHAKE_RETRY - MS, false), Step::default());
         let mut now = start;
@@ -437,7 +467,7 @@ mod tests {
     #[test]
     fn a_retransmitted_init_does_not_yield_a_misleading_rtt_sample() {
         let start = Instant::now();
-        let mut session = Session::new();
+        let mut session = Session::new(HERE);
         let Send::Init { nonce } = session.start(start, false) else { panic!("握手从 INIT 开始") };
         session.poll(start + HANDSHAKE_RETRY, false);
         // 这个 CHALLENGE 可能是回答第一个 INIT 的，也可能是第二个的，算不出往返时间。
@@ -456,9 +486,51 @@ mod tests {
     }
 
     #[test]
+    fn a_handshake_begun_in_another_network_starts_over() {
+        let start = Instant::now();
+        let mut session = Session::new(HERE);
+        let Send::Init { nonce: old } = session.start(start, false) else { panic!("握手从 INIT 开始") };
+        session.uplink_changed(Uplink(1));
+        let challenge = |nonce| Challenge { nonce, cookie: COOKIE };
+        assert_eq!(session.on_challenge(&challenge(old), start + 20 * MS), Step::default(), "它回答的是换网之前的 INIT");
+        let Some(Send::Init { nonce }) = session.poll(start + 50 * MS, false).send else { panic!("应该马上重新握手") };
+        assert_ne!(nonce, old);
+
+        // 停在第二步时换网也一样：OK 里的地址是以前那个网络的，不能当成现在的。
+        assert!(session.on_challenge(&challenge(nonce), start + 70 * MS).send.is_some());
+        session.uplink_changed(Uplink(2));
+        assert!(!session.expects_ok(&ok(nonce)));
+        assert_eq!(session.on_ok(&ok(nonce), start + 90 * MS), Step::default());
+        let Some(Send::Init { nonce }) = session.poll(start + 100 * MS, false).send else { panic!("应该马上重新握手") };
+        assert!(session.on_challenge(&challenge(nonce), start + 130 * MS).send.is_some());
+        assert!(session.on_ok(&ok(nonce), start + 160 * MS).event.is_some());
+        assert_eq!(session.quality(start + 160 * MS).map(|quality| quality.rtt), Some(30 * MS), "只有新网络里的两个往返");
+    }
+
+    #[test]
+    fn a_ping_sent_in_another_network_is_asked_again_at_once_and_its_answer_tells_nothing() {
+        let (mut session, up) = established();
+        let timeout = session.rtt().unwrap().probe_timeout();
+        let at = up + PROBE_INTERVAL;
+        session.poll(at, false);
+        let Some(Send::Ping { nonce: old, size }) = session.poll(at + timeout, false).send else { panic!("该重发保活了") };
+        assert!(session.in_doubt());
+
+        session.uplink_changed(Uplink(1));
+        let moved = at + timeout + 10 * MS;
+        assert_eq!(session.on_pong(&Pong { size, nonce: old, observed: observed() }, moved), None, "里面的地址也是以前的");
+        assert_eq!(session.quality(moved), None);
+        let Some(Send::Ping { nonce, size }) = session.poll(moved, false).send else { panic!("应该马上在新网络里问一次") };
+        assert!(session.is_up() && !session.in_doubt(), "以前没有等到的回答说明不了现在的网络");
+        assert_eq!(session.poll(moved + 10 * MS, false), Step::default(), "只问一次");
+        assert_eq!(session.on_pong(&Pong { size, nonce, observed: observed() }, moved + 60 * MS), Some(observed()));
+        assert_eq!(session.quality(moved + 60 * MS).map(|quality| quality.rtt), Some(60 * MS));
+    }
+
+    #[test]
     fn a_held_handshake_stops_at_the_cookie_until_released() {
         let start = Instant::now();
-        let mut session = Session::new();
+        let mut session = Session::new(HERE);
         let Send::Init { nonce } = session.start(start, true) else { panic!("握手从 INIT 开始") };
         let step = session.on_challenge(&Challenge { nonce, cookie: COOKIE }, start + 20 * MS);
         assert_eq!(step, Step { send: None, event: Some(Event::Held) });
@@ -616,7 +688,8 @@ mod tests {
         };
         session.on_pong(&Pong { size, nonce, observed: observed() }, up + PROBE_INTERVAL + timeout + 5 * MS);
         for _ in 0..7 {
-            session.estimate.sample(20 * MS, up + PROBE_INTERVAL + timeout + 5 * MS);
+            let answered = up + PROBE_INTERVAL + timeout + 5 * MS;
+            session.estimate.sample(session.estimate.stamp(answered - 20 * MS), answered);
         }
         let quality = session.quality(up + PROBE_INTERVAL + timeout + 6 * MS).unwrap();
         assert_eq!((quality.lost, quality.probes), (1, 11));
@@ -657,7 +730,7 @@ mod tests {
     #[test]
     fn a_tcp_session_dropped_for_silence_counts_how_long_it_stalled_in_its_delay() {
         let start = Instant::now();
-        let mut session = Session::over_tcp(Estimate::new());
+        let mut session = Session::over_tcp(Estimate::new(HERE));
         let Send::Init { nonce } = session.start(start, false) else { panic!("握手从 INIT 开始") };
         session.on_challenge(&Challenge { nonce, cookie: COOKIE }, start + 250 * MS);
         let up = start + 500 * MS;

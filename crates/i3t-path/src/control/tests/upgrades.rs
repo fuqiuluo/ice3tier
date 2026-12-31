@@ -96,7 +96,9 @@ async fn a_cheaper_relay_must_forward_probes_before_taking_traffic() {
         for window in 1..=24 {
             let now = start + window * EVAL_WINDOW;
             harness.control.update_routes(now, true);
-            answer(&mut harness, &probes_sent(&local)[0], now + 150 * MS);
+            for ping in probes_sent(&local) {
+                answer(&mut harness, &ping, now + 150 * MS);
+            }
             let sent = now + PATH_PROBE_APART;
             harness.control.update_routes(sent, false);
             let forwarded = answer_first_hop(&mut harness, &remote, sent).await;
@@ -280,10 +282,11 @@ async fn a_readded_relay_has_to_win_three_windows_on_the_new_session() {
         let mut peer = ctrl.peers.remove(&id).unwrap();
         let entries = ctrl.entries(now);
         let view = ctrl.view(&entries, now);
-        peer.paths.candidates = view.candidates(id, &peer);
-        let new = peer.paths.candidates.iter_mut().find(|c| Some(c.path) == via_remote.path()).unwrap();
-        new.quality = PathQuality::measured(now, true);
-        view.select(id, &mut peer, true);
+        let key = view.identity(id, &peer, via_remote.path().unwrap()).unwrap();
+        for size in [probe::Size::Large, probe::Size::Small] {
+            peer.ledger.answered(key, size, crate::estimate::ReturnPath::Relayed, sent, now);
+        }
+        view.decide(id, &mut peer, true);
         assert_eq!(peer.selector.current(), if window < 5 { via_local.path() } else { via_remote.path() }, "第 {window} 窗");
         ctrl.peers.insert(id, peer);
     }
@@ -355,7 +358,7 @@ async fn replacing_a_remote_session_drops_pending_probes_and_their_backoff() {
 
         let change = if expired { sent + crate::timing::PROBE_TIMEOUT_MAX } else { sent + 150 * MS };
         harness.control.update_routes(change, false);
-        assert_eq!(harness.control.peers[&id].ledger.cooling(tested, change), expired);
+        assert_eq!(harness.control.peers[&id].ledger.blocked(tested, change), expired);
         let restored = Arc::clone(&harness.control.netmap);
         let mut removed = (*restored).clone();
         removed.relays.clear();
@@ -375,7 +378,7 @@ async fn replacing_a_remote_session_drops_pending_probes_and_their_backoff() {
         while now <= window + EVAL_WINDOW {
             harness.control.update_routes(now, now == window || now == window + EVAL_WINDOW);
             let peer = &harness.control.peers[&id];
-            assert!(!harness.control.view(&[], now).cooling(id, peer, new.path().unwrap()));
+            assert!(!harness.control.view(&[], now).blocked(id, peer, new.path().unwrap()));
             if peer.verifier.ordinary().is_some_and(|key| Some(key.path) == new.path()) && peer.pacer.last(Stream::Standby) == Some(now) {
                 break;
             }

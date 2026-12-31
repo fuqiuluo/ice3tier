@@ -4,7 +4,7 @@ use crate::timing::ESTIMATE_TTL;
 
 #[tokio::test]
 async fn local_relay_pricing_status_and_sample_time_agree_when_the_report_disagrees() {
-    let (mut harness, _) = own_relay_harness();
+    let (mut harness, relay) = own_relay_harness();
     let mut map = (*harness.control.netmap).clone();
     let id = node(2);
     let path = PathId::Relays(RelayPath::new(&[node(ME)]).unwrap());
@@ -23,11 +23,10 @@ async fn local_relay_pricing_status_and_sample_time_agree_when_the_report_disagr
     harness.control.update_routes(start, true);
     check(&harness, start, 150, HopSource::Reported, None);
 
-    let session = harness.control.view(&[], start).local_key(id, &harness.control.peers[&id]).unwrap();
-    let sampler = &mut harness.control.peers.get_mut(&id).unwrap().local;
-    let nonce = sampler.poll(session, start, true).nonce.unwrap();
-    let size = sampler.size();
-    let pong = harness.signed_pong(id, nonce, addr("0.0.0.0:0"), size);
+    // 刚选上的路马上验证，本机会话的采样用的是同一份探测。
+    let pings = probes_sent(&relay);
+    let [ping] = pings.as_slice() else { panic!("应当恰好发出一个探测，实际 {} 个", pings.len()) };
+    let pong = harness.signed_pong(id, ping.nonce, addr("0.0.0.0:0"), ping.size);
     let answered = start + 400 * MS;
     harness.control.on_path_pong(id, &pong, answered);
     harness.control.update_routes(answered, true);

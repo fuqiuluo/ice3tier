@@ -33,6 +33,32 @@ impl Rtt {
 pub(crate) const PROBE_TIMEOUT_MIN: Duration = Duration::from_millis(300);
 pub(crate) const PROBE_TIMEOUT_MAX: Duration = Duration::from_millis(1500);
 
+/// 一个状态机此刻在等的一件事：最迟什么时候结束，一开始最多等多久。
+///
+/// 除了一开始的样子，每个状态都要有到时候一定能离开的办法。有定时器的状态机各自列出在等的事，模拟器每推进一步核对一遍：
+/// 到点的都已经结束了，没到点的也不会等得比说好的更久（见 `control::tests::world`）。列的时候把字段全部写出来，
+/// 以后加了新的状态，不说明它怎么结束就编译不过。
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Wait {
+    pub(crate) what: &'static str,
+    pub(crate) until: std::time::Instant,
+    pub(crate) longest: Duration,
+}
+
+#[cfg(test)]
+impl Wait {
+    /// 从 `since` 起最多等 `longest`。
+    pub(crate) fn from(what: &'static str, since: std::time::Instant, longest: Duration) -> Self {
+        Self { what, until: since + longest, longest }
+    }
+
+    /// 到 `until` 为止的限制。过了以后自然失效，不用谁来结束它，所以只列还没有过的。
+    pub(crate) fn limit(what: &'static str, until: Option<std::time::Instant>, longest: Duration, now: std::time::Instant) -> Option<Self> {
+        until.filter(|&until| now < until).map(|until| Self { what, until, longest })
+    }
+}
+
 /// 控制任务多久把所有的定时器过一遍。各种超时的精度就是这么多。
 pub(crate) const TICK: Duration = Duration::from_millis(50);
 
@@ -137,6 +163,8 @@ pub(crate) const SWITCH_WINDOWS: u8 = 3;
 pub(crate) const MIN_DWELL: Duration = Duration::from_secs(30);
 /// 两条路来回换的时候停留期每次加倍，最长到这么久。
 pub(crate) const MAX_DWELL: Duration = Duration::from_secs(480);
+/// 因为丢包离开直连之后，这么久都没有一次成对复测测成，就不再等它，改看平时的丢包统计。比复测最长的退避和排队都长。
+pub(crate) const RECHECK_LIMIT: Duration = Duration::from_secs(300);
 /// 到一个 relay 的会话断了重连之后要保持这么久，流量才会再换到经它的路上（原来的路断了的时候除外）。
 pub(crate) const SETTLE: Duration = MIN_DWELL;
 /// relay 多久把骨干矩阵发给它的会话一次。状态变了的时候不等这个间隔。

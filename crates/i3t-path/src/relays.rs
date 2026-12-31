@@ -54,6 +54,9 @@ use crate::SessionLeg;
 use crate::attach::{Event, Send, Session, Step};
 use crate::backbone::Gate;
 use crate::estimate::{Estimate, Quality};
+use crate::identity::{Sent, Uplink};
+#[cfg(test)]
+use crate::timing::Wait;
 use crate::timing::{
     BACKBONE_RETRY_MAX, DIAL_DEFER, ESTIMATE_TTL, KNOCK_GAP, OFFER_RETRY, ONE_SIDED_GRACE, PROBE_INTERVAL, RELAY_RETRY_MAX, RELAY_SURVEY,
     RETURN_PROBATION, Rtt, SETTLE, UDP_HEAD_START, UDP_RETRY, backbone_udp_retry, udp_evidence_ttl,
@@ -168,6 +171,8 @@ pub(crate) struct RelayLink {
     /// 上一个 TCP 会话保留的链路测量值。断线重连仍属于同一链路，新会话继续沿用：
     /// 否则频繁中断的链路每次重连后都显得质量良好，会导致延迟优先选路反复切回。
     tcp_measured: Estimate,
+    /// 本节点现在在哪个上联网络里，用来认出换网之前发的 `survey`。
+    uplink: Uplink,
     /// 最近一次因 UDP 握手未完成而回退至 TCP 建立会话。此类会话断开重连时直接尝试 TCP，不再预留 1 秒 UDP 先行窗口，
     /// 避免重复无效等待；连上后仍定期尝试切回 UDP。
     fell_back: bool,
@@ -182,7 +187,7 @@ pub(crate) struct RelayLink {
     /// relay 看到的本节点 UDP 地址。
     observed: Option<(SocketAddr, Instant)>,
     /// 不保持会话的 relay 靠一个 INIT / CHALLENGE 的往返测延迟：relay 那边不留任何状态。
-    survey: Option<(Nonce, Instant)>,
+    survey: Option<(Nonce, Sent)>,
     surveyed: Option<(Duration, Instant)>,
     next_survey: Instant,
     /// 会话保活的间隔，见 [`set_probe_interval`](Self::set_probe_interval)。
@@ -217,7 +222,7 @@ pub(crate) struct RelayLink {
 }
 
 impl RelayLink {
-    pub(crate) fn new(relay: &Relay, now: Instant) -> Self {
+    pub(crate) fn new(relay: &Relay, uplink: Uplink, now: Instant) -> Self {
         Self {
             id: relay.id,
             key: relay.key,
@@ -226,7 +231,7 @@ impl RelayLink {
             own: Vec::new(),
             wanted: false,
             wanted_since: None,
-            udp: Session::new(),
+            udp: Session::new(uplink),
             udp_target: None,
             udp_conn: None,
             udp_shunned: Vec::new(),
@@ -234,7 +239,8 @@ impl RelayLink {
             tcp: None,
             tcp_good: None,
             tcp_bad: None,
-            tcp_measured: Estimate::new(),
+            tcp_measured: Estimate::new(uplink),
+            uplink,
             fell_back: false,
             steadiness: Steadiness::Unbroken,
             attempt: None,
@@ -503,18 +509,25 @@ impl RelayLink {
         self.sightings[usize::from(over_tcp)] = Some(ip);
     }
 
-    /// 本节点换网了：这段链路从头测。会话照旧，断没断由它自己的保活判断。
-    pub(crate) fn uplink_changed(&mut self) {
-        self.udp.uplink_changed();
-        if let Some(tcp) = &mut self.tcp {
-            tcp.session.uplink_changed();
+    /// 本节点换网了：这段链路从头测，没有会话的也马上重新询问。会话照旧，断没断由它自己的保活判断。
+    pub(crate) fn uplink_changed(&mut self, uplink: Uplink, now: Instant) {
+        self.uplink = uplink;
+        self.udp.uplink_changed(uplink);
+        if !self.udp.is_up() {
+            // 握手会从 INIT 重来，发给每个地址：以前回答过的那个在新网络里不一定还到得了。
+            self.set_target(None);
         }
-        self.tcp_measured.uplink_changed();
+        if let Some(tcp) = &mut self.tcp {
+            tcp.session.uplink_changed(uplink);
+        }
+        self.tcp_measured.uplink_changed(uplink);
+        self.surveyed = None;
+        self.next_survey = now;
     }
 
     /// 未保持会话时每分钟一次的 UDP 探测本次未收到响应（UDP 不可达，TCP 尚未尝试）。
     pub(crate) fn survey_silent(&self, now: Instant) -> bool {
-        !self.wanted && self.survey.is_some_and(|(_, sent)| now.saturating_duration_since(sent) >= SURVEY_SILENCE)
+        !self.wanted && self.survey.is_some_and(|(_, sent)| sent.uplink == self.uplink && sent.waited(now) >= SURVEY_SILENCE)
     }
 
     /// 推进定时器。`urgent` 表示当前有数据包经该 relay 发出，但已有一段时间未收到其任何响应。
@@ -1020,10 +1033,12 @@ impl RelayLink {
     pub(crate) fn on_udp_frame(&mut self, from: SocketAddr, frame: &Frame, now: Instant, who: Identity<'_>, wire: &mut dyn Wire) {
         match frame {
             Frame::Challenge(challenge) => {
-                if let Some((_, sent)) = self.survey.take_if(|(nonce, _)| *nonce == challenge.nonce) {
-                    self.surveyed = Some((now.saturating_duration_since(sent), now));
-                    self.tried = Some((TryOutcome::Udp, now));
-                    self.next_survey = now + RELAY_SURVEY;
+                if self.survey.is_some_and(|(nonce, _)| nonce == challenge.nonce) {
+                    if let Some((_, sent)) = self.survey.take().filter(|(_, sent)| sent.uplink == self.uplink) {
+                        self.surveyed = Some((sent.waited(now), now));
+                        self.tried = Some((TryOutcome::Udp, now));
+                        self.next_survey = now + RELAY_SURVEY;
+                    }
                 } else if self.udp_target.is_none_or(|target| target == from) && self.udp_candidates().contains(&from) {
                     let step = self.udp.on_challenge(challenge, now);
                     if matches!(step.send, Some(Send::Auth { .. })) {
@@ -1155,6 +1170,15 @@ impl RelayLink {
         genuine
     }
 
+    /// 到这个 relay 的会话在等的事，和下一次询问延迟。
+    #[cfg(test)]
+    pub(crate) fn waits(&self, now: Instant) -> Vec<Wait> {
+        let mut waits = self.udp.waits(now);
+        waits.extend(self.tcp.iter().flat_map(|leg| leg.session.waits(now)));
+        waits.extend(Wait::limit("下一次询问中继的延迟", Some(self.next_survey), RELAY_SURVEY, now));
+        waits
+    }
+
     fn survey(&mut self, now: Instant, who: Identity<'_>, wire: &mut dyn Wire) {
         if now < self.next_survey {
             return;
@@ -1166,7 +1190,7 @@ impl RelayLink {
         // 未收到响应时较快重试以尽早确认可达性；收到响应后则按完整周期继续探测。
         self.next_survey = now + RELAY_SURVEY / 6;
         let nonce: Nonce = i3t_underlay::random_bytes();
-        self.survey = Some((nonce, now));
+        self.survey = Some((nonce, Sent { at: now, uplink: self.uplink }));
         // 向所有候选地址并发发送探测，以最先返回的结果作为延迟样本。
         let init = Init { node: who.me, nonce }.to_bytes();
         for to in candidates {
@@ -1323,6 +1347,7 @@ mod tests {
 
     const ME: u32 = 1;
     const RELAY: u32 = 9;
+    const HERE: Uplink = Uplink(0);
 
     impl Setup {
         fn new(udp: &[&str], tcp: &[&str]) -> Self {
@@ -1342,7 +1367,7 @@ mod tests {
             let start = Instant::now();
             let mut setup = Self {
                 me: node(me),
-                link: RelayLink::new(&relay, start),
+                link: RelayLink::new(&relay, HERE, start),
                 wire: Recorder::default(),
                 node_key: NodeKey::generate().unwrap(),
                 relay_key,
@@ -1994,6 +2019,27 @@ mod tests {
         // 没有回答的话十秒之后就再问。
         setup.link.poll(setup.start + 35 * MS + RELAY_SURVEY + RELAY_SURVEY / 6, who, false, true, None, &mut setup.wire);
         assert_eq!(setup.wire.udp.len(), 3);
+    }
+
+    #[test]
+    fn a_survey_sent_in_another_network_is_asked_again_and_its_answer_tells_nothing() {
+        let mut setup = Setup::new(&["198.51.100.9:20330"], &[]);
+        setup.link.set_wanted(false, setup.start, &mut setup.wire);
+        let who_key = NodeKey::generate().unwrap();
+        let who = Identity { me: node(ME), key: &who_key };
+        setup.link.poll(setup.start, who, false, true, None, &mut setup.wire);
+        let Frame::Init(old) = setup.last_udp() else { panic!("测延迟用的是 INIT") };
+
+        // 换网之后、下一次推进之前，以前那个网络里的询问得到了回答。
+        setup.link.uplink_changed(Uplink(1), setup.start + 10 * MS);
+        setup.udp_frame(Frame::Challenge(Challenge { nonce: old.nonce, cookie: [0; 16] }), 35 * MS);
+        assert_eq!(setup.link.estimate(setup.start + 35 * MS), None, "说的是以前的网络");
+
+        setup.link.poll(setup.start + 50 * MS, who, false, true, None, &mut setup.wire);
+        let Frame::Init(new) = setup.last_udp() else { panic!("测延迟用的是 INIT") };
+        assert_ne!(new.nonce, old.nonce, "不等间隔，马上重新问");
+        setup.udp_frame(Frame::Challenge(Challenge { nonce: new.nonce, cookie: [0; 16] }), 80 * MS);
+        assert_eq!(setup.link.estimate(setup.start + 80 * MS), Some(30 * MS));
     }
 
     #[test]

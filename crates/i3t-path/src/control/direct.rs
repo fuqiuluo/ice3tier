@@ -9,6 +9,7 @@ use i3t_proto::probe::{RoundFrame, RoundStep};
 use i3t_proto::{NodeId, PublicKey, probe};
 use i3t_underlay::lan::Sighting;
 
+use super::ledger::Check;
 use super::verify::signed;
 use super::{Control, PATH_PING_MIN_GAP, direct_policy, observed_is_mine};
 use crate::direct::{Action, Change};
@@ -156,7 +157,7 @@ impl Control {
                 .paths
                 .candidates
                 .iter()
-                .find(|c| c.settled && !view.overloaded(c.path) && !view.cooling(id, peer, c.path) && view.alive(id, peer, c.path))
+                .find(|c| c.settled && !view.overloaded(c.path) && !view.blocked(id, peer, c.path) && view.alive(id, peer, c.path))
             && let Some((_, hop)) = view.resolve(id, peer, candidate.path)
             && crate::table::send_frame_via(&self.shared, id, &hop, frame)
         {
@@ -280,7 +281,7 @@ impl Control {
                     if let Some(loss) = loss {
                         peer.ledger.report_loss(round.relay, loss);
                     }
-                    peer.verifier.finish(&mut peer.ledger, outcome, false, now);
+                    peer.verifier.finish(Check::Paired, &mut peer.ledger, outcome, false, now);
                 }
                 None
             }

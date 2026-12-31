@@ -139,7 +139,8 @@ async fn persistent_failure_of_the_only_relay_does_not_rebuild_candidates_every_
                     silent = true;
                 }
             }
-            if matches!(window, 2 | 5 | 6) {
+            // 每三个探测没有回答就暂停一次，在第 3、6 窗；其余的窗口里没有新的变化。
+            if matches!(window, 2 | 4 | 5) {
                 assert_eq!(harness.control.peers[&id].paths.generation(), before + 1, "{mode:?} 第 {window} 窗只需枚举一次");
             }
         }
