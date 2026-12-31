@@ -103,6 +103,11 @@ def auto_faster_relay(lab: Lab, work: Path, t: Checks) -> None:
         with output.open("rb") as data:
             intact = all(chunk == b"x" * len(chunk) for chunk in iter(lambda: data.read(1 << 20), b""))
         t.check("两次切换期间下载不断，字节数和内容均正确", ok and output.stat().st_size == size and intact, detail)
+    except TimeoutError:
+        # 没等到换路时，只有节点自己的日志说得清它看到了什么、在等什么。
+        for node in (a, d):
+            print(f"{node.name} 的日志：\n{tail(node.read_log(), 200)}", flush=True)
+        raise
     finally:
         if download.poll() is None:
             download.kill()
@@ -136,14 +141,15 @@ def auto_directional_loss(lab: Lab, work: Path, t: Checks) -> None:
     wait_until(lambda: all(current_route(x, y).startswith("直连 ") for x, y in [(a, d), (d, a)]), timeout=15, what="双向直连")
     before = len(route_changes(d, a)), len(route_changes(a, d))
     # 只影响 d → a 的 UDP 直连。每七个普通 PING 丢一个以触发复测，保活重试仍能收到回答。
-    # QPING 的序号位于 UDP 头之后的第 17 字节（从 0 数）。固定丢九个样本，跨六组，保留查询和应答。
+    # 成对复测的请求里，UDP 头之后第 17 字节（从 0 数）是步骤，1 是样本；第 18 字节是序号，经中继的那份最高位是 1。
+    # 固定丢九个直连样本，跨六组，保留开始和查询。
     # 在接收侧模拟线路丢包。发送侧 OUTPUT 丢弃会返回 EPERM，那是已知的本地拒发，整轮必须作废。
     a.host.run("nft", "-f", "-", input=f"""
 table ip quality {{
     chain input {{
         type filter hook input priority 0; policy accept;
         ip saddr {d.host.ip} udp dport 20330 @th,64,8 0x08 numgen inc mod 7 0 drop
-        ip saddr {d.host.ip} udp dport 20330 @th,64,8 0x12 @th,200,8 {{ 0, 4, 11, 15, 20, 27, 30, 43, 59 }} drop
+        ip saddr {d.host.ip} udp dport 20330 @th,64,8 0x12 @th,200,8 0x01 @th,208,8 {{ 0, 4, 11, 15, 20, 27, 30, 43, 59 }} drop
     }}
 }}
 """)
