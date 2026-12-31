@@ -2124,6 +2124,7 @@ diagnosis-reason-peer_relay = 相手の接続先の中継を経由
 diagnosis-reason-no_shared_relay = 両ノードが共通で使える中継がないため、コストが最も低い中継の連なりを経由
 diagnosis-reason-lowest_cost = 候補の中でコストが最も低い
 diagnosis-reason-within_margin = よりコストの低い経路はあるが、切り替えるほどの差がないため現在の経路を維持
+diagnosis-reason-pending_verification = セッションの安定とエンドツーエンドの確認を待機中
 diagnosis-reason-no_path = 使用できる経路なし
 diagnosis-cheaperLine = より低コスト：{ $route }、{ $cost }
 diagnosis-latencyNone = 診断後に各経路の遅延、ジッター、パケットロスを表示します

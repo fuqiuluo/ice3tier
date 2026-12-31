@@ -22,12 +22,16 @@ impl Budget {
         self.take_spare(now, 0)
     }
 
-    /// 留下已经在途的复测下一次要用的令牌，防止大量普通探测持续抢空额度。
-    pub(crate) fn take_spare(&mut self, now: Instant, reserve: usize) -> bool {
+    /// 刷新令牌数，判断扣除预约额度后是否还有余量。排队的请求据此跳过无效的路径评估。
+    pub(crate) fn has_spare(&mut self, now: Instant, reserve: usize) -> bool {
         let elapsed = now.saturating_duration_since(self.refilled).as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
         self.refilled = now;
-        if self.tokens < 1.0 + reserve as f64 {
+        self.tokens >= 1.0 + reserve as f64
+    }
+
+    pub(crate) fn take_spare(&mut self, now: Instant, reserve: usize) -> bool {
+        if !self.has_spare(now, reserve) {
             return false;
         }
         self.tokens -= 1.0;

@@ -504,8 +504,7 @@ pub struct Choice {
     /// 这条路的代价，微秒；没有测量值时是 `null`。
     #[serde(default)]
     pub cost_us: Option<u64>,
-    /// `reason` 是 [`ChoiceCode::WithinMargin`] 时：比选的这条（现在的路）便宜、却没有便宜到要换的那条候选。别的时候，
-    /// 和不报它的旧节点，是 `null`。
+    /// 因差距不足或尚待验证而保留当前路径时，列出更便宜的候选。旧节点可省略。
     #[serde(default)]
     pub cheaper: Option<CheaperPath>,
 }
@@ -538,6 +537,8 @@ pub enum ChoiceCode {
     LowestCost,
     /// 延迟优先：留在现在的路上。有更便宜的候选（`cheaper`），但没有便宜到选路器换路要的差距（`max(5ms, 10%)`）。
     WithinMargin,
+    /// 会话尚未稳定或缺少新鲜的端到端测量。
+    PendingVerification,
     /// 自动选路发现明显更快的中继。
     AutoFaster,
     /// 直连持续丢包，中继更可靠。

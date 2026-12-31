@@ -514,7 +514,7 @@ pub struct ModeChoice {
     pub reason: ChoiceReason,
     /// 这条路的代价，毫秒；候选里没有它（没有测量值）时是 `None`。
     pub cost_ms: Option<f64>,
-    /// [`ChoiceReason::WithinMargin`] 时：比选的这条（现在的路）便宜、却没有便宜到要换的那条候选。别的时候是 `None`。
+    /// 因差距不足或尚待验证而保留当前路径时，列出更便宜的候选。
     pub cheaper: Option<CheaperPath>,
 }
 
@@ -560,6 +560,8 @@ pub enum ChoiceReason {
     LowestCost,
     /// 延迟优先：留在现在的路上。有更便宜的候选，但没有便宜到选路器换路要的差距（`max(5ms, 10%)`）。
     WithinMargin,
+    /// 会话尚未稳定或缺少新鲜的端到端测量。
+    PendingVerification,
     /// 没有能走的路。
     NoPath,
 }

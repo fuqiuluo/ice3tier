@@ -23,7 +23,7 @@ async fn local_relay_pricing_status_and_sample_time_agree_when_the_report_disagr
     harness.control.update_routes(start, true);
     check(&harness, start, 150, HopSource::Reported, None);
 
-    let sampler = &mut harness.control.peers.get_mut(&id).unwrap().local_leg;
+    let sampler = &mut harness.control.peers.get_mut(&id).unwrap().paths.local;
     let nonce = sampler.poll(start, true, PROBE_INTERVAL).unwrap();
     let size = sampler.size();
     let pong = harness.signed_pong(id, nonce, addr("0.0.0.0:0"), size);

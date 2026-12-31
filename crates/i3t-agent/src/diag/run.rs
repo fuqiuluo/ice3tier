@@ -370,6 +370,7 @@ fn decision(decision: &RouteDecision) -> Decision {
             ChoiceReason::NoSharedRelay => ChoiceCode::NoSharedRelay,
             ChoiceReason::LowestCost => ChoiceCode::LowestCost,
             ChoiceReason::WithinMargin => ChoiceCode::WithinMargin,
+            ChoiceReason::PendingVerification => ChoiceCode::PendingVerification,
             ChoiceReason::AutoFaster => ChoiceCode::AutoFaster,
             ChoiceReason::AutoReliable => ChoiceCode::AutoReliable,
             ChoiceReason::AutoReturn => ChoiceCode::AutoReturn,

@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use i3t_proto::probe::Size;
 use i3t_proto::session::Nonce;
 
-use crate::SessionLeg;
+use crate::RelaySessionId;
 use crate::cost::Segment;
 use crate::timing::{ESTIMATE_TTL, EVAL_WINDOW, PROBE_TIMEOUT_MAX, Rtt, TRAIN_INTERVAL, TRAIN_PROBES};
 
@@ -317,7 +317,7 @@ pub(crate) struct Sampler {
     /// 超时了、还在等迟到的回答的那些，借 [`Train`] 的记账。
     late: Train,
     sent: Option<Instant>,
-    leg: Option<SessionLeg>,
+    session: Option<RelaySessionId>,
     via: Option<ReturnPath>,
     pair: ProbePair,
 }
@@ -334,21 +334,24 @@ impl Sampler {
             pending: None,
             late: Train::new(),
             sent: None,
-            leg: None,
+            session: None,
             via: None,
             pair: ProbePair { previous: None, latest: None },
         }
     }
 
     /// 会话断开或此前的直连回程已失效，旧路径的延迟、应答和在途探测都不能再用。换路不绕开限频。
-    pub(crate) fn bind(&mut self, leg: Option<SessionLeg>, active: Option<SocketAddr>) {
-        if leg != self.leg || matches!(self.via, Some(ReturnPath::Direct(addr)) if Some(addr) != active) {
-            *self = Self { leg, sent: self.sent, ..Self::new() };
+    /// 返回会话本身是否变更。单独的回程变化只影响本采样器。
+    pub(crate) fn bind(&mut self, session: Option<RelaySessionId>, active: Option<SocketAddr>) -> bool {
+        let changed = session != self.session;
+        if changed || matches!(self.via, Some(ReturnPath::Direct(addr)) if Some(addr) != active) {
+            *self = Self { session, sent: self.sent, ..Self::new() };
         }
+        changed
     }
 
-    pub(crate) const fn session(&self) -> Option<SessionLeg> {
-        self.leg
+    pub(crate) const fn session(&self) -> Option<RelaySessionId> {
+        self.session
     }
 
     fn timeout(&self) -> Duration {
@@ -393,6 +396,16 @@ impl Sampler {
     /// 在等这个随机数的哪种回答（包括迟到的）。
     pub(crate) fn expected_size(&self, nonce: &Nonce) -> Option<Size> {
         if self.pending.is_some_and(|(pending, _)| pending == *nonce) { Some(self.size) } else { self.late.expected_size(nonce) }
+    }
+
+    /// 签名应答已确认在用路径仍能转发。回程未验证或采样超时时不补比价证据，
+    /// 但下次保活仍须交替大小，避免只用小包判断转发能力。
+    pub(crate) fn forwarded(&mut self, nonce: &Nonce, next: Size) {
+        if self.pending.is_some_and(|(sent, _)| sent == *nonce) {
+            self.pending = None;
+            self.pair = ProbePair::default();
+        }
+        self.size = next;
     }
 
     /// 一个回答到了。是在回答本 sampler 发的探测时记一个样本，返回 `true`。
@@ -704,10 +717,11 @@ mod tests {
 
     #[test]
     fn sampler_confirms_both_sizes_only_on_one_session_and_return_path() {
+        let session = |generation| Some(RelaySessionId { leg: crate::SessionLeg::Accepted(7), generation });
         let start = Instant::now();
         let mut sampler = Sampler::new();
         let addr = "203.0.113.9:20330".parse().unwrap();
-        sampler.bind(Some(SessionLeg::Accepted(7)), Some(addr));
+        assert!(sampler.bind(session(1), Some(addr)));
         let direct = ReturnPath::Direct(addr);
         for (i, via, rtt) in [(0, ReturnPath::Relayed, 100 * MS), (1, direct, 200 * MS), (2, direct, 100 * MS)] {
             let sent = start + EVAL_WINDOW * i;
@@ -721,15 +735,15 @@ mod tests {
         }
         let latest = start + 2 * EVAL_WINDOW + 100 * MS;
         assert_eq!(sampler.confirmed(latest, 175.0), None, "平均值达标但前一次应答超出上限");
-        sampler.bind(Some(SessionLeg::Accepted(7)), Some(addr));
+        assert!(!sampler.bind(session(1), Some(addr)));
         let expires = start + 3 * EVAL_WINDOW + 200 * MS;
         assert_eq!(sampler.confirmed(expires, 200.0), Some(latest));
         assert_eq!(sampler.confirmed(expires + MS, 200.0), None);
-        sampler.bind(Some(SessionLeg::Accepted(7)), None);
+        assert!(!sampler.bind(session(1), None));
         assert_eq!(sampler.confirmed(latest, 200.0), None);
         assert_eq!(sampler.measured().last_answer(), None);
         let nonce = sampler.poll(expires, true, EVAL_WINDOW).unwrap();
-        sampler.bind(Some(SessionLeg::Accepted(8)), None);
+        assert!(sampler.bind(session(2), None));
         assert!(!sampler.on_reply(&nonce, ReturnPath::Relayed, expires + MS), "旧会话上的探测已作废");
     }
 

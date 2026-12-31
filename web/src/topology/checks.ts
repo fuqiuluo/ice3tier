@@ -180,7 +180,10 @@ function chosenForQuality(leg: PathLeg, test: TestView): boolean {
     (route) => route?.via === 'relay' && route.relays.join('.') === current.relays.join('.'),
   )
   return (
-    same && ['auto_faster', 'auto_reliable', 'auto_overload', 'lowest_cost', 'within_margin'].includes(choice.reason)
+    same &&
+    ['auto_faster', 'auto_reliable', 'auto_overload', 'lowest_cost', 'within_margin', 'pending_verification'].includes(
+      choice.reason,
+    )
   )
 }
 

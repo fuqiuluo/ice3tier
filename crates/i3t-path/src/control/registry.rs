@@ -1,0 +1,99 @@
+//! 对端的转发身份和候选快照。先同步直连地址与本机中继会话，撤销绑定到旧身份的证据，
+//! 再向调度器登记仍有效的任务。候选只在评估窗口、绑定变更或故障时重新枚举。
+
+use std::net::SocketAddr;
+use std::time::Instant;
+
+use i3t_model::netmap::RoutingMode;
+use i3t_proto::NodeId;
+
+use super::PeerState;
+use super::route::{RouteKey, Via, View, relay_in_use};
+use crate::estimate::Sampler;
+use crate::routing::{Candidate, PathId};
+
+#[derive(Debug)]
+pub(super) struct Registry {
+    /// 收包表根据所有对端认领的地址和正在使用的地址确定归属。
+    pub(super) sources: Vec<SocketAddr>,
+    pub(super) active: Option<SocketAddr>,
+    pub(super) local: Sampler,
+    pub(super) candidates: Vec<Candidate>,
+    changed: bool,
+}
+
+impl Registry {
+    pub(super) fn new() -> Self {
+        Self { sources: Vec::new(), active: None, local: Sampler::new(), candidates: Vec::new(), changed: true }
+    }
+}
+
+impl PeerState {
+    pub(super) fn reset_evidence(&mut self, identity_changed: bool, enabled: bool, now: Instant) {
+        self.selector.reset(self.policy_route.path());
+        self.probe = Default::default();
+        if identity_changed {
+            self.quality = super::quality::Review::new(now);
+            self.paths.local = Sampler::new();
+        } else {
+            self.quality.reset_path(now);
+        }
+        self.quality.enabled = enabled;
+        self.quality.compared = self.policy_route != RouteKey::None && self.direct.active().is_some();
+        self.standby = Default::default();
+        self.paths.changed = true;
+    }
+}
+
+impl View<'_> {
+    /// 返回收包表的地址归属是否有变化。未变化时不分配新的地址数组。
+    pub(super) fn sync_bindings(&self, id: NodeId, peer: &mut PeerState) -> bool {
+        let paths = &mut peer.paths;
+        let direct = self.allow_direct.then_some(&peer.direct);
+        let active = direct.and_then(|d| d.active()).map(|(addr, _)| addr);
+        let sources = || direct.into_iter().flat_map(|d| d.sources(self.now));
+        let claims_changed = paths.active != active || !sources().eq(paths.sources.iter().copied());
+        if claims_changed {
+            paths.sources.clear();
+            paths.sources.extend(sources());
+        }
+        if paths.active != active {
+            paths.active = active;
+            paths.changed = true;
+            peer.standby = Default::default();
+            peer.quality.reset_path(self.now);
+            peer.selector.clear();
+        }
+
+        let session = self.shared.local_relay.get().and_then(|relay| relay.session_id(id));
+        let had_local = paths.local.session().is_some();
+        if paths.local.bind(session, active) {
+            paths.changed = true;
+            peer.probe.rebound(peer.route);
+            peer.quality.local_session_changed(self.shared.me, self.now);
+            if matches!(peer.standby.target(), Some(RouteKey::Relay { via: Via::Local, .. })) {
+                peer.standby = Default::default();
+            }
+            if had_local {
+                peer.selector.clear();
+            }
+        }
+        claims_changed
+    }
+
+    pub(super) fn refresh_paths(&self, id: NodeId, peer: &mut PeerState, mode: RoutingMode, window: bool) -> bool {
+        let current = peer.selector.current();
+        let auto = mode == RoutingMode::DirectFirst;
+        let waiting = peer.paths.active.is_some()
+            && !matches!(current, Some(PathId::Direct(_)))
+            && (peer.direct.is_lan_active() || (auto && !peer.quality.compared));
+        let startup = auto && matches!(current, Some(PathId::Relays(_))) && relay_in_use(peer, self.now).is_none();
+        if window || peer.paths.changed || waiting || startup || current.is_none_or(|path| !self.alive(id, peer, path)) {
+            self.validate_relay_evidence(id, peer);
+            peer.paths.candidates = self.candidates(id, peer);
+            peer.paths.changed = false;
+            return true;
+        }
+        false
+    }
+}

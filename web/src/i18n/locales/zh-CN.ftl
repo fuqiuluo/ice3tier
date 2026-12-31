@@ -2214,6 +2214,7 @@ diagnosis-reason-peer_relay = 经对端挂靠的中继
 diagnosis-reason-no_shared_relay = 没有两端都用得上的中继，经代价最低的一串
 diagnosis-reason-lowest_cost = 候选里代价最低
 diagnosis-reason-within_margin = 有更便宜的，但差距不到换路的门槛，留在现在的路上
+diagnosis-reason-pending_verification = 等待会话稳定和端到端验证
 diagnosis-reason-no_path = 没有能走的路
 diagnosis-cheaperLine = 更便宜的：{ $route }，{ $cost }
 # 延迟

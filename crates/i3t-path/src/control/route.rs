@@ -153,9 +153,9 @@ impl View<'_> {
 
     /// 没有挂靠报告时主动采样。回切直连后继续测曾经用过的本机会话，避免实测过期后又按旧报告比价。
     pub(super) fn needs_local_probe(&self, id: NodeId, peer: &PeerState) -> bool {
-        let comparing = self.allow_direct && peer.direct.active().is_some() && peer.local_leg.measured().last_answer().is_some();
+        let comparing = self.allow_direct && peer.direct.active().is_some() && peer.paths.local.measured().last_answer().is_some();
         (comparing || !peer.attached.iter().any(|a| a.relay == self.shared.me))
-            && peer.local_leg.session().is_some_and(|leg| self.shared_tcp(id, leg).is_none())
+            && peer.paths.local.session().is_some_and(|session| self.shared_tcp(id, session.leg).is_none())
     }
 
     /// 骨干连接双向复用时，双方会话走的确实是同一条 TCP。即使 TCP 还没拆，已切到 UDP 的保活也不能借来比价。
@@ -171,16 +171,16 @@ impl View<'_> {
     }
 
     fn measured_local_leg(&self, id: NodeId, peer: &PeerState) -> Option<(Segment, Instant)> {
-        let theirs = self.shared.local_relay.get()?.session_leg(id)?;
-        if let Some(sample) = self.shared_tcp(id, theirs) {
+        let theirs = self.shared.local_relay.get()?.session_id(id)?;
+        if let Some(sample) = self.shared_tcp(id, theirs.leg) {
             return Some(sample);
         }
-        if Some(theirs) != peer.local_leg.session() {
+        if Some(theirs) != peer.paths.local.session() {
             return None;
         }
         // 对端沿自己的路回答。这个值包含实际回程，不能用它推算单向损耗。
-        let measured = peer.local_leg.measured();
-        let quality = if theirs == SessionLeg::Udp { measured.quality(self.now) } else { measured.over_tcp(self.now) }?;
+        let measured = peer.paths.local.measured();
+        let quality = if theirs.leg == SessionLeg::Udp { measured.quality(self.now) } else { measured.over_tcp(self.now) }?;
         Some((quality.segment(), measured.last_answer()?))
     }
 
@@ -237,8 +237,8 @@ impl View<'_> {
 
     /// 默认模式在直连与单跳 relay 均不可达时回退使用的多级 relay 路径（按“各自可达的 relay”拼接）：
     /// 从 `candidates`（与延迟优先模式共用的候选集，经 2 至最大跳数个 relay）中选取当前可达且代价最低的一条。
-    /// 若当前正在使用的多级路径（`current`）仍可达，且不存在代价低 `max(5ms, 10%)` 以上的其他多级路径，则保持不变
-    /// （与主动测试判断延迟优先决策的规则一致，见 [`super::active::lowest_cost_path`]），避免随测量波动频繁切换。
+    /// 若当前正在使用的多级路径（`current`）仍可达，且不存在代价低 `max(5ms, 10%)` 以上的其他多级路径，则保持不变，
+    /// 避免随测量波动频繁切换。
     pub(super) fn chain(&self, id: NodeId, peer: &PeerState, candidates: &[Candidate], current: Option<PathId>) -> Option<PathId> {
         let mut usable: Vec<&Candidate> = candidates.iter().filter(|candidate| self.resolve(id, peer, candidate.path).is_some()).collect();
         if usable.iter().any(|c| matches!(c.path,PathId::Relays(path) if path.as_slice().len()>1) && !self.overloaded(c.path)) {
@@ -253,7 +253,20 @@ impl View<'_> {
         let single = self.direct_first(id, peer);
         // 有可用的正常中继时，过载、排空或拒绝转发的单跳只留作最后兜底。
         if single.is_some_and(|p| self.overloaded(p) || !self.alive(id, peer, p)) {
-            return candidates.iter().find(|c| !self.overloaded(c.path) && self.alive(id, peer, c.path)).map(|c| c.path).or(single);
+            // 默认模式先尝试其余可用的单跳，避免用更低的估价把流量绕回刚刚失效的中继。
+            let mut chain = None;
+            for candidate in candidates {
+                let path = candidate.path;
+                if self.overloaded(path) || !self.alive(id, peer, path) {
+                    continue;
+                }
+                if matches!(path, PathId::Relays(p) if p.as_slice().len() > 1) {
+                    chain.get_or_insert(path);
+                } else {
+                    return Some(path);
+                }
+            }
+            return chain.or(single);
         }
         single.or_else(|| self.chain(id, peer, candidates, current))
     }
@@ -307,11 +320,13 @@ impl View<'_> {
             local.load_percent = status.load_percent;
             local.cost_ms += crate::cost::load_penalty_ms(status.load_percent);
         }
+        found.retain(|c| self.resolve(id, peer, c.path).is_some());
         // 只有一条可用路径时允许暂时可疑的路径继续兜底。
         let doubtful = |candidate: &Candidate| match candidate.path {
             PathId::Direct(_) => false,
             PathId::Relays(path) => {
-                peer.suspect.iter().any(|(suspect, _)| *suspect == path) || peer.unattached.iter().any(|(relay, _)| *relay == path.last())
+                peer.probe.held_path(candidate.path, self.now, || self.resolve(id, peer, candidate.path).map(|(route, _)| route))
+                    || peer.unattached.iter().any(|(relay, _)| *relay == path.last())
             }
         };
         if found.iter().any(|candidate| !doubtful(candidate)) {
@@ -362,9 +377,7 @@ impl View<'_> {
 
     /// 现在选定的路是不是还能走。不能走了要立刻重新选，不等评估窗口。
     pub(super) fn alive(&self, id: NodeId, peer: &PeerState, path: PathId) -> bool {
-        if self.resolve(id, peer, path).is_none() {
-            return false;
-        }
+        let Some((route, _)) = self.resolve(id, peer, path) else { return false };
         let PathId::Relays(path) = path else { return true };
         let relays = path.as_slice();
         let last = path.last();
@@ -375,7 +388,7 @@ impl View<'_> {
             && relays
                 .windows(2)
                 .all(|pair| !self.is_broken(pair[0], pair[1]) && self.matrix.links_from(pair[0], self.now).any(|(to, _)| to == pair[1]))
-            && !peer.suspect.iter().any(|(suspect, _)| *suspect == path)
+            && !peer.probe.suspended(route, self.now)
             && !peer.unattached.iter().any(|(relay, _)| *relay == path.last())
     }
 }
@@ -469,7 +482,7 @@ pub(crate) const fn hint_text(hint: RouteHint) -> &'static str {
         RouteHint::RelayOverloaded => "relay 通知过载",
         RouteHint::RelayPathBroken => "relay 报告多级路径不可达",
         RouteHint::PeerNotAttached => "relay 报告对端未挂靠",
-        RouteHint::PathProbeSilent => "经多级 relay 路径的端到端探测持续无响应",
+        RouteHint::PathProbeSilent => "经中继的端到端探测持续无响应",
         RouteHint::PreferredRelayReady => "首次建路时先连上了非首选 relay，现对端首选 relay 会话已就绪",
         RouteHint::Shortcut => "已建立更短路径的中转会话",
         RouteHint::RelayUnavailable => "原来的 relay 不可用",
@@ -506,6 +519,10 @@ pub(super) fn explain(
     let cost = candidates.iter().find(|candidate| Some(candidate.path) == chosen).map_or(f64::NAN, |candidate| candidate.cost_ms);
     let count = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
     match why {
+        Why::Default if hint == Some(RouteHint::PathProbeSilent) && matches!(to, RouteKey::Direct(_)) => Reason::new(
+            format!("{}，立即回到{to}", hint_text(RouteHint::PathProbeSilent)),
+            RouteCause::Failover { hint: RouteHint::PathProbeSilent, candidates: count, cost_us: micros(cost) },
+        ),
         Why::Default => describe(peer, from, to, hint),
         Why::AutoFaster { from_ms, to_ms } => Reason::new(
             format!("自动选路：{to}持续更快，往返延迟从 {from_ms:.1} ms 降至 {to_ms:.1} ms"),
@@ -839,17 +856,14 @@ mod tests {
             slot: PeerSlot::new(node(2)),
             route: RouteKey::None,
             doubt: true,
-            sources: Vec::new(),
-            active_source: None,
+            paths: crate::control::registry::Registry::new(),
             stranger_budget: crate::budget::Budget::new(1.0, 1.0, Instant::now()),
             hint: None,
             unattached: Vec::new(),
-            suspect: Vec::new(),
-            probe: crate::control::PathProbe::default(),
+            probe: Default::default(),
             selector: Selector::default(),
             standby: Default::default(),
             quality: super::super::quality::Review::new(Instant::now()),
-            candidates: Vec::new(),
             reason: Reason::no_route_yet(),
             switched: None,
             first_route: None,
@@ -858,7 +872,6 @@ mod tests {
             policy_route: RouteKey::None,
             other_mode: None,
             eager_from: None,
-            local_leg: crate::estimate::Sampler::new(),
             signalled: None,
         }
     }

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use i3t_path::{RelaySessionId, SessionLeg};
 use i3t_proto::session::Nonce;
 use i3t_proto::{NodeId, PublicKey};
 use i3t_underlay::tcp_leg::FrameSender;
@@ -48,6 +49,7 @@ impl Binding {
 struct Session {
     /// 握手验签时使用的公钥。若 netmap 中该节点的公钥发生变更，此会话即失效。
     key: PublicKey,
+    generation: u64,
     binding: Binding,
     /// 节点握手时给的随机数（AUTH 里的那个）。只有 relay 和收得到发往会话地址的包的节点知道它，
     /// 发给会话主人的 ERROR 回显它，节点靠它认出 ERROR 确实是这个 relay 发的。
@@ -61,6 +63,8 @@ struct Session {
 #[derive(Debug, Default)]
 pub(crate) struct Sessions {
     by_node: HashMap<NodeId, Session>,
+    /// 随握手递增。即使清空会话表后立即重新启用中继，路径层也能识别新会话。
+    last_generation: u64,
     /// 记录会话曾中断（TCP 断开或超时过期）的节点及其原会话对应的公钥。同一公钥下次建链视为重连会话；
     /// 若节点更换公钥则视为新身份，原有中断记录失效。
     broke: HashMap<NodeId, PublicKey>,
@@ -78,7 +82,18 @@ impl Sessions {
             _ if previous.is_some() || self.broke.remove(&node) == Some(key) => Some(now),
             _ => None,
         };
-        self.by_node.insert(node, Session { key, binding, nonce, reopened, expires: now + SESSION_TTL });
+        self.last_generation = self.last_generation.wrapping_add(1);
+        self.by_node.insert(node, Session { key, generation: self.last_generation, binding, nonce, reopened, expires: now + SESSION_TTL });
+    }
+
+    pub(crate) fn session_id(&self, node: NodeId, now: Instant) -> Option<RelaySessionId> {
+        let session = self.live(node, now)?;
+        let leg = match &session.binding {
+            Binding::Udp(_) => SessionLeg::Udp,
+            Binding::Tcp { conn: TcpConn::Accepted(conn), .. } => SessionLeg::Accepted(*conn),
+            Binding::Tcp { conn: TcpConn::Dialled(conn), .. } => SessionLeg::Dialled(*conn),
+        };
+        Some(RelaySessionId { leg, generation: session.generation })
     }
 
     /// `node` 现在的会话如果是上一个会话断掉之后重新建的，返回它建立的时刻。
@@ -255,6 +270,28 @@ mod tests {
         assert!(!sessions.refresh(node(1), Origin::Udp(udp(4000)), expired), "过期之后要重新握手");
         assert_eq!(sessions.sweep(expired), [node(1)]);
         assert_eq!(sessions.len(), 0);
+    }
+
+    #[test]
+    fn each_udp_handshake_gets_a_new_identity_but_keepalives_preserve_it() {
+        let now = Instant::now();
+        let mut sessions = Sessions::default();
+        let id = node(1);
+        let mut last = 0;
+        for port in [4000, 4001, 4001] {
+            let addr = udp(port);
+            sessions.open(id, KEY, Binding::Udp(addr), NONCE, now);
+            let current = sessions.session_id(id, now).unwrap();
+            assert_eq!(current.leg, SessionLeg::Udp);
+            assert!(current.generation > last);
+            assert!(sessions.refresh(id, Origin::Udp(addr), now));
+            assert_eq!(sessions.session_id(id, now), Some(current));
+            last = current.generation;
+        }
+        assert_eq!(sessions.session_id(id, now + SESSION_TTL), None);
+        sessions.clear();
+        sessions.open(id, KEY, Binding::Udp(udp(4001)), NONCE, now);
+        assert!(sessions.session_id(id, now).unwrap().generation > last);
     }
 
     #[test]

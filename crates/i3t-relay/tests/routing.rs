@@ -505,10 +505,15 @@ async fn an_overloaded_relay_is_left_at_once_and_not_rejoined_the_moment_it_reco
         relay.wait_relay_enabled().await;
     }
     a.apply(&View { peers: &[Peer::via(&d, &[(&r1, 1), (&r2, 50)])], relays: &[&r1, &r2], ..View::default() });
-    d.apply(&View { peers: &[Peer::via(&a, &[(&r1, 1), (&r2, 50)])], relays: &[&r1, &r2], ..View::default() });
+    // 只在 A → D 制造过载，让 D → A 的签名应答走 R2。如果回程也经过 R1，
+    // 一个 PONG 就会使 D 在当前及下一秒参与公平份额计算，R1 可能一直达不到过载门槛，
+    // 此时测到的是连续丢包后的故障回退。单跳转发中断由独立的路径测试覆盖。
+    d.apply(&View { peers: &[Peer::via(&a, &[(&r2, 1), (&r1, 50)])], relays: &[&r1, &r2], ..View::default() });
     a.paths.activate(d.id);
+    d.paths.activate(a.id);
     let via = |relay: &Node| Route::Relay { relays: vec![relay.id] };
     a.wait_route(&d, "经 R1", |route| *route == via(&r1)).await;
+    d.wait_route(&a, "回程经 R2", |route| *route == via(&r2)).await;
     // A 的路是照 netmap 里写的挂靠定的，D 自己到 R1 的会话这时可能还没有建好。那时就灌包，R1 回的是"对端没有挂在我这里"，
     // A 因为那个原因换走，考不到过载。等两边在 R1 上都有会话了再开始。
     eventually("A 和 D 在 R1 上都有会话", SOON, || [&a, &d].iter().all(|node| r1.relay().has_session(node.id))).await;

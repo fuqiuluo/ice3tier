@@ -11,6 +11,8 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use tokio::process::Command;
 
+pub(super) const TIMEOUT: Duration = Duration::from_secs(2);
+
 #[cfg(target_os = "linux")]
 async fn vtysh() -> Option<&'static str> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -53,7 +55,7 @@ pub(super) async fn selected(ip: IpAddr) -> Option<LocalBgp> {
         .env("VTYSH_HISTFILE", "/dev/null")
         .args(["-u", "-d", "bgpd", "--vty_socket", "/run/frr", "-c"])
         .arg(format!("show bgp {family} unicast {ip} json"));
-    let output = super::capture(cmd, Duration::from_secs(2), 256 * 1024).await?;
+    let output = super::capture(cmd, TIMEOUT, 256 * 1024).await?;
     parse(ip, &output)
 }
 

@@ -9,7 +9,7 @@ use i3t_proto::probe::{Ping, Size};
 use i3t_proto::session::Nonce;
 
 use super::route::RouteKey;
-use crate::budget::Budget;
+use super::scheduler::Scheduler;
 use crate::estimate::ProbePair;
 pub(super) use crate::estimate::ReturnPath;
 use crate::table::{Hop, Shared, send_frame_via};
@@ -22,19 +22,34 @@ const INTERVAL: Duration = Duration::from_secs(3);
 pub(super) struct Standby {
     route: Option<RouteKey>,
     last_try: Option<Instant>,
+    pub(super) waiting_since: Option<Instant>,
     pending: Option<(Nonce, Instant)>,
     size: Size,
     pair: ProbePair,
 }
 
 impl Standby {
+    pub(super) fn last_try(&self) -> Option<Instant> {
+        self.last_try
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.last_try.is_none_or(|at| now.saturating_duration_since(at) >= INTERVAL)
+    }
+
+    pub(super) fn needs_poll(&self, id: NodeId, now: Instant, scheduler: &mut Scheduler) -> bool {
+        if self.waiting_since.is_some() {
+            return scheduler.can_send_ordinary(id, now);
+        }
+        self.route.is_some() && (self.expired(now) || self.due(now))
+    }
+
     pub(super) fn poll(
         &mut self,
         target: Option<(RouteKey, Hop)>,
         sender: (&Shared, &NodeKey, NodeId),
         now: Instant,
-        budget: &mut Budget,
-        reserve: usize,
+        scheduler: &mut Scheduler,
     ) {
         let route = target.as_ref().map(|(route, _)| *route);
         if route != self.route || self.expired(now) {
@@ -42,11 +57,16 @@ impl Standby {
             *self = Self { route, last_try: self.last_try, ..Self::default() };
         }
         let Some((RouteKey::Relay { .. }, hop)) = target else { return };
-        if self.last_try.is_some_and(|at| now.saturating_duration_since(at) < INTERVAL) || !budget.take_spare(now, reserve) {
+        if !self.due(now) {
             return;
         }
-        self.last_try = Some(now);
         let (shared, key, dst) = sender;
+        if !scheduler.take_ordinary(dst, now) {
+            self.waiting_since.get_or_insert(now);
+            return;
+        }
+        self.waiting_since = None;
+        self.last_try = Some(now);
         let nonce: Nonce = i3t_underlay::random_bytes();
         let message = Ping::signed_message(shared.me, dst, &nonce);
         let signature = *key.sign(self.size.ping_purpose(), &message).as_bytes();
@@ -78,7 +98,7 @@ impl Standby {
 
     /// 对端先切换时，大小包的回程可能不同。若没有其他候选，继续采样即可。
     pub(super) fn should_defer(&self, now: Instant, direct_ms: f64, has_alternative: impl FnOnce() -> bool) -> bool {
-        self.expired(now) || (self.pair.comparison(now, direct_ms) == Some(false) && has_alternative())
+        self.pair.comparison(now, direct_ms) == Some(false) && has_alternative()
     }
 
     pub(super) fn confirmed(&self, route: RouteKey, now: Instant, direct_ms: f64) -> Option<Instant> {
@@ -149,8 +169,8 @@ mod tests {
             || Some((route(Via::Udp(addr)), Hop::RelayUdp { relay: Arc::clone(&slot), addr, header: FrameHeader::single(header) }));
         let mut standby = Standby::default();
         let now = Instant::now();
-        let mut budget = Budget::new(0.0, 2.0, now);
-        standby.poll(target(), sender, now, &mut budget, 0);
+        let mut scheduler = Scheduler::new(now);
+        standby.poll(target(), sender, now, &mut scheduler);
         let mut buf = [0; 1400];
         let n = tokio::time::timeout(Duration::from_secs(2), relay.recv(&mut buf)).await.unwrap().unwrap();
         let Ok(Datagram::Relayed { header: got, packet }) = Datagram::parse(&buf[..n]) else { panic!("应经指定中继发送") };
@@ -162,19 +182,20 @@ mod tests {
         assert_eq!(standby.expected_size(&ping.nonce, now + MS), Some(Size::Large));
         assert_eq!(slot.last_tx.elapsed(&shared.clock), None);
         standby.answered(ReturnPath::Relayed, now + MS);
-        standby.poll(target(), sender, now + INTERVAL - MS, &mut budget, 0);
+        standby.poll(target(), sender, now + INTERVAL - MS, &mut scheduler);
         assert!(standby.pending.is_none());
-        standby.poll(target(), sender, now + INTERVAL, &mut budget, 0);
+        standby.poll(target(), sender, now + INTERVAL, &mut scheduler);
         assert_eq!(standby.size, Size::Small);
         assert!(standby.pending.is_some());
         standby.answered(ReturnPath::Relayed, now + INTERVAL + MS);
-        standby.poll(target(), sender, now + 2 * INTERVAL, &mut budget, 0);
+        while scheduler.take_pair(now + 2 * INTERVAL) {}
+        standby.poll(target(), sender, now + 2 * INTERVAL, &mut scheduler);
         assert!(standby.pending.is_none(), "额度耗尽，不能再发");
-        let mut budget = Budget::new(1.0, 1.0, now);
-        standby.poll(Some((route(Via::Local), Hop::Local)), sender, now + 2 * INTERVAL, &mut budget, 0);
+        let mut scheduler = Scheduler::new(now);
+        standby.poll(Some((route(Via::Local), Hop::Local)), sender, now + 2 * INTERVAL, &mut scheduler);
         assert!(standby.pending.is_none(), "本地中继不存在，未发送不能计超时");
         assert_eq!(standby.pair, ProbePair::default(), "切换中继会话不能沿用原来的应答");
-        standby.poll(None, sender, now + 3 * INTERVAL, &mut budget, 0);
+        standby.poll(None, sender, now + 3 * INTERVAL, &mut scheduler);
         assert_eq!(standby.route, None);
     }
 

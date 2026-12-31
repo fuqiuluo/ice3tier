@@ -45,6 +45,23 @@ async fn the_handshake_opens_a_session_and_ping_reports_the_observed_address() {
 }
 
 #[tokio::test]
+async fn the_path_layer_observes_udp_rebinding_without_a_disconnect() {
+    let mut client = Client::new(1).await;
+    let relay = TestRelay::start(&[&client]);
+    let local: &dyn i3t_path::LocalRelay = relay.relay();
+    client.attach(&relay).await;
+    let first = local.session_id(client.id).unwrap();
+    client.socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.attach(&relay).await;
+    let second = local.session_id(client.id).unwrap();
+    assert_eq!(first.leg, second.leg);
+    assert_ne!(first.generation, second.generation);
+    assert!(local.session_at(client.id, client.addr()));
+    client.attach(&relay).await;
+    assert_ne!(local.session_id(client.id).unwrap(), second, "端口没变也要重置旧探测");
+}
+
+#[tokio::test]
 async fn relayed_frames_reach_the_destination_byte_for_byte() {
     let (a, b) = (Client::new(1).await, Client::new(2).await);
     let relay = TestRelay::start(&[&a, &b]);

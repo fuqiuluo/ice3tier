@@ -39,9 +39,9 @@ use i3t_model::Netmap;
 use i3t_model::control::{RouteCause, RouteHint, Signal};
 use i3t_model::netmap::{Attachment, Reach, RoutingMode};
 use i3t_proto::backbone::RelayState;
-use i3t_proto::datagram::{MAX_RELAY_HOPS, RelayPath};
+use i3t_proto::datagram::MAX_RELAY_HOPS;
 use i3t_proto::probe::TestId;
-use i3t_proto::session::{Echo, Nonce, Refused};
+use i3t_proto::session::{Echo, Refused};
 use i3t_proto::{NodeId, PublicKey, addr, probe, session};
 use i3t_underlay::lan::Sighting;
 use i3t_underlay::portmap::{GatewaySource, PortMapConfig, PortMapper};
@@ -56,24 +56,28 @@ use crate::diag::{
     DirectAttempt, HopReport, Pin, RouteDecision, Side, TestPath, TestSpec, TrainError, TrainReport, TrainRun, TrainSpec, Window,
 };
 use crate::direct::{DirectPath, Policy};
-use crate::estimate::Sampler;
 use crate::matrix::Matrix;
 use crate::relays::{RelayLink, Wire};
-use crate::routing::{Candidate, PathId, Proposal, Selector, Why};
+use crate::routing::{PathId, Selector, Why};
 use crate::table::{self, Hop, PeerSlot, RelaySlot, Shared, Table};
 use crate::tcp::{self, TcpEvent, TcpLegHandle};
-use crate::timing::{EVAL_WINDOW, MAX_TIMEOUTS, PEER_ACTIVE, PROBE_INTERVAL, TICK};
+use crate::timing::{EVAL_WINDOW, PEER_ACTIVE, TICK};
 use crate::vnet::{Guard, is_own_virtual_ip};
 use crate::{Origins, RouteChange};
 
 mod active;
 mod backbone;
 mod direct;
+mod health;
 mod quality;
+mod registry;
 mod relays;
 mod route;
+mod scheduler;
+mod selection;
 mod standby;
 mod status;
+mod topology;
 
 /// 多久重新看一次本机的网卡地址。
 const LOCAL_ADDRESS_REFRESH: Duration = Duration::from_secs(5);
@@ -96,18 +100,11 @@ const ROW_VERIFY_BURST: f64 = 5.0;
 const ROW_FORWARD_GAP: Duration = Duration::from_secs(1);
 /// 控制任务每轮从单个队列最多处理的事件条数，防止单一队列积压阻塞其余队列。
 const BATCH: usize = 256;
-/// 多级 relay 路径中后续 relay 无法将投递失败通知回源节点，因此本节点需经该路径向对端发送端到端探测
-/// （对端沿自身路由应答）。有流量时按该间隔探测，无流量时按常规探测间隔。
-const PATH_PROBE_BUSY: Duration = Duration::from_secs(1);
-/// 单次路径探测的超时阈值；连续超时 [`MAX_TIMEOUTS`] 次则判定路径中断。
-const PATH_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 应答同一对端路径探测的最小间隔（验签开销较高，对端正常最多每秒发送一次）。
 const PATH_PING_MIN_GAP: Duration = Duration::from_millis(200);
-/// 测量“本节点 relay → 对端”链路的探测（见 [`View::local_leg`]）与多级路径探测之间的最小发送间隔：
+/// 测量“本节点 relay → 对端”链路的探测（见 [`View::local_leg`]）与在用路径探测之间的最小发送间隔：
 /// 两条路径延迟不同，拉开该间隔可确保到达对端时仍大于 [`PATH_PING_MIN_GAP`]，避免被对端限频丢弃。
 const LOCAL_PROBE_APART: Duration = Duration::from_millis(500);
-/// 疑似不可达路径的暂停使用时长（除非无其他可用路径）。
-const SUSPECT_HOLD: Duration = Duration::from_secs(20);
 /// relay 通知即将下线后将其降级的时长。远短于通知有效期：若其升级重启后迅速恢复，
 /// 收到新矩阵行即提前解除降级，避免长期冷落。
 /// 期间仍维持其会话并正常断线重连（含退避与抖动），以保障仅依赖该 relay 的节点可用。
@@ -220,24 +217,18 @@ struct PeerState {
     slot: Arc<PeerSlot>,
     route: RouteKey,
     doubt: bool,
-    /// 算作这个对端的来源地址，和其中正在当作直连用的那个。收包表按所有对端的这两项建（[`rebuild_direct`]）。
-    sources: Vec<SocketAddr>,
-    active_source: Option<SocketAddr>,
+    paths: registry::Registry,
     /// 陌生地址来的、自称是这个对端的 PING 的验签额度。
     stranger_budget: Budget,
     /// 下一次换路的直接起因。
     hint: Option<RouteHint>,
     /// 哪些 relay 说过这个对端没挂在它上面，到什么时候为止不把它们当作最后一个 relay。
     unattached: Vec<(NodeId, Instant)>,
-    /// 端到端的探测没有回音的多级路径，到什么时候为止不用。
-    suspect: Vec<(RelayPath, Instant)>,
-    probe: PathProbe,
+    probe: health::Monitor,
     /// 备选中继的端到端验证、丢包复测和两种模式共用的换路状态。
     standby: standby::Standby,
     quality: quality::Review,
     selector: Selector,
-    /// 最近一次算出来的候选路径，按代价从低到高。
-    candidates: Vec<Candidate>,
     /// 现在这条路是为什么选的，以及是什么时候换上的。
     reason: Reason,
     switched: Option<Instant>,
@@ -256,8 +247,6 @@ struct PeerState {
     other_mode: Option<Option<PathId>>,
     /// 不等流量就试到它的直连（见 [`EAGER_DIRECT_PEERS`]）：从这个时刻起。不这样试的对端是 `None`。
     eager_from: Option<Instant>,
-    /// 当对端挂靠在本节点 relay 上且该链路无其他测量值时，本节点经该会话发送端到端探测的采样器（见 [`View::local_leg`]）。
-    local_leg: Sampler,
     /// 最近一次收到它的打洞信令的时刻：之后一段时间里陪它把直连试完（见 [`direct_policy`]）。
     signalled: Option<Instant>,
 }
@@ -270,20 +259,6 @@ struct Attempt {
     started: Instant,
     deadline: Instant,
     reply: oneshot::Sender<DirectAttempt>,
-}
-
-/// 经现在这条多级路径做的端到端探测。
-#[derive(Debug, Default)]
-struct PathProbe {
-    /// 大小交替，探测失败时继续重试同一种大小。
-    size: probe::Size,
-    /// 在等回答的那个探测。
-    pending: Option<(Nonce, Instant)>,
-    last_sent: Option<Instant>,
-    /// 连续几个没有回答。
-    missed: u8,
-    /// 最近一次回答对端的探测，用来限速。
-    answered: Option<Instant>,
 }
 
 /// 别的 relay 拨进来、本节点的 relay 接住的一条 TCP：它在上面建好了会话，路径层可以借来建自己的（[`crate::backbone`]）。
@@ -374,12 +349,13 @@ pub(crate) struct Control {
     mapping_varies: Option<bool>,
     /// 陌生地址来的 PING 全体的验签额度。
     verify_budget: Budget,
-    quality_budget: Budget,
+    scheduler: scheduler::Scheduler,
     quality_verify: Budget,
     /// 各个 relay 的矩阵行的验签额度和转发的节奏。只有 netmap 里的 relay 在这里。
     row_gates: HashMap<NodeId, RowGate>,
     next_conn: u64,
     status_refreshed: Option<Instant>,
+    as_window: status::RequestWindow,
     /// 手上的骨干矩阵。
     matrix: Matrix,
     /// relay 报告不可达的骨干链路（前驱至后继节点）及其回避截止时刻；两个节点 ID 相同表示该 relay 拒绝转发任何多级路径。
@@ -479,12 +455,13 @@ impl Control {
             public_addresses: Vec::new(),
             mapping_varies: None,
             // 额外复测每秒最多 16 对大小包，接收侧独立限额，不占打洞配额。
-            quality_budget: Budget::new(16.0, 8.0, now),
+            scheduler: scheduler::Scheduler::new(now),
             quality_verify: Budget::new(128.0, 64.0, now),
             verify_budget: Budget::new(STRANGER_VERIFIES_PER_SEC, STRANGER_VERIFIES_PER_SEC, now),
             row_gates: HashMap::new(),
             next_conn: 1,
             status_refreshed: None,
+            as_window: Default::default(),
             origins: None,
             matrix: Matrix::default(),
             broken: Vec::new(),
@@ -716,17 +693,14 @@ impl Control {
                     slot,
                     route: RouteKey::None,
                     doubt: true,
-                    sources: Vec::new(),
-                    active_source: None,
+                    paths: crate::control::registry::Registry::new(),
                     stranger_budget: Budget::new(STRANGER_VERIFIES_PER_PEER, STRANGER_VERIFY_BURST_PER_PEER, now),
                     hint: None,
                     unattached: Vec::new(),
-                    suspect: Vec::new(),
-                    probe: PathProbe::default(),
+                    probe: health::Monitor::default(),
                     selector: Selector::default(),
                     standby: standby::Standby::default(),
                     quality: quality::Review::new(now),
-                    candidates: Vec::new(),
                     reason: Reason::no_route_yet(),
                     switched: None,
                     first_route: None,
@@ -735,21 +709,11 @@ impl Control {
                     policy_route: RouteKey::None,
                     other_mode: None,
                     eager_from: None,
-                    local_leg: Sampler::new(),
                     signalled: None,
                 }
             });
             if reset || peer.key != info.key || peer.quality.enabled != info.quality_probes {
-                peer.selector.reset(peer.policy_route.path());
-                if peer.key != info.key {
-                    peer.quality = quality::Review::new(now);
-                    peer.local_leg = Sampler::new();
-                } else {
-                    peer.quality.reset_path(now);
-                }
-                peer.quality.enabled = info.quality_probes;
-                peer.quality.compared = peer.policy_route != RouteKey::None && peer.direct.active().is_some();
-                peer.standby = standby::Standby::default();
+                peer.reset_evidence(peer.key != info.key, info.quality_probes, now);
                 self.evaluated = None;
             }
             if peer.key != info.key {
@@ -961,7 +925,7 @@ impl Control {
     fn update_routes(&mut self, now: Instant, window: bool) -> bool {
         self.broken.retain(|(_, _, until)| now < *until);
         let entries = self.entries(now);
-        let Self { shared, key, relays, legs, peers, matrix, broken, allow_direct, allow_relay, mode, max_hops, quality_budget, .. } = self;
+        let Self { shared, key, relays, legs, peers, matrix, broken, allow_direct, allow_relay, mode, max_hops, scheduler, .. } = self;
         let view = View {
             version: self.netmap.version,
             origins: self.origins.as_deref(),
@@ -977,24 +941,10 @@ impl Control {
             now,
         };
         let mut claims_changed = false;
-        let mut rounds = quality::Rounds::default();
+        scheduler.begin();
         for (&id, peer) in peers.iter_mut() {
-            let (sources, active): (Vec<SocketAddr>, _) = if *allow_direct {
-                (peer.direct.sources(now).collect(), peer.direct.active().map(|(addr, _)| addr))
-            } else {
-                (Vec::new(), None)
-            };
-            if (&sources, active) != (&peer.sources, peer.active_source) {
-                peer.sources = sources;
-                if peer.active_source != active {
-                    peer.standby = standby::Standby::default();
-                    peer.quality.reset_path(now);
-                    peer.selector.clear();
-                }
-                peer.active_source = active;
-                claims_changed = true;
-            }
-            rounds.account(id, &peer.quality);
+            claims_changed |= view.sync_bindings(id, peer);
+            scheduler.account(id, peer.quality.running(), peer.quality.waiting_since, peer.standby.waiting_since);
         }
         if claims_changed {
             rebuild_direct(&mut shared.table_mut(), peers);
@@ -1002,107 +952,16 @@ impl Control {
         let mut announcements = Vec::new();
         for (&id, peer) in peers.iter_mut() {
             peer.unattached.retain(|(_, until)| now < *until);
-            peer.suspect.retain(|(_, until)| now < *until);
-            match peer.route {
-                RouteKey::Relay { path, .. } if path.as_slice().len() > 1 && peer.slot.is_active(&shared.clock) => {
-                    if peer.probe.pending.is_some_and(|(_, sent)| now.saturating_duration_since(sent) >= PATH_PROBE_TIMEOUT) {
-                        peer.probe.pending = None;
-                        peer.probe.missed += 1;
-                    }
-                    if peer.probe.missed >= MAX_TIMEOUTS {
-                        peer.probe = PathProbe { answered: peer.probe.answered, ..PathProbe::default() };
-                        peer.suspect.retain(|(suspect, _)| *suspect != path);
-                        peer.suspect.push((path, now + SUSPECT_HOLD));
-                        peer.hint = Some(RouteHint::PathProbeSilent);
-                    } else if peer.probe.pending.is_none() {
-                        // 有流量、或者已经丢过探测时探测得勤一些：断了要在几秒之内发现。
-                        let busy = peer.probe.missed > 0 || peer.slot.last_tx.within(&shared.clock, PATH_PROBE_BUSY);
-                        let interval = if busy { PATH_PROBE_BUSY } else { PROBE_INTERVAL };
-                        if peer.probe.last_sent.is_none_or(|at| now.saturating_duration_since(at) >= interval) {
-                            let nonce: Nonce = i3t_underlay::random_bytes();
-                            let message = probe::Ping::signed_message(shared.me, id, &nonce);
-                            let size = peer.probe.size;
-                            let signature = *key.sign(size.ping_purpose(), &message).as_bytes();
-                            peer.slot.send_frame(shared, &probe::Ping { size, src: shared.me, dst: id, nonce, signature }.to_bytes());
-                            peer.probe.pending = Some((nonce, now));
-                            peer.probe.last_sent = Some(now);
-                        }
-                    }
-                }
-                RouteKey::None | RouteKey::Direct(_) | RouteKey::Relay { .. } => {
-                    peer.probe = PathProbe { answered: peer.probe.answered, ..PathProbe::default() };
-                }
-            }
-            let leg = shared.local_relay.get().and_then(|relay| relay.session_leg(id));
-            if leg != peer.local_leg.session() {
-                peer.quality.local_session_changed(now);
-                if matches!(peer.standby.target(), Some(RouteKey::Relay { via: Via::Local, .. })) {
-                    peer.standby = standby::Standby::default();
-                }
-                if peer.local_leg.session().is_some() {
-                    peer.selector.clear();
-                }
-            }
-            peer.local_leg.bind(leg, peer.active_source);
-            // 两种模式均需将“经本节点 relay”路径与其他候选对比，因此需测量对端会话段的质量（见 `View::local_leg`）。
-            // 与上方多级路径探测错开：对端对同一来源的路径探测有限频，间隔过近会导致其中一个被限频丢弃。
-            let apart = peer.probe.pending.is_none()
-                && peer.probe.last_sent.is_none_or(|at| now.saturating_duration_since(at) >= LOCAL_PROBE_APART);
-            // 对端上报的 RTT 可能长期不变。需要比价或回切时，仍要有本地采样的时间戳。
             let compare_local = *mode == RoutingMode::LowestCost || matches!(peer.policy_route, RouteKey::Relay { .. });
-            let competing = (*allow_direct && peer.direct.active().is_some()) || peer.candidates.len() > 1;
-            let wanted = *allow_relay
-                && apart
-                && peer.slot.is_active(&shared.clock)
-                && (view.needs_local_probe(id, peer) || (compare_local && competing && view.local_session(id)));
-            if let Some(nonce) = peer.local_leg.poll(now, wanted, PROBE_INTERVAL) {
-                let message = probe::Ping::signed_message(shared.me, id, &nonce);
-                let size = peer.local_leg.size();
-                let signature = *key.sign(size.ping_purpose(), &message).as_bytes();
-                table::send_frame_via(shared, id, &Hop::Local, &probe::Ping { size, src: shared.me, dst: id, nonce, signature }.to_bytes());
-            }
+            view.poll_health(id, peer, key, compare_local);
 
-            let current = peer.selector.current();
             let auto = *mode == RoutingMode::DirectFirst;
-            let gone = current.is_none_or(|path| !view.alive(id, peer, path));
-            let waiting = *allow_direct
-                && peer.direct.active().is_some()
-                && !matches!(current, Some(PathId::Direct(_)))
-                && (peer.direct.is_lan_active() || (auto && !peer.quality.compared));
-            let startup = auto && matches!(current, Some(PathId::Relays(_))) && relay_in_use(peer, now).is_none();
             let overload = auto && peer.hint == Some(RouteHint::RelayOverloaded);
-            let refresh = window || gone || waiting || startup || overload;
-            if refresh {
-                let mut found = view.candidates(id, peer);
-                found.retain(|c| view.resolve(id, peer, c.path).is_some());
-                peer.candidates = found;
-            }
-            view.poll_quality(id, peer, key, quality_budget, auto.then_some(&mut rounds));
+            let refresh = view.refresh_paths(id, peer, *mode, window || overload);
+            view.poll_quality(id, peer, key, scheduler, auto, refresh);
             let mut why = None;
             if refresh {
-                let proposal = if auto {
-                    let usable: Vec<_> = peer.candidates.iter().collect();
-                    peer.other_mode = Some(active::lowest_cost_path(&usable, current));
-                    view.automatic(id, peer, &peer.candidates, &mut random_below)
-                } else {
-                    peer.other_mode = Some(view.automatic(id, peer, &peer.candidates, &mut |_| 0).path(current));
-                    // 单跳会话在测出 RTT 之前也能发包。测量暂缺不能造成断路。
-                    if !gone && !peer.candidates.iter().any(|c| c.lan || Some(c.path) == current) {
-                        Proposal::Keep
-                    } else if peer.candidates.is_empty() {
-                        Proposal::Now(view.direct_first(id, peer), Why::Default)
-                    } else {
-                        peer.selector.latency(&peer.candidates, &mut random_below)
-                    }
-                };
-                // 复测备选的端到端应答比只看首跳更可信。本机中继也没有独立的首跳。
-                let from = current.and_then(|path| view.measured_at(peer, path));
-                let to = match proposal {
-                    Proposal::Compare(path, _) => peer.candidates.iter().find(|c| c.path == path).and_then(|c| c.quality.measured_at()),
-                    _ => None,
-                };
-                why = peer.selector.apply(now, proposal, window, |path| if Some(path) == current { from } else { to });
-                peer.quality.selected(why, peer.selector.current());
+                why = view.select(id, peer, *mode, window);
                 if overload && why.is_none() {
                     peer.hint = None;
                 }
@@ -1125,12 +984,13 @@ impl Control {
             let was_pinned = peer.pinned;
             peer.pinned = pinned.is_some();
             let (key, hop) = pinned.unwrap_or((policy_key, policy_hop));
+            let forwarding_doubt = key == peer.route && (peer.probe.in_doubt() || peer.probe.suspended(key, now));
             let doubt = match key {
                 RouteKey::None => true,
                 RouteKey::Direct(_) => peer.direct.in_doubt(),
-                RouteKey::Relay { via: Via::Local, .. } => false,
+                RouteKey::Relay { via: Via::Local, .. } => forwarding_doubt,
                 RouteKey::Relay { path, via: Via::Udp(_) | Via::Tcp(_) } => {
-                    relays.get(&path.first()).is_some_and(|entry| entry.link.in_doubt())
+                    forwarding_doubt || relays.get(&path.first()).is_some_and(|entry| entry.link.in_doubt())
                 }
             };
             let changed = key != peer.route;
@@ -1151,11 +1011,11 @@ impl Control {
                 } else if was_pinned {
                     Reason::new(format!("主动测试结束，回到选路规则选的{key}"), RouteCause::TestEnded)
                 } else {
-                    explain(id, *mode, why.unwrap_or(Why::Default), key, peer.route, &peer.candidates, hint)
+                    explain(id, *mode, why.unwrap_or(Why::Default), key, peer.route, &peer.paths.candidates, hint)
                 };
                 peer.slot.set_hop(hop);
                 // 新的路要从头探测。
-                peer.probe = PathProbe { answered: peer.probe.answered, ..PathProbe::default() };
+                peer.probe.reset();
                 peer.reason.clone_from(&reason);
                 peer.switched = Some(now);
                 if peer.route == RouteKey::None {
@@ -1201,14 +1061,14 @@ fn rebuild_direct(table: &mut Table, peers: &HashMap<NodeId, PeerState>) {
     let previous = std::mem::take(&mut table.direct);
     let mut ordered: Vec<(&NodeId, &PeerState)> = peers.iter().collect();
     ordered.sort_unstable_by_key(|(id, _)| **id);
-    let claims = |id: NodeId, addr: &SocketAddr| peers.get(&id).is_some_and(|peer| peer.sources.contains(addr));
+    let claims = |id: NodeId, addr: &SocketAddr| peers.get(&id).is_some_and(|peer| peer.paths.sources.contains(addr));
     for (_, peer) in &ordered {
-        if let Some(addr) = peer.active_source.filter(|addr| peer.sources.contains(addr)) {
+        if let Some(addr) = peer.paths.active.filter(|addr| peer.paths.sources.contains(addr)) {
             table.direct.entry(addr).or_insert_with(|| Arc::clone(&peer.slot));
         }
     }
     for &(&id, peer) in &ordered {
-        for addr in &peer.sources {
+        for addr in &peer.paths.sources {
             if let Some(owner) = table.direct.get(addr) {
                 if owner.id != id {
                     tracing::debug!(%addr, owner = %owner.id, claimant = %id, "多个对端声明同一条直连地址，仅保留归属对端");
@@ -1338,17 +1198,23 @@ fn random_below(bound: usize) -> usize {
 #[cfg(test)]
 mod tests {
     mod automatic;
+    mod forwarding;
     mod freshness;
+    mod scheduling;
     mod upgrades;
 
+    use crate::timing::PROBE_INTERVAL;
     use i3t_crypto::Signature;
     use i3t_model::control::Route;
     use i3t_proto::backbone::Link;
+    use i3t_proto::datagram::RelayPath;
     use i3t_proto::probe::{TestPing, TestPong};
+    use i3t_proto::session::Nonce;
 
     use super::*;
     use crate::SessionLeg;
     use crate::relays::Complaint;
+    use crate::routing::Candidate;
 
     fn addr(text: &str) -> SocketAddr {
         text.parse().unwrap()
@@ -2021,6 +1887,7 @@ mod tests {
     #[derive(Default)]
     struct OwnRelay {
         clients: Vec<(NodeId, SessionLeg)>,
+        reopened: std::sync::Mutex<Option<Duration>>,
         sent: std::sync::Mutex<Vec<(NodeId, Vec<u8>)>>,
     }
 
@@ -2031,8 +1898,14 @@ mod tests {
             self.session_leg(client).is_some()
         }
 
+        fn session_id(&self, client: NodeId) -> Option<crate::RelaySessionId> {
+            let leg = self.session_leg(client)?;
+            let generation = u64::from(self.session_reopened(client).is_some());
+            Some(crate::RelaySessionId { leg, generation })
+        }
+
         fn session_reopened(&self, _client: NodeId) -> Option<Duration> {
-            None
+            *self.reopened.lock().unwrap()
         }
 
         fn session_at(&self, _client: NodeId, _from: SocketAddr) -> bool {
@@ -2063,8 +1936,12 @@ mod tests {
 
     /// 本节点（延迟优先）的 relay 上挂着对端 2，绑在一条接进来的 TCP 上；对端 2 没有把本节点列进挂靠表，也没有别的路。
     fn own_relay_harness() -> (Harness, Arc<OwnRelay>) {
+        own_relay_on(SessionLeg::Accepted(7))
+    }
+
+    fn own_relay_on(leg: SessionLeg) -> (Harness, Arc<OwnRelay>) {
         let harness = Harness::with_me(&[(2, &[])], &serde_json::json!({ "routing": "lowest_cost", "reach": "relay_only" }));
-        let relay = Arc::new(OwnRelay { clients: vec![(node(2), SessionLeg::Accepted(7))], ..OwnRelay::default() });
+        let relay = Arc::new(OwnRelay { clients: vec![(node(2), leg)], ..OwnRelay::default() });
         harness.control.shared.local_relay.set(Arc::clone(&relay) as Arc<dyn crate::LocalRelay>).ok().unwrap();
         harness.control.peers[&node(2)].slot.last_demand.touch(&harness.control.shared.clock);
         (harness, relay)
@@ -2073,6 +1950,7 @@ mod tests {
     fn own_relay_candidate(harness: &Harness) -> Candidate {
         let path = PathId::Relays(RelayPath::new(&[node(ME)]).unwrap());
         harness.control.peers[&node(2)]
+            .paths
             .candidates
             .iter()
             .find(|candidate| candidate.path == path)
@@ -2139,7 +2017,7 @@ mod tests {
         let mut forged = harness.pong(2, next[0].nonce, addr("0.0.0.0:0"));
         forged.signature[0] ^= 1;
         harness.control.on_path_pong(node(2), &forged, start + Duration::from_secs(6));
-        assert!(harness.control.peers[&node(2)].local_leg.expected_size(&next[0].nonce).is_some());
+        assert!(harness.control.peers[&node(2)].paths.local.expected_size(&next[0].nonce).is_some());
     }
 
     #[tokio::test]

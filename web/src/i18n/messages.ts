@@ -2241,6 +2241,7 @@ export interface Messages {
       no_shared_relay: string
       lowest_cost: string
       within_margin: string
+      pending_verification: string
       no_path: string
     }
     cheaperLine: (args: { cost: Arg; route: Arg }) => string

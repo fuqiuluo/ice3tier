@@ -13,7 +13,9 @@ use crate::runtime::Runtime;
 mod frr;
 mod trace;
 
-const INTERVAL: Duration = Duration::from_secs(30);
+const LOCAL_INTERVAL: Duration = Duration::from_secs(1);
+const TRACE_INTERVAL: Duration = Duration::from_secs(30);
+const IDLE: Duration = Duration::from_secs(5);
 
 pub(crate) fn start(runtime: &Arc<Runtime>) -> Option<JoinHandle<()>> {
     if std::env::var_os("I3T_BGP_AUTO").is_some_and(|value| value == "0") {
@@ -41,39 +43,68 @@ pub(crate) fn direct_egress(runtime: &Runtime) -> bool {
 }
 
 async fn run(runtime: Arc<Runtime>, trace_enabled: bool, local: bool) {
-    let mut last = None;
-    // 先等首次建路和后台前缀表加载。串行探测，两次执行之间也要留足间隔。
     tokio::time::sleep(Duration::from_secs(15)).await;
+    // 两个来源分别限频。节点停止时一起取消，不留下单独运行的查询任务。
+    tokio::join!(query_local(&runtime, local), query_trace(&runtime, trace_enabled, local));
+}
+
+async fn query_local(runtime: &Runtime, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let mut last = None;
+    let endpoint = &runtime.endpoint;
     loop {
-        if direct_egress(&runtime) {
-            let (table, ips) = runtime.endpoint.origin_snapshot();
-            let table = table.filter(|_| trace_enabled);
-            if (local || table.is_some())
-                && let Some(ip) = runtime.endpoint.as_paths().next_due(&ips, last, table.is_some(), Instant::now())
-            {
-                last = Some(ip);
-                let at = Instant::now();
-                let bgp = if local { frr::selected(ip).await } else { None };
-                let active = || direct_egress(&runtime) && runtime.endpoint.origin_snapshot().1.contains(&ip);
-                let trace = if let Some(origins) = &table {
-                    // 探测耗时可能长于换路。目标退出当前路径或切换到公司出口时，取消剩下的探测。
-                    tokio::select! {
-                        biased;
-                        () = async { while active() { tokio::time::sleep(Duration::from_secs(1)).await; } } => None,
-                        result = trace::observe(ip, origins) => result,
-                    }
-                } else {
-                    None
-                };
-                if active() {
-                    runtime.endpoint.as_paths().record(ip, at, table.as_ref(), bgp, trace);
-                }
+        let at = Instant::now();
+        let mut delay = IDLE;
+        if !direct_egress(runtime) {
+            endpoint.as_paths().clear();
+        } else if let Some(ip) = endpoint.as_paths().next_bgp(&endpoint.origin_snapshot().1, last, at) {
+            last = Some(ip);
+            let route = frr::selected(ip).await;
+            if direct_egress(runtime) && endpoint.origin_snapshot().1.contains(&ip) {
+                endpoint.as_paths().record_bgp(ip, at, route);
             }
+            delay = LOCAL_INTERVAL;
         }
-        if !direct_egress(&runtime) {
-            runtime.endpoint.as_paths().clear();
+        tokio::time::sleep(delay).await;
+    }
+}
+
+async fn query_trace(runtime: &Runtime, enabled: bool, local: bool) {
+    if !enabled {
+        return;
+    }
+    let mut last = None;
+    let endpoint = &runtime.endpoint;
+    loop {
+        let at = Instant::now();
+        let mut delay = IDLE;
+        if !direct_egress(runtime) {
+            endpoint.as_paths().clear();
+        } else if let (Some(table), ips) = endpoint.origin_snapshot()
+            && let Some(ip) = endpoint.as_paths().next_trace(&ips, last, &table, local, at)
+        {
+            last = Some(ip);
+            let active = || {
+                if !direct_egress(runtime) {
+                    return false;
+                }
+                let (current, ips) = endpoint.origin_snapshot();
+                current.is_some_and(|t| Arc::ptr_eq(&t, &table)) && ips.contains(&ip)
+            };
+            // 地址、出口或前缀表变动时终止本次采集。即使取消也要保持两次主动探测之间的间隔。
+            let trace = tokio::select! {
+                biased;
+                () = async { while active() { tokio::time::sleep(Duration::from_secs(1)).await; } } => None,
+                result = trace::observe(ip, &table) => result,
+            };
+            if active() {
+                endpoint.as_paths().record_trace(ip, at, &table, trace);
+            }
+            delay = TRACE_INTERVAL;
         }
-        tokio::time::sleep(INTERVAL).await;
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -91,7 +122,120 @@ async fn capture(mut cmd: Command, timeout: Duration, limit: usize) -> Option<Ve
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use i3t_conn::{AsPaths, Origins};
+    use i3t_model::control::{MAX_AS_REQUESTS, MAX_AS_SEGMENTS};
+    use i3t_model::local::live::LocalBgp;
+
     use super::*;
+
+    // 两条备选中继服务同一组对端，每个对端占两个请求名额。中继只在当批收到这些目标。
+    const GROUP: usize = MAX_AS_REQUESTS / 2;
+
+    fn targets(groups: u8) -> Vec<IpAddr> {
+        (0..groups).flat_map(|g| (1..=GROUP).map(move |n| IpAddr::V4(Ipv4Addr::new(11, 0, g, u8::try_from(n).unwrap())))).collect()
+    }
+
+    fn window(ips: &[IpAddr], elapsed: Duration) -> &[IpAddr] {
+        let first = usize::try_from(elapsed.as_secs() / 60).unwrap() * GROUP % ips.len();
+        &ips[first..first + GROUP]
+    }
+
+    #[test]
+    fn alternating_windows_do_not_starve_traces_after_frr_misses() {
+        let ips = targets(2);
+        let paths = AsPaths::default();
+        let table = Arc::new(Origins::default());
+        let start = Instant::now();
+        let mut bgp = None;
+        let mut trace = None;
+        let mut local_ready = Duration::ZERO;
+        let mut trace_ready = Duration::ZERO;
+        let mut observed = HashMap::new();
+        // Linux 未安装 FRR 时，每秒可以记下一次未命中。主动探测耗时 1 秒，跨窗口时撤销。
+        for t in 15..4800 {
+            let elapsed = Duration::from_secs(t);
+            let now = start + elapsed;
+            let batch = window(&ips, elapsed);
+            if elapsed >= local_ready {
+                local_ready = elapsed
+                    + if let Some(ip) = paths.next_bgp(batch, bgp, now) {
+                        paths.record_bgp(ip, now, None);
+                        bgp = Some(ip);
+                        LOCAL_INTERVAL
+                    } else {
+                        IDLE
+                    };
+            }
+            if elapsed < trace_ready {
+                continue;
+            }
+            let Some(ip) = paths.next_trace(batch, trace, &table, true, now) else {
+                trace_ready = elapsed + IDLE;
+                continue;
+            };
+            trace = Some(ip);
+            let end = elapsed + Duration::from_secs(1);
+            if window(&ips, end).contains(&ip) {
+                paths.record_trace(ip, now, &table, None);
+                *observed.entry(ip).or_insert(0) += 1;
+            }
+            trace_ready = end + TRACE_INTERVAL;
+        }
+        assert_eq!(observed.len(), ips.len());
+        assert!(observed.values().all(|&count| count >= 2), "观测过期后仍应轮到所有组内的地址");
+    }
+
+    #[test]
+    fn repeated_frr_windows_reach_the_tail_even_if_the_first_targets_are_due_again() {
+        // 16 个窗口后再次收到相同的 32 个目标，此时上一轮已超过 15 分钟的刷新间隔。
+        let ips = targets(16);
+        let paths = AsPaths::default();
+        let start = Instant::now();
+        let mut last = None;
+        let mut elapsed = Duration::from_secs(15);
+        let mut observed = HashMap::new();
+        while elapsed < Duration::from_secs(4800) {
+            let now = start + elapsed;
+            let Some(ip) = paths.next_bgp(window(&ips, elapsed), last, now) else {
+                elapsed += IDLE;
+                continue;
+            };
+            last = Some(ip);
+            elapsed += frr::TIMEOUT;
+            if window(&ips, elapsed).contains(&ip) {
+                paths.record_bgp(ip, now, None);
+                *observed.entry(ip).or_insert(0) += 1;
+            }
+            elapsed += LOCAL_INTERVAL;
+        }
+        assert_eq!(observed.len(), ips.len());
+        assert!(observed.values().all(|&count| count >= 2));
+    }
+
+    #[test]
+    fn local_routes_for_all_relay_targets_can_refresh_before_expiry() {
+        let ips: Vec<IpAddr> = (1..=MAX_AS_SEGMENTS).map(|v| IpAddr::V4(Ipv4Addr::new(11, 0, 0, u8::try_from(v).unwrap()))).collect();
+        let paths = AsPaths::default();
+        let start = Instant::now();
+        let table = Origins::default();
+        let mut last = None;
+        let mut now = start;
+        // 模拟每次本机查询用满 2 秒，即使主动探测队列没有进展，也要能查完所有地址。
+        for &expected in &ips {
+            let ip = paths.next_bgp(&ips, last, now).unwrap();
+            assert_eq!(ip, expected);
+            let route = LocalBgp { prefix: ipnet::IpNet::from(ip), as_path: vec![123, 456], age_secs: 0 };
+            paths.record_bgp(ip, now, Some(route));
+            last = Some(ip);
+            now += frr::TIMEOUT + LOCAL_INTERVAL;
+        }
+        assert_eq!(paths.next_bgp(&ips, last, now), None);
+        assert_eq!(paths.next_trace(&ips, None, &table, true, now), None);
+        assert!(now - start < Duration::from_secs(15 * 60));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]

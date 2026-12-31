@@ -9,15 +9,14 @@ use i3t_crypto::{NodeKey, Signature};
 use i3t_proto::{NodeId, probe::QualityProbe};
 
 use super::route::{RouteKey, Via, View};
+use super::scheduler::Scheduler;
+use super::topology::probe_target;
 use super::{Control, LOCAL_PROBE_APART, PeerState};
-use crate::as_paths::{Evidence as AsEvidence, Overlap};
 use crate::budget::Budget;
-use crate::routing::{Automatic, Candidate, NEAR_EQUAL_RATIO, PathId, PathQuality, Proposal, Why};
+use crate::routing::{Candidate, PathId, PathQuality, Why};
 use crate::table::{self, Hop};
 use crate::timing::{EVAL_WINDOW, MIN_DWELL, PROBE_TIMEOUT_MAX};
 
-// 每轮每秒最多两对，给普通的中继复核保留至少四个发送额度。
-const MAX_ROUNDS: usize = 6;
 const COUNT: u8 = QualityProbe::SAMPLES;
 const MASK: u64 = (1 << COUNT) - 1;
 const ROUND_LIMIT: Duration = Duration::from_secs(90);
@@ -102,39 +101,12 @@ impl Evidence {
     }
 }
 
-/// 上一轮没抢到名额的对端优先。只需在已有遍历中保留最多六个最早的请求。
-/// 预约只管本次推进，对端离线、改规则或已经不需要复测时，下一次推进就能释放。
-#[derive(Default)]
-pub(super) struct Rounds {
-    running: usize,
-    reserved: Vec<(Instant, NodeId)>,
-}
-
-impl Rounds {
-    pub(super) fn account(&mut self, id: NodeId, review: &Review) {
-        if review.running() {
-            self.running += 1;
-            self.reserved.truncate(MAX_ROUNDS.saturating_sub(self.running));
-        } else if let Some(since) = review.waiting_since {
-            let request = (since, id);
-            let at = self.reserved.partition_point(|&other| other < request);
-            let free = MAX_ROUNDS.saturating_sub(self.running);
-            if at < free {
-                self.reserved.truncate(free - 1);
-                self.reserved.insert(at, request);
-            }
-        }
-    }
-
-    fn admit(&mut self, id: NodeId) -> bool {
-        if let Some(at) = self.reserved.iter().position(|&(_, peer)| peer == id) {
-            self.reserved.swap_remove(at);
-        } else if self.running + self.reserved.len() >= MAX_ROUNDS {
-            return false;
-        }
-        self.running += 1;
-        true
-    }
+/// 评估窗口之间候选不变。没有可测目标时，只有需求变化、退避到期或名额可用才需要重新筛选。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Demand {
+    current: Option<PathId>,
+    paired: bool,
+    overload: bool,
 }
 
 pub(super) struct Review {
@@ -146,7 +118,8 @@ pub(super) struct Review {
     outgoing: Option<Outgoing>,
     evidence: Option<Evidence>,
     retry: Option<Instant>,
-    waiting_since: Option<Instant>,
+    pub(super) waiting_since: Option<Instant>,
+    planned: Option<Demand>,
     /// 每条复核失败的路径单独退避，避免前两个候选反复占用探测机会。
     failed: Vec<(PathId, Instant)>,
     /// 因直连丢包迁出后要复测恢复，不靠首次收到保活就回去。
@@ -166,6 +139,7 @@ impl Review {
             evidence: None,
             retry: None,
             waiting_since: None,
+            planned: None,
             failed: Vec::new(),
             recovering: false,
             compared: false,
@@ -185,7 +159,9 @@ impl Review {
     }
 
     /// Via::Local 本身不带连接编号。对端改挂另一条会话时不能沿用前一次验证。
-    pub(super) fn local_session_changed(&mut self, now: Instant) {
+    pub(super) fn local_session_changed(&mut self, me: NodeId, now: Instant) {
+        self.planned = None;
+        self.failed.retain(|(path, _)| !matches!(path, PathId::Relays(chain) if chain.first() == me));
         let local = |route| matches!(route, RouteKey::Relay { via: Via::Local, .. });
         if self.outgoing.as_ref().is_some_and(|r| local(r.route)) {
             self.interrupt(now);
@@ -195,10 +171,21 @@ impl Review {
         }
     }
 
+    /// 不让同一条已停止转发的路在冷却结束后凭旧的可靠性结果再次获选。
+    pub(super) fn forwarding_failed(&mut self, route: RouteKey, now: Instant) {
+        if self.outgoing.as_ref().is_some_and(|r| r.route == route) {
+            self.interrupt(now);
+        }
+        if self.evidence.is_some_and(|e| e.route == route) {
+            self.evidence = None;
+        }
+    }
+
     pub(super) fn reset_path(&mut self, now: Instant) {
         self.interrupt(now);
         self.evidence = None;
         self.waiting_since = None;
+        self.planned = None;
         self.failed.clear();
         self.recovering = false;
     }
@@ -227,7 +214,13 @@ impl Review {
         self.failed.iter().any(|&(failed, until)| failed == path && now < until)
     }
 
-    fn healthy(&self, peer: &PeerState, now: Instant) -> bool {
+    fn defer(&mut self, path: PathId, now: Instant, overload: bool) {
+        // 两侧收到过载通告的时间不完全一致，首次应答可能仍被旧中继丢弃。
+        let backoff = if overload { EVAL_WINDOW } else { MIN_DWELL };
+        self.failed.push((path, now + backoff));
+    }
+
+    pub(super) fn healthy(&self, peer: &PeerState, now: Instant) -> bool {
         if peer.direct.last_answer().is_none_or(|at| now.saturating_duration_since(at) > 2 * EVAL_WINDOW) || peer.direct.in_doubt() {
             return false;
         }
@@ -308,50 +301,17 @@ impl Control {
     }
 }
 
-/// 只为劣化路径安排优先复测。同档候选按与原路共享的 AS 数量从少到多选择，平局维持代价顺序。
-/// 最便宜的合格路径是固定比较基准，不能通过连续换基准跨越 5% 的代价上限。
-fn probe_target<'a, 't>(
-    candidates: &'a [Candidate],
-    preferred: Option<PathId>,
-    degraded: Option<PathId>,
-    eligible: impl Fn(&Candidate) -> bool,
-    path: impl Fn(PathId) -> Option<AsEvidence<'t>>,
-) -> Option<&'a Candidate> {
-    if let Some(target) = preferred.and_then(|p| candidates.iter().find(|c| c.path == p && eligible(c))) {
-        return Some(target);
-    }
-    let mut choices = candidates.iter().filter(|c| eligible(c));
-    let best = choices.next()?;
-    let Some(old) = degraded.and_then(&path) else { return Some(best) };
-    let compare = |c: &Candidate| {
-        let candidate = path(c.path)?;
-        let local = old.first.overlap(candidate.first)?;
-        let full = old
-            .whole
-            .as_ref()
-            .zip(candidate.whole.as_ref())
-            .map(|(a, b)| Overlap { shared: a.intersection(b).count(), same_first: local.same_first });
-        Some((local, full))
-    };
-    let Some((local, full)) = compare(best) else { return Some(best) };
-    let limit = best.cost_ms * (1. + NEAR_EQUAL_RATIO);
-    let mut first = (best, local);
-    let mut whole = full.map(|score| (best, score));
-    for candidate in choices.take_while(|c| c.cost_ms <= limit) {
-        // 在同一组候选上分别算两种排序。任一路段缺失，不拿短路径和完整路径直接比。
-        let Some((local, full)) = compare(candidate) else {
-            whole = None;
-            continue;
-        };
-        if local < first.1 {
-            first = (candidate, local);
-        }
-        whole = whole.zip(full).map(|(previous, score)| if score < previous.1 { (candidate, score) } else { previous });
-    }
-    Some(whole.unwrap_or(first).0)
-}
-
 impl View<'_> {
+    /// UDP 重握后入口地址可以不变。检查当前会话在取得反馈时是否已经稳定，
+    /// 避免错过重连后的评估窗口时，在稳定期结束后再次采信旧反馈。
+    pub(super) fn validate_relay_evidence(&self, id: NodeId, peer: &mut PeerState) {
+        peer.quality.evidence = peer.quality.fresh(self.now).filter(|e| {
+            let RouteKey::Relay { path, via: Via::Udp(_) | Via::Tcp(_) } = e.route else { return true };
+            self.relays.get(&path.first()).is_some_and(|entry| entry.link.is_settled(e.at))
+                && self.resolve(id, peer, PathId::Relays(path)).is_some_and(|(route, _)| route == e.route)
+        });
+    }
+
     /// 两种模式共享同一份证据。首跳保活和挂靠报告可以估价，不能确认完整的备选转发链。
     pub(super) fn assess(&self, id: NodeId, peer: &PeerState, candidates: &mut [Candidate]) {
         let direct = candidates.iter().find(|c| matches!(c.path, PathId::Direct(_))).map(Candidate::rtt_ms);
@@ -376,7 +336,7 @@ impl View<'_> {
             }
             let confirmed = |limit| {
                 if matches!(route, RouteKey::Relay { via: Via::Local, .. })
-                    && let Some(at) = peer.local_leg.confirmed(self.now, limit)
+                    && let Some(at) = peer.paths.local.confirmed(self.now, limit)
                 {
                     return Some(at);
                 }
@@ -388,168 +348,202 @@ impl View<'_> {
         }
     }
 
-    /// 两种模式都先验证可能迁入的中继。自动模式还可发起直连与中继的去程丢包复测。
-    pub(super) fn poll_quality(&self, id: NodeId, peer: &mut PeerState, key: &NodeKey, budget: &mut Budget, rounds: Option<&mut Rounds>) {
+    /// 计划变动和实际发包分开。健康且没有合格备选的对端不必在每个 tick 重新扫描全部多跳链。
+    pub(super) fn poll_quality(
+        &self,
+        id: NodeId,
+        peer: &mut PeerState,
+        key: &NodeKey,
+        scheduler: &mut Scheduler,
+        auto: bool,
+        refresh: bool,
+    ) {
         let now = self.now;
-        let waiting = peer.quality.waiting_since.take();
-        if !peer.slot.is_active(&self.shared.clock) || peer.pin.is_some() || !self.allow_relay {
-            peer.quality.interrupt(now);
-            peer.standby = Default::default();
-            return;
-        }
-        let auto = rounds.is_some();
-        let reserve = rounds.as_ref().map_or(0, |r| r.running);
-        let current = peer.policy_route.path();
-        let old = current.and_then(|p| peer.candidates.iter().find(|c| c.path == p));
-        let addr = peer.direct.active().filter(|_| self.allow_direct).map(|(addr, _)| addr);
-        let direct = addr.and_then(|addr| peer.candidates.iter().find(|c| c.path == PathId::Direct(addr)));
-        if direct.is_none() || !auto {
-            peer.quality.interrupt(now);
-        }
-        let overload = auto && current.is_some_and(|p| self.overloaded(p));
-        let wanted = auto && direct.is_some() && peer.quality.enabled && (peer.direct.loss_suspected() || peer.quality.recovering);
-        let paired = peer.quality.running() || (wanted && peer.quality.retry.is_none_or(|at| now >= at));
-        peer.quality.failed.retain(|(_, until)| now < *until);
-        let speed = auto && matches!(current, Some(PathId::Direct(_)));
-        let limit = direct.filter(|_| speed).map_or(f64::INFINITY, Candidate::rtt_ms);
-        let eligible = |peer: &PeerState, c: &Candidate| {
-            let PathId::Relays(path) = c.path else { return false };
-            if !c.settled || (auto && self.overloaded(c.path) && !(paired && peer.quality.recovering && Some(c.path) == current)) {
-                return false;
-            }
-            if paired {
-                // 迁出后的恢复测试和已开始的复测不受瞬时排序影响。
-                return peer.quality.outgoing.as_ref().is_some_and(|o| o.route.path() == Some(c.path))
-                    || (peer.quality.recovering && Some(c.path) == current)
-                    || direct.is_some_and(|d| c.reliable_alternative_to(d));
-            }
-            if Some(c.path) == current || (path.first() == self.shared.me && (!speed || self.needs_local_probe(id, peer))) {
-                // 本机会话已有独立采样器，不要让两条探测流互相限频。
-                return false;
-            }
-            overload || old.is_some_and(|d| !d.lan && if speed { c.faster_than(d) } else { c.cheaper_than(d) })
-        };
-        let valid =
-            |peer: &PeerState, c: &Candidate| eligible(peer, c) && !peer.quality.cooling(c.path, now) && self.alive(id, peer, c.path);
-        if let Some(path) = peer.standby.target().and_then(|key| key.path())
-            && peer.standby.should_defer(now, limit, || !paired && peer.candidates.iter().any(|c| c.path != path && valid(peer, c)))
-        {
-            // 两侧收到过载通告的时间不完全一致，首次应答可能仍被旧中继丢弃。
-            let backoff = if overload { EVAL_WINDOW } else { MIN_DWELL };
-            peer.quality.failed.push((path, now + backoff));
-            peer.standby.poll(None, (self.shared, key, id), now, budget, reserve);
-        }
-        let preferred = if paired {
-            peer.quality.outgoing.as_ref().and_then(|s| s.route.path()).or(current)
-        } else {
-            peer.standby.target().and_then(|k| k.path())
-        };
-        let degraded = current.filter(|_| overload || paired);
-        let observations = degraded.map(|_| self.shared.as_paths.snapshot());
-        let relay = probe_target(
-            &peer.candidates,
-            preferred,
-            degraded,
-            |c| valid(peer, c),
-            |p| {
-                let snapshot = observations.as_ref()?;
-                let first = snapshot.path(self.next_hop_ip(id, p)?, self.origins, now)?;
-                Some(snapshot.evidence(first, p, self.shared.me, id, self.version, now))
-            },
-        );
-        let Some((route, hop)) = relay.and_then(|c| self.resolve(id, peer, c.path)) else {
-            peer.quality.interrupt(now);
-            peer.standby = Default::default();
-            return;
-        };
         let review = &mut peer.quality;
-        if review.outgoing.as_ref().is_some_and(|r| {
-            r.route != route
-                || now.saturating_duration_since(r.started) > ROUND_LIMIT
-                || (r.seq == QualityProbe::SEQUENCES && now >= r.next)
-        }) {
-            review.failed.extend(review.outgoing.as_ref().and_then(|s| s.route.path()).map(|p| (p, now + MIN_DWELL * 2)));
+        if !peer.slot.is_active(&self.shared.clock) || peer.pin.is_some() || !self.allow_relay {
             review.interrupt(now);
+            review.waiting_since = None;
+            review.planned = None;
+            peer.standby = Default::default();
             return;
         }
-        if paired
-            && review.outgoing.is_none()
-            && let Some(rounds) = rounds
-        {
-            if rounds.admit(id) {
-                // 常规探测的迟到应答或超时不应干扰正在进行的成对复测。
-                peer.standby = Default::default();
-                review.outgoing = Some(Outgoing::new(route, now));
-            } else {
-                review.waiting_since = Some(waiting.unwrap_or(now));
-            }
+        let current = peer.policy_route.path();
+        let addr = peer.direct.active().filter(|_| self.allow_direct).map(|(addr, _)| addr);
+        let can_pair = auto && addr.is_some() && review.enabled;
+        if !can_pair {
+            review.interrupt(now);
         }
-        if peer.probe.last_sent.is_some_and(|t| now.saturating_duration_since(t) < LOCAL_PROBE_APART)
-            || peer.local_leg.last_sent().is_some_and(|t| now.saturating_duration_since(t) < LOCAL_PROBE_APART)
-        {
-            return;
-        }
-        if let Some(round) = &mut review.outgoing {
-            let Some(addr) = addr else { return };
-            if now < round.next || round.seq >= QualityProbe::SEQUENCES || !budget.take(now) {
-                return;
-            }
-            let send = |relayed: bool, via: &Hop| {
-                let mut frame = QualityProbe {
-                    src: self.shared.me,
-                    dst: id,
-                    round: round.id,
-                    seq: round.seq,
-                    relayed,
-                    received: None,
-                    signature: [0; 64],
-                };
-                frame.signature = *key.sign(frame.purpose(), &frame.signed_message()).as_bytes();
-                table::send_frame_via(self.shared, id, via, &frame.to_bytes())
-            };
-            // 只要本地不能保证两份都提交，就放弃整轮，绝不把本地队列不足当成直连丢包。
-            if !send(false, &Hop::Direct(addr)) || !send(true, &hop) {
+        let apart = |sent: Option<Instant>| sent.is_none_or(|t| now.saturating_duration_since(t) >= LOCAL_PROBE_APART);
+        let available = apart(peer.probe.last_sent) && apart(peer.paths.local.last_sent());
+        if let Some(round) = &review.outgoing {
+            // 一轮只测选定的转发条目。间隔内不重新排名，发包时仍要验证会话。
+            if now.saturating_duration_since(round.started) > ROUND_LIMIT || (round.seq == QualityProbe::SEQUENCES && now >= round.next) {
+                review.failed.extend(round.route.path().map(|path| (path, now + MIN_DWELL * 2)));
                 review.interrupt(now);
                 return;
             }
-            round.seq += 1;
-            round.next = now + if round.seq == COUNT || round.seq == QualityProbe::SEQUENCES { PROBE_TIMEOUT_MAX } else { INTERVAL };
+            if !refresh && (!available || now < round.next) {
+                return;
+            }
+            let route = round.route;
+            let target = route.path().and_then(|path| {
+                let recovery = peer.quality.recovering && current == Some(path);
+                if (!recovery && self.overloaded(path))
+                    || (refresh && !peer.paths.candidates.iter().any(|c| c.path == path && c.settled))
+                    || !self.alive(id, peer, path)
+                {
+                    return None;
+                }
+                self.resolve(id, peer, path).filter(|(actual, _)| *actual == route)
+            });
+            let Some((_, hop)) = target else {
+                peer.quality.interrupt(now);
+                return;
+            };
+            if available && let Some(addr) = addr {
+                self.send_pair(id, &mut peer.quality, key, scheduler, addr, &hop);
+            }
             return;
         }
-        peer.standby.poll((!paired).then_some((route, hop)), (self.shared, key, id), now, budget, reserve);
+
+        let paired = can_pair && (peer.direct.loss_suspected() || review.recovering) && review.retry.is_none_or(|at| now >= at);
+        let overload = auto && current.is_some_and(|p| self.overloaded(p));
+        let demand = Demand { current, paired, overload };
+        let failures = review.failed.len();
+        review.failed.retain(|(_, until)| now < *until);
+        let admitted = review.waiting_since.is_some() && scheduler.can_start(id);
+        if !refresh
+            && !admitted
+            && review.planned == Some(demand)
+            && failures == review.failed.len()
+            && !peer.standby.needs_poll(id, now, scheduler)
+        {
+            return;
+        }
+        review.planned = Some(demand);
+        // 名额恰好在普通复核超时时释放，也不能马上用同一条不通的路径开始成对复测。
+        if peer.standby.expired(now)
+            && let Some(path) = peer.standby.target().and_then(RouteKey::path)
+        {
+            review.defer(path, now, overload);
+            peer.standby.poll(None, (self.shared, key, id), now, scheduler);
+        }
+        // 想复测不等于正在复测。找不到可靠性候选或名额不足时保留普通复核的进度。
+        if !paired {
+            review.waiting_since = None;
+        } else if (refresh || admitted || review.waiting_since.is_none())
+            && let Some(addr) = addr
+        {
+            if let Some((route, hop)) = self.paired_target(id, peer, addr) {
+                if scheduler.start(id) {
+                    peer.standby = Default::default();
+                    peer.quality.planned = None;
+                    peer.quality.waiting_since = None;
+                    peer.quality.outgoing = Some(Outgoing::new(route, now));
+                    if available {
+                        self.send_pair(id, &mut peer.quality, key, scheduler, addr, &hop);
+                    }
+                    return;
+                }
+                peer.quality.waiting_since.get_or_insert(now);
+            } else {
+                peer.quality.waiting_since = None;
+            }
+        }
+
+        if !available {
+            peer.quality.planned = None;
+            return;
+        }
+        let target = self.standby_target(id, peer, auto, overload);
+        peer.standby.poll(target, (self.shared, key, id), now, scheduler);
     }
 
-    /// 真实选择与另一模式的诊断快照共用。只给出建议，调用方负责计时和落表。
-    pub(super) fn automatic(
+    /// 成对复测有单独的延迟和抖动上限。恢复时优先和在用的中继比较。
+    fn paired_target(&self, id: NodeId, peer: &PeerState, addr: SocketAddr) -> Option<(RouteKey, Hop)> {
+        let direct = peer.paths.candidates.iter().find(|c| c.path == PathId::Direct(addr))?;
+        let current = peer.policy_route.path();
+        let preferred = current.filter(|p| matches!(p, PathId::Relays(_)));
+        self.rank_probes(id, peer, &peer.paths.candidates, preferred, current, |c| {
+            matches!(c.path, PathId::Relays(_))
+                && c.settled
+                && ((peer.quality.recovering && Some(c.path) == current) || (!self.overloaded(c.path) && c.reliable_alternative_to(direct)))
+                && !peer.quality.cooling(c.path, self.now)
+                && self.alive(id, peer, c.path)
+        })
+    }
+
+    /// 普通复核的准入与提速、降价、过载迁移保持一致。候选已排序，未过载时可以跳过更贵的路径。
+    fn standby_target(&self, id: NodeId, peer: &mut PeerState, auto: bool, overload: bool) -> Option<(RouteKey, Hop)> {
+        let current = peer.policy_route.path();
+        let old = current.and_then(|p| peer.paths.candidates.iter().find(|c| c.path == p));
+        let speed = auto && matches!(current, Some(PathId::Direct(_)));
+        let candidates = if overload {
+            &peer.paths.candidates[..]
+        } else {
+            let cost = old.filter(|c| !c.lan)?.cost_ms;
+            &peer.paths.candidates[..peer.paths.candidates.partition_point(|c| c.cost_ms < cost)]
+        };
+        let eligible = |peer: &PeerState, c: &Candidate| {
+            let PathId::Relays(path) = c.path else { return false };
+            if !c.settled || Some(c.path) == current || (auto && self.overloaded(c.path)) {
+                return false;
+            }
+            if path.first() == self.shared.me && (!speed || self.needs_local_probe(id, peer)) {
+                // 本机会话已有独立采样器，不要让两条探测流互相限频。
+                return false;
+            }
+            (overload || old.is_some_and(|d| if speed { c.faster_than(d) } else { c.cheaper_than(d) }))
+                && !peer.quality.cooling(c.path, self.now)
+                && self.alive(id, peer, c.path)
+        };
+        let preferred = peer.standby.target().and_then(RouteKey::path);
+        let limit = old.filter(|_| speed).map_or(f64::INFINITY, Candidate::rtt_ms);
+        if let Some(path) = preferred
+            && peer.standby.should_defer(self.now, limit, || candidates.iter().any(|c| c.path != path && eligible(peer, c)))
+        {
+            peer.quality.defer(path, self.now, overload);
+        }
+        self.rank_probes(id, peer, candidates, preferred, current.filter(|_| overload), |c| eligible(peer, c))
+    }
+
+    fn rank_probes(
         &self,
         id: NodeId,
         peer: &PeerState,
         candidates: &[Candidate],
-        pick: &mut dyn FnMut(usize) -> usize,
-    ) -> Proposal {
-        let current = peer.policy_route.path();
-        let direct = candidates.iter().find(|c| matches!(c.path, PathId::Direct(_)));
-        let fallback = self.default_route(id, peer, candidates, current);
-        let broken = current.is_none_or(|p| !self.alive(id, peer, p));
-        let mut immediate = broken.then_some(fallback);
-        if let Some(PathId::Relays(path)) = current {
-            let start = super::route::relay_in_use(peer, self.now).is_none();
-            // TCP 会话可能在启动宽限期后才建立。建路时一旦能直接交给对端的会话，
-            // 就不再经第三方绕行。已按质量选出的路径仍按正常门槛比较。
-            let endpoint = |relay| relay == id || relay == self.shared.me;
-            let shortcut = !peer.quality.compared
-                && matches!(fallback, Some(PathId::Relays(p)) if p.as_slice().len() == 1
-                    && (path.as_slice().len() > 1 || (!endpoint(path.first()) && endpoint(p.first()))));
-            if (start || shortcut || (!peer.quality.compared && direct.is_some()))
-                && fallback != current
-                && fallback.is_some_and(|p| !self.overloaded(p))
-                && !current.is_some_and(|p| self.overloaded(p))
-            {
-                immediate = Some(fallback);
-            }
+        preferred: Option<PathId>,
+        degraded: Option<PathId>,
+        eligible: impl Fn(&Candidate) -> bool,
+    ) -> Option<(RouteKey, Hop)> {
+        let observations = degraded.map(|_| self.shared.as_paths.snapshot());
+        let relay = probe_target(candidates, preferred, degraded, eligible, |p| {
+            let snapshot = observations.as_ref()?;
+            let first = snapshot.path(self.next_hop_ip(id, p)?, self.origins, self.now)?;
+            Some(snapshot.evidence(first, p, self.shared.me, id, self.version, self.now))
+        })?;
+        self.resolve(id, peer, relay.path)
+    }
+
+    fn send_pair(&self, id: NodeId, review: &mut Review, key: &NodeKey, scheduler: &mut Scheduler, addr: SocketAddr, hop: &Hop) {
+        let now = self.now;
+        let Some(round) = &mut review.outgoing else { return };
+        if now < round.next || round.seq >= QualityProbe::SEQUENCES || !scheduler.take_pair(now) {
+            return;
         }
-        let auto = Automatic { immediate, healthy: peer.quality.healthy(peer, self.now), overloaded: &|p| self.overloaded(p) };
-        peer.selector.automatic(candidates, &auto, pick)
+        let send = |relayed: bool, via: &Hop| {
+            let mut frame =
+                QualityProbe { src: self.shared.me, dst: id, round: round.id, seq: round.seq, relayed, received: None, signature: [0; 64] };
+            frame.signature = *key.sign(frame.purpose(), &frame.signed_message()).as_bytes();
+            table::send_frame_via(self.shared, id, via, &frame.to_bytes())
+        };
+        // 只要本地不能保证两份都提交，就放弃整轮，绝不把本地队列不足当成直连丢包。
+        if !send(false, &Hop::Direct(addr)) || !send(true, hop) {
+            review.interrupt(now);
+            return;
+        }
+        round.seq += 1;
+        round.next = now + if round.seq == COUNT || round.seq == QualityProbe::SEQUENCES { PROBE_TIMEOUT_MAX } else { INTERVAL };
     }
 }
 

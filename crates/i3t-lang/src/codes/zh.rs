@@ -95,7 +95,7 @@ fn route_cause(cause: &RouteCause, names: Names<'_>) -> String {
         RouteCause::Lan => "同一局域网，直连优先".to_owned(),
         RouteCause::LowestCost { candidates, cost_us } => format!("{candidates} 条候选路径中代价最低{}", cost(*cost_us)),
         RouteCause::Failover { hint, candidates, cost_us } => {
-            format!("{}，立即切换至 {candidates} 条候选路径中代价最低的路径{}", route_hint(*hint), cost(*cost_us))
+            format!("{}，从 {candidates} 条候选中立即切换到可用路径{}", route_hint(*hint), cost(*cost_us))
         }
         RouteCause::Cheaper { previous, previous_cost_us, cost_us, windows } => format!(
             "连续 {windows} 个评估窗口代价低于原路径（{}）：{} ms，原为 {} ms",
@@ -129,7 +129,7 @@ const fn route_hint(hint: RouteHint) -> &'static str {
         RouteHint::RelayOverloaded => "中继过载",
         RouteHint::RelayPathBroken => "多级中继路径中断",
         RouteHint::PeerNotAttached => "对端未挂靠该中继",
-        RouteHint::PathProbeSilent => "多级路径探测无响应",
+        RouteHint::PathProbeSilent => "中继路径探测无响应",
         RouteHint::PreferredRelayReady => "对端优先中继已可用",
         RouteHint::Shortcut => "已有更短的中转会话",
         RouteHint::RelayUnavailable => "原中继不可用",
@@ -559,6 +559,7 @@ const fn choice(code: ChoiceCode) -> &'static str {
         ChoiceCode::NoSharedRelay => "没有两端均可用的中继，经多级中继",
         ChoiceCode::LowestCost => "代价最低",
         ChoiceCode::WithinMargin => "保持原路径：代价优势未达切换阈值",
+        ChoiceCode::PendingVerification => "等待路径验证",
         ChoiceCode::AutoFaster => "中继的往返时间明显更短",
         ChoiceCode::AutoReliable => "直连持续丢包，中继更可靠",
         ChoiceCode::AutoReturn => "直连已稳定，中继优势不足",
