@@ -9,7 +9,7 @@ use std::future;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -112,6 +112,9 @@ pub enum Direction {
 /// 参数是方向、对方的地址和数据报的内容。一次批量收发里有多个数据报时只拿第一个来问，结果作用于整批。
 pub type PacketFilter = Arc<dyn Fn(Direction, SocketAddr, &[u8]) -> bool + Send + Sync>;
 
+/// 代替内核收下发出去的数据报，见 [`UdpPort::divert`]。参数是目的地址和内容，返回 `false` 表示本机发不出去。
+pub type PacketSink = Arc<dyn Fn(SocketAddr, &[u8]) -> bool + Send + Sync>;
+
 /// IPv6 的 socket 兼收 IPv4 这件事做不到时怎么办。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DualStack {
@@ -133,6 +136,7 @@ pub struct UdpPort {
     /// 没装过滤器时收发路径上只多读一个原子变量。
     filtered: AtomicBool,
     filter: RwLock<Option<PacketFilter>>,
+    sink: OnceLock<PacketSink>,
     unreachable_logged: Throttle,
     send_error_logged: Throttle,
 }
@@ -256,6 +260,7 @@ impl UdpPort {
             may_fragment,
             filtered: AtomicBool::new(false),
             filter: RwLock::new(None),
+            sink: OnceLock::new(),
             unreachable_logged: Throttle::default(),
             send_error_logged: Throttle::default(),
         })
@@ -312,6 +317,9 @@ impl UdpPort {
     /// 不使用底层库自带的错误处理：其会将所有错误（包括目标地址不可达）记为警告，
     /// 导致无 IPv6 的主机在存在公布 IPv6 地址的对端时每分钟产生一条警告日志。
     fn hand_to_kernel(&self, transmit: &quinn_udp::Transmit<'_>) -> io::Result<bool> {
+        if let Some(sink) = self.sink.get() {
+            return Ok(sink(SocketAddr::new(transmit.destination.ip().to_canonical(), transmit.destination.port()), transmit.contents));
+        }
         #[cfg(any(target_os = "macos", windows))]
         if crate::desktop::active() && transmit.destination.is_ipv4() && crate::desktop::follow(&self.io, &self.uplink).is_err() {
             return Ok(false);
@@ -440,6 +448,12 @@ impl UdpPort {
         let mut slot = self.filter.write().expect("packet filter lock poisoned");
         self.filtered.store(filter.is_some(), Ordering::Release);
         *slot = filter;
+    }
+
+    /// 从此发出去的数据报都交给 `sink`，不再交给内核：测试用虚拟的网络代替真实的，里面的地址本机不必有路由。
+    /// 只给测试用：产品代码里没有任何地方调用它。装上就不能卸掉，已经装过时返回 `false`。
+    pub fn divert(&self, sink: PacketSink) -> bool {
+        self.sink.set(sink).is_ok()
     }
 
     fn passes(&self, direction: Direction, peer: SocketAddr, datagram: &[u8]) -> bool {

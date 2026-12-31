@@ -45,7 +45,7 @@ pub mod tcp_recovery;
 pub mod tcp_reset;
 
 pub use addr_query::{AddrQuery, Observation};
-pub use port::{BATCH_SIZE, Direction, Ecn, PacketFilter, RecvMeta, Transmit, UdpPort};
+pub use port::{BATCH_SIZE, Direction, Ecn, PacketFilter, PacketSink, RecvMeta, Transmit, UdpPort};
 
 use ring::rand::{SecureRandom, SystemRandom};
 
