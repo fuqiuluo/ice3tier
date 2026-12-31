@@ -82,6 +82,14 @@ impl AddrQuery {
         Some(observation)
     }
 
+    /// 本节点换网了：正在等的回答说的是以前的网络，不再等，下一次 [`poll`](Self::poll) 马上重新问。
+    pub fn uplink_changed(&mut self) {
+        for server in &mut self.servers {
+            server.pending = None;
+            server.last_sent = None;
+        }
+    }
+
     /// 还没有过期的回答。
     pub fn observations(&self, now: Instant) -> impl Iterator<Item = Observation> + '_ {
         self.servers
@@ -171,5 +179,14 @@ mod tests {
         let observed = "203.0.113.7:1234".parse().unwrap();
         query.handle_reply(server, &Reply { nonce: second, observed }, start + RETRY_INTERVAL).unwrap();
         assert_eq!(query.observations(start + RETRY_INTERVAL + OBSERVATION_TTL).count(), 0);
+
+        // 换网了：在等的那个作废，不等间隔马上重新问。
+        let later = start + RETRY_INTERVAL + QUERY_INTERVAL;
+        query.poll(&client, later);
+        let old = query.servers[0].pending.unwrap();
+        query.uplink_changed();
+        assert_eq!(query.handle_reply(server, &Reply { nonce: old, observed }, later), None);
+        query.poll(&client, later + Duration::from_millis(50));
+        assert!(query.servers[0].pending.is_some_and(|nonce| nonce != old));
     }
 }
