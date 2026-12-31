@@ -137,6 +137,6 @@ impl View<'_> {
             }
             _ => None,
         };
-        peer.selector.apply(self.now, proposal, window, sides)
+        peer.selector.apply(self.now, &peer.paths.candidates, proposal, window, sides)
     }
 }

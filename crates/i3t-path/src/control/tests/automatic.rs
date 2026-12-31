@@ -94,12 +94,12 @@ async fn automatic_confirms_a_faster_local_relay_and_returns_only_after_sustaine
         RouteCause::AutoFaster { previous_rtt_us: 240_000, rtt_us: 150_000, .. }
     ));
 
-    // 中继仍略快。下一 tick 不得因直连仍可用而立即跳回，之后也要在持续测量两条路满 30 秒才回切。
+    // 中继仍略快。下一 tick 不得因直连仍可用而立即跳回，之后也要从两条路都有了新的测量算起，满 30 秒才回切。
     let switched = up + 3 * EVAL_WINDOW + DIRECT_RTT;
     netmap.peers[0].attached[0].rtt_ms = 232;
     harness.control.apply_netmap(Arc::new(netmap), switched);
     answer_train(&mut harness.control, switched);
-    for window in 1..=7 {
+    for window in 1..=8 {
         let probe = switched + (window - 1) * EVAL_WINDOW + TICK;
         harness.control.update_routes(probe, false);
         assert_eq!(harness.control.peers[&node(2)].route, local);
@@ -108,14 +108,14 @@ async fn automatic_confirms_a_faster_local_relay_and_returns_only_after_sustaine
         answer_keepalive(&mut harness.control, now - DIRECT_RTT);
         harness.control.update_routes(now, true);
         let peer = &harness.control.peers[&node(2)];
-        assert_eq!(peer.route, if window == 7 { wan } else { local });
+        assert_eq!(peer.route, if window == 8 { wan } else { local });
         assert_eq!(peer.policy_route, peer.route);
     }
     assert_eq!(harness.control.peers[&node(2)].reason.cause, RouteCause::AutoReturn);
-    harness.control.update_routes(switched + 7 * EVAL_WINDOW + TICK, false);
+    harness.control.update_routes(switched + 8 * EVAL_WINDOW + TICK, false);
     assert_eq!(harness.control.peers[&node(2)].route, wan);
     // 回到直连后同一条活跃的本机会话继续采样，不让旧挂靠报告重新主导比价。
-    answer_relay(&mut harness, &relay, switched + 7 * EVAL_WINDOW + TICK, 232 * MS, false);
+    answer_relay(&mut harness, &relay, switched + 8 * EVAL_WINDOW + TICK, 232 * MS, false);
 }
 
 /// 对端 2 对成对复测的一步的回答。
@@ -404,4 +404,38 @@ async fn a_direct_path_that_comes_back_lossy_is_not_taken_for_recovered() {
     let back = back.expect("不再丢包后应回到直连");
     assert!(back >= lossy + crate::timing::MIN_DWELL, "还在丢包时就回了直连：验证通过后 {:?}", back - up);
     assert_eq!(harness.control.peers[&id].reason.cause, RouteCause::AutoReturn);
+}
+
+/// 对端一直在用直连，本端刚重启、还没有验证过它的地址。对端这时开始一轮，样本已经从直连来了。
+#[tokio::test]
+async fn samples_that_arrive_before_this_side_verified_the_direct_path_are_not_reported_lost() {
+    let (mut harness, relay) = own_relay_harness();
+    let now = Instant::now();
+    let mut netmap = (*harness.control.netmap).clone();
+    netmap.me.routing = None;
+    netmap.me.reach = None;
+    netmap.peers[0].quality_probes = true;
+    netmap.peers[0].attached = vec![Attachment { relay: node(ME), rtt_ms: 45, shared: false }];
+    harness.control.apply_netmap(Arc::new(netmap), now);
+    harness.control.update_routes(now, true);
+    let direct = addr("203.0.113.2:20330");
+    let peer = node(2);
+    assert_eq!(harness.control.peers[&peer].direct.sources(now).count(), 0);
+    relay.sent.lock().unwrap().clear();
+
+    let mut ask = |step: RoundStep, relayed: bool| {
+        let frame = verify::signed(peer, node(ME), &harness.keys[&peer], step);
+        harness.control.on_round(direct, relayed, &frame, now);
+        let frames = std::mem::take(&mut *relay.sent.lock().unwrap());
+        frames.into_iter().find_map(|(_, frame)| match i3t_proto::Datagram::parse(&frame) {
+            Ok(i3t_proto::Datagram::Relayed { packet, .. }) => RoundFrame::parse(packet).map(|frame| frame.step),
+            _ => None,
+        })
+    };
+    assert_eq!(ask(RoundStep::Open { round: 9 }, false), None, "不认识的地址上来的请求不值得验签");
+    let Some(RoundStep::Accept { round: 9, token }) = ask(RoundStep::Open { round: 9 }, true) else { panic!("经中继来的应答应") };
+    for relayed in [false, true] {
+        assert_eq!(ask(RoundStep::Sample { token, seq: 0, relayed }, relayed), None);
+    }
+    assert_eq!(ask(RoundStep::Query { token }, true), Some(RoundStep::Report { token, direct: 1, relayed: 1 }));
 }

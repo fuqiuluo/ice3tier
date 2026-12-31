@@ -380,6 +380,8 @@ pub(crate) struct Control {
     broken: Vec<(NodeId, NodeId, Instant)>,
     /// 入口会话、骨干、relay 的状态、netmap、上联网络变过几次。任何一项变了，各个对端的候选就要重新枚举。
     topology: u64,
+    /// 上次选路时到各个 relay 的连接：第几次连接（没连上是 `None`）、测到过延迟没有、它自己说的状态。
+    links: Vec<(NodeId, Option<u64>, bool, RelayState)>,
     /// 上一个评估窗口是什么时候开始的，是第几个。
     evaluated: Option<Instant>,
     window: u64,
@@ -491,6 +493,7 @@ impl Control {
             matrix: Matrix::default(),
             broken: Vec::new(),
             topology: 0,
+            links: Vec::new(),
             evaluated: None,
             window: 0,
             rows_sent: None,
@@ -968,6 +971,7 @@ impl Control {
         let held = self.broken.len();
         self.broken.retain(|(_, _, until)| now < *until);
         self.topology += u64::from(self.broken.len() != held);
+        self.sync_links();
         let entries = self.entries(now);
         let Self { shared, key, relays, legs, peers, matrix, broken, allow_direct, allow_relay, mode, max_hops, scheduler, .. } = self;
         let view = View {
@@ -1249,8 +1253,11 @@ mod tests {
     mod automatic;
     mod forwarding;
     mod freshness;
+    mod lifecycle;
     mod scheduling;
+    mod simulation;
     mod upgrades;
+    mod world;
 
     use crate::timing::PROBE_INTERVAL;
     use i3t_crypto::Signature;
@@ -1879,6 +1886,9 @@ mod tests {
         clients: Vec<(NodeId, SessionLeg)>,
         reopened: std::sync::Mutex<Option<Duration>>,
         sent: std::sync::Mutex<Vec<(NodeId, Vec<u8>)>>,
+        /// 发送队列满了，一个包都交不出去。
+        full: std::sync::atomic::AtomicBool,
+        refused: std::sync::atomic::AtomicUsize,
     }
 
     impl crate::LocalRelay for OwnRelay {
@@ -1903,6 +1913,10 @@ mod tests {
         }
 
         fn send_to_client(&self, client: NodeId, contents: &[u8], _segment_size: Option<usize>, _ecn: Option<i3t_underlay::Ecn>) -> bool {
+            if self.full.load(Ordering::Relaxed) {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
             self.sent.lock().unwrap().push((client, contents.to_vec()));
             true
         }

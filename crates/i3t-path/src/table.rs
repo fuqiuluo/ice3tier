@@ -55,16 +55,39 @@ impl<'a> Packets<'a> {
 
 /// 从进程启动算起的毫秒数，够用来比较"多久之前"，又能放进一个原子变量。
 #[derive(Debug)]
-pub(crate) struct Clock(Instant);
+pub(crate) struct Clock {
+    epoch: Instant,
+    /// 模拟的时刻，0 是没有模拟。
+    #[cfg(test)]
+    simulated: AtomicU64,
+}
 
 impl Clock {
     pub(crate) fn new() -> Self {
-        Self(Instant::now())
+        Self {
+            epoch: Instant::now(),
+            #[cfg(test)]
+            simulated: AtomicU64::new(0),
+        }
     }
 
     /// 最小是 1：0 留给"从来没有过"。
     fn now(&self) -> u64 {
-        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX).saturating_add(1)
+        #[cfg(test)]
+        if let now @ 1.. = self.simulated.load(Ordering::Relaxed) {
+            return now;
+        }
+        self.at(Instant::now())
+    }
+
+    fn at(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX).saturating_add(1)
+    }
+
+    /// 从此只按测试给的时刻走，不看真实的时钟。
+    #[cfg(test)]
+    pub(crate) fn simulate(&self, now: Instant) {
+        self.simulated.store(self.at(now), Ordering::Relaxed);
     }
 }
 
