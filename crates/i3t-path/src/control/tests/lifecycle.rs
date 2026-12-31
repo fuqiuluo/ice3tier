@@ -153,6 +153,24 @@ async fn a_relay_starts_with_a_clean_record_on_a_new_uplink_even_if_its_session_
     assert!(view.alive(id, &ctrl.peers[&id], path), "旧网络里的暂停不带到新网络");
 }
 
+/// 同一条中继既有成对复测的结论，又有大小包的往返，两份证据都要写到候选上。不然在用的中继过载时，
+/// 这条已经验证过的反而要等到成对复测的结果过期才会被选。
+#[tokio::test]
+async fn a_paired_result_does_not_hide_the_round_trips_of_the_same_relay() {
+    let (mut harness, _relay, _socket, now) = paired_local_relay(SessionLeg::Accepted(7)).await;
+    let ctrl = &mut harness.control;
+    let id = node(2);
+    let path = PathId::Relays(RelayPath::new(&[node(ME)]).unwrap());
+    let key = ctrl.view(&[], now).identity(id, &ctrl.peers[&id], path).unwrap();
+    for size in [probe::Size::Large, probe::Size::Small] {
+        ctrl.peers.get_mut(&id).unwrap().ledger.answered(key, size, crate::estimate::ReturnPath::Relayed, now - 30 * MS, now);
+    }
+    let candidates = ctrl.view(&[], now).candidates(id, &ctrl.peers[&id]);
+    let quality = candidates.iter().find(|c| c.path == path).unwrap().quality;
+    assert!(quality.reliable.is_some(), "{quality:?}");
+    assert_eq!(quality.measured_at(), Some(now), "{quality:?}");
+}
+
 /// 一个窗口一百步里什么都没有发生：候选只在窗口开始时枚举一次，对端很多时也不会每一步都组合一遍多跳路径。
 #[tokio::test]
 async fn candidates_are_only_rebuilt_when_something_changed_or_a_window_starts() {

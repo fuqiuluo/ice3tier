@@ -570,7 +570,7 @@ mod tests {
     fn direct(cost_ms: f64) -> Candidate {
         let addr: SocketAddr = "203.0.113.7:20330".parse().unwrap();
         Candidate {
-            quality: crate::routing::PathQuality::Measured { at: Instant::now(), no_slower: true },
+            quality: crate::routing::PathQuality::measured(Instant::now(), true),
             path: PathId::Direct(addr),
             legs: Vec::new(),
             cost_ms,
@@ -583,7 +583,7 @@ mod tests {
     fn via(relay: u32, cost_ms: f64) -> Candidate {
         let path = PathId::Relays(RelayPath::new(&[NodeId::new(relay).unwrap()]).unwrap());
         Candidate {
-            quality: crate::routing::PathQuality::Measured { at: Instant::now(), no_slower: true },
+            quality: crate::routing::PathQuality::measured(Instant::now(), true),
             path,
             legs: Vec::new(),
             cost_ms,
@@ -607,7 +607,7 @@ mod tests {
     fn a_low_estimate_or_a_reopened_session_is_not_a_recommendation() {
         let current = direct(100.0);
         for relay in
-            [Candidate { quality: crate::routing::PathQuality::Estimated, ..via(3, 20.0) }, Candidate { settled: false, ..via(3, 20.0) }]
+            [Candidate { quality: crate::routing::PathQuality::default(), ..via(3, 20.0) }, Candidate { settled: false, ..via(3, 20.0) }]
         {
             let choice = lowest_cost_choice(&[relay, current.clone()], Some(&current));
             assert_eq!(choice.route, current.path.to_route());

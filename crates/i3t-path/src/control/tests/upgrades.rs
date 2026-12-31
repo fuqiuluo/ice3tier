@@ -283,7 +283,7 @@ async fn a_readded_relay_has_to_win_three_windows_on_the_new_session() {
         let view = ctrl.view(&entries, now);
         peer.paths.candidates = view.candidates(id, &peer);
         let new = peer.paths.candidates.iter_mut().find(|c| Some(c.path) == via_remote.path()).unwrap();
-        new.quality = PathQuality::Measured { at: now, no_slower: true };
+        new.quality = PathQuality::measured(now, true);
         view.select(id, &mut peer, true);
         assert_eq!(peer.selector.current(), if window < 5 { via_local.path() } else { via_remote.path() }, "第 {window} 窗");
         ctrl.peers.insert(id, peer);

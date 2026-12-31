@@ -5,9 +5,10 @@ use std::time::Instant;
 use i3t_model::netmap::RoutingMode;
 use i3t_proto::NodeId;
 
+use super::ledger::Loss;
 use super::route::View;
 use super::{PeerState, random_below};
-use crate::routing::{Automatic, Candidate, Detour, PathId, PathQuality, Proposal, Why};
+use crate::routing::{Automatic, Candidate, Detour, Measured, PathId, PathQuality, Proposal, Reliable, Why};
 use crate::timing::EVIDENCE_TTL;
 
 impl View<'_> {
@@ -19,23 +20,23 @@ impl View<'_> {
         let limit = direct.map(Candidate::rtt_ms);
         let direct = direct.and_then(|c| self.identity(id, peer, c.path));
         for c in candidates {
-            c.quality = PathQuality::Estimated;
+            c.quality = PathQuality::default();
             if matches!(c.path, PathId::Direct(_)) {
-                if let Some(at) = self.direct_answer(peer) {
-                    c.quality = PathQuality::Measured { at, no_slower: true };
-                }
+                c.quality.measured = self.direct_answer(peer).map(|at| Measured { at, no_slower: true });
                 continue;
             }
             let Some(key) = self.identity(id, peer, c.path) else { continue };
             if !c.settled || peer.ledger.cooling(key, now) || !self.alive(id, peer, c.path) {
                 continue;
             }
-            if let Some(loss) = direct.and_then(|direct| peer.ledger.loss(key, direct, now)).filter(|loss| loss.relay_is_reliable()) {
-                c.quality = PathQuality::Reliable { direct_lost: loss.direct_lost, relay_lost: loss.relay_lost };
-            } else if let Some(at) = peer.ledger.confirmed(key, now, f64::INFINITY, link) {
-                let no_slower = limit.is_some_and(|limit| peer.ledger.confirmed(key, now, limit, link).is_some());
-                c.quality = PathQuality::Measured { at, no_slower };
-            }
+            c.quality.reliable = direct
+                .and_then(|direct| peer.ledger.loss(key, direct, now))
+                .filter(Loss::relay_is_reliable)
+                .map(|loss| Reliable { direct_lost: loss.direct_lost, relay_lost: loss.relay_lost });
+            c.quality.measured = peer
+                .ledger
+                .confirmed(key, now, f64::INFINITY, link)
+                .map(|at| Measured { at, no_slower: limit.is_some_and(|limit| peer.ledger.confirmed(key, now, limit, link).is_some()) });
         }
     }
 

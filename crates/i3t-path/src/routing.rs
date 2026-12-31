@@ -69,28 +69,42 @@ pub(crate) struct Leg {
     pub(crate) segment: Segment,
 }
 
-/// 候选路径的端到端证据。逐段代价只用于排序，没有证据仍可用于首次建路或断路兜底。
+/// 候选路径的端到端证据。两项各说明一件事，互不替代；都没有时，逐段的估价只用于排序，仍可以用来首次建路或者断路兜底。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PathQuality {
+    /// 已验证的直连，或者大小包都沿这条中继路径按时往返过。
+    pub(crate) measured: Option<Measured>,
+    /// 成对复测证明去程比直连可靠。不能拿来冒充一次新的 RTT 测量。
+    pub(crate) reliable: Option<Reliable>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PathQuality {
-    Estimated,
-    /// 已验证直连，或通过同一条中继路径、相同可观察回程的大小包复核。
-    Measured {
-        at: Instant,
-        no_slower: bool,
-    },
-    /// 对端签名的去程收包掩码只能证明可靠性，不能拿来冒充一次新的 RTT 测量。
-    Reliable {
-        direct_lost: u32,
-        relay_lost: u32,
-    },
+pub(crate) struct Measured {
+    pub(crate) at: Instant,
+    /// 实测的往返不比直连慢。
+    pub(crate) no_slower: bool,
+}
+
+/// 直连和中继各丢了多少个样本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reliable {
+    pub(crate) direct_lost: u32,
+    pub(crate) relay_lost: u32,
 }
 
 impl PathQuality {
+    #[cfg(test)]
+    pub(crate) fn measured(at: Instant, no_slower: bool) -> Self {
+        Self { measured: Some(Measured { at, no_slower }), reliable: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reliable(direct_lost: u32, relay_lost: u32) -> Self {
+        Self { measured: None, reliable: Some(Reliable { direct_lost, relay_lost }) }
+    }
+
     pub(crate) fn measured_at(self) -> Option<Instant> {
-        match self {
-            Self::Measured { at, .. } => Some(at),
-            Self::Estimated | Self::Reliable { .. } => None,
-        }
+        self.measured.map(|measured| measured.at)
     }
 }
 
@@ -157,7 +171,7 @@ pub(crate) fn candidates(graph: &Graph<'_>, dest: &Destination<'_>) -> Vec<Candi
     let mut found = Vec::new();
     if let Some(direct) = dest.direct {
         found.push(Candidate {
-            quality: PathQuality::Estimated,
+            quality: PathQuality::default(),
             path: PathId::Direct(direct.addr),
             legs: vec![Leg { from: graph.me, to: dest.id, segment: direct.segment }],
             cost_ms: cost::path_cost(&[direct.segment], 0, 0.0),
@@ -197,7 +211,7 @@ impl Walk {
             let loads = self.relays.iter().map(|relay| graph.matrix.load_percent(*relay, graph.now));
             let load_ms: f64 = loads.clone().map(cost::load_penalty_ms).sum();
             found.push(Candidate {
-                quality: PathQuality::Estimated,
+                quality: PathQuality::default(),
                 path: PathId::Relays(path),
                 cost_ms: cost::path_cost(&segments, self.relays.len(), load_ms),
                 legs,
@@ -451,11 +465,11 @@ impl Selector {
         let Some(old) = candidates.iter().find(|c| c.path == current) else { return Proposal::Keep };
         if matches!(current, PathId::Direct(_)) {
             for relay in relays.iter().filter(|c| c.reliable_alternative_to(old)) {
-                if let PathQuality::Reliable { direct_lost, relay_lost } = relay.quality {
+                if let Some(Reliable { direct_lost, relay_lost }) = relay.quality.reliable {
                     return Proposal::Compare(relay.path, Why::AutoReliable { direct_lost, relay_lost });
                 }
             }
-            let faster = relays.iter().find(|c| matches!(c.quality, PathQuality::Measured { no_slower: true, .. }) && c.faster_than(old));
+            let faster = relays.iter().find(|c| c.quality.measured.is_some_and(|measured| measured.no_slower) && c.faster_than(old));
             return faster.map_or(Proposal::Keep, |relay| {
                 Proposal::Compare(relay.path, Why::AutoFaster { from_ms: old.rtt_ms(), to_ms: relay.rtt_ms() })
             });
@@ -849,7 +863,7 @@ mod tests {
 
     fn candidate(path: PathId, cost_ms: f64) -> Candidate {
         Candidate {
-            quality: PathQuality::Measured { at: Instant::now(), no_slower: true },
+            quality: PathQuality::measured(Instant::now(), true),
             path,
             legs: Vec::new(),
             cost_ms,
@@ -897,7 +911,7 @@ mod tests {
         ] {
             let mut paths = [measured(d, d_ms, loss, 0), measured(r, r_ms, 0., load)];
             if loss > 0. {
-                paths[1].quality = PathQuality::Reliable { direct_lost: 9, relay_lost: 0 };
+                paths[1].quality = PathQuality::reliable(9, 0);
             }
             let mut selector = Selector::default();
             selector.reset(Some(initial), true);
@@ -924,9 +938,9 @@ mod tests {
         let mut s = Selector::default();
         s.reset(Some(d), true);
         let auto = Automatic { immediate: None, healthy: true, overloaded: &|_| false };
-        paths[1].quality = PathQuality::Estimated;
+        paths[1].quality = PathQuality::default();
         assert!(matches!(s.automatic(&paths, &auto, &mut first), Proposal::Keep));
-        paths[1].quality = PathQuality::Measured { at: Instant::now(), no_slower: true };
+        paths[1].quality = PathQuality::measured(Instant::now(), true);
         let action = s.automatic(&paths, &auto, &mut first);
         let start = Instant::now();
         let at = |window: u32| start + EVAL_WINDOW * window;
@@ -1042,7 +1056,7 @@ mod tests {
         let (d, r) = (PathId::Direct(addr()), relays(&[B]));
         let mut paths = [measured(d, 30., 15., 0), measured(r, 1., 0., 0)];
         paths[0].lan = true;
-        paths[1].quality = PathQuality::Reliable { direct_lost: 30, relay_lost: 0 };
+        paths[1].quality = PathQuality::reliable(30, 0);
         let mut auto = Automatic { immediate: None, healthy: false, overloaded: &|_| false };
         let mut s = Selector::default();
         s.reset(Some(d), true);
