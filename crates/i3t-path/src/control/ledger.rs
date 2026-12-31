@@ -3,7 +3,14 @@
 //! 读取时用现在的身份去找，会话重建、直连重新验证、换网之后自然找不到以前的记录，所以这里没有「清掉某一类证据」的方法。
 //! 有期限的内容都写明到什么时候为止。
 //!
-//! 一次复测的结局只有 [`Outcome`] 这几种，退避和轮转都由 [`Ledger::settle`] 按结局处理。
+//! 一次复测的结局只有 [`Outcome`] 这几种，退避和轮转都由 [`Ledger::settle`] 按结局处理。两种复测各自退避，互不耽误；
+//! 只有说明整条路不能用的失败才同时挡住两种复测，这期间这条路上的证据也不算：
+//!
+//! | 结局 | 普通复核 | 成对复测 |
+//! |---|---|---|
+//! | 没有应答 | **整条路**，以前的证据作废 | 只影响成对复测：两条路都问过，说明不了是哪一条 |
+//! | 本机发不出去 | **整条路**，证据留着 | **整条路**，证据留着 |
+//! | 不够好 | 只影响普通复核 | 只影响成对复测 |
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -12,6 +19,8 @@ use i3t_proto::probe::Size;
 
 use crate::estimate::{ProbePair, ReturnPath};
 use crate::identity::{Key, LinkId};
+#[cfg(test)]
+use crate::timing::Wait;
 use crate::timing::{EVAL_WINDOW, MIN_DWELL};
 
 /// 连续没有回答的路多久之内不再选。只剩它时照样用，同时继续验证。
@@ -68,6 +77,11 @@ impl Loss {
         self.direct_lost >= 6 && self.affected >= 3 && self.relay_lost * 4 <= self.direct_lost
     }
 
+    /// 反过来，直连明显更可靠。差得不多时只是样本的起伏，不算。
+    pub(super) fn direct_is_reliable(&self) -> bool {
+        self.relay_lost >= 6 && self.direct_lost * 4 <= self.relay_lost
+    }
+
     /// 直连不再明显丢包。
     pub(super) fn direct_is_clean(&self) -> bool {
         self.direct_lost <= 3
@@ -77,9 +91,8 @@ impl Loss {
 #[derive(Debug, Clone, Copy)]
 struct Attempt {
     ended: Instant,
+    /// 这种复测什么时候可以再做。
     until: Instant,
-    /// 连续第几次发不出去。
-    unsent: u32,
 }
 
 #[derive(Debug, Default)]
@@ -87,6 +100,10 @@ struct Record {
     pair: ProbePair,
     loss: Option<Loss>,
     attempts: [Option<Attempt>; 2],
+    /// 复测说明整条路不能用，到什么时候为止。
+    blocked: Option<Instant>,
+    /// 连续第几次发不出去。
+    unsent: u32,
     suspended: Option<Instant>,
     touched: Option<Instant>,
 }
@@ -114,6 +131,23 @@ impl Ledger {
         self.records.len()
     }
 
+    #[cfg(test)]
+    pub(super) fn waits(&self, now: Instant) -> Vec<Wait> {
+        let limits = |record: &Record| {
+            // 往返和丢包的结果有期限，读的时候才看；`touched` 决定什么时候丢掉整条记录。
+            let Record { pair: _, loss: _, attempts, blocked, unsent: _, suspended, touched: _ } = record;
+            let [ordinary, paired] = attempts.map(|attempt| attempt.map(|Attempt { ended: _, until }| until));
+            [
+                Wait::limit("普通复核的退避", ordinary, MIN_DWELL, now),
+                Wait::limit("成对复测的退避", paired, MIN_DWELL * 2, now),
+                Wait::limit("整条路的退避", *blocked, MIN_DWELL, now),
+                Wait::limit("暂停", *suspended, HOLD, now),
+            ]
+        };
+        let Self { records, revision: _, holds: _ } = self;
+        records.values().flat_map(limits).flatten().collect()
+    }
+
     fn entry(&mut self, key: Key, now: Instant) -> &mut Record {
         self.revision += 1;
         let record = self.records.entry(key).or_default();
@@ -123,10 +157,13 @@ impl Ledger {
 
     /// 一个按时的签名应答。
     pub(super) fn answered(&mut self, key: Key, size: Size, via: ReturnPath, sent: Instant, now: Instant) {
-        self.entry(key, now).pair.record(size, via, sent, now);
+        let record = self.entry(key, now);
+        record.pair.record(size, via, sent, now);
+        record.unsent = 0;
     }
 
-    /// 探测超时了：之前凑成的一对不再说明现在的情况。
+    /// 对端在本节点的 relay 上的会话的采样超时了：之前凑成的一对不再说明现在的情况。
+    /// 对端可能只是限了频，所以这条路照样可以测（见 [`Sampler`](crate::estimate::Sampler)）。
     pub(super) fn unanswered(&mut self, key: Key, now: Instant) {
         self.entry(key, now).pair = ProbePair::default();
     }
@@ -189,34 +226,48 @@ impl Ledger {
         self.records.values().filter_map(|record| record.suspended).filter(|&until| now < until).min()
     }
 
-    /// 复测结束时唯一的出口：按结局决定这条路退避多久、要不要让别的候选先试。
+    /// 复测结束时唯一的出口：按结局决定退避多久、只退避这一种还是整条路、要不要让别的候选先试（见模块文档）。
     pub(super) fn settle(&mut self, key: Key, check: Check, outcome: Outcome, overload: bool, now: Instant) {
-        let unsent = self.records.get(&key).and_then(|record| record.attempts[check as usize]).map_or(0, |attempt| attempt.unsent);
-        let (backoff, unsent) = match outcome {
-            Outcome::NotBetter | Outcome::NoAnswer => {
-                let backoff = match check {
-                    Check::Paired => MIN_DWELL * 2,
-                    // 两端收到过载通告的时间不完全一致，首次应答可能仍被旧中继丢弃。
-                    Check::Ordinary if overload => EVAL_WINDOW,
-                    Check::Ordinary => MIN_DWELL,
-                };
-                (backoff, 0)
+        let (rest, block) = match (outcome, check) {
+            (Outcome::NotBetter, Check::Ordinary) => (MIN_DWELL, Duration::ZERO),
+            (Outcome::NotBetter | Outcome::NoAnswer, Check::Paired) => (MIN_DWELL * 2, Duration::ZERO),
+            // 两端收到过载通告的时间不完全一致，首次应答可能仍被旧中继丢弃。
+            (Outcome::NoAnswer, Check::Ordinary) => (Duration::ZERO, if overload { EVAL_WINDOW } else { MIN_DWELL }),
+            (Outcome::NotSent, _) => {
+                let unsent = self.records.get(&key).map_or(0, |record| record.unsent);
+                (Duration::ZERO, (UNSENT_MIN * 2u32.pow(unsent.min(3))).min(UNSENT_MAX))
             }
-            Outcome::NotSent => ((UNSENT_MIN * 2u32.pow(unsent.min(3))).min(UNSENT_MAX), unsent + 1),
             // 不是这条路的问题，下次照样先轮到它。
-            Outcome::Passed | Outcome::Later(_) | Outcome::Withdrawn => return,
+            (Outcome::Passed | Outcome::Later(_) | Outcome::Withdrawn, _) => return,
         };
-        self.entry(key, now).attempts[check as usize] = Some(Attempt { ended: now, until: now + backoff, unsent });
+        let record = self.entry(key, now);
+        record.attempts[check as usize] = Some(Attempt { ended: now, until: now + rest });
+        record.unsent = if outcome == Outcome::NotSent { record.unsent + 1 } else { 0 };
+        if !block.is_zero() {
+            record.blocked = Some(now + block);
+        }
+        if (outcome, check) == (Outcome::NoAnswer, Check::Ordinary) {
+            record.pair = ProbePair::default();
+            record.loss = None;
+        }
     }
 
-    /// 刚测过、没有通过，先不再测它。
-    pub(super) fn cooling(&self, key: Key, now: Instant) -> bool {
-        self.records.get(&key).is_some_and(|record| record.attempts.iter().flatten().any(|attempt| now < attempt.until))
+    /// 复测说明整条路不能用：先不测它，它的证据也不算。
+    pub(super) fn blocked(&self, key: Key, now: Instant) -> bool {
+        self.records.get(&key).and_then(|record| record.blocked).is_some_and(|until| now < until)
+    }
+
+    /// 先不对它做这一种复测。
+    pub(super) fn cooling(&self, key: Key, check: Check, now: Instant) -> bool {
+        self.blocked(key, now)
+            || self.records.get(&key).and_then(|record| record.attempts[check as usize]).is_some_and(|attempt| now < attempt.until)
     }
 
     /// 最早什么时候有一条路结束退避。
     pub(super) fn next_retry(&self, now: Instant) -> Option<Instant> {
-        self.records.values().flat_map(|record| record.attempts.iter().flatten()).map(|attempt| attempt.until).filter(|&at| now < at).min()
+        let ends =
+            self.records.values().flat_map(|record| record.attempts.iter().flatten().map(|attempt| attempt.until).chain(record.blocked));
+        ends.filter(|&at| now < at).min()
     }
 
     /// 上次这样测它、没有通过是什么时候。没有试过的排在最前面，试过的里面先轮到最久以前的，候选再多也都轮得到。
@@ -263,6 +314,8 @@ mod tests {
         assert!(lost(8, 2, 6).relay_is_reliable());
         assert!(!lost(8, 3, 6).relay_is_reliable());
         assert!(lost(3, 0, 3).direct_is_clean() && !lost(4, 0, 3).direct_is_clean());
+        assert!(lost(1, 6, 1).direct_is_reliable() && lost(2, 8, 2).direct_is_reliable());
+        assert!(!lost(0, 5, 0).direct_is_reliable() && !lost(5, 8, 3).direct_is_reliable());
     }
 
     #[test]
@@ -305,20 +358,22 @@ mod tests {
         assert_eq!(ledger.holds(), before + 1, "没有变化就不通知");
     }
 
-    /// 每种结局的退避和轮转。左边是结局，右边是退避多久，没有退避的下次照样先轮到它。
+    /// 每种结局的退避和轮转。左边是结局，右边是退避多久、退避的是不是整条路，没有退避的下次照样先轮到它。
     #[test]
-    fn every_outcome_decides_how_long_the_path_waits_and_whether_others_go_first() {
+    fn every_outcome_decides_what_waits_for_how_long_and_whether_others_go_first() {
+        const CHECK: bool = false;
+        const PATH: bool = true;
         let cases = [
             (Check::Ordinary, Outcome::Passed, false, None),
-            (Check::Ordinary, Outcome::NotBetter, false, Some(30)),
-            (Check::Ordinary, Outcome::NoAnswer, false, Some(30)),
-            (Check::Ordinary, Outcome::NoAnswer, true, Some(5)),
-            (Check::Ordinary, Outcome::NotSent, false, Some(5)),
+            (Check::Ordinary, Outcome::NotBetter, false, Some((30, CHECK))),
+            (Check::Ordinary, Outcome::NoAnswer, false, Some((30, PATH))),
+            (Check::Ordinary, Outcome::NoAnswer, true, Some((5, PATH))),
+            (Check::Ordinary, Outcome::NotSent, false, Some((5, PATH))),
             (Check::Ordinary, Outcome::Withdrawn, false, None),
             (Check::Paired, Outcome::Passed, false, None),
-            (Check::Paired, Outcome::NotBetter, false, Some(60)),
-            (Check::Paired, Outcome::NoAnswer, true, Some(60)),
-            (Check::Paired, Outcome::NotSent, false, Some(5)),
+            (Check::Paired, Outcome::NotBetter, false, Some((60, CHECK))),
+            (Check::Paired, Outcome::NoAnswer, true, Some((60, CHECK))),
+            (Check::Paired, Outcome::NotSent, false, Some((5, PATH))),
             (Check::Paired, Outcome::Later(5 * S), false, None),
             (Check::Paired, Outcome::Withdrawn, false, None),
         ];
@@ -327,12 +382,39 @@ mod tests {
         for (check, outcome, overload, backoff) in cases {
             let mut ledger = Ledger::default();
             ledger.settle(key, check, outcome, overload, now);
-            let until = backoff.map(|secs| now + secs * S);
+            let until = backoff.map(|(secs, _)| now + secs * S);
+            let whole = backoff.is_some_and(|(_, reach)| reach == PATH);
+            let other = if check == Check::Ordinary { Check::Paired } else { Check::Ordinary };
             assert_eq!(ledger.next_retry(now), until, "{check:?} {outcome:?}");
             assert_eq!(ledger.last_attempt(key, check), until.map(|_| now), "{check:?} {outcome:?}");
-            assert_eq!(ledger.cooling(key, now), until.is_some());
-            assert!(until.is_none_or(|until| !ledger.cooling(key, until)));
-            assert!(!ledger.cooling(relay(3, 8), now), "新会话不背旧会话的退避");
+            assert_eq!(ledger.last_attempt(key, other), None, "轮转也是各算各的");
+            assert_eq!(ledger.cooling(key, check, now), until.is_some());
+            assert_eq!((ledger.blocked(key, now), ledger.cooling(key, other, now)), (whole, whole), "{check:?} {outcome:?}");
+            assert!(until.is_none_or(|until| !ledger.cooling(key, check, until) && !ledger.blocked(key, until)));
+            assert!(!ledger.cooling(relay(3, 8), check, now), "新会话不背旧会话的退避");
+        }
+    }
+
+    /// 普通复核没有应答，说明这条路此刻不能转发：之前测的不管是哪一种，退避结束之后也不能再用。别的失败不碰证据。
+    #[test]
+    fn only_an_unanswered_round_trip_voids_what_was_measured_before() {
+        let now = Instant::now();
+        let key = relay(3, 7);
+        for (check, outcome, kept) in [
+            (Check::Ordinary, Outcome::NoAnswer, false),
+            (Check::Ordinary, Outcome::NotBetter, true),
+            (Check::Ordinary, Outcome::NotSent, true),
+            (Check::Paired, Outcome::NoAnswer, true),
+            (Check::Paired, Outcome::NotBetter, true),
+        ] {
+            let mut ledger = Ledger::default();
+            for size in [Size::Large, Size::Small] {
+                ledger.answered(key, size, ReturnPath::Relayed, now, now + S / 10);
+            }
+            ledger.report_loss(key, Loss { at: now, ..lost(9, 0, 6) });
+            ledger.settle(key, check, outcome, false, now + S);
+            let left = (ledger.confirmed(key, now + S, 200., None).is_some(), ledger.loss(key, direct(1), now + S).is_some());
+            assert_eq!(left, (kept, kept), "{check:?} {outcome:?}");
         }
     }
 

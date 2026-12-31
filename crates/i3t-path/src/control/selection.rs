@@ -2,9 +2,11 @@
 
 use std::time::Instant;
 
+use i3t_model::control::RouteHint;
 use i3t_model::netmap::RoutingMode;
 use i3t_proto::NodeId;
 
+use super::ledger::Loss;
 use super::route::View;
 use super::{PeerState, random_below};
 use crate::routing::{Automatic, Candidate, Detour, Measured, PathId, PathQuality, Proposal, Reliable, Why};
@@ -26,14 +28,14 @@ impl View<'_> {
                 continue;
             }
             let Some(key) = self.identity(id, peer, c.path) else { continue };
-            if !c.settled || peer.ledger.cooling(key, now) || !self.alive(id, peer, c.path) {
+            if !c.settled || peer.ledger.blocked(key, now) || !self.alive(id, peer, c.path) {
                 continue;
             }
             let Some(since) = peer.paths.present_since(c.path) else { continue };
-            c.quality.reliable = direct
-                .and_then(|direct| peer.ledger.loss(key, direct, now))
-                .filter(|loss| loss.at >= since && loss.relay_is_reliable())
-                .map(|loss| Reliable { direct_lost: loss.direct_lost, relay_lost: loss.relay_lost });
+            let loss = direct.and_then(|direct| peer.ledger.loss(key, direct, now)).filter(|loss| loss.at >= since);
+            c.quality.lossier = loss.is_some_and(|loss| loss.direct_is_reliable());
+            c.quality.reliable =
+                loss.filter(Loss::relay_is_reliable).map(|loss| Reliable { direct_lost: loss.direct_lost, relay_lost: loss.relay_lost });
             if peer.ledger.answered_since(key).is_none_or(|at| at < since) {
                 continue;
             }
@@ -63,7 +65,7 @@ impl View<'_> {
         let key = peer.direct.active().and_then(|(addr, _)| self.identity(id, peer, PathId::Direct(addr)));
         match key.and_then(|key| peer.ledger.latest_loss(key, self.now)) {
             Some(loss) => loss.direct_is_clean(),
-            None => peer.selector.detour() != Detour::Lossy && peer.direct.loss_measured() && !peer.direct.loss_suspected(),
+            None => !matches!(peer.selector.detour(), Detour::Lossy { .. }) && peer.direct.loss_measured() && !peer.direct.loss_suspected(),
         }
     }
 
@@ -124,8 +126,32 @@ impl View<'_> {
         (settling || (startup && shorter)) && !self.overloaded(current) && !self.overloaded(PathId::Relays(new))
     }
 
+    /// 换路状态里到点的、条件已经不在了的先退出来（见 [`Selector::review`](crate::routing::Selector::review)）。
+    pub(super) fn review_detour(&self, id: NodeId, peer: &mut PeerState) {
+        let pairing = self.mode == RoutingMode::DirectFirst && self.allow_direct && self.allow_relay && peer.quality_probes;
+        let direct = peer.direct.active().and_then(|(addr, _)| self.identity(id, peer, PathId::Direct(addr)));
+        let checked = direct.and_then(|direct| peer.ledger.latest_loss(direct, self.now)).map(|loss| loss.at);
+        peer.selector.review(self.now, pairing, checked);
+    }
+
+    /// 让候选跟上此刻的情况，再从里面决定走哪条路。两步紧挨着：决定用的候选和账本永远是同一版，前面的超时也都处理过了。
+    ///
     /// `window`：这一轮是不是一个评估窗口的开始。比较只在窗口开始时推进，窗口之间只处理必须马上换的。
-    pub(super) fn select(&self, id: NodeId, peer: &mut PeerState, window: bool) -> Option<Why> {
+    /// 什么都没有变就不重新决定。返回换路的原因。
+    pub(super) fn decide(&self, id: NodeId, peer: &mut PeerState, window: bool) -> Option<Why> {
+        if !self.refresh_paths(id, peer) {
+            return None;
+        }
+        let why = self.select(id, peer, window);
+        debug_assert!(peer.paths.is_current(&peer.ledger), "决定用的候选不是按现在的账本评估的");
+        // 过载没有引起换路，就不能算到以后别的换路头上。
+        if why.is_none() && self.mode == RoutingMode::DirectFirst && peer.hint == Some(RouteHint::RelayOverloaded) {
+            peer.hint = None;
+        }
+        why
+    }
+
+    fn select(&self, id: NodeId, peer: &mut PeerState, window: bool) -> Option<Why> {
         let current = peer.selector.current();
         let other = match self.mode {
             RoutingMode::DirectFirst => RoutingMode::LowestCost,

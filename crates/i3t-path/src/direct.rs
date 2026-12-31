@@ -34,9 +34,11 @@ use i3t_underlay::ifaddr;
 
 use crate::budget::Budget;
 use crate::estimate::{Estimate, Quality, Train};
-use crate::identity::LinkId;
+use crate::identity::{LinkId, Sent, Uplink};
 use crate::report::{DirectFailureCause, DirectKind, DirectState, DirectStatus};
 use crate::timing::{MAX_TIMEOUTS, PROBE_INTERVAL, PUNCH_ATTEMPT, PUNCH_BACKOFF, PUNCH_IDLE_RETRY, PUNCH_VOLLEYS, Rtt, SILENCE};
+#[cfg(test)]
+use crate::timing::{TICK, Wait};
 use crate::vnet::Guard;
 
 /// 一个对端最多记多少个候选地址。对端上报的、信令里带来的、探测里看到的都算。
@@ -193,7 +195,7 @@ struct Pending {
     nonce: Nonce,
     addr: SocketAddr,
     size: Size,
-    sent: Instant,
+    sent: Sent,
     /// 发送该探测时正处于打洞协商轮次中（近期收到过对端打洞信令）。若收到应答则判定为打洞成功
     /// （除非对端此前已主动探测到本端，见 [`Candidate::unsolicited`]）；否则判定为对端地址直接可达。
     coordinated: bool,
@@ -207,13 +209,11 @@ struct Active {
     rtt: Rtt,
     /// 最近一次得到回答。
     confirmed: Instant,
-    /// 换网之后有没有回答过，最近一次是什么时候。换网前的回答说明不了现在的网络。
+    /// 在现在这个上联网络里回答过没有，最近一次是什么时候。没有回答过就不等间隔，马上问。
     answered: Option<Instant>,
     last_probe: Instant,
-    /// 不等间隔，下次推进就发保活。
-    ask_now: bool,
     /// 本轮保活及重试的随机数和发送时刻，最多 MAX_TIMEOUTS 个。任一应答匹配即结束整轮。
-    awaiting: Vec<(Nonce, Instant)>,
+    awaiting: Vec<(Nonce, Sent)>,
     /// 同一轮保活始终使用同一种大小。
     ping_size: Size,
     /// 给选路用的延迟、抖动和丢包估计。保活和探测包列的结果都记在这里。
@@ -226,17 +226,17 @@ struct Active {
 }
 
 impl Active {
-    fn new(addr: SocketAddr, link: LinkId, sample: Duration, punched: bool, now: Instant) -> Self {
-        let mut estimate = Estimate::new();
-        estimate.sample(sample, now);
+    /// `sent` 时发的大包探测刚得到了回答。
+    fn new(addr: SocketAddr, link: LinkId, sent: Sent, punched: bool, now: Instant) -> Self {
+        let mut estimate = Estimate::new(sent.uplink);
+        estimate.sample(sent, now);
         Self {
             addr,
             link,
-            rtt: Rtt::new(sample),
+            rtt: Rtt::new(sent.waited(now)),
             confirmed: now,
             answered: Some(now),
             last_probe: now,
-            ask_now: false,
             awaiting: Vec::with_capacity(usize::from(MAX_TIMEOUTS)),
             ping_size: Size::Large,
             estimate,
@@ -246,7 +246,7 @@ impl Active {
         }
     }
 
-    fn keepalive_sent(&self, nonce: &Nonce, size: Size) -> Option<Instant> {
+    fn keepalive_sent(&self, nonce: &Nonce, size: Size) -> Option<Sent> {
         if size != self.ping_size {
             return None;
         }
@@ -276,6 +276,8 @@ pub(crate) struct DirectPath {
     candidates: Vec<Candidate>,
     pending: VecDeque<Pending>,
     active: Option<Active>,
+    /// 本节点现在在哪个上联网络里。换网之前发的探测，回答了也不算。
+    uplink: Uplink,
     /// 已经用到第几个编号（[`LinkId::Direct`]）。
     links: u64,
     punch: Punch,
@@ -300,11 +302,12 @@ pub(crate) struct DirectPath {
 }
 
 impl DirectPath {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(uplink: Uplink) -> Self {
         Self {
             candidates: Vec::new(),
             pending: VecDeque::new(),
             active: None,
+            uplink,
             links: 0,
             punch: Punch::Idle,
             last_request: None,
@@ -322,8 +325,8 @@ impl DirectPath {
 
     /// 本节点的端口绑在 `local` 上时用的。绑在回环上时，对端的回环地址也可以当候选；否则那是本节点自己的回环，不该往那里发。
     /// `guard` 是此刻的保护范围：新建的对端、换了密钥重建的对端从一开始就带着它。
-    pub(crate) fn for_port(local: SocketAddr, guard: Guard) -> Self {
-        Self { loopback: local.ip().is_loopback(), guard, ..Self::new() }
+    pub(crate) fn for_port(local: SocketAddr, guard: Guard, uplink: Uplink) -> Self {
+        Self { loopback: local.ip().is_loopback(), guard, ..Self::new(uplink) }
     }
 
     /// 保护范围变了（本节点的虚拟网卡装上、拆掉，或者网络换了网段）。新范围里的候选、在等回答的探测和在用的地址全部作废。
@@ -367,16 +370,21 @@ impl DirectPath {
         LinkId::Direct(self.links)
     }
 
-    /// 本节点换网了：在用的地址照常用，但延迟和丢包从头测，并且马上问一次它还通不通。
-    pub(crate) fn uplink_changed(&mut self) {
+    /// 本节点换网了：在用的地址照常用，但延迟和丢包从头测，并且马上问一次它还通不通。没有在用的地址就从头试一轮，
+    /// 已经发出去的探测说的是以前的网络。对端从哪里找到过本节点也是以前的事。
+    pub(crate) fn uplink_changed(&mut self, uplink: Uplink) {
+        self.uplink = uplink;
+        for candidate in &mut self.candidates {
+            candidate.unsolicited = None;
+        }
+        self.candidates_changed();
         let link = self.next_link();
         let Some(active) = &mut self.active else { return };
         active.link = link;
         active.answered = None;
         active.awaiting.clear();
-        active.estimate = Estimate::new();
+        active.estimate = Estimate::new(uplink);
         active.train = Train::new();
-        active.ask_now = true;
     }
 
     /// 丢包率的样本够不够。地址每次验证通过后统计都从头开始，样本不够时没看到丢包不等于没有丢包。
@@ -627,7 +635,9 @@ impl DirectPath {
     }
 
     fn pending_index(&self, from: SocketAddr, nonce: &Nonce, size: Size) -> Option<usize> {
-        self.pending.iter().position(|pending| pending.nonce == *nonce && pending.addr == from && pending.size == size)
+        self.pending.iter().position(|pending| {
+            pending.nonce == *nonce && pending.addr == from && pending.size == size && pending.sent.uplink == self.uplink
+        })
     }
 
     /// 在用地址的探测不参与候选验证。探测包列只计入质量，不能重置保活超时。
@@ -637,12 +647,13 @@ impl DirectPath {
             active.train.on_reply(&(*nonce, size), now, &mut active.estimate);
             return true;
         };
-        let sample = now.saturating_duration_since(sent);
-        if sample <= PENDING_TTL {
-            active.rtt.update(sample);
-            active.estimate.sample(sample, now);
+        if sent.waited(now) <= PENDING_TTL && active.estimate.sample(sent, now) {
+            match active.answered.replace(now) {
+                Some(_) => active.rtt.update(sent.waited(now)),
+                // 这个网络里的头一个回答：之前的延迟是以前那个网络的。
+                None => active.rtt = Rtt::new(sent.waited(now)),
+            }
             active.confirmed = now;
-            active.answered = Some(now);
             active.awaiting.clear();
             active.ping_size = size.alternate();
             if let Some(candidate) = self.candidate_mut(from) {
@@ -659,7 +670,7 @@ impl DirectPath {
         }
         let index = self.pending_index(from, nonce, Size::Small)?;
         let answered = self.pending.remove(index)?;
-        if now.saturating_duration_since(answered.sent) > PENDING_TTL {
+        if answered.sent.waited(now) > PENDING_TTL {
             return None;
         }
         Some(self.probe(from, Size::Large, answered.coordinated, now))
@@ -672,8 +683,7 @@ impl DirectPath {
         }
         let index = self.pending_index(from, nonce, Size::Large)?;
         let answered = self.pending.remove(index)?;
-        let sample = now.saturating_duration_since(answered.sent);
-        if sample > PENDING_TTL {
+        if answered.sent.waited(now) > PENDING_TTL {
             return None;
         }
         // 探测发出后，该地址可能已被其他候选淘汰。对端签名的应答是最强证明，因此重新记录；
@@ -689,12 +699,36 @@ impl DirectPath {
                 });
                 self.pending.retain(|pending| pending.addr != from);
                 let link = self.next_link();
-                self.active = Some(Active::new(from, link, sample, answered.coordinated && !unsolicited, now));
+                self.active = Some(Active::new(from, link, answered.sent, answered.coordinated && !unsolicited, now));
                 self.punch = Punch::Idle;
                 self.failure = None;
                 Some(Change::Up { addr: from })
             }
         }
+    }
+
+    /// `wanted` 同 [`Policy::wanted`]：不需要直连时在用的地址不再保活，等得太久就丢掉。
+    #[cfg(test)]
+    pub(crate) fn waits(&self, wanted: bool, now: Instant) -> Vec<Wait> {
+        let mut waits: Vec<Wait> =
+            self.pending.iter().map(|pending| Wait::from("候选地址的验证", pending.sent.at, PENDING_TTL + TICK)).collect();
+        if let Some(active) = &self.active {
+            // 没有列出来的都是测量结果和这个地址的身份。
+            let Active { rtt, confirmed, awaiting, train, .. } = active;
+            if wanted {
+                waits.extend(awaiting.last().map(|(_, sent)| Wait::from("直连的保活", sent.at, rtt.probe_timeout())));
+                waits.extend(train.waits(rtt.probe_timeout(), now));
+            } else {
+                waits.push(Wait::from("不用的直连", *confirmed, STALE + TICK));
+            }
+        }
+        waits.extend(match self.punch {
+            Punch::Idle => None,
+            Punch::Attempt { started, .. } => Some(Wait::from("一次打洞", started, PUNCH_ATTEMPT)),
+            Punch::Backoff { until, .. } => Some(Wait { what: "打洞的退避", until, longest: PUNCH_BACKOFF[PUNCH_BACKOFF.len() - 1] }),
+            Punch::Exhausted { retry_at } => Some(Wait { what: "下一轮打洞", until: retry_at, longest: PUNCH_IDLE_RETRY }),
+        });
+        waits
     }
 
     /// 推进定时器。隔一小段时间调用一次。
@@ -713,8 +747,13 @@ impl DirectPath {
         if self.active.is_some() {
             self.maintain(now, policy, &mut step);
         }
-        if self.active.is_none() && policy.initiate {
-            self.punch(now, policy, &mut step);
+        if self.active.is_none() {
+            if policy.initiate {
+                self.punch(now, policy, &mut step);
+            } else {
+                // 对端改成了只主动连接：进行到一半的这一次不会再推进，不能一直算作正在试。
+                self.punch = Punch::Idle;
+            }
         }
         step
     }
@@ -725,9 +764,9 @@ impl DirectPath {
         let since_probe = now.saturating_duration_since(active.last_probe);
         let due = match active.awaiting.last() {
             Some(_) if since_probe < active.rtt.probe_timeout() => false,
-            Some(_) => {
+            Some(&(_, sent)) => {
                 // 每次超时都影响质量，只有同一轮保活连续失败才说明地址已不可用。
-                active.estimate.lost();
+                active.estimate.lost(sent);
                 if active.awaiting.len() >= usize::from(MAX_TIMEOUTS) {
                     let reason = DownReason::Timeouts;
                     self.active = None;
@@ -739,13 +778,12 @@ impl DirectPath {
                 // 超时之后不等下一个探测间隔，立刻再问。
                 true
             }
-            None => active.ask_now || since_probe >= PROBE_INTERVAL || (policy.silent && since_probe >= SILENCE),
+            None => active.answered.is_none() || since_probe >= PROBE_INTERVAL || (policy.silent && since_probe >= SILENCE),
         };
         if due {
             let nonce = i3t_underlay::random_bytes();
-            active.awaiting.push((nonce, now));
+            active.awaiting.push((nonce, active.estimate.stamp(now)));
             active.last_probe = now;
-            active.ask_now = false;
             step.actions.push(Action::Ping { to: active.addr, nonce, size: active.ping_size });
         } else if let Some((nonce, size)) = active.train.poll(now, policy.train, active.rtt.probe_timeout(), &mut active.estimate) {
             step.actions.push(Action::Ping { to: active.addr, nonce, size });
@@ -803,7 +841,7 @@ impl DirectPath {
         if let Some(candidate) = self.candidate_mut(to) {
             candidate.probed = Some(now);
         }
-        self.pending.push_back(Pending { nonce, addr: to, size, sent: now, coordinated });
+        self.pending.push_back(Pending { nonce, addr: to, size, sent: Sent { at: now, uplink: self.uplink }, coordinated });
         Action::Ping { to, nonce, size }
     }
 
@@ -884,7 +922,7 @@ impl DirectPath {
     }
 
     fn expire(&mut self, now: Instant) {
-        while self.pending.front().is_some_and(|pending| now.saturating_duration_since(pending.sent) > PENDING_TTL) {
+        while self.pending.front().is_some_and(|pending| pending.sent.waited(now) > PENDING_TTL) {
             self.pending.pop_front();
         }
         let active = self.active.as_ref().map(|active| active.addr);
@@ -904,6 +942,7 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+    const HERE: Uplink = Uplink(0);
 
     fn addr(text: &str) -> SocketAddr {
         text.parse().unwrap()
@@ -930,7 +969,7 @@ mod tests {
 
         /// 模拟两次成功的往返。小包立即回答，大包在 `now` 回答，便于指定选路用的 RTT。
         fn verify(&mut self, from: SocketAddr, nonce: &Nonce, now: Instant) -> Option<Change> {
-            let sent = self.pending[self.pending_index(from, nonce, Size::Small).unwrap()].sent;
+            let sent = self.pending[self.pending_index(from, nonce, Size::Small).unwrap()].sent.at;
             let Some(Action::Ping { to, nonce, size: Size::Large }) = self.on_small_pong(from, nonce, sent) else {
                 panic!("小包通过后应验证大包")
             };
@@ -942,7 +981,7 @@ mod tests {
     /// 一条已经验证通过的直连，返回它和验证通过的时刻。
     fn established(peer: SocketAddr) -> (DirectPath, Instant) {
         let start = Instant::now();
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[peer], start);
         let step = path.poll(start, &policy(&[]));
         let (to, nonce) = pings(&step.actions)[0];
@@ -955,7 +994,7 @@ mod tests {
     fn the_status_tells_not_tried_from_trying_from_failed_without_changing_when_it_tries() {
         let start = Instant::now();
         let peer = addr("203.0.113.7:20330");
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[peer], start);
         // 这一对节点还没有用过：不去试，也就说"还没有试过"。
         let idle = Policy { wanted: false, ..policy(&[]) };
@@ -1001,9 +1040,25 @@ mod tests {
     }
 
     #[test]
+    fn an_attempt_is_not_left_half_way_when_the_peer_may_no_longer_be_approached() {
+        let start = Instant::now();
+        let mut path = DirectPath::new(HERE);
+        path.set_reported(&[addr("203.0.113.7:20330")], start);
+        path.poll(start, &policy(&[]));
+        assert_eq!(path.status(start).state, DirectState::Trying);
+        // 对端改成了只主动连接：再也不会由本端去试。
+        let passive = Policy { initiate: false, ..policy(&[]) };
+        path.poll(start + MS, &passive);
+        assert_eq!(path.status(start + MS).state, DirectState::NotTried);
+        // 又改回来：从头试。
+        let step = path.poll(start + 2 * MS, &policy(&[]));
+        assert_eq!(pings(&step.actions).len(), 1);
+    }
+
+    #[test]
     fn with_no_candidate_to_try_the_failure_says_so() {
         let start = Instant::now();
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         let mut now = start;
         path.poll(now, &policy(&[]));
         while now <= start + PUNCH_ATTEMPT {
@@ -1018,7 +1073,7 @@ mod tests {
         let start = Instant::now();
         let peer = addr("203.0.113.7:20330");
         let local = [addr("198.51.100.1:20330")];
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[peer], start);
         assert_eq!(path.active(), None);
 
@@ -1053,7 +1108,7 @@ mod tests {
     fn expired_replies_cannot_start_or_complete_large_validation_between_ticks() {
         let now = Instant::now();
         let peer = addr("203.0.113.7:20330");
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         let Some(Action::Ping { nonce, .. }) = path.on_ping(peer, Size::Small, now) else { panic!("应反向验证") };
         let late = now + PENDING_TTL + MS;
         assert_eq!(path.on_small_pong(peer, &nonce, late), None);
@@ -1068,7 +1123,7 @@ mod tests {
     fn an_attempt_sends_three_volleys_and_then_backs_off_on_the_documented_schedule() {
         let start = Instant::now();
         let peer = addr("203.0.113.7:20330");
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[peer], start);
         let policy = policy(&[]);
 
@@ -1097,7 +1152,7 @@ mod tests {
     fn after_the_schedule_is_exhausted_it_retries_once_a_minute_or_at_once_when_candidates_change() {
         let start = Instant::now();
         let peer = addr("203.0.113.7:20330");
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[peer], start);
         let policy = policy(&[]);
         let exhausted_at = (0..).map(|tick| start + 100 * MS * tick).find(|&now| {
@@ -1354,7 +1409,7 @@ mod tests {
     fn a_ping_from_the_peer_triggers_one_reverse_probe_per_second_per_address() {
         let start = Instant::now();
         let from = addr("203.0.113.7:4000");
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         assert_eq!(path.sources(start).count(), 0);
 
         let Some(Action::Ping { to, nonce, size: Size::Small }) = path.on_ping(from, Size::Small, start) else {
@@ -1374,7 +1429,7 @@ mod tests {
     fn a_ping_from_the_peer_is_probed_back_even_while_our_own_probe_to_it_is_unanswered() {
         let start = Instant::now();
         let peer = addr("203.0.113.7:20330");
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[peer], start);
         // 本端先探测了对端，这个探测没有回音：对端那时还不认识本端，丢掉了。
         assert_eq!(pings(&path.poll(start, &policy(&[])).actions).len(), 1);
@@ -1387,7 +1442,7 @@ mod tests {
         assert_eq!(path.verify(peer, &nonce, start + 6 * MS), Some(Change::Up { addr: peer }));
 
         // 反向验证本身还是每秒最多一次：重放对端的 PING 不会让本端多发。
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[peer], start);
         path.poll(start, &policy(&[]));
         assert!(path.on_ping(peer, Size::Small, start + 5 * MS).is_some());
@@ -1414,11 +1469,11 @@ mod tests {
     fn a_ping_from_an_address_that_cannot_be_a_candidate_is_not_probed_back() {
         // 没法发、不该发的地址（这里是链路本地地址）不记成候选，也就不反过来验证：那里的直连本来就用不了。
         let start = Instant::now();
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         assert_eq!(path.on_ping(addr("169.254.1.2:20330"), Size::Small, start), None);
 
         // 候选地址记满了、又都挤不掉（对端上报的）：新来的地址也不反过来验证，每个来源地址的频率限制就不用另外记。
-        let mut full = DirectPath::new();
+        let mut full = DirectPath::new(HERE);
         let reported: Vec<SocketAddr> =
             (0..MAX_CANDIDATES).map(|index| SocketAddr::from(([203, 0, 113, 1], 20330 + u16::try_from(index).unwrap()))).collect();
         full.set_reported(&reported, start);
@@ -1435,11 +1490,11 @@ mod tests {
         let start = Instant::now();
         let (pa, pb) = (addr("198.51.100.1:20330"), addr("203.0.113.7:20330"));
         let begin = || {
-            let mut a = DirectPath::new();
+            let mut a = DirectPath::new(HERE);
             a.set_reported(&[pb], start);
             let first = a.poll(start, &policy(&[pa])).actions;
             assert!(matches!(signals(&first)[..], [Signal::PunchRequest { .. }]), "{first:?}");
-            let mut b = DirectPath::new();
+            let mut b = DirectPath::new(HERE);
             let answer = b.on_signal(&Signal::PunchRequest { endpoints: vec![pa] }, start + 40 * MS, &policy(&[pb]));
             let (_, b_probe) = pings(&answer)[0];
             let Some(Action::Ping { nonce: a_reverse, .. }) = a.on_ping(pb, Size::Small, start + 41 * MS) else {
@@ -1475,7 +1530,7 @@ mod tests {
         }
 
         // 对照：B 的地址本来就连得上，A 头一轮的探测直接得到了回答，B 还没来得及做什么：这是"本来就连得上"。
-        let mut reachable = DirectPath::new();
+        let mut reachable = DirectPath::new(HERE);
         reachable.set_reported(&[pb], start);
         let (_, first) = pings(&reachable.poll(start, &policy(&[pa])).actions)[0];
         assert_eq!(reachable.verify(pb, &first, start + 5 * MS), Some(Change::Up { addr: pb }));
@@ -1487,7 +1542,7 @@ mod tests {
         let start = Instant::now();
         // 别人截下对端的一个 PING，从 `spoofed` 重放过来：签名是对的，但对端并不在那里。
         let spoofed = addr("203.0.113.7:4000");
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         let Some(Action::Ping { nonce, .. }) = path.on_ping(spoofed, Size::Small, start) else {
             panic!("应该反过来验证这个地址")
         };
@@ -1495,7 +1550,7 @@ mod tests {
         assert_eq!(path.sources(start + PINGED_TTL).count(), 0, "反向的验证一直没有回答：过一阵就不认了");
 
         // 对端确实在那里：反向的验证有了回答，这个地址就按验证过的地址认。
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         let Some(Action::Ping { nonce: reverse, .. }) = path.on_ping(spoofed, Size::Small, start) else {
             panic!("应该反过来验证这个地址")
         };
@@ -1508,7 +1563,7 @@ mod tests {
     fn each_candidate_address_has_its_own_budget_for_signature_checks() {
         let start = Instant::now();
         let (reported, other) = (addr("203.0.113.7:20330"), addr("198.51.100.4:20330"));
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[reported, other], start);
         assert_eq!(path.charge(addr("192.0.2.1:9"), start), None, "不是候选地址：交给陌生地址的额度");
         let spent = (0..1000).take_while(|_| path.charge(reported, start) == Some(true)).count();
@@ -1521,7 +1576,7 @@ mod tests {
     #[test]
     fn a_peer_flooding_punch_signals_gets_one_volley_per_attempt_and_the_backoff_still_advances() {
         let start = Instant::now();
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         let local = [addr("198.51.100.1:20330")];
         let theirs: Vec<SocketAddr> = (1..=8u16).map(|port| SocketAddr::from(([203, 0, 113, 7], port))).collect();
         let reply = Signal::PunchReply { endpoints: theirs.clone() };
@@ -1559,7 +1614,7 @@ mod tests {
             "0.0.0.0:20330",
             "203.0.113.7:0",
         ];
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&refused.map(addr), start);
         let signal = Signal::PunchRequest { endpoints: refused[..8].iter().map(|text| addr(text)).collect() };
         path.on_signal(&signal, start, &policy(&[]));
@@ -1568,7 +1623,7 @@ mod tests {
         path.set_reported(&[addr("192.168.1.5:20330"), addr("[fd00::5]:20330")], start);
         assert_eq!(path.candidates.len(), 2);
         // 本节点自己绑在回环上（测试）时，对端的回环地址就是它真的地址。
-        let mut on_loopback = DirectPath::for_port(addr("127.0.0.1:4000"), Guard::none());
+        let mut on_loopback = DirectPath::for_port(addr("127.0.0.1:4000"), Guard::none(), HERE);
         on_loopback.set_reported(&[addr("127.0.0.1:20330")], start);
         assert_eq!(on_loopback.candidates.len(), 1);
     }
@@ -1578,7 +1633,7 @@ mod tests {
         let start = Instant::now();
         let local = [addr("198.51.100.1:20330")];
         let theirs = vec![addr("203.0.113.7:4000"), addr("192.168.1.5:20330")];
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         let request = Signal::PunchRequest { endpoints: theirs.clone() };
 
         let actions = path.on_signal(&request, start, &policy(&local));
@@ -1592,7 +1647,7 @@ mod tests {
         assert!(signals(&step.actions).is_empty());
 
         // 回答只带来候选和一轮探测，不再回信令。
-        let mut requester = DirectPath::new();
+        let mut requester = DirectPath::new(HERE);
         let actions = requester.on_signal(&Signal::PunchReply { endpoints: theirs.clone() }, start, &policy(&local));
         assert!(signals(&actions).is_empty());
         assert_eq!(pings(&actions).len(), 2);
@@ -1601,7 +1656,7 @@ mod tests {
     #[test]
     fn signals_are_ignored_when_punching_is_not_allowed() {
         let start = Instant::now();
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         let no_signal = Policy { signal: false, ..policy(&[]) };
         let request = Signal::PunchRequest { endpoints: vec![addr("203.0.113.7:4000")] };
         assert!(path.on_signal(&request, start, &no_signal).is_empty());
@@ -1617,7 +1672,7 @@ mod tests {
     #[test]
     fn nothing_is_initiated_towards_a_peer_that_only_dials_out() {
         let start = Instant::now();
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[addr("203.0.113.7:20330")], start);
         let passive = Policy { initiate: false, signal: false, ..policy(&[]) };
         assert_eq!(path.poll(start, &passive), Step::default());
@@ -1657,7 +1712,7 @@ mod tests {
     fn a_lan_address_replaces_a_public_one_but_not_the_other_way_round() {
         let start = Instant::now();
         let (public, lan) = (addr("203.0.113.7:4000"), addr("192.168.1.5:20330"));
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[public, lan], start);
         let step = path.poll(start, &policy(&[]));
         let probes = pings(&step.actions);
@@ -1666,7 +1721,7 @@ mod tests {
         assert_eq!(path.verify(public, &nonce_of(public), start + 30 * MS), Some(Change::Up { addr: public }));
         assert_eq!(path.verify(lan, &nonce_of(lan), start + 40 * MS), Some(Change::Up { addr: lan }), "局域网地址优先");
 
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[public, lan], start);
         let probes = pings(&path.poll(start, &policy(&[])).actions);
         let nonce_of = |target: SocketAddr| probes.iter().find(|(to, _)| *to == target).unwrap().1;
@@ -1690,7 +1745,7 @@ mod tests {
     fn a_peer_seen_through_a_lan_beacon_becomes_a_candidate_that_still_has_to_be_validated() {
         let start = Instant::now();
         let lan = addr("192.168.1.7:20330");
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         // 对端没有上报任何端点；信标是唯一的线索。
         assert!(path.poll(start, &policy(&[])).actions.iter().all(|action| !matches!(action, Action::Ping { .. })));
         let probe = path.on_lan_sighting(lan, start + 10 * MS, &policy(&[]));
@@ -1704,7 +1759,7 @@ mod tests {
         assert!(path.is_lan_active());
 
         // 还没有开始试的不另发：下一次推进就从头尝试，那一轮探测里有它。
-        let mut fresh = DirectPath::new();
+        let mut fresh = DirectPath::new(HERE);
         assert_eq!(fresh.on_lan_sighting(lan, start, &policy(&[])), None);
         let step = fresh.poll(start, &policy(&[]));
         assert_eq!(pings(&step.actions).iter().map(|(to, _)| *to).collect::<Vec<_>>(), [lan]);
@@ -1713,7 +1768,7 @@ mod tests {
         let idle = Policy { wanted: false, ..policy(&[]) };
         let dial_out_only = Policy { initiate: false, ..policy(&[]) };
         for unwanted in [idle, dial_out_only] {
-            let mut path = DirectPath::new();
+            let mut path = DirectPath::new(HERE);
             path.poll(start, &unwanted);
             assert_eq!(path.on_lan_sighting(lan, start, &unwanted), None);
             assert!(pings(&path.poll(start, &unwanted).actions).is_empty());
@@ -1725,7 +1780,7 @@ mod tests {
     fn repeated_beacons_refresh_the_candidate_without_restarting_the_retry_schedule() {
         let start = Instant::now();
         let lan = addr("192.168.1.7:20330");
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.on_lan_sighting(lan, start, &policy(&[]));
         path.poll(start, &policy(&[]));
         // 这一次尝试失败之后进入退避。信标每隔几秒再来一个，不该每次都把退避清掉重来。
@@ -1746,7 +1801,7 @@ mod tests {
         let local = [addr("198.51.100.1:20330")];
         let policy = policy(&local);
         let (reported, signalled, pinged) = (addr("203.0.113.7:20330"), addr("203.0.113.7:4000"), addr("203.0.113.7:4001"));
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[reported], start);
         path.on_signal(&Signal::PunchReply { endpoints: vec![signalled] }, start, &policy);
         path.on_ping(pinged, Size::Small, start);
@@ -1815,7 +1870,7 @@ mod tests {
         assert_eq!(path.kind(), Some(DirectKind::Reachable));
         // 没有听说过的公网地址也不因为信标成为候选。
         let unknown = addr("198.51.100.3:9");
-        let mut idle = DirectPath::new();
+        let mut idle = DirectPath::new(HERE);
         idle.poll(up, &policy(&[]));
         assert_eq!(idle.on_lan_sighting(unknown, up, &policy(&[])), None);
         assert_eq!(idle.candidate_count(), 0);
@@ -1851,7 +1906,7 @@ mod tests {
     fn an_address_known_only_from_a_beacon_has_no_verify_budget_of_its_own() {
         let start = Instant::now();
         let (lan, reported, signalled) = (addr("192.168.1.7:20330"), addr("192.168.1.8:20330"), addr("203.0.113.7:4000"));
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[reported], start);
         path.on_signal(&Signal::PunchReply { endpoints: vec![signalled] }, start, &policy(&[]));
         path.on_lan_sighting(lan, start, &policy(&[]));
@@ -1869,7 +1924,7 @@ mod tests {
     fn a_full_table_gives_up_addresses_known_only_from_beacons_first() {
         let start = Instant::now();
         let reported = addr("203.0.113.7:20330");
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.set_reported(&[reported], start);
         // 探测里来的 11 个，然后是信标里来的 4 个：表满了，信标里的那几个最新。
         let pinged: Vec<SocketAddr> = (1..=11u16).map(|port| SocketAddr::from(([198, 51, 100, 1], port))).collect();
@@ -1902,7 +1957,7 @@ mod tests {
     fn an_address_first_seen_in_a_beacon_still_counts_as_new_when_the_peer_reports_it() {
         let start = Instant::now();
         let lan = addr("192.168.1.7:20330");
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.poll(start, &policy(&[]));
         assert!(path.on_lan_sighting(lan, start + MS, &policy(&[])).is_some());
         // 探测没有得到回答，这一次尝试失败了，正在退避。
@@ -1927,7 +1982,7 @@ mod tests {
     fn an_answer_from_an_address_crowded_out_meanwhile_puts_it_back_among_the_candidates() {
         let start = Instant::now();
         let lan = addr("192.168.1.7:20330");
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         path.poll(start, &policy(&[]));
         let probe = path.on_lan_sighting(lan, start + MS, &policy(&[]));
         let Some(Action::Ping { to, nonce, size: Size::Small }) = probe else { panic!("应该探测信标里的地址：{probe:?}") };
@@ -1966,7 +2021,7 @@ mod tests {
         let (mut public, _up) = established(addr("203.0.113.7:20330"));
         public.set_same_nat(true);
         assert_eq!(public.kind(), Some(DirectKind::Reachable));
-        assert_eq!(DirectPath::new().kind(), None);
+        assert_eq!(DirectPath::new(HERE).kind(), None);
     }
 
     #[test]
@@ -1979,7 +2034,7 @@ mod tests {
 
         // 打洞：头一轮探测被对面的 NAT 挡掉，收到对端的回应信令之后发的那一轮才通。
         let peer = addr("203.0.113.7:4000");
-        let mut punched = DirectPath::new();
+        let mut punched = DirectPath::new(HERE);
         punched.set_reported(&[peer], start);
         punched.poll(start, &policy(&local));
         let actions = punched.on_signal(&Signal::PunchReply { endpoints: vec![peer] }, start + 100 * MS, &policy(&local));
@@ -1989,7 +2044,7 @@ mod tests {
 
         // 对端在打洞之前就探测到了本端，本端反过来验证通过：本端的地址本来就连得上，这条路不用打洞，
         // 和对端那边（它的探测头一次就得到了回答）说的一样。
-        let mut dialled = DirectPath::new();
+        let mut dialled = DirectPath::new(HERE);
         let Some(Action::Ping { to, nonce, size: Size::Small }) = dialled.on_ping(peer, Size::Small, start) else {
             panic!("应该反向验证")
         };
@@ -1997,7 +2052,7 @@ mod tests {
         assert_eq!(dialled.kind(), Some(DirectKind::Reachable));
 
         // 打洞信令先到，本端已经在那一轮里往对端发了探测，对端的探测才到：两边是在同一轮里碰上的。
-        let mut met = DirectPath::new();
+        let mut met = DirectPath::new(HERE);
         met.set_reported(&[peer], start);
         let volley = met.on_signal(&Signal::PunchRequest { endpoints: vec![peer] }, start, &policy(&local));
         assert!(!pings(&volley).is_empty());
@@ -2049,7 +2104,7 @@ mod tests {
     #[test]
     fn the_candidate_list_is_bounded_and_forgets_what_is_no_longer_seen() {
         let start = Instant::now();
-        let mut path = DirectPath::new();
+        let mut path = DirectPath::new(HERE);
         let reported = addr("203.0.113.7:20330");
         path.set_reported(&[reported], start);
         for port in 1..=100u16 {
@@ -2080,7 +2135,7 @@ mod tests {
         let now = Instant::now();
         let local = [addr("192.0.2.1:20330")];
         let policy = policy(&local);
-        let mut path = DirectPath::for_port(addr("0.0.0.0:20330"), guard("10.66.0.0/16"));
+        let mut path = DirectPath::for_port(addr("0.0.0.0:20330"), guard("10.66.0.0/16"), HERE);
         let inside = [addr("10.66.0.2:20330"), addr("[::ffff:10.66.0.2]:20330"), addr("10.66.200.9:4000")];
         // 对端上报的、信令里的、信标来源、探测来源，哪条路来的都不记。
         assert!(!path.set_reported(&inside, now));
@@ -2142,7 +2197,7 @@ mod tests {
     fn giving_the_range_back_lets_addresses_in_again_once_they_are_told_again() {
         let now = Instant::now();
         let (reported, seen) = (addr("192.168.1.6:20330"), addr("192.168.1.7:20330"));
-        let mut path = DirectPath::for_port(addr("0.0.0.0:20330"), guard("192.168.0.0/16"));
+        let mut path = DirectPath::for_port(addr("0.0.0.0:20330"), guard("192.168.0.0/16"), HERE);
         assert!(!path.set_reported(&[reported], now));
 
         assert!(!path.set_guard(Guard::none()));

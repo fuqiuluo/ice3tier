@@ -18,6 +18,8 @@ use i3t_proto::probe::{ROUND_SAMPLES, RoundStep};
 use super::ledger::{Loss, Outcome};
 use crate::budget::Budget;
 use crate::identity::Key;
+#[cfg(test)]
+use crate::timing::Wait;
 use crate::timing::{MIN_DWELL, PROBE_TIMEOUT_MAX};
 
 /// 一轮最多多久。排不到发包额度时可能拖得很长，早期和晚期的样本就不能放在一起比了。
@@ -75,6 +77,17 @@ impl Round {
             Stage::Opening { tries: OPEN_TRIES } | Stage::Querying { tries: QUERY_TRIES, .. } => Next::End(Outcome::NoAnswer),
             _ => Next::Send,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn waits(&self, now: Instant) -> Vec<Wait> {
+        let Self { relay: _, direct: _, id: _, stage, next, deadline } = self;
+        let step = match stage {
+            Stage::Opening { .. } | Stage::Querying { .. } => PROBE_TIMEOUT_MAX,
+            Stage::Sampling { .. } => SAMPLE_GAP,
+        };
+        let whole = Wait { what: "一轮成对复测", until: *deadline, longest: LIMIT };
+        Wait::limit("成对复测的下一步", Some(*next), step, now).into_iter().chain([whole]).collect()
     }
 
     /// 这一步在一条路上发的内容。

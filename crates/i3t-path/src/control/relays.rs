@@ -18,6 +18,7 @@ use super::{
     UNATTACHED_HOLD,
 };
 use crate::backbone::{Accepted, Gate};
+use crate::cost::Segment;
 use crate::relays::{self, Backbone, Complaint, Identity, Leg, Standing};
 use crate::routing::Entry;
 use crate::table::{self, RelaySlot};
@@ -88,7 +89,7 @@ impl Control {
         for (relay, [udp, tcp]) in sightings {
             for (observer, ip) in [(Observer::RelayUdp(relay), udp), (Observer::RelayTcp(relay), tcp)] {
                 if ip.is_some_and(|ip| self.uplink.observed(observer, ip, now)) {
-                    self.uplink_changed();
+                    self.uplink_changed(now);
                 }
             }
         }
@@ -456,14 +457,19 @@ impl Control {
         ids
     }
 
-    /// 本节点现在能把包交给它的 relay：会话是通的、延迟测出来了。
+    /// 本节点现在能把包交给它的 relay：会话是通的、延迟测出来了。刚换网、还没有量到新的延迟时先按以前的排，
+    /// 它照样是候选；换网之前测的不算证据，不能靠它换过去（[`last_answer`](crate::relays::RelayLink::last_answer)）。
     pub(super) fn entries(&self, now: Instant) -> Vec<Entry> {
         let mut entries: Vec<Entry> = self
             .relays
             .iter()
             .filter(|(_, entry)| entry.link.leg().is_some())
             .filter_map(|(&relay, entry)| {
-                Some(Entry { relay, segment: entry.link.quality(now)?.segment(), settled: entry.link.is_settled(now) })
+                let segment = match entry.link.quality(now) {
+                    Some(quality) => quality.segment(),
+                    None => Segment::from_rtt_ms(entry.link.rtt()?.get().as_secs_f64() * 1000.0),
+                };
+                Some(Entry { relay, segment, settled: entry.link.is_settled(now) })
             })
             .collect();
         entries.sort_unstable_by_key(|entry| entry.relay);

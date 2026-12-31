@@ -9,6 +9,7 @@ use std::time::Instant;
 use i3t_proto::NodeId;
 
 use super::PeerState;
+use super::ledger::Ledger;
 use super::route::View;
 use crate::RelaySessionId;
 use crate::identity::LinkId;
@@ -56,6 +57,11 @@ impl Registry {
         self.generation
     }
 
+    /// 候选上的证据是按 `ledger` 现在这一版写的。
+    pub(super) fn is_current(&self, ledger: &Ledger) -> bool {
+        self.assessed == ledger.revision()
+    }
+
     /// `path` 从什么时候起一直是候选。更早的测量说的是断开以前的那条链，不能再用。
     pub(super) fn present_since(&self, path: PathId) -> Option<Instant> {
         self.present.get(&path).copied()
@@ -101,7 +107,7 @@ impl View<'_> {
             peer.paths.built = Some(inputs);
             peer.paths.valid_until = peer.ledger.next_resume(self.now);
             peer.paths.generation += 1;
-        } else if peer.paths.assessed != peer.ledger.revision() {
+        } else if !peer.paths.is_current(&peer.ledger) {
             let mut candidates = std::mem::take(&mut peer.paths.candidates);
             self.assess(id, peer, &mut candidates);
             peer.paths.candidates = candidates;

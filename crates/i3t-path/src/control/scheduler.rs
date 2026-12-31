@@ -85,14 +85,14 @@ impl Scheduler {
             self.running += 1;
         } else {
             self.paired.record(id, paired, MAX_ROUNDS);
-            match ordinary {
-                Some(Ordinary::Serving(since)) => {
-                    self.serving += 1;
-                    self.continuing.record(id, since, BURST);
-                }
-                Some(Ordinary::Waiting(since)) => self.waiting.record(id, Some(since), BURST),
-                None => {}
+        }
+        match ordinary {
+            Some(Ordinary::Serving(since)) => {
+                self.serving += 1;
+                self.continuing.record(id, since, BURST);
             }
+            Some(Ordinary::Waiting(since)) => self.waiting.record(id, Some(since), BURST),
+            None => {}
         }
     }
 
@@ -100,14 +100,12 @@ impl Scheduler {
         self.running + self.paired.ahead(id) < MAX_ROUNDS
     }
 
-    /// 确认有合格的中继后才占用名额。等名额时普通复核仍可独立推进。
+    /// 确认有合格的中继后才占用名额。普通复核的名额另算，等名额时、复测进行时都照常推进。
     pub(super) fn start(&mut self, id: NodeId) -> bool {
         if !self.can_start(id) {
             return false;
         }
         self.paired.served(self.paired.ahead(id));
-        self.continuing.served(self.continuing.ahead(id));
-        self.waiting.served(self.waiting.ahead(id));
         self.running += 1;
         true
     }

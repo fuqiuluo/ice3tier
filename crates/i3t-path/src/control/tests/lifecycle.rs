@@ -117,7 +117,7 @@ async fn evidence_from_before_an_uplink_change_does_not_move_traffic() {
             // 第一次见到的地址只作基线。
             ctrl.uplink.local(["192.168.1.2".parse().unwrap()]);
             assert!(ctrl.uplink.local(["10.0.0.2".parse().unwrap()]));
-            ctrl.uplink_changed();
+            ctrl.uplink_changed(now);
         }
         // 换网时延迟也从头测。直连有了新的回答，两条路才又能比较。
         let left = (1..=8).find(|&window| {
@@ -145,7 +145,7 @@ async fn a_relay_starts_with_a_clean_record_on_a_new_uplink_even_if_its_session_
 
     ctrl.uplink.local(["192.168.1.2".parse().unwrap()]);
     assert!(ctrl.uplink.local(["10.0.0.2".parse().unwrap()]));
-    ctrl.uplink_changed();
+    ctrl.uplink_changed(now);
     let view = ctrl.view(&[], now);
     let renewed = view.identity(id, &ctrl.peers[&id], path).unwrap();
     assert_eq!(renewed.link, key.link, "会话没有变");
@@ -182,7 +182,7 @@ async fn records_of_former_identities_are_dropped_while_the_path_stays_a_candida
     for host in 0..20 {
         // 第一次见到的地址只作基线。
         if ctrl.uplink.local([std::net::IpAddr::from([192, 168, 1, host])]) {
-            ctrl.uplink_changed();
+            ctrl.uplink_changed(at);
         }
         let key = ctrl.view(&[], at).identity(id, &ctrl.peers[&id], path).unwrap();
         ctrl.peers.get_mut(&id).unwrap().ledger.suspend(key, at);
@@ -210,7 +210,7 @@ async fn candidates_are_only_rebuilt_when_something_changed_or_a_window_starts()
     assert_eq!(built(ctrl), before);
     ctrl.update_routes(start + EVAL_WINDOW, true);
     assert_eq!(built(ctrl), before + 1);
-    ctrl.uplink_changed();
+    ctrl.uplink_changed(start + EVAL_WINDOW);
     ctrl.update_routes(start + EVAL_WINDOW + TICK, false);
     assert_eq!(built(ctrl), before + 2, "换网马上重新枚举，不等下一个窗口");
 }

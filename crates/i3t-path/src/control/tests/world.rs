@@ -1,8 +1,10 @@
 //! 虚拟时间里的一个小网络：真正的 [`Control`]，加上模拟的 relay、链路和 controller。
 //!
 //! 时间由测试推进，几分钟的过程不到一秒就能走完。节点发出的包在交给内核之前被记下来，按链路的延迟和丢包送到另一头，
-//! 再由真正的收包分类交给控制任务。每推进一步都检查 [`World::check`] 里的性质，它们不看内部状态是怎么存的，
-//! 只看发了什么、收到什么、走哪条路。
+//! 再由真正的收包分类交给控制任务。每推进一步都检查两类性质，以后不管加什么事件都照样检查：
+//!
+//! - [`World::check`]、[`World::inspect`]、[`World::arrive`]：不看内部状态是怎么存的，只看发了什么、收到什么、走哪条路。
+//! - [`World::check_waits`]：各个状态机自己列出来在等的事（[`Wait`]）都按时结束。
 //!
 //! 事件和丢包由种子决定。随机数（nonce、令牌、错开的时间）仍是真随机，所以同一个种子两次运行会有几十毫秒的出入。
 
@@ -13,12 +15,13 @@ use std::sync::Mutex;
 use i3t_proto::Datagram;
 use i3t_proto::backbone::{LinkQuality, Row};
 use i3t_proto::probe::{RoundFrame, RoundStep};
-use i3t_proto::session::{Accepted, Challenge, Frame, Pong, RefusalReason, payload_echo};
+use i3t_proto::session::{Accepted, Challenge, Frame, Nonce, Pong, RefusalReason, payload_echo};
 
 use super::*;
 use crate::identity::{Key, Uplink};
 use crate::paths::{Verdict, classify};
 use crate::table::Packets;
+use crate::timing::Wait;
 
 pub(super) const A: u32 = 1;
 pub(super) const B: u32 = 2;
@@ -28,6 +31,8 @@ const OUTAGE: Duration = Duration::from_secs(75);
 const SESSION_TTL: Duration = Duration::from_secs(30);
 /// 直连完好了这么久，以前丢包和延迟的影响就都过去了。
 const RECOVERED: Duration = Duration::from_secs(100);
+/// 选定了要复核的路之后，两个探测最多隔多久：普通复核的间隔，加上让开别的探测的时间。
+const CHECK_GAP: Duration = Duration::from_secs(4);
 const SAMPLES: u64 = (1 << probe::ROUND_SAMPLES) - 1;
 
 /// 一个方向上的链路。
@@ -82,15 +87,29 @@ pub(super) struct Machine {
     known: HashMap<PathId, (Key, Instant)>,
     /// 现在的上联网络，和发现它的时刻。
     uplink: (Uplink, Instant),
-    /// 最近收到报告的那一轮是什么时候开始的。
-    reported: Option<Instant>,
+    /// 最近收到报告的那一轮是什么时候开始的，报告是什么时候到的。
+    reported: Option<(Instant, Instant)>,
     /// 最近一次经 relay 发普通探测。
     probed: Option<Instant>,
+    /// 每个探测（握手也算）是在哪个上联网络里发的。
+    issued: HashMap<Nonce, Uplink>,
+    /// 经每条中继路径最近发的一个普通探测。
+    asked: HashMap<RelayPath, Asked>,
+    /// 正在普通复核哪条路，从什么时候开始。
+    checking: Option<(Key, Instant)>,
     /// 最近一次收到对端的业务。
     pub(super) heard: Option<Instant>,
     /// 走过哪些路，每一条从什么时候开始、为什么。
     pub(super) history: Vec<(Instant, RouteKey, RouteCause)>,
     _queues: [mpsc::Receiver<Ctrl>; 3],
+}
+
+/// 沿一条中继路径发的一个普通探测。
+#[derive(Clone, Copy)]
+struct Asked {
+    nonce: Nonce,
+    at: Instant,
+    answered: bool,
 }
 
 struct Relay {
@@ -229,6 +248,10 @@ pub(super) struct World {
     links: HashMap<(NodeId, NodeId), Link>,
     /// controller 眼下不下发的 relay。
     hidden: HashSet<NodeId>,
+    /// 双方都支持成对复测。任何一方换成旧版本，controller 就告诉两边不支持了。
+    paired: bool,
+    /// 成对复测的帧一个都到不了：说是支持，但永远测不成。
+    muted: bool,
     wire: Arc<Mutex<Wire>>,
     flights: VecDeque<(Instant, SocketAddr, SocketAddr, Vec<u8>)>,
     signals: VecDeque<(Instant, NodeId, NodeId, Signal)>,
@@ -245,6 +268,8 @@ pub(super) struct World {
     rounds: HashMap<u64, u64>,
     /// 收到过几份报告。
     pub(super) reports: usize,
+    /// 收到过几个应答，回答的是换网之前发的探测。
+    pub(super) stale: usize,
     log: String,
     /// 绑定套接字和起 relay 的连接任务要用；时间由模拟推进，不靠它。
     runtime: Arc<tokio::runtime::Runtime>,
@@ -284,7 +309,7 @@ fn wear(control: &mut Control, address: SocketAddr, now: Instant) {
     control.local_candidates = vec![address];
     control.local_refreshed = Some(now + Duration::from_secs(86400));
     if control.uplink.local([address.ip()]) {
-        control.uplink_changed();
+        control.uplink_changed(now);
     }
 }
 
@@ -294,6 +319,62 @@ fn round_step(data: &[u8]) -> Option<(RoundStep, bool)> {
         Ok(Datagram::Relayed { packet, .. } | Datagram::Routed { packet, .. }) => RoundFrame::parse(packet).map(|frame| (frame.step, true)),
         _ => None,
     }
+}
+
+/// 节点发出的一个要等应答的探测或者握手的随机数。
+fn probe_nonce(data: &[u8]) -> Option<Nonce> {
+    match Datagram::parse(data) {
+        Ok(Datagram::Probe(probe::Frame::Ping(ping))) => Some(ping.nonce),
+        Ok(Datagram::Relayed { packet, .. } | Datagram::Routed { packet, .. }) => probe::Ping::parse(packet).map(|ping| ping.nonce),
+        Ok(Datagram::Session(Frame::Init(init))) => Some(init.nonce),
+        Ok(Datagram::Session(Frame::Auth(auth))) => Some(auth.nonce),
+        Ok(Datagram::Session(Frame::Ping(ping))) => Some(ping.nonce),
+        _ => match round_step(data)?.0 {
+            RoundStep::Open { round } => Some(round.to_be_bytes()),
+            RoundStep::Sample { token, .. } | RoundStep::Query { token } => Some(token.to_be_bytes()),
+            _ => None,
+        },
+    }
+}
+
+/// 发给节点的一个应答回答的是哪个随机数。成对复测的结果回答的是它的整整一轮。
+fn answer_nonce(data: &[u8]) -> Option<Nonce> {
+    match Datagram::parse(data) {
+        Ok(Datagram::Probe(probe::Frame::Pong(pong))) => Some(pong.nonce),
+        Ok(Datagram::Relayed { packet, .. } | Datagram::Routed { packet, .. }) => probe::Pong::parse(packet).map(|pong| pong.nonce),
+        Ok(Datagram::Session(Frame::Challenge(challenge))) => Some(challenge.nonce),
+        Ok(Datagram::Session(Frame::Ok(ok))) => Some(ok.nonce),
+        Ok(Datagram::Session(Frame::Pong(pong))) => Some(pong.nonce),
+        _ => match round_step(data)?.0 {
+            RoundStep::Accept { round, .. } => Some(round.to_be_bytes()),
+            RoundStep::Report { token, .. } => Some(token.to_be_bytes()),
+            _ => None,
+        },
+    }
+}
+
+/// 一个节点此刻读得到的全部测量：直连、到各个 relay 的一段、本机会话，以及各条路按现在的身份找得到的往返和丢包。
+fn readings(control: &Control, now: Instant) -> String {
+    let (&to, peer) = control.peers.iter().next().unwrap();
+    let view = control.view(&[], now);
+    let direct = &peer.direct;
+    let mut text = format!("直连 {:?} {:?} {:?}", direct.active(), direct.last_answer(), direct.quality(now));
+    let mut relays: Vec<_> = control.relays.iter().collect();
+    relays.sort_by_key(|(id, _)| **id);
+    for (id, entry) in relays {
+        let link = &entry.link;
+        let measured = (link.last_answer(), link.quality(now), link.rtt(), link.estimate(now), link.observed(now), link.seen_as(now));
+        write!(text, "\n中继 {id} {measured:?}").unwrap();
+    }
+    write!(text, "\n本机会话 {:?}", view.local_leg(to, peer)).unwrap();
+    let mut paths: Vec<PathId> = peer.paths.candidates.iter().map(|candidate| candidate.path).collect();
+    paths.sort_by_key(|path| format!("{path:?}"));
+    for path in paths {
+        let Some(key) = view.identity(to, peer, path) else { continue };
+        let round_trip = peer.ledger.confirmed(key, now, f64::INFINITY, direct.link());
+        write!(text, "\n{path:?} {round_trip:?} {:?}", peer.ledger.latest_loss(key, now)).unwrap();
+    }
+    text
 }
 
 impl World {
@@ -318,6 +399,8 @@ impl World {
             relays: relays.collect(),
             links: HashMap::new(),
             hidden: HashSet::new(),
+            paired: true,
+            muted: false,
             wire: Arc::new(Mutex::new(wire)),
             flights: VecDeque::new(),
             signals: VecDeque::new(),
@@ -329,6 +412,7 @@ impl World {
             opened: HashMap::new(),
             rounds: HashMap::new(),
             reports: 0,
+            stale: 0,
             log: String::new(),
             runtime: Arc::clone(&runtime),
         };
@@ -347,7 +431,7 @@ impl World {
             "me": { "id": id, "name": "me", "virtual_ip": format!("10.66.0.{id}"), "routing": mode },
             "peers": peers.iter().map(|(peer, key)| serde_json::json!({
                 "id": peer, "key": key.public(), "name": format!("n{peer}"), "virtual_ip": format!("10.66.0.{peer}"),
-                "inbound": true, "outbound": true, "quality_probes": true,
+                "inbound": true, "outbound": true, "quality_probes": self.paired,
             })).collect::<Vec<_>>(),
         }));
         let port = Arc::new(i3t_underlay::UdpPort::bind(addr("127.0.0.1:0")).unwrap());
@@ -384,6 +468,9 @@ impl World {
             uplink: (Uplink::default(), self.now),
             reported: None,
             probed: None,
+            issued: HashMap::new(),
+            asked: HashMap::new(),
+            checking: None,
             heard: None,
             history: Vec::new(),
             _queues: queues,
@@ -496,6 +583,30 @@ impl World {
         self.good.clear();
     }
 
+    /// 本机多了一块网卡：上联网络算是换了，但原来的地址照常收得到包，路上的应答都会到。
+    pub(super) fn add_interface(&mut self, id: NodeId) {
+        self.note(format_args!("{id} 多了一块网卡"));
+        let machine = self.nodes.get_mut(&id).unwrap();
+        let extra = std::net::IpAddr::from([172, 16, 0, u8::try_from(self.rng.below(250)).unwrap()]);
+        machine.control.shared.clock.simulate(self.now);
+        if machine.control.uplink.local([machine.public.ip(), extra]) {
+            machine.control.uplink_changed(self.now);
+        }
+        self.good.clear();
+    }
+
+    /// 双方还支不支持成对复测。
+    pub(super) fn pairing(&mut self, on: bool) {
+        self.note(format_args!("成对复测={on}"));
+        self.paired = on;
+    }
+
+    /// 成对复测的帧到不到得了。
+    pub(super) fn mute(&mut self, on: bool) {
+        self.note(format_args!("丢掉成对复测的帧={on}"));
+        self.muted = on;
+    }
+
     pub(super) fn restart(&mut self, id: NodeId) {
         self.note(format_args!("{id} 重启"));
         let keys: Vec<_> = self.nodes.iter().map(|(&id, machine)| (id, Arc::clone(&machine.key))).collect();
@@ -592,6 +703,7 @@ impl World {
                     machine.control.peers[&peer].slot.send(&shared, &Packets { contents: &[0x40; 64], segment_size: None, ecn: None });
             }
             machine.control.poll(next);
+            self.check_waits(id);
             self.pump();
             self.check(id);
         }
@@ -613,7 +725,7 @@ impl World {
             self.signals.push_back((self.now + 100 * MS, from, to, signal));
         }
         for (from, to, data) in sent {
-            self.inspect(from, &data);
+            self.inspect(from, to, &data);
             let address = self.nodes[&from].public;
             self.send(from, address, to, data);
         }
@@ -622,7 +734,7 @@ impl World {
     fn send(&mut self, from: NodeId, source: SocketAddr, to: SocketAddr, data: Vec<u8>) {
         let Some(&host) = self.nodes.keys().chain(self.relays.keys()).find(|&&host| self.addr(host) == to) else { return };
         let link = self.at(from, host);
-        if !link.up || self.rng.below(100) < link.loss {
+        if !link.up || self.rng.below(100) < link.loss || (self.muted && round_step(&data).is_some()) {
             return;
         }
         let at = self.now + link.delay;
@@ -652,12 +764,24 @@ impl World {
                 self.delivered.entry(token).or_default()[usize::from(relayed)] |= 1 << seq;
             }
             Some((RoundStep::Report { token, .. }, _)) => {
-                machine.reported = self.rounds.get(&token).and_then(|round| self.opened.get(round)).copied();
+                machine.reported = self.rounds.get(&token).and_then(|round| self.opened.get(round)).map(|&opened| (opened, self.now));
                 self.reports += 1;
             }
             _ => {}
         }
+        // 换网之前发的探测，应答现在才到：说的是以前的网络，此刻读得到的测量都不能变。
+        let answer = answer_nonce(data);
+        let stale =
+            answer.is_some_and(|nonce| machine.issued.get(&nonce).is_some_and(|uplink| *uplink != machine.control.uplink.current()));
+        self.stale += usize::from(stale);
+        let before = stale.then(|| readings(&machine.control, self.now));
         machine.control.handle(Ctrl::Frame { from, frame }, self.now);
+        if let Some(before) = before {
+            assert_eq!(before, readings(&machine.control, self.now), "{id} 把换网之前发的探测的应答当成了现在的测量");
+        }
+        if let Some(asked) = machine.asked.values_mut().find(|asked| Some(asked.nonce) == answer) {
+            asked.answered = true;
+        }
         self.pump();
     }
 
@@ -784,6 +908,7 @@ impl World {
             map.me.routing = Some(machine.mode);
             map.peers[0].attached = attached;
             map.peers[0].endpoints = endpoints;
+            map.peers[0].quality_probes = self.paired;
             map.me.relay = self.relays.contains_key(&id).then(i3t_model::netmap::RelayRole::default);
             let relays = self.relays.iter().filter(|(relay, _)| !self.hidden.contains(relay));
             map.relays = relays
@@ -808,7 +933,24 @@ impl World {
     // ---- 必须始终成立的性质 ----
 
     /// 一个节点刚发出的帧。
-    fn inspect(&mut self, from: NodeId, data: &[u8]) {
+    fn inspect(&mut self, from: NodeId, to: SocketAddr, data: &[u8]) {
+        if let Some(nonce) = probe_nonce(data) {
+            let relay = self.relays.iter().find(|(_, relay)| relay.addr == Some(to)).map(|(&id, _)| id);
+            let hosted = self.nodes.iter().find(|(id, machine)| machine.public == to && self.relays.contains_key(id)).map(|(&id, _)| id);
+            let machine = self.nodes.get_mut(&from).unwrap();
+            // 一轮成对复测从第一个样本算起，后面的都用同一个令牌。
+            machine.issued.entry(nonce).or_insert(machine.control.uplink.current());
+            let path = match Datagram::parse(data) {
+                Ok(Datagram::Relayed { .. }) => RelayPath::new(&[relay.or(hosted).unwrap_or(from)]).ok(),
+                Ok(Datagram::Routed { header, .. }) => Some(header.relays),
+                _ => None,
+            };
+            if let Some(path) = path
+                && round_step(data).is_none()
+            {
+                machine.asked.insert(path, Asked { nonce, at: self.now, answered: false });
+            }
+        }
         match round_step(data) {
             Some((RoundStep::Open { round }, _)) => {
                 self.opened.entry(round).or_insert(self.now);
@@ -873,6 +1015,42 @@ impl World {
         }
     }
 
+    /// 一个节点刚推进了一步：没有哪个状态到了时候还不结束，也没有哪个会等得比说好的更久。
+    fn check_waits(&mut self, id: NodeId) {
+        let now = self.now;
+        let machine = self.nodes.get_mut(&id).unwrap();
+        let control = &machine.control;
+        let peer = control.peers.values().next().unwrap();
+        let policy = direct_policy(&control.shared, control.allow_direct, control.dial_out_only, control.mode, &[], peer, now);
+        for wait in control.waits(now).into_iter().chain(peer.waits(policy.wanted, now)) {
+            let Wait { what, until, longest } = wait;
+            assert!(until > now, "{id}：“{what}”早该结束了，超过了 {:?}", now - until);
+            assert!(until - now <= longest, "{id}：“{what}”还要等 {:?}，说好最多 {longest:?}", until - now);
+        }
+
+        // 只有一个对端，额度和名额总是够的，要做的复核马上就能做。
+        let waiting = peer.verifier.queued().or(match peer.verifier.request(now) {
+            Some(scheduler::Ordinary::Waiting(since) | scheduler::Ordinary::Serving(Some(since))) => Some(since),
+            Some(scheduler::Ordinary::Serving(None)) | None => None,
+        });
+        assert!(waiting.is_none_or(|since| now - since < CHECK_GAP), "{id} 的复核从 {:?} 之前就在等", waiting.map(|at| now - at));
+        // 定了要复核哪一条，探测就得一直有，不管同时还在做什么。
+        let target = peer.verifier.ordinary();
+        if machine.checking.map(|(key, _)| key) != target {
+            machine.checking = target.map(|key| (key, now));
+        }
+        if let Some((key, since)) = machine.checking {
+            let idle = now - peer.pacer.last(pacer::Stream::Standby).map_or(since, |at| at.max(since));
+            assert!(idle < CHECK_GAP, "{id} 要复核 {key:?}，却有 {idle:?} 没有发探测");
+        }
+
+        // 等成对复测的前提是还能做。刚因为丢包换过去的这一步除外：它用的是以前测成的结果。
+        if matches!(peer.selector.detour(), crate::routing::Detour::Lossy { .. }) && peer.switched != Some(now) {
+            let able = peer.quality_probes && control.mode == RoutingMode::DirectFirst && control.allow_direct && control.allow_relay;
+            assert!(able, "{id} 在等再也做不了的成对复测");
+        }
+    }
+
     /// 一个节点刚推进了一步。
     fn check(&mut self, id: NodeId) {
         let now = self.now;
@@ -916,11 +1094,28 @@ impl World {
             let measured = since(last.and_then(RouteKey::path)).max(since(peer.route.path())).max(Some(machine.uplink.1));
             let span = measured.map(|since| now - since);
             let enough = match peer.reason.cause {
-                RouteCause::AutoReliable { .. } => machine.reported >= measured,
+                RouteCause::AutoReliable { .. } => machine.reported.map(|(opened, _)| opened) >= measured,
                 RouteCause::AutoReturn => span >= Some(crate::timing::MIN_DWELL),
                 RouteCause::AutoFaster { .. } | RouteCause::Cheaper { .. } => span >= Some(2 * EVAL_WINDOW),
                 _ => true,
             };
+            // 按质量换到一条中继的那一刻，它最近一次探测不能是已经超时的，除非超时之后又测完了一轮成对复测。
+            if let RouteKey::Relay { path, .. } = peer.route
+                && matches!(
+                    peer.reason.cause,
+                    RouteCause::AutoFaster { .. } | RouteCause::AutoReliable { .. } | RouteCause::AutoOverload | RouteCause::Cheaper { .. }
+                )
+                && let Some(asked) = machine.asked.get(&path)
+                && machine.reported.is_none_or(|(_, reported)| reported < asked.at + crate::timing::PROBE_TIMEOUT_MAX)
+            {
+                let waited = now - asked.at;
+                let cause = &peer.reason.cause;
+                assert!(
+                    asked.answered || waited < crate::timing::PROBE_TIMEOUT_MAX,
+                    "{id} 换到 {}（{cause:?}），它最近的一次探测等了 {waited:?} 没有应答",
+                    peer.route
+                );
+            }
             // 局域网直连只要还通着就不离开，丢包也不离开。
             let lan = peer.direct.active().filter(|_| peer.direct.is_lan_active()).map(|(addr, _)| RouteKey::Direct(addr));
             assert!(lan.is_none() || last != lan, "{id} 离开了还通着的局域网直连，改走 {}（{:?}）", peer.route, peer.reason.cause);
@@ -937,7 +1132,7 @@ impl World {
                 since(last.and_then(RouteKey::path)).map(|at| now - at),
                 since(peer.route.path()).map(|at| now - at),
                 now - machine.uplink.1,
-                machine.reported.map(|at| now - at),
+                machine.reported.map(|(opened, _)| now - opened),
             );
             machine.history.push((now, peer.route, peer.reason.cause.clone()));
             let text = format!("  {id} → {}：{}", peer.route, peer.reason.text);

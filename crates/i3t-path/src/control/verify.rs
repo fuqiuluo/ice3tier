@@ -1,10 +1,14 @@
 //! 备选中继的复核：测谁，什么时候发，怎么结束。业务一直走原来的路。
 //!
-//! 一个对端同一时刻最多有一项复核在进行，要么是普通复核（交替发大小包，看能不能转发、够不够快），要么是
-//! 一轮成对复测（[`round`](super::round)）。它们带着开始时那条路的身份，身份一变就撤掉。
+//! 两种复核互不耽误，可以同时进行，也可以测同一条路：普通复核交替发大小包，看能不能转发、够不够快；
+//! 成对复测（[`round`](super::round)）比较丢包。一个对端每种最多一项在进行，各自挑目标、各自排队、各自退避。
+//! 它们带着开始时那条路的身份，身份一变就撤掉。
 //!
 //! 每一项都从 [`Verifier::finish`] 结束，由账本按结局决定退避和轮转（[`Ledger::settle`]），这里不另外记谁试过、谁失败过。
 //! 排队和发包额度由 [`Scheduler`] 在所有对端之间分配，与对端之间的发包间隔由 [`Pacer`](super::pacer::Pacer) 管。
+//!
+//! 每一轮分两步，中间隔着选路：[`expire_checks`](View::expire_checks) 先把到点的结束掉，选路看到的账本里就没有还没处理的超时；
+//! [`send_checks`](View::send_checks) 再按选路的结果挑目标、发下一批。
 
 use std::time::{Duration, Instant};
 
@@ -23,6 +27,8 @@ use super::scheduler::{self, Scheduler};
 use crate::identity::Key;
 use crate::routing::{Candidate, Detour, PathId};
 use crate::table::{self, Hop};
+#[cfg(test)]
+use crate::timing::Wait;
 use crate::timing::{EVAL_WINDOW, MIN_DWELL, PROBE_TIMEOUT_MAX, SWITCH_WINDOWS};
 
 /// 普通复核多久发一个。每个评估窗口都有机会收到新样本，也大于等待应答的最长时间。
@@ -55,12 +61,6 @@ impl Ordinary {
     }
 }
 
-#[derive(Debug)]
-enum Run {
-    Ordinary(Ordinary),
-    Paired(Round),
-}
-
 /// 现在该测谁。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Goals {
@@ -87,7 +87,8 @@ struct Plan {
 
 #[derive(Debug, Default)]
 pub(super) struct Verifier {
-    run: Option<Run>,
+    ordinary: Option<Ordinary>,
+    paired: Option<Round>,
     /// 成对复测从什么时候开始等名额。等的时候普通复核照常进行。
     queued: Option<Instant>,
     /// 在这之前不开始新的一轮成对复测。
@@ -97,11 +98,11 @@ pub(super) struct Verifier {
 
 impl Verifier {
     pub(super) const fn in_round(&self) -> bool {
-        matches!(self.run, Some(Run::Paired(_)))
+        self.paired.is_some()
     }
 
     pub(super) const fn round_mut(&mut self) -> Option<&mut Round> {
-        if let Some(Run::Paired(round)) = &mut self.run { Some(round) } else { None }
+        self.paired.as_mut()
     }
 
     pub(super) const fn queued(&self) -> Option<Instant> {
@@ -109,30 +110,31 @@ impl Verifier {
     }
 
     pub(super) fn request(&self, now: Instant) -> Option<scheduler::Ordinary> {
-        let Some(Run::Ordinary(run)) = &self.run else { return None };
+        let run = self.ordinary.as_ref()?;
         if run.is_serving(now) { Some(scheduler::Ordinary::Serving(run.since)) } else { run.since.map(scheduler::Ordinary::Waiting) }
     }
 
-    /// 离开一项复核的唯一出口。
-    pub(super) fn finish(&mut self, ledger: &mut Ledger, outcome: Outcome, overload: bool, now: Instant) {
-        match self.run.take() {
-            None => {}
-            Some(Run::Ordinary(run)) => ledger.settle(run.key, Check::Ordinary, outcome, overload, now),
-            Some(Run::Paired(round)) => {
-                ledger.settle(round.relay, Check::Paired, outcome, overload, now);
-                let rest = match outcome {
-                    Outcome::Passed | Outcome::NotBetter | Outcome::NoAnswer => MIN_DWELL,
-                    Outcome::Later(wait) => wait,
-                    // 这条中继自己会退避，别的可以马上测。
-                    Outcome::NotSent | Outcome::Withdrawn => return,
-                };
-                self.rest = Some(now + rest);
-            }
+    /// 离开一项复核的唯一出口。没有在进行的就什么都不做。
+    pub(super) fn finish(&mut self, check: Check, ledger: &mut Ledger, outcome: Outcome, overload: bool, now: Instant) {
+        let key = match check {
+            Check::Ordinary => self.ordinary.take().map(|run| run.key),
+            Check::Paired => self.paired.take().map(|round| round.relay),
+        };
+        let Some(key) = key else { return };
+        ledger.settle(key, check, outcome, overload, now);
+        if check == Check::Paired {
+            let rest = match outcome {
+                Outcome::Passed | Outcome::NotBetter | Outcome::NoAnswer => MIN_DWELL,
+                Outcome::Later(wait) => wait,
+                // 这条中继自己会退避，别的可以马上测。
+                Outcome::NotSent | Outcome::Withdrawn => return,
+            };
+            self.rest = Some(now + rest);
         }
     }
 
     fn flight(&self, nonce: &Nonce, now: Instant) -> Option<&Ordinary> {
-        let Some(Run::Ordinary(run)) = &self.run else { return None };
+        let run = self.ordinary.as_ref()?;
         (run.flight.is_some_and(|(flight, sent)| flight == *nonce && now >= sent) && !run.is_overdue(now)).then_some(run)
     }
 
@@ -143,7 +145,7 @@ impl Verifier {
     /// 在等的探测得到了验过签名的回答。返回它测的是哪条路、哪种大小、什么时候发的。
     pub(super) fn answered(&mut self, nonce: &Nonce, now: Instant) -> Option<(Key, Size, Instant)> {
         self.flight(nonce, now)?;
-        let Some(Run::Ordinary(run)) = &mut self.run else { return None };
+        let run = self.ordinary.as_mut()?;
         let (_, sent) = run.flight.take()?;
         let size = run.size;
         run.size = size.alternate();
@@ -151,8 +153,21 @@ impl Verifier {
     }
 
     #[cfg(test)]
-    pub(super) const fn ordinary(&self) -> Option<Key> {
-        if let Some(Run::Ordinary(run)) = &self.run { Some(run.key) } else { None }
+    pub(super) fn waits(&self, now: Instant) -> Vec<Wait> {
+        // 等额度、等名额都没有自己的期限，由调度器保证轮得到（见 `World::check_waits`）。`plan` 只是记下来的目标，输入一变就重算。
+        let Self { ordinary, paired, queued: _, rest, plan: _ } = self;
+        let mut waits: Vec<Wait> = paired.iter().flat_map(|round| round.waits(now)).collect();
+        if let Some(Ordinary { key: _, size: _, flight, lease, since: _ }) = ordinary {
+            waits.extend(flight.map(|(_, sent)| Wait::from("普通复核的探测", sent, PROBE_TIMEOUT_MAX)));
+            waits.extend(Wait::limit("普通复核的名额", *lease, LEASE, now));
+        }
+        waits.extend(Wait::limit("下一轮成对复测", *rest, MIN_DWELL, now));
+        waits
+    }
+
+    #[cfg(test)]
+    pub(super) fn ordinary(&self) -> Option<Key> {
+        self.ordinary.as_ref().map(|run| run.key)
     }
 }
 
@@ -172,68 +187,76 @@ impl View<'_> {
 
     /// 直连丢包迁到这条中继之后，还要用它来复测直连恢复没有，过载也照样测。
     fn recovering_on(&self, peer: &PeerState, path: PathId) -> bool {
-        peer.selector.detour() == Detour::Lossy && peer.policy_route.path() == Some(path)
+        matches!(peer.selector.detour(), Detour::Lossy { .. }) && peer.policy_route.path() == Some(path)
     }
 
-    /// 撤掉已经没有意义的复核。在登记名额之前做，让出来的名额这一轮就能给别的对端。
-    pub(super) fn retain_run(&self, id: NodeId, peer: &mut PeerState) {
-        if !peer.slot.is_active(&self.shared.clock) || peer.pin.is_some() || !self.allow_relay {
-            peer.verifier.finish(&mut peer.ledger, Outcome::Withdrawn, false, self.now);
-            peer.verifier.queued = None;
-            return;
-        }
-        let valid = match &peer.verifier.run {
-            None => return,
-            Some(Run::Ordinary(run)) => self.identity(id, peer, run.key.path) == Some(run.key),
-            Some(Run::Paired(round)) => {
-                let path = round.relay.path;
-                self.pairing_direct(id, peer) == Some(round.direct)
-                    && self.identity(id, peer, path) == Some(round.relay)
-                    && self.alive(id, peer, path)
-                    && (!self.overloaded(path) || self.recovering_on(peer, path))
-            }
-        };
-        if !valid {
-            peer.verifier.finish(&mut peer.ledger, Outcome::Withdrawn, false, self.now);
-        }
+    /// 要不要复核这个对端的备选中继。
+    fn verifies(&self, peer: &PeerState) -> bool {
+        self.allow_relay && peer.pin.is_none() && peer.slot.is_active(&self.shared.clock)
     }
 
-    pub(super) fn poll_verifier(&self, id: NodeId, peer: &mut PeerState, key: &NodeKey, scheduler: &mut Scheduler) {
+    /// 到点的、没有意义了的复核都结束掉。在选路之前做；让出来的名额这一轮就能给别的对端。
+    pub(super) fn expire_checks(&self, id: NodeId, peer: &mut PeerState) {
         let now = self.now;
-        if !peer.slot.is_active(&self.shared.clock) || peer.pin.is_some() || !self.allow_relay {
-            return;
+        if !self.verifies(peer) {
+            peer.verifier.queued = None;
         }
-        match &peer.verifier.run {
-            Some(Run::Paired(_)) => return self.poll_round(id, peer, key, scheduler),
-            Some(Run::Ordinary(run)) if run.is_overdue(now) => {
-                peer.ledger.unanswered(run.key, now);
+        if let Some(run) = &peer.verifier.ordinary {
+            let outcome = if !self.verifies(peer) || self.identity(id, peer, run.key.path) != Some(run.key) {
+                Some(Outcome::Withdrawn)
+            } else {
+                run.is_overdue(now).then_some(Outcome::NoAnswer)
+            };
+            if let Some(outcome) = outcome {
                 let overload = self.overload(peer);
-                peer.verifier.finish(&mut peer.ledger, Outcome::NoAnswer, overload, now);
+                peer.verifier.finish(Check::Ordinary, &mut peer.ledger, outcome, overload, now);
             }
-            _ => {}
+        }
+        if let Some(round) = &peer.verifier.paired {
+            let path = round.relay.path;
+            let valid = self.verifies(peer)
+                && self.pairing_direct(id, peer) == Some(round.direct)
+                && self.identity(id, peer, path) == Some(round.relay)
+                && self.alive(id, peer, path)
+                && (!self.overloaded(path) || self.recovering_on(peer, path));
+            let outcome = match round.poll(now) {
+                _ if !valid => Some(Outcome::Withdrawn),
+                Next::End(outcome) => Some(outcome),
+                Next::Wait | Next::Send => None,
+            };
+            if let Some(outcome) = outcome {
+                peer.verifier.finish(Check::Paired, &mut peer.ledger, outcome, false, now);
+            }
+        }
+    }
+
+    /// 按选路之后的情况挑目标，发下一批。
+    pub(super) fn send_checks(&self, id: NodeId, peer: &mut PeerState, key: &NodeKey, scheduler: &mut Scheduler) {
+        if !self.verifies(peer) {
+            return;
         }
         let direct = self.pairing_direct(id, peer);
         let goals = self.goals(id, peer, direct);
         if let (Some(relay), Some(direct)) = (goals.paired, direct) {
             // 确认有值得测的中继之后才占用名额。
             if scheduler.start(id) {
-                peer.verifier.finish(&mut peer.ledger, Outcome::Withdrawn, false, now);
                 peer.verifier.queued = None;
-                peer.verifier.run = Some(Run::Paired(Round::new(relay, direct, now)));
-                return self.poll_round(id, peer, key, scheduler);
+                peer.verifier.paired = Some(Round::new(relay, direct, self.now));
+            } else {
+                peer.verifier.queued.get_or_insert(self.now);
             }
-            peer.verifier.queued.get_or_insert(now);
         } else {
             peer.verifier.queued = None;
         }
-        self.poll_ordinary(id, peer, key, scheduler, goals.ordinary);
+        self.send_round(id, peer, key, scheduler);
+        self.send_ordinary(id, peer, key, scheduler, goals.ordinary);
     }
 
     fn goals(&self, id: NodeId, peer: &mut PeerState, direct: Option<Key>) -> Goals {
         let now = self.now;
         let rested = peer.verifier.rest.is_none_or(|until| now >= until);
-        let suspicious = peer.direct.loss_suspected() || peer.selector.detour() == Detour::Lossy;
-        let pairing = direct.filter(|_| rested && suspicious);
+        let suspicious = peer.direct.loss_suspected() || matches!(peer.selector.detour(), Detour::Lossy { .. });
+        let pairing = direct.filter(|_| rested && suspicious && !peer.verifier.in_round());
         let overload = self.overload(peer);
         let inputs = |peer: &PeerState| Inputs {
             candidates: peer.paths.generation(),
@@ -274,11 +297,11 @@ impl View<'_> {
                 let sampled = path.first() == self.shared.me && (!speed || self.needs_local_probe(id, peer));
                 c.settled && Some(c.path) != current && !(auto && self.overloaded(c.path)) && !sampled && better(c)
             })
-            .filter_map(|c| self.verifiable(id, peer, c.path))
+            .filter_map(|c| self.verifiable(id, peer, c.path, Check::Ordinary))
             .collect();
         let mut next = eligible.as_slice();
         let rest: Vec<Key>;
-        if let Some(Run::Ordinary(run)) = &peer.verifier.run
+        if let Some(run) = &peer.verifier.ordinary
             && eligible.contains(&run.key)
         {
             let running = run.key;
@@ -287,7 +310,7 @@ impl View<'_> {
             if eligible.len() == 1 || !peer.ledger.falls_short(running, now, limit, peer.direct.link()) {
                 return Some(running);
             }
-            peer.verifier.finish(&mut peer.ledger, Outcome::NotBetter, overload, now);
+            peer.verifier.finish(Check::Ordinary, &mut peer.ledger, Outcome::NotBetter, overload, now);
             rest = eligible.iter().copied().filter(|&key| key != running).collect();
             next = &rest;
         }
@@ -305,22 +328,22 @@ impl View<'_> {
                 let fits = || !self.overloaded(c.path) && c.reliable_alternative_to(direct);
                 matches!(c.path, PathId::Relays(_)) && c.settled && (self.recovering_on(peer, c.path) || fits())
             })
-            .filter_map(|c| self.verifiable(id, peer, c.path))
+            .filter_map(|c| self.verifiable(id, peer, c.path, Check::Paired))
             .min_by_key(|&key| (Some(key.path) != current, peer.ledger.last_attempt(key, Check::Paired)))
     }
 
     /// 能转发、不在退避里的路。
-    fn verifiable(&self, id: NodeId, peer: &PeerState, path: PathId) -> Option<Key> {
-        self.identity(id, peer, path).filter(|&key| !peer.ledger.cooling(key, self.now) && self.alive(id, peer, path))
+    fn verifiable(&self, id: NodeId, peer: &PeerState, path: PathId, check: Check) -> Option<Key> {
+        self.identity(id, peer, path).filter(|&key| !peer.ledger.cooling(key, check, self.now) && self.alive(id, peer, path))
     }
 
-    pub(super) fn poll_ordinary(&self, id: NodeId, peer: &mut PeerState, key: &NodeKey, scheduler: &mut Scheduler, goal: Option<Key>) {
+    pub(super) fn send_ordinary(&self, id: NodeId, peer: &mut PeerState, key: &NodeKey, scheduler: &mut Scheduler, goal: Option<Key>) {
         let now = self.now;
-        if !matches!(&peer.verifier.run, Some(Run::Ordinary(run)) if Some(run.key) == goal) {
-            peer.verifier.finish(&mut peer.ledger, Outcome::Withdrawn, false, now);
-            peer.verifier.run = goal.map(|key| Run::Ordinary(Ordinary::new(key)));
+        if peer.verifier.ordinary.as_ref().map(|run| run.key) != goal {
+            peer.verifier.finish(Check::Ordinary, &mut peer.ledger, Outcome::Withdrawn, false, now);
+            peer.verifier.ordinary = goal.map(Ordinary::new);
         }
-        let Some(Run::Ordinary(run)) = &mut peer.verifier.run else { return };
+        let Some(run) = &mut peer.verifier.ordinary else { return };
         if run.flight.is_some() || !peer.pacer.ready(Stream::Standby, INTERVAL, now) {
             return;
         }
@@ -336,8 +359,8 @@ impl View<'_> {
         let sent = self.resolve(id, peer, path).is_some_and(|(_, hop)| self.send_ping(id, key, &hop, nonce, size));
         if !sent {
             let overload = self.overload(peer);
-            peer.verifier.finish(&mut peer.ledger, Outcome::NotSent, overload, now);
-        } else if let Some(Run::Ordinary(run)) = &mut peer.verifier.run {
+            peer.verifier.finish(Check::Ordinary, &mut peer.ledger, Outcome::NotSent, overload, now);
+        } else if let Some(run) = &mut peer.verifier.ordinary {
             run.flight = Some((nonce, now));
             if !serving {
                 run.lease = Some(now + LEASE);
@@ -345,35 +368,32 @@ impl View<'_> {
         }
     }
 
-    fn poll_round(&self, id: NodeId, peer: &mut PeerState, key: &NodeKey, scheduler: &mut Scheduler) {
+    fn send_round(&self, id: NodeId, peer: &mut PeerState, key: &NodeKey, scheduler: &mut Scheduler) {
         let now = self.now;
-        let Some(Run::Paired(round)) = &peer.verifier.run else { return };
-        let outcome = match round.poll(now) {
-            Next::Wait => return,
-            Next::End(outcome) => outcome,
-            Next::Send if !scheduler.take_pair(now) => return,
-            Next::Send => {
-                let send = |relayed: bool| {
-                    let path = if relayed { round.relay.path } else { round.direct.path };
-                    self.resolve(id, peer, path).is_some_and(|(_, hop)| self.send_round(id, key, &hop, round.step(relayed)))
-                };
-                // 只要不能保证两份都交出去就放弃整轮，绝不把本机队列不足当成丢包。
-                if !send(false) {
-                    Outcome::Later(SHORT_WAIT)
-                } else if !send(true) {
-                    Outcome::NotSent
-                } else {
-                    if let Some(round) = peer.verifier.round_mut() {
-                        round.sent(now);
-                    }
-                    return;
-                }
-            }
+        let Some(round) = &peer.verifier.paired else { return };
+        if round.poll(now) != Next::Send || !scheduler.take_pair(now) {
+            return;
+        }
+        let send = |relayed: bool| {
+            let path = if relayed { round.relay.path } else { round.direct.path };
+            self.resolve(id, peer, path).is_some_and(|(_, hop)| self.send_step(id, key, &hop, round.step(relayed)))
         };
-        peer.verifier.finish(&mut peer.ledger, outcome, false, now);
+        // 只要不能保证两份都交出去就放弃整轮，绝不把本机队列不足当成丢包。
+        let failed = if !send(false) {
+            Some(Outcome::Later(SHORT_WAIT))
+        } else if !send(true) {
+            Some(Outcome::NotSent)
+        } else {
+            None
+        };
+        if let Some(outcome) = failed {
+            peer.verifier.finish(Check::Paired, &mut peer.ledger, outcome, false, now);
+        } else if let Some(round) = peer.verifier.round_mut() {
+            round.sent(now);
+        }
     }
 
-    fn send_round(&self, id: NodeId, key: &NodeKey, hop: &Hop, step: RoundStep) -> bool {
+    fn send_step(&self, id: NodeId, key: &NodeKey, hop: &Hop, step: RoundStep) -> bool {
         table::send_frame_via(self.shared, id, hop, &signed(self.shared.me, id, key, step).to_bytes())
     }
 }

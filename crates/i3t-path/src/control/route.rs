@@ -237,9 +237,9 @@ impl View<'_> {
         }
     }
 
-    /// 这条路刚测过、没有通过，还在退避。
-    pub(super) fn cooling(&self, id: NodeId, peer: &PeerState, path: PathId) -> bool {
-        self.identity(id, peer, path).is_some_and(|key| peer.ledger.cooling(key, self.now))
+    /// 复测刚说明这条路不能用，还在退避。
+    pub(super) fn blocked(&self, id: NodeId, peer: &PeerState, path: PathId) -> bool {
+        self.identity(id, peer, path).is_some_and(|key| peer.ledger.blocked(key, self.now))
     }
 
     /// 自动模式建路或故障时的选择：直连可用就走直连；否则经一个 relay，按 [`relay_candidates`] 的顺序取第一个现在能用的。
@@ -915,7 +915,7 @@ mod tests {
             endpoints: Vec::new(),
             is_relay: false,
             dial_out_only: false,
-            direct: DirectPath::new(),
+            direct: DirectPath::new(Uplink(0)),
             slot: PeerSlot::new(node(2)),
             route: RouteKey::None,
             doubt: true,

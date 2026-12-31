@@ -17,6 +17,8 @@ use super::route::{RouteKey, View};
 use crate::identity::{Key, LinkId};
 use crate::routing::PathId;
 use crate::table::{self, Hop};
+#[cfg(test)]
+use crate::timing::Wait;
 use crate::timing::{MAX_TIMEOUTS, PROBE_INTERVAL, PROBE_TIMEOUT_MAX};
 
 const BUSY: Duration = Duration::from_secs(1);
@@ -64,6 +66,13 @@ impl Monitor {
     }
 
     #[cfg(test)]
+    pub(super) fn waits(&self) -> Option<Wait> {
+        let Self { watched, flight, size: _, missed: _ } = self;
+        let (_, sent) = (*flight)?;
+        Some(Wait::from("在用的路的验证", sent, patience(watched.expect("没有在验证的路，却在等应答"))))
+    }
+
+    #[cfg(test)]
     pub(super) fn awaiting(nonce: Nonce, sent: Instant) -> Self {
         Self { flight: Some((nonce, sent)), ..Self::default() }
     }
@@ -90,28 +99,52 @@ impl View<'_> {
         table::send_frame_via(self.shared, id, hop, &probe::Ping { size, src: self.shared.me, dst: id, nonce, signature }.to_bytes())
     }
 
-    /// 只有已经发出去的探测才累计超时。没有别的路可走时在用的路照样用，同时继续验证。
-    pub(super) fn poll_health(&self, id: NodeId, peer: &mut PeerState, key: &NodeKey) {
-        let now = self.now;
-        let active = peer.slot.is_active(&self.shared.clock);
-        let in_use = match peer.route {
-            // 对端就是首跳时，到它的会话自己的保活已经覆盖了整条路。
-            RouteKey::Relay { path, .. } if active && path.as_slice() != [id] => Some(path),
-            _ => None,
-        };
-        let watched = in_use.map(PathId::Relays).filter(|&path| self.route_key(id, peer, path) == Some(peer.route));
-        let watched = watched.and_then(|path| self.identity(id, peer, path));
+    /// 在用的中继路此刻的身份。没有业务、走着直连时没有。
+    fn in_use(&self, id: NodeId, peer: &PeerState) -> Option<Key> {
+        let RouteKey::Relay { path, .. } = peer.route else { return None };
+        // 对端就是首跳时，到它的会话自己的保活已经覆盖了整条路。
+        if path.as_slice() == [id] || !peer.slot.is_active(&self.shared.clock) {
+            return None;
+        }
+        let path = PathId::Relays(path);
+        if self.route_key(id, peer, path) == Some(peer.route) { self.identity(id, peer, path) } else { None }
+    }
+
+    fn watch(&self, id: NodeId, peer: &mut PeerState) -> Option<Key> {
+        let watched = self.in_use(id, peer);
         if peer.health.watch(watched) {
             peer.pacer.hurry(Stream::InUse);
         }
-        if let (Some(path), Some(watched)) = (in_use, watched) {
-            let multi = path.as_slice().len() > 1;
-            if peer.health.expire(now, if multi { BUSY } else { PROBE_TIMEOUT_MAX }) {
-                peer.ledger.suspend(watched, now);
-                // 过载时普通探测也会被限速。已有明确的过载通告时保留这个更具体的原因。
-                let overloaded = self.overloaded(watched.path);
-                peer.hint = Some(if overloaded { RouteHint::RelayOverloaded } else { RouteHint::PathProbeSilent });
-            }
+        watched
+    }
+
+    /// 等得太久的探测算超时。在选路之前做：在用的路刚被判定不通，这一轮就要换。
+    ///
+    /// 只有已经发出去的探测才累计超时。没有别的路可走时在用的路照样用，同时继续验证。
+    pub(super) fn expire_health(&self, id: NodeId, peer: &mut PeerState) {
+        let now = self.now;
+        if let Some(watched) = self.watch(id, peer)
+            && peer.health.expire(now, patience(watched))
+        {
+            peer.ledger.suspend(watched, now);
+            // 过载时普通探测也会被限速。已有明确的过载通告时保留这个更具体的原因。
+            let overloaded = self.overloaded(watched.path);
+            peer.hint = Some(if overloaded { RouteHint::RelayOverloaded } else { RouteHint::PathProbeSilent });
+        }
+        let local = self.local_key(id, peer);
+        if peer.local.expire(local, now)
+            && let Some(local) = local
+        {
+            peer.ledger.unanswered(local, now);
+        }
+    }
+
+    /// 发下一个探测。在选路之后做：换了路就马上验证新的这一条。
+    pub(super) fn send_health(&self, id: NodeId, peer: &mut PeerState, key: &NodeKey) {
+        let now = self.now;
+        let watched = self.watch(id, peer);
+        if let Some(watched) = watched {
+            let multi = is_chain(watched);
             // 单跳在丢包期间也维持五秒间隔，避免向已饱和的中继追加密集重试。多跳要更快发现故障。
             let busy = multi && (peer.health.in_doubt() || peer.slot.last_tx.within(&self.shared.clock, BUSY));
             if !matches!(watched.link, LinkId::Local(_))
@@ -132,13 +165,12 @@ impl View<'_> {
         let in_use = watched == Some(local);
         let competing = (self.allow_direct && peer.direct.active().is_some()) || peer.paths.candidates.len() > 1;
         let compared = self.mode == RoutingMode::LowestCost || matches!(peer.policy_route, RouteKey::Relay { .. });
+        let active = peer.slot.is_active(&self.shared.clock);
         let wanted = active && (in_use || self.needs_local_probe(id, peer) || (compared && competing));
-        let send = wanted && peer.health.is_idle() && peer.pacer.ready(Stream::Local, PROBE_INTERVAL, now);
-        let polled = peer.local.poll(local, now, send);
-        if polled.expired {
-            peer.ledger.unanswered(local, now);
+        if !wanted || !peer.health.is_idle() || !peer.pacer.ready(Stream::Local, PROBE_INTERVAL, now) {
+            return;
         }
-        let Some(nonce) = polled.nonce else { return };
+        let Some(nonce) = peer.local.ask(local, now) else { return };
         peer.pacer.sent(Stream::Local, now);
         let size = peer.local.size();
         if !self.send_ping(id, key, &Hop::Local, nonce, size) {
@@ -148,6 +180,16 @@ impl View<'_> {
             peer.health.size = size;
         }
     }
+}
+
+/// 验证一条路的探测等多久算超时。
+fn patience(key: Key) -> Duration {
+    if is_chain(key) { BUSY } else { PROBE_TIMEOUT_MAX }
+}
+
+/// 经不止一个 relay。
+fn is_chain(key: Key) -> bool {
+    matches!(key.path, PathId::Relays(path) if path.as_slice().len() > 1)
 }
 
 #[cfg(test)]
