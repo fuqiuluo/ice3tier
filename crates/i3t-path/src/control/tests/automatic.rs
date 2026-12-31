@@ -140,7 +140,7 @@ pub(super) async fn round_steps(harness: &Harness, socket: &Socket, relay: &OwnR
 }
 
 /// 直连此刻该发的保活。
-fn ask(control: &mut Control, now: Instant) -> (Nonce, probe::Size) {
+pub(super) fn ask(control: &mut Control, now: Instant) -> (Nonce, probe::Size) {
     let peer = control.peers.get_mut(&node(2)).unwrap();
     let policy = direct_policy(&control.shared, true, false, control.mode, &[], peer, now);
     let step = peer.direct.poll(now, &policy);
@@ -148,7 +148,7 @@ fn ask(control: &mut Control, now: Instant) -> (Nonce, probe::Size) {
     (*nonce, *size)
 }
 
-fn answer_direct(control: &mut Control, endpoint: SocketAddr, (nonce, size): (Nonce, probe::Size), now: Instant) {
+pub(super) fn answer_direct(control: &mut Control, endpoint: SocketAddr, (nonce, size): (Nonce, probe::Size), now: Instant) {
     let direct = &mut control.peers.get_mut(&node(2)).unwrap().direct;
     match size {
         probe::Size::Small => assert!(direct.on_small_pong(endpoint, &nonce, now).is_none()),

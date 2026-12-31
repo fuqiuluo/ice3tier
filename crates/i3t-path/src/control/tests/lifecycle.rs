@@ -3,7 +3,7 @@
 use i3t_proto::Datagram;
 use i3t_proto::session::{Accepted, Challenge, Frame, Pong};
 
-use super::automatic::paired_local_relay;
+use super::automatic::{answer_direct, ask, paired_local_relay};
 use super::*;
 
 /// 对端 2 或者中继 `relay` 对本节点发到 `to` 的一个包的回答，在 `at` 到达。
@@ -36,9 +36,20 @@ fn reply(harness: &mut Harness, to: SocketAddr, data: &[u8], (relay, key): (Node
     }
 }
 
-/// 本节点自己的 relay 上那条最便宜，但它的发送队列一直是满的：第二便宜的要轮得到，而且照样能换过去。
+/// 按上报的延迟，本节点自己的 relay 上那条最便宜。但它的发送队列一直是满的。
 #[tokio::test]
 async fn a_relay_that_cannot_be_sent_to_does_not_keep_the_next_one_from_being_checked() {
+    assert!(takes_the_second_relay(true).await > 0, "先试的是最便宜的那条");
+}
+
+/// 它能转发，实测却比直连还慢。
+#[tokio::test]
+async fn a_relay_that_turns_out_to_be_slow_does_not_keep_the_next_one_from_being_checked() {
+    takes_the_second_relay(false).await;
+}
+
+/// 最便宜的那条用不上，第二便宜的一分钟之内要轮得到，而且照样能换过去。返回最便宜的那条拒发了几次。
+async fn takes_the_second_relay(full: bool) -> usize {
     let (mut harness, own) = own_relay_harness();
     let (id, remote) = (node(2), node(3));
     let key = NodeKey::generate().unwrap();
@@ -60,9 +71,9 @@ async fn a_relay_that_cannot_be_sent_to_does_not_keep_the_next_one_from_being_ch
         true
     }));
     harness.control.apply_netmap(Arc::new(map), start);
-    own.full.store(true, Ordering::Relaxed);
+    own.full.store(full, Ordering::Relaxed);
 
-    // 直连 240 毫秒，中继的首跳 20 毫秒，都随问随答；只有本节点的 relay 发不出去。
+    // 直连 240 毫秒，第二条中继 20 毫秒，本节点的 relay 上的 300 毫秒，都随问随答。
     let mut now = start;
     let mut answers: Vec<(Instant, SocketAddr, Vec<u8>)> = Vec::new();
     while now < start + Duration::from_secs(60) {
@@ -74,6 +85,9 @@ async fn a_relay_that_cannot_be_sent_to_does_not_keep_the_next_one_from_being_ch
         harness.control.update_routes(now, (now - start).as_millis().is_multiple_of(EVAL_WINDOW.as_millis()));
         for (to, data) in std::mem::take(&mut *sent.lock().unwrap()) {
             answers.push((now + if to == direct { 240 * MS } else { 20 * MS }, to, data));
+        }
+        for (_, data) in std::mem::take(&mut *own.sent.lock().unwrap()) {
+            answers.push((now + 300 * MS, relay, data));
         }
         let (due, later) = std::mem::take(&mut answers).into_iter().partition(|(at, ..)| *at <= now + TICK);
         answers = later;
@@ -87,14 +101,13 @@ async fn a_relay_that_cannot_be_sent_to_does_not_keep_the_next_one_from_being_ch
         {
             let cause = &harness.control.peers[&id].reason.cause;
             assert!(matches!(cause, RouteCause::AutoFaster { .. }), "{cause:?}");
-            assert!(own.refused.load(Ordering::Relaxed) > 0, "先试的是最便宜的那条");
-            return;
+            return own.refused.load(Ordering::Relaxed);
         }
     }
     panic!("一分钟都没有换到能用的中继，现在走 {}", harness.control.peers[&id].route);
 }
 
-/// 换网之前刚测出直连丢包、中继不丢。换网之后这份结果说的是另一个网络，不能拿它换路。
+/// 换网之前刚测出直连丢包、中继不丢。换网之后这份结果说的是另一个网络，在它的有效期里也不能拿来换路。
 #[tokio::test]
 async fn evidence_from_before_an_uplink_change_does_not_move_traffic() {
     for moved in [false, true] {
@@ -106,10 +119,38 @@ async fn evidence_from_before_an_uplink_change_does_not_move_traffic() {
             assert!(ctrl.uplink.local(["10.0.0.2".parse().unwrap()]));
             ctrl.uplink_changed();
         }
-        ctrl.update_routes(now + EVAL_WINDOW, true);
-        let direct = ctrl.peers[&node(2)].route == RouteKey::Direct(socket.addr());
-        assert_eq!(direct, moved, "没换网时这份证据足够离开直连，换了就不行");
+        // 换网时延迟也从头测。直连有了新的回答，两条路才又能比较。
+        let left = (1..=8).find(|&window| {
+            let at = now + window * EVAL_WINDOW;
+            let keepalive = ask(ctrl, at);
+            answer_direct(ctrl, socket.addr(), keepalive, at + 30 * MS);
+            ctrl.update_routes(at + 30 * MS, true);
+            ctrl.peers[&node(2)].route != RouteKey::Direct(socket.addr())
+        });
+        assert_eq!(left, if moved { None } else { Some(1) }, "没换网时这份证据足够离开直连");
+        assert!(ctrl.peers[&node(2)].direct.active().is_some());
     }
+}
+
+/// 换网时到中继的会话可能还在（只是多了一块网卡），但在旧网络里测的、暂停的，都不再说明它现在的情况。
+#[tokio::test]
+async fn a_relay_starts_with_a_clean_record_on_a_new_uplink_even_if_its_session_survived() {
+    let (mut harness, _relay, _socket, now) = paired_local_relay(SessionLeg::Accepted(7)).await;
+    let ctrl = &mut harness.control;
+    let id = node(2);
+    let path = PathId::Relays(RelayPath::new(&[node(ME)]).unwrap());
+    let key = ctrl.view(&[], now).identity(id, &ctrl.peers[&id], path).unwrap();
+    ctrl.peers.get_mut(&id).unwrap().ledger.suspend(key, now);
+    assert!(!ctrl.view(&[], now).alive(id, &ctrl.peers[&id], path));
+
+    ctrl.uplink.local(["192.168.1.2".parse().unwrap()]);
+    assert!(ctrl.uplink.local(["10.0.0.2".parse().unwrap()]));
+    ctrl.uplink_changed();
+    let view = ctrl.view(&[], now);
+    let renewed = view.identity(id, &ctrl.peers[&id], path).unwrap();
+    assert_eq!(renewed.link, key.link, "会话没有变");
+    assert_ne!(renewed, key);
+    assert!(view.alive(id, &ctrl.peers[&id], path), "旧网络里的暂停不带到新网络");
 }
 
 /// 一个窗口一百步里什么都没有发生：候选只在窗口开始时枚举一次，对端很多时也不会每一步都组合一遍多跳路径。
