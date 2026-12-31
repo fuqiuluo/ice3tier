@@ -5,7 +5,6 @@ use std::time::Instant;
 use i3t_model::netmap::RoutingMode;
 use i3t_proto::NodeId;
 
-use super::ledger::Loss;
 use super::route::View;
 use super::{PeerState, random_below};
 use crate::routing::{Automatic, Candidate, Detour, Measured, PathId, PathQuality, Proposal, Reliable, Why};
@@ -13,6 +12,7 @@ use crate::timing::EVIDENCE_TTL;
 
 impl View<'_> {
     /// 把账本里属于各条候选此刻身份的证据写到候选上。首跳保活和挂靠报告可以估价，不能确认完整的备选转发链。
+    /// 路中断过、又重新成为候选的，只认那之后测的。
     pub(super) fn assess(&self, id: NodeId, peer: &PeerState, candidates: &mut [Candidate]) {
         let now = self.now;
         let link = peer.direct.link();
@@ -29,10 +29,14 @@ impl View<'_> {
             if !c.settled || peer.ledger.cooling(key, now) || !self.alive(id, peer, c.path) {
                 continue;
             }
+            let Some(since) = peer.paths.present_since(c.path) else { continue };
             c.quality.reliable = direct
                 .and_then(|direct| peer.ledger.loss(key, direct, now))
-                .filter(Loss::relay_is_reliable)
+                .filter(|loss| loss.at >= since && loss.relay_is_reliable())
                 .map(|loss| Reliable { direct_lost: loss.direct_lost, relay_lost: loss.relay_lost });
+            if peer.ledger.answered_since(key).is_none_or(|at| at < since) {
+                continue;
+            }
             c.quality.measured = peer
                 .ledger
                 .confirmed(key, now, f64::INFINITY, link)

@@ -296,8 +296,15 @@ impl View<'_> {
         single.or_else(|| self.chain(id, peer, candidates, current))
     }
 
-    /// 到这个对端的全部候选路径和它们的代价，按代价从低到高。
+    /// 到这个对端的全部候选路径和它们的代价，按代价从低到高，带着此刻的证据。
     pub(super) fn candidates(&self, id: NodeId, peer: &PeerState) -> Vec<Candidate> {
+        let mut found = self.enumerate(id, peer);
+        self.assess(id, peer, &mut found);
+        found
+    }
+
+    /// 只枚举和估价，还没有写上证据。
+    pub(super) fn enumerate(&self, id: NodeId, peer: &PeerState) -> Vec<Candidate> {
         let me = self.shared.me;
         let direct = peer.direct.active().filter(|_| self.allow_direct).map(|(addr, rtt)| DirectLink {
             addr,
@@ -363,7 +370,6 @@ impl View<'_> {
         if found.iter().any(|candidate| !doubtful(candidate)) {
             found.retain(|candidate| !doubtful(candidate));
         }
-        self.assess(id, peer, &mut found);
         found.sort_by(|a, b| a.cost_ms.total_cmp(&b.cost_ms));
         found
     }

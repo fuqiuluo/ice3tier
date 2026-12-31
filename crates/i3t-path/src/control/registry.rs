@@ -2,6 +2,7 @@
 //!
 //! 候选只在 [`Inputs`] 里的某一项变了、或者有一条暂停的路到期时重新枚举；只是证据有了更新时，留着候选重新评估。
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -39,6 +40,8 @@ pub(super) struct Registry {
     pub(super) sources: Vec<SocketAddr>,
     pub(super) active: Option<SocketAddr>,
     pub(super) candidates: Vec<Candidate>,
+    /// 每条候选从什么时候起一直是候选。首跳之后的中继重启、骨干断开，本节点看不到会话换了编号，只看到路有一阵不是候选。
+    present: HashMap<PathId, Instant>,
     built: Option<Inputs>,
     /// 到这时候有一条暂停的路可以重新考虑。
     valid_until: Option<Instant>,
@@ -51,6 +54,11 @@ pub(super) struct Registry {
 impl Registry {
     pub(super) const fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// `path` 从什么时候起一直是候选。更早的测量说的是断开以前的那条链，不能再用。
+    pub(super) fn present_since(&self, path: PathId) -> Option<Instant> {
+        self.present.get(&path).copied()
     }
 }
 
@@ -85,7 +93,11 @@ impl View<'_> {
             starved: current.is_none() && peer.slot.is_active(&self.shared.clock),
         };
         if peer.paths.built != Some(inputs) || peer.paths.valid_until.is_some_and(|until| self.now >= until) {
-            peer.paths.candidates = self.candidates(id, peer);
+            let mut candidates = self.enumerate(id, peer);
+            let since = |path| peer.paths.present_since(path).unwrap_or(self.now);
+            peer.paths.present = candidates.iter().map(|c| (c.path, since(c.path))).collect();
+            self.assess(id, peer, &mut candidates);
+            peer.paths.candidates = candidates;
             peer.paths.built = Some(inputs);
             peer.paths.valid_until = peer.ledger.next_resume(self.now);
             peer.paths.generation += 1;

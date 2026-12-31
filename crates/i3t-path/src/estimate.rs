@@ -308,6 +308,11 @@ impl ProbePair {
         self.latest = Some(sample);
     }
 
+    /// 较早那个应答是什么时候到的。
+    pub(crate) fn since(&self) -> Option<Instant> {
+        self.previous.map(|sample| sample.at)
+    }
+
     /// 大小包都有了没有，够不够好：回程一致，往返耗时都不超过 `limit_ms`。样本不全、过期，或者当时的回程已经不在了，
     /// 就是还没有结论。`direct` 是直连此刻的编号。
     pub(crate) fn comparison(&self, now: Instant, limit_ms: f64, direct: Option<LinkId>) -> Option<bool> {
