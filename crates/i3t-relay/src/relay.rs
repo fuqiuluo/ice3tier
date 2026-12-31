@@ -1,7 +1,7 @@
 //! relay 本体：握手、保活、转发。
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -134,7 +134,7 @@ impl Source<'_> {
     fn binding(&self) -> Binding {
         match self.via {
             Via::Udp => Binding::Udp(self.addr),
-            Via::Tcp { conn, sender } => Binding::Tcp { conn, sender: sender.clone() },
+            Via::Tcp { conn, sender } => Binding::Tcp { conn, sender: sender.clone(), ip: self.addr.ip() },
         }
     }
 }
@@ -242,6 +242,12 @@ impl Relay {
     #[must_use]
     pub fn has_session(&self, client: NodeId) -> bool {
         self.inner.read().sessions.binding(client, Instant::now()).is_some()
+    }
+
+    /// 当前已认证会话的远端 IP，供本机查询从中继到客户端或下一台中继的 AS 路径。
+    #[must_use]
+    pub fn session_ip(&self, client: NodeId) -> Option<IpAddr> {
+        self.inner.read().sessions.ip(client, Instant::now())
     }
 
     /// `client` 现在的会话如果是它上一个会话断掉之后重新建的，返回重新建立以来过了多久。
@@ -389,6 +395,10 @@ impl i3t_path::LocalRelay for Relay {
 
     fn has_session(&self, client: NodeId) -> bool {
         Self::has_session(self, client)
+    }
+
+    fn session_ip(&self, client: NodeId) -> Option<IpAddr> {
+        Self::session_ip(self, client)
     }
 
     fn session_reopened(&self, client: NodeId) -> Option<Duration> {

@@ -19,10 +19,15 @@ impl Budget {
 
     /// 扣一个。扣不到返回 `false`。
     pub(crate) fn take(&mut self, now: Instant) -> bool {
+        self.take_spare(now, 0)
+    }
+
+    /// 留下已经在途的复测下一次要用的令牌，防止大量普通探测持续抢空额度。
+    pub(crate) fn take_spare(&mut self, now: Instant, reserve: usize) -> bool {
         let elapsed = now.saturating_duration_since(self.refilled).as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
         self.refilled = now;
-        if self.tokens < 1.0 {
+        if self.tokens < 1.0 + reserve as f64 {
             return false;
         }
         self.tokens -= 1.0;
@@ -35,6 +40,17 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn ordinary_probes_cannot_starve_active_rounds_or_increase_the_burst() {
+        let now = Instant::now();
+        let mut budget = Budget::new(16., 8., now);
+        for n in 0..5 {
+            let t = now + n * Duration::from_millis(500);
+            assert_eq!((0..50).take_while(|_| budget.take_spare(t, 6)).count(), 2);
+            assert_eq!((0..10).take_while(|_| budget.take(t)).count(), 6);
+        }
+    }
 
     #[test]
     fn a_budget_allows_its_burst_and_then_refills_at_its_rate() {

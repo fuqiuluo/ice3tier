@@ -30,6 +30,7 @@
 //! 当本节点同时担任 relay 时，路径层还负责骨干网维护：与其他 relay 保持会话并互测链路质量，将本节点及收集到的其他 relay 矩阵行
 //! 交由 [`LocalRelay`] 广播给已挂靠节点。两个 relay 之间 UDP 不可达时，骨干链路通过单条 TCP 连接承载（[`backbone`]）。
 
+mod as_paths;
 mod attach;
 pub mod backbone;
 mod budget;
@@ -39,6 +40,7 @@ pub mod diag;
 mod direct;
 mod estimate;
 mod matrix;
+mod origins;
 pub mod paths;
 mod relays;
 pub mod report;
@@ -48,7 +50,8 @@ mod tcp;
 mod timing;
 mod vnet;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use i3t_model::control::{Route, RouteCause, RouteEntry};
@@ -58,12 +61,14 @@ use i3t_proto::backbone::{Link, RelayState};
 use i3t_underlay::Ecn;
 use i3t_underlay::tcp_leg::FrameSender;
 
+pub use as_paths::AsPaths;
 pub use backbone::BackboneInbox;
 pub use cost::Segment;
 pub use diag::{
     ChoiceReason, DirectAttempt, DirectFailure, HopReport, HopSource, LatencySummary, ModeChoice, RouteDecision, Side, TestPath, TestSpec,
     TrainError, TrainReport, TrainSpec,
 };
+pub use origins::Origins;
 pub use paths::{PacketMeta, PathConfig, Paths, RoutePin, TestGuard};
 pub use report::{
     Alternative, BackboneLink, BackboneRow, CandidateReport, DirectFailureCause, DirectKind, DirectState, DirectStatus, LegReport,
@@ -84,6 +89,11 @@ pub trait LocalRelay: Send + Sync + 'static {
 
     /// `client` 现在在本节点的 relay 上有没有会话。
     fn has_session(&self, client: NodeId) -> bool;
+
+    /// 已认证会话实际使用的远端 IP。只供本机按需查询去程 AS，未连接时不采集。
+    fn session_ip(&self, _client: NodeId) -> Option<IpAddr> {
+        None
+    }
 
     /// 若 `client` 当前会话为断线重连后建立，返回自重建以来经过的时长；
     /// 若无会话或为首次建立，返回 `None`。
@@ -158,6 +168,11 @@ pub struct RouteChange {
 /// 对外公布的状态，由控制任务定期刷新。
 #[derive(Debug, Default)]
 pub(crate) struct Status {
+    pub(crate) version: u64,
+    pub(crate) as_requests: Vec<i3t_model::control::AsRequest>,
+    pub(crate) needs_origins: bool,
+    pub(crate) origins: Option<Arc<Origins>>,
+    pub(crate) alternative_hops: Vec<IpAddr>,
     pub(crate) routes: Vec<RouteEntry>,
     pub(crate) endpoints: Vec<SocketAddr>,
     pub(crate) public_addresses: Vec<SocketAddr>,

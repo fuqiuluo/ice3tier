@@ -257,6 +257,8 @@ impl Default for Timing {
     }
 }
 
+type AsRoutesHandler = dyn Fn(u64, Vec<NodeId>, Vec<i3t_model::control::RelayAsLeg>) + Send + Sync;
+
 /// 启动长连接所需要的东西。
 pub struct LinkSetup {
     pub controller: ControllerInfo,
@@ -267,6 +269,8 @@ pub struct LinkSetup {
     pub hello: watch::Receiver<Hello>,
     /// 每次上报时调用，取当前要报的内容。`routes` 里放完整的路由表：哪些条目要发由长连接自己算。
     pub report: Box<dyn Fn() -> Report + Send + Sync>,
+    /// 控制连接上的临时中继去程信息，连接断开时撤回。
+    pub as_routes: Box<AsRoutesHandler>,
     /// controller 问"到这个对端现在怎么走"时调用。
     pub route: Box<dyn Fn(NodeId) -> RouteAnswer + Send + Sync>,
     /// controller 问"手上的骨干矩阵"时调用。
@@ -412,7 +416,9 @@ impl Worker {
         let mut backoff = timing.backoff_min;
         loop {
             let mut was_online = false;
-            match self.session(&mut was_online).await {
+            let result = self.session(&mut was_online).await;
+            (self.setup.as_routes)(0, Vec::new(), Vec::new());
+            match result {
                 Ok(Ended::Revoked) => {
                     self.withdraw_authorization();
                     tracing::warn!("controller 吊销了这个节点，不再连接");
@@ -496,6 +502,7 @@ impl Worker {
                         ToNode::Rejected { reason, .. } => return Ok(Ended::Rejected(reason)),
                         // controller 返回自身临时故障，并非拒绝本节点：按连接断开处理，带退避重连。
                         ToNode::TryLater { reason } => bail!("controller 暂时无法处理本节点接入请求，稍后重连：{reason}"),
+                        ToNode::AsRoutes { version, targets, legs } => (self.setup.as_routes)(version, targets, legs),
                         ToNode::Heartbeat => {}
                         ToNode::Update { manifest, timing } => self.pass_on(UpdateCommand::Update { manifest, timing }),
                         ToNode::UpdateCancel => self.pass_on(UpdateCommand::Cancel),
@@ -1033,6 +1040,7 @@ mod tests {
             report: Box::new(|| Report { flows: 3, ..Report::default() }),
             route: Box::new(|peer| RouteAnswer { peer, route: None, rtt_ms: None, since: None, detail: None, connection_rtt_ms: None }),
             backbone: Box::new(Vec::new),
+            as_routes: Box::new(|_, _, _| {}),
             report_now: Arc::new(Notify::new()),
             tests: Box::new(|_| {}),
             test_reports: mpsc::channel(1).1,

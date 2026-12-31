@@ -1,7 +1,6 @@
-//! 保持业务走直连，沿一条有希望的中继路径交替复核大小包。
+//! 保持业务走原路，沿一条有希望的中继路径交替复核大小包。
 //! 对端自行选择回程，普通 PONG 只能佐证可达性和往返耗时，无法区分去程和回程的丢包。
 
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use i3t_crypto::NodeKey;
@@ -11,26 +10,13 @@ use i3t_proto::session::Nonce;
 
 use super::route::RouteKey;
 use crate::budget::Budget;
+use crate::estimate::ProbePair;
+pub(super) use crate::estimate::ReturnPath;
 use crate::table::{Hop, Shared, send_frame_via};
 use crate::timing::PROBE_TIMEOUT_MAX;
 
 // 每个评估窗口都有机会收到新样本。两次探测的间隔也要大于等待应答的最长时间。
 const INTERVAL: Duration = Duration::from_secs(3);
-const FRESH: Duration = Duration::from_secs(10);
-
-/// 收包时可区分直连和中继回程。普通 PONG 没有携带完整的回程信息。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReturnPath {
-    Direct(SocketAddr),
-    Relayed,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Sample {
-    at: Instant,
-    rtt: Duration,
-    via: ReturnPath,
-}
 
 #[derive(Debug, Default)]
 pub(super) struct Standby {
@@ -38,20 +24,25 @@ pub(super) struct Standby {
     last_try: Option<Instant>,
     pending: Option<(Nonce, Instant)>,
     size: Size,
-    // 只有收到有效应答才交替大小。超时清空两次记录，避免小包成功掩盖大包丢失。
-    previous: Option<Sample>,
-    latest: Option<Sample>,
+    pair: ProbePair,
 }
 
 impl Standby {
-    pub(super) fn poll(&mut self, target: Option<(RouteKey, Hop)>, sender: (&Shared, &NodeKey, NodeId), now: Instant, budget: &mut Budget) {
+    pub(super) fn poll(
+        &mut self,
+        target: Option<(RouteKey, Hop)>,
+        sender: (&Shared, &NodeKey, NodeId),
+        now: Instant,
+        budget: &mut Budget,
+        reserve: usize,
+    ) {
         let route = target.as_ref().map(|(route, _)| *route);
         if route != self.route || self.expired(now) {
             // 换路或停测后，旧应答不能验证新候选。切换目标也不能绕过探测间隔。
             *self = Self { route, last_try: self.last_try, ..Self::default() };
         }
         let Some((RouteKey::Relay { .. }, hop)) = target else { return };
-        if self.last_try.is_some_and(|at| now.saturating_duration_since(at) < INTERVAL) || !budget.take(now) {
+        if self.last_try.is_some_and(|at| now.saturating_duration_since(at) < INTERVAL) || !budget.take_spare(now, reserve) {
             return;
         }
         self.last_try = Some(now);
@@ -81,27 +72,20 @@ impl Standby {
     /// 调用方已核对本轮随机数、包大小、来源和签名。
     pub(super) fn answered(&mut self, via: ReturnPath, now: Instant) {
         let Some((_, sent)) = self.pending.take() else { return };
-        self.previous = self.latest;
-        self.latest = Some(Sample { at: now, rtt: now.saturating_duration_since(sent), via });
+        self.pair.record(via, sent, now);
         self.size = self.size.alternate();
-    }
-
-    /// 样本不足时继续等。收齐大小包后，回程要一致，实测耗时都不能超过直连。
-    fn comparison(&self, now: Instant, direct_ms: f64) -> Option<bool> {
-        let (previous, latest) = (self.previous?, self.latest?);
-        if now < latest.at || now.checked_duration_since(previous.at)? > FRESH {
-            return None;
-        }
-        Some(previous.via == latest.via && previous.rtt.max(latest.rtt).as_secs_f64() * 1000.0 <= direct_ms)
     }
 
     /// 对端先切换时，大小包的回程可能不同。若没有其他候选，继续采样即可。
     pub(super) fn should_defer(&self, now: Instant, direct_ms: f64, has_alternative: impl FnOnce() -> bool) -> bool {
-        self.expired(now) || (self.comparison(now, direct_ms) == Some(false) && has_alternative())
+        self.expired(now) || (self.pair.comparison(now, direct_ms) == Some(false) && has_alternative())
     }
 
     pub(super) fn confirmed(&self, route: RouteKey, now: Instant, direct_ms: f64) -> Option<Instant> {
-        (self.route == Some(route) && !self.expired(now) && self.comparison(now, direct_ms)?).then_some(self.latest?.at)
+        if self.route != Some(route) || self.expired(now) {
+            return None;
+        }
+        self.pair.confirmed(now, direct_ms)
     }
 }
 
@@ -166,7 +150,7 @@ mod tests {
         let mut standby = Standby::default();
         let now = Instant::now();
         let mut budget = Budget::new(0.0, 2.0, now);
-        standby.poll(target(), sender, now, &mut budget);
+        standby.poll(target(), sender, now, &mut budget, 0);
         let mut buf = [0; 1400];
         let n = tokio::time::timeout(Duration::from_secs(2), relay.recv(&mut buf)).await.unwrap().unwrap();
         let Ok(Datagram::Relayed { header: got, packet }) = Datagram::parse(&buf[..n]) else { panic!("应经指定中继发送") };
@@ -178,19 +162,19 @@ mod tests {
         assert_eq!(standby.expected_size(&ping.nonce, now + MS), Some(Size::Large));
         assert_eq!(slot.last_tx.elapsed(&shared.clock), None);
         standby.answered(ReturnPath::Relayed, now + MS);
-        standby.poll(target(), sender, now + INTERVAL - MS, &mut budget);
+        standby.poll(target(), sender, now + INTERVAL - MS, &mut budget, 0);
         assert!(standby.pending.is_none());
-        standby.poll(target(), sender, now + INTERVAL, &mut budget);
+        standby.poll(target(), sender, now + INTERVAL, &mut budget, 0);
         assert_eq!(standby.size, Size::Small);
         assert!(standby.pending.is_some());
         standby.answered(ReturnPath::Relayed, now + INTERVAL + MS);
-        standby.poll(target(), sender, now + 2 * INTERVAL, &mut budget);
+        standby.poll(target(), sender, now + 2 * INTERVAL, &mut budget, 0);
         assert!(standby.pending.is_none(), "额度耗尽，不能再发");
         let mut budget = Budget::new(1.0, 1.0, now);
-        standby.poll(Some((route(Via::Local), Hop::Local)), sender, now + 2 * INTERVAL, &mut budget);
+        standby.poll(Some((route(Via::Local), Hop::Local)), sender, now + 2 * INTERVAL, &mut budget, 0);
         assert!(standby.pending.is_none(), "本地中继不存在，未发送不能计超时");
-        assert!(standby.latest.is_none(), "切换中继会话不能沿用原来的应答");
-        standby.poll(None, sender, now + 3 * INTERVAL, &mut budget);
+        assert_eq!(standby.pair, ProbePair::default(), "切换中继会话不能沿用原来的应答");
+        standby.poll(None, sender, now + 3 * INTERVAL, &mut budget, 0);
         assert_eq!(standby.route, None);
     }
 
@@ -234,7 +218,7 @@ mod tests {
         wrong.signature = *peer_key.sign(wrong.size.pong_purpose(), &msg).as_bytes();
         control.on_path_pong(peer, &wrong, at);
         control.on_pong("203.0.113.8:20330".parse().unwrap(), &first, at);
-        assert!(control.peers[&peer].standby.latest.is_none());
+        assert_eq!(control.peers[&peer].standby.pair, ProbePair::default());
         control.on_path_pong(peer, &first, at);
         assert_eq!(control.peers[&peer].standby.confirmed(candidate, at, 100.0), None, "只有一个样本");
         let second = prepare(&mut control, 2, now + INTERVAL);
@@ -251,7 +235,7 @@ mod tests {
         assert_eq!(standby.confirmed(candidate, latest, 100.0), Some(latest));
         assert_eq!(standby.confirmed(candidate, latest, 85.0), None, "两种大小都不能比直连慢");
         assert_eq!(standby.confirmed(route(Via::Tcp(9)), latest, 100.0), None);
-        assert_eq!(standby.confirmed(candidate, latest + FRESH, 100.0), None, "较早的样本过期了");
+        assert_eq!(standby.confirmed(candidate, latest + Duration::from_secs(10), 100.0), None, "较早的样本过期了");
         assert_eq!(control.peers[&peer].direct.last_answer(), Some(start + MS), "备选探测不刷新直连保活");
         let fourth = prepare(&mut control, 4, now + 3 * INTERVAL);
         let late = now + 3 * INTERVAL + PROBE_TIMEOUT_MAX;

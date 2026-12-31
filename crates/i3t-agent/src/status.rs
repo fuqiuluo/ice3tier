@@ -28,14 +28,25 @@ impl From<LinkState> for Link {
 pub(crate) fn live_status(runtime: &Runtime) -> LiveStatus {
     let netmap = runtime.netmap.borrow().clone();
     let update = runtime.update.borrow().clone();
-    let reports = runtime.endpoint.path_reports();
+    let (reports, origins) = runtime.endpoint.reports_with_origins();
+    let direct_egress = crate::as_path::direct_egress(runtime);
     let routes = runtime.endpoint.routes().into_iter().map(|entry| {
         let peer = netmap.peer(entry.peer);
         let report = reports.iter().find(|report| report.peer == entry.peer);
+        // 两份快照之间可能换过路，不能用上一条路的起源 AS 或探测结果。
+        let current = report.filter(|report| report.route == entry.route);
+        let (local_bgp, trace_as) = current
+            .filter(|_| direct_egress)
+            .and_then(|report| report.next_hop_ip)
+            .map(|ip| runtime.endpoint.as_paths().get(ip, origins.as_ref()))
+            .unwrap_or_default();
         LiveRoute {
             peer: entry.peer.get(),
             name: peer.map_or_else(|| format!("#{}", entry.peer), |peer| peer.name.clone()),
             virtual_ip: peer.map(|peer| peer.virtual_ip),
+            origin: current.and_then(|report| report.origin.clone()),
+            local_bgp,
+            trace_as,
             route: entry.route,
             rtt_ms: entry.rtt_ms,
             since: runtime.history.since(entry.peer),

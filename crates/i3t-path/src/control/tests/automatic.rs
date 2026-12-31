@@ -109,7 +109,8 @@ async fn automatic_confirms_a_faster_local_relay_and_returns_only_after_sustaine
     assert_eq!(harness.control.peers[&node(2)].reason.cause, RouteCause::AutoReturn);
     harness.control.update_routes(switched + 7 * EVAL_WINDOW + TICK, false);
     assert_eq!(harness.control.peers[&node(2)].route, wan);
-    assert!(probes_sent(&relay).is_empty());
+    // 回到直连后同一条活跃的本机会话继续采样，不让旧挂靠报告重新主导比价。
+    answer_relay(&mut harness, &relay, switched + 7 * EVAL_WINDOW + TICK, 232 * MS, false);
 }
 
 #[tokio::test]
@@ -245,8 +246,8 @@ async fn automatic_switches_from_a_remote_relay_to_a_cheaper_reported_local_sess
     let via_local = RouteKey::Relay { path: RelayPath::new(&[node(ME)]).unwrap(), via: Via::Local };
     assert_eq!(harness.control.peers[&id].route, via_remote);
 
-    // 已有上报值也要主动验证本机会话，保证每次比价双方都有新应答。
-    for window in 1..=3 {
+    // 第一窗只有一个大小的应答。收齐大小包后，才开始累计连续三窗的实测优势。
+    for window in 1..=4 {
         let sent = up + window * EVAL_WINDOW;
         harness.control.poll_relays(sent, &active);
         harness.control.update_routes(sent, false);
@@ -255,7 +256,7 @@ async fn automatic_switches_from_a_remote_relay_to_a_cheaper_reported_local_sess
         let pong = Frame::Pong(Pong { nonce: ping.nonce, size: ping.size, observed });
         harness.control.on_relay_frame(remote.addr(), &pong, sent + rtt);
         harness.control.update_routes(sent + rtt, true);
-        assert_eq!(harness.control.peers[&id].route, if window == 3 { via_local } else { via_remote });
+        assert_eq!(harness.control.peers[&id].route, if window == 4 { via_local } else { via_remote });
     }
     assert!(matches!(harness.control.peers[&id].reason.cause, RouteCause::Cheaper { windows: 3, .. }));
 }

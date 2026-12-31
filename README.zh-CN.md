@@ -51,6 +51,8 @@ ice3tier 把你自己的机器连成一个私有网络。每个节点有一块�
 - 每一对节点之间只有一条端到端加密的 QUIC 连接；在中继和直连之间切换时，上面的连接不断。
 - 节点之间、节点和 controller 之间按 Ed25519 公钥互相认证。
 - controller 只负责下发配置；它不在线时，已经在线的节点照常工作。
+- 有公网下一跳或收到公网中继段采集请求时，节点默认每天从 [bgp.tools](https://bgp.tools/kb/api) 下载一次前缀表，在本地查表。节点也可运行 traceroute，Linux 上还可读取本机 FRR 选路。设置 `I3T_TRACEROUTE=0` 可关闭 ICMP 探测，`I3T_BGP_AUTO=0` 可关闭自动 AS 查询和共享。
+- 直连疑似丢包时，自动模式会在代价接近的中继中优先复测与直连共享 AS 较少的路径。受管网络默认通过 controller 按权限转交短期有效的中继段 ASN 序列，不附带会话 IP。设置 `I3T_AS_SHARE=0` 可单独关闭本机的中继段共享。详见[选路说明](docs/design/quality-routing.md#中继如何补齐去程)。
 
 ## 快速上手
 

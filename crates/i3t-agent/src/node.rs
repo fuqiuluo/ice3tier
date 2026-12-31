@@ -401,6 +401,8 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     let follow_routes = tokio::spawn(runtime.history.clone().follow(endpoint.route_changes()));
     let local_servers = LocalServers::start(&runtime, &state, config.metrics.listen.addr()).await;
     ready(Arc::clone(&runtime));
+    let origins = crate::bgp::start(&state, &endpoint);
+    let as_paths = crate::as_path::start(&runtime);
 
     let outcome = match controller {
         Some(controller) => {
@@ -418,6 +420,17 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
                 route: Box::new({
                     let runtime = Arc::clone(&runtime);
                     move |peer| runtime.route_to(peer)
+                }),
+                as_routes: Box::new({
+                    let runtime = Arc::clone(&runtime);
+                    move |version, targets, legs| {
+                        let paths = runtime.endpoint.as_paths();
+                        if crate::as_path::exchange_enabled(&runtime) {
+                            paths.replace_remote(version, targets, legs);
+                        } else {
+                            paths.replace_remote(0, Vec::new(), Vec::new());
+                        }
+                    }
                 }),
                 backbone: Box::new({
                     let runtime = Arc::clone(&runtime);
@@ -488,6 +501,10 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     // 先告诉本机的客户端（桌面程序据此显示"正在重启"而不是"没有在运行"），再拆虚拟网卡。
     ending(&outcome);
     drop(local_servers);
+    for task in [as_paths, origins].into_iter().flatten() {
+        task.abort();
+        let _ = task.await;
+    }
     vnet.stop().await;
     // 等定时保存的任务真的停了再存最后一次：两边用同一个临时文件。
     save_quota.abort();

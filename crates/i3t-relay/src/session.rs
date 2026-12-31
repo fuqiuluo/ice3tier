@@ -1,7 +1,7 @@
 //! relay 上的会话表：哪个节点现在挂在哪个地址（或者哪条 TCP）上。
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use i3t_proto::session::Nonce;
@@ -31,7 +31,7 @@ pub(crate) enum TcpConn {
 #[derive(Debug, Clone)]
 pub(crate) enum Binding {
     Udp(SocketAddr),
-    Tcp { conn: TcpConn, sender: FrameSender },
+    Tcp { conn: TcpConn, sender: FrameSender, ip: IpAddr },
 }
 
 impl Binding {
@@ -101,6 +101,14 @@ impl Sessions {
     /// 发给 `node` 的包往哪里送。没有会话或者会话过期了返回 `None`。
     pub(crate) fn binding(&self, node: NodeId, now: Instant) -> Option<&Binding> {
         self.live(node, now).map(|session| &session.binding)
+    }
+
+    /// 查询实际转发所用会话的远端地址。TCP 写端已关闭时可能还在等待清理。
+    pub(crate) fn ip(&self, node: NodeId, now: Instant) -> Option<IpAddr> {
+        match self.binding(node, now)? {
+            Binding::Udp(addr) => Some(addr.ip().to_canonical()),
+            Binding::Tcp { ip, sender, .. } => (!sender.is_closed()).then_some(ip.to_canonical()),
+        }
     }
 
     /// 收到 PING：会话是绑定在 `origin` 上的就续期，返回 `true`。
@@ -186,11 +194,35 @@ mod tests {
     }
 
     fn tcp(conn: u64) -> Binding {
-        Binding::Tcp { conn: TcpConn::Accepted(conn), sender: tcp_leg::frame_queue().0 }
+        Binding::Tcp { conn: TcpConn::Accepted(conn), sender: tcp_leg::frame_queue().0, ip: udp(0).ip() }
     }
 
     fn accepted(conn: u64) -> Origin {
         Origin::Tcp(TcpConn::Accepted(conn))
+    }
+
+    #[test]
+    fn session_ip_tracks_the_live_binding_across_transport_changes() {
+        let mut sessions = Sessions::default();
+        let now = Instant::now();
+        let client = node(1);
+        let mapped: SocketAddr = "[::ffff:203.0.113.7]:4000".parse().unwrap();
+        let peer: IpAddr = "2001:db8::3".parse().unwrap();
+        assert_eq!(sessions.ip(client, now), None);
+        sessions.open(client, KEY, Binding::Udp(mapped), NONCE, now);
+        assert_eq!(sessions.ip(client, now), Some(udp(4000).ip()));
+        assert_eq!(sessions.ip(client, now + SESSION_TTL), None);
+
+        let (sender, queue) = tcp_leg::frame_queue();
+        sessions.open(client, KEY, Binding::Tcp { conn: TcpConn::Accepted(7), sender, ip: peer }, NONCE, now);
+        assert_eq!(sessions.ip(client, now), Some(peer));
+        drop(queue);
+        assert_eq!(sessions.ip(client, now), None);
+        sessions.open(client, KEY, Binding::Udp(mapped), NONCE, now);
+        sessions.close_tcp(TcpConn::Accepted(7));
+        assert_eq!(sessions.ip(client, now), Some(udp(4000).ip()));
+        sessions.retain_clients(|_| None);
+        assert_eq!(sessions.ip(client, now), None);
     }
 
     #[test]

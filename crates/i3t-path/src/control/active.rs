@@ -24,8 +24,10 @@ use crate::table::{Hop, send_frame_via};
 
 impl Control {
     /// 选路时看到的此刻的状态。`entries` 是 [`Control::entries`] 算出来的；只用来把路径落实成收发做法的时候可以是空的。
-    fn view<'a>(&'a self, entries: &'a [crate::routing::Entry], now: Instant) -> View<'a> {
+    pub(super) fn view<'a>(&'a self, entries: &'a [crate::routing::Entry], now: Instant) -> View<'a> {
         View {
+            version: self.netmap.version,
+            origins: self.origins.as_deref(),
             shared: &self.shared,
             relays: &self.relays,
             legs: &self.legs,
@@ -566,12 +568,28 @@ mod tests {
 
     fn direct(cost_ms: f64) -> Candidate {
         let addr: SocketAddr = "203.0.113.7:20330".parse().unwrap();
-        Candidate { path: PathId::Direct(addr), legs: Vec::new(), cost_ms, load_percent: 0, lan: false, settled: true }
+        Candidate {
+            quality: crate::routing::PathQuality::Estimated,
+            path: PathId::Direct(addr),
+            legs: Vec::new(),
+            cost_ms,
+            load_percent: 0,
+            lan: false,
+            settled: true,
+        }
     }
 
     fn via(relay: u32, cost_ms: f64) -> Candidate {
         let path = PathId::Relays(RelayPath::new(&[NodeId::new(relay).unwrap()]).unwrap());
-        Candidate { path, legs: Vec::new(), cost_ms, load_percent: 0, lan: false, settled: true }
+        Candidate {
+            quality: crate::routing::PathQuality::Estimated,
+            path,
+            legs: Vec::new(),
+            cost_ms,
+            load_percent: 0,
+            lan: false,
+            settled: true,
+        }
     }
 
     fn relay_route(relay: u32) -> Route {

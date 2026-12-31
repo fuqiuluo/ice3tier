@@ -1,0 +1,343 @@
+//! 到公网下一跳的 AS 信息。控制任务只在需要安排复测时读取快照，不执行 I/O。
+//! 只比较同类证据。AS 重合无法定位丢包，也不能证明另一条路一定更好。
+
+use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
+use std::sync::{Arc, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+use i3t_model::control::{AS_ROUTE_TTL_SECS, AS_SAMPLE_TTL_SECS, AsSegment, AsSource, MAX_AS_SEGMENTS, RelayAsLeg};
+use i3t_model::local::live::{LocalBgp, TraceAs};
+use i3t_proto::NodeId;
+
+use crate::Origins;
+use crate::routing::PathId;
+
+const REFRESH: Duration = Duration::from_secs(15 * 60);
+const EXPIRY: Duration = Duration::from_secs(AS_SAMPLE_TTL_SECS as u64);
+
+#[derive(Clone)]
+struct Sample {
+    at: Instant,
+    bgp: Option<LocalBgp>,
+    trace: Option<TraceAs>,
+    // 换表后不能用旧映射证明绕开了某个 AS，也不因缓存延长旧表的生命周期。
+    table: Option<Weak<Origins>>,
+}
+
+impl Sample {
+    fn trace(&self, table: Option<&Origins>) -> Option<&TraceAs> {
+        let previous = self.table.as_ref()?;
+        std::ptr::eq(previous.as_ptr(), table?).then_some(self.trace.as_ref()?)
+    }
+}
+
+/// 每个节点共用一份按下一跳 IP 索引的观测。没有后台采集时仍可使用本机导入的前缀表。
+#[derive(Default)]
+pub struct AsPaths(RwLock<Arc<Snapshot>>);
+
+#[derive(Clone, Default)]
+pub(crate) struct Snapshot {
+    samples: HashMap<IpAddr, Sample>,
+    remote: Option<Arc<Remote>>,
+}
+
+/// 每次收到的是一份完整的临时快照。请求与回答都只对下发时的 netmap 有效。
+struct Remote {
+    version: u64,
+    at: Instant,
+    targets: Vec<NodeId>,
+    legs: HashMap<(NodeId, NodeId), RelayAsLeg>,
+}
+
+impl AsPaths {
+    pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.0.read().expect("AS paths lock poisoned"))
+    }
+
+    /// 记下本次观测。失败也计入刷新间隔。调用方只传入实际连接的公网下一跳。
+    pub fn record(&self, ip: IpAddr, at: Instant, table: Option<&Arc<Origins>>, bgp: Option<LocalBgp>, trace: Option<TraceAs>) {
+        let ip = ip.to_canonical();
+        if !Origins::is_public(ip) {
+            return;
+        }
+        let mut guard = self.0.write().expect("AS paths lock poisoned");
+        let samples = &mut Arc::make_mut(&mut guard).samples;
+        samples.retain(|_, s| at.saturating_duration_since(s.at) < EXPIRY);
+        samples.insert(ip, Sample { at, bgp, trace, table: table.map(Arc::downgrade) });
+    }
+
+    /// 替换控制连接收到的请求和回答。断开连接时传入空列表。
+    pub fn replace_remote(&self, version: u64, mut targets: Vec<NodeId>, legs: Vec<RelayAsLeg>) {
+        let mut routes = HashMap::new();
+        let valid = targets.len() <= MAX_AS_SEGMENTS
+            && legs.len() <= MAX_AS_SEGMENTS
+            && legs.into_iter().all(|leg| {
+                leg.relay != leg.path.to
+                    && leg.path.valid()
+                    && leg.report_age_secs < AS_ROUTE_TTL_SECS
+                    && routes.insert((leg.relay, leg.path.to), leg).is_none()
+            });
+        targets.sort_unstable();
+        targets.dedup();
+        let remote = (valid && (!targets.is_empty() || !routes.is_empty()))
+            .then(|| Arc::new(Remote { version, at: Instant::now(), targets, legs: routes }));
+        let mut guard = self.0.write().expect("AS paths lock poisoned");
+        Arc::make_mut(&mut guard).remote = remote;
+    }
+
+    /// 出口变化使旧观测失效。
+    pub fn clear(&self) {
+        *self.0.write().expect("AS paths lock poisoned") = Arc::default();
+    }
+
+    /// 共享首跳只测一次。轮询位置不因排在前面的几个地址到期而回退。
+    #[must_use]
+    pub fn next_due(&self, ips: &[IpAddr], last: Option<IpAddr>, can_trace: bool, now: Instant) -> Option<IpAddr> {
+        let snapshot = self.snapshot();
+        ips.iter()
+            .copied()
+            .filter(|ip| Origins::is_public(*ip))
+            .filter(|ip| {
+                snapshot.samples.get(ip).is_none_or(|s| now.saturating_duration_since(s.at) >= REFRESH || (can_trace && s.table.is_none()))
+            })
+            .min_by_key(|&ip| (last.is_some_and(|cursor| ip <= cursor), ip))
+    }
+
+    /// 本机诊断保留原始 AS_PATH 中的重复项、未抵达的 traceroute 和未知段。
+    #[must_use]
+    pub fn get(&self, ip: IpAddr, table: Option<&Arc<Origins>>) -> (Option<LocalBgp>, Option<TraceAs>) {
+        self.snapshot().get(ip, table.map(Arc::as_ref), Instant::now())
+    }
+}
+
+impl Snapshot {
+    fn remote(&self, version: u64, now: Instant) -> Option<(&Remote, u16)> {
+        let remote = self.remote.as_deref()?;
+        let elapsed = u16::try_from(now.checked_duration_since(remote.at)?.as_secs()).ok()?;
+        (remote.version == version && elapsed < AS_ROUTE_TTL_SECS).then_some((remote, elapsed))
+    }
+
+    pub(crate) fn targets(&self, version: u64, now: Instant) -> &[NodeId] {
+        self.remote(version, now).map_or(&[], |(remote, _)| &remote.targets)
+    }
+
+    /// 会话地址由本机中继查得，绝不接受远端给出的探测地址。起源和残缺的观测都不外发。
+    pub(crate) fn segment(&self, to: NodeId, ip: IpAddr, table: Option<&Origins>, now: Instant) -> Option<AsSegment> {
+        let (path, age_secs) = self.observation(ip, table, now)?;
+        let (kind, asns) = path.sequence()?;
+        let segment = AsSegment { to, kind, asns, age_secs };
+        segment.valid().then_some(segment)
+    }
+
+    pub(crate) fn evidence<'a>(
+        &'a self,
+        first: AsPath<'a>,
+        path: PathId,
+        me: NodeId,
+        peer: NodeId,
+        version: u64,
+        now: Instant,
+    ) -> Evidence<'a> {
+        let whole = self.remote(version, now).and_then(|(remote, elapsed)| {
+            if remote.legs.is_empty() {
+                return None;
+            }
+            let (kind, asns) = first.sequence()?;
+            let mut set: BTreeSet<u32> = asns.into_iter().collect();
+            if let PathId::Relays(chain) = path {
+                // 本节点自己充当入口时，first 已经是本机到对端的会话。对端本身是出口时没有额外末段。
+                let chain = chain.as_slice();
+                for (index, &relay) in chain.iter().enumerate() {
+                    if relay == peer || relay == me {
+                        break;
+                    }
+                    let to = chain.get(index + 1).copied().unwrap_or(peer);
+                    let leg = remote.legs.get(&(relay, to))?;
+                    if leg.path.kind != kind
+                        || leg.report_age_secs + elapsed >= AS_ROUTE_TTL_SECS
+                        || leg.path.age_secs + elapsed >= AS_SAMPLE_TTL_SECS
+                    {
+                        return None;
+                    }
+                    set.extend(leg.path.asns.iter().copied());
+                }
+            }
+            Some(set)
+        });
+        Evidence { first, whole }
+    }
+
+    fn fresh(&self, ip: IpAddr, now: Instant) -> Option<&Sample> {
+        self.samples.get(&ip.to_canonical()).filter(|s| now.checked_duration_since(s.at).is_some_and(|age| age < EXPIRY))
+    }
+
+    fn get(&self, ip: IpAddr, table: Option<&Origins>, now: Instant) -> (Option<LocalBgp>, Option<TraceAs>) {
+        let Some(sample) = self.fresh(ip, now) else { return (None, None) };
+        let age = now.duration_since(sample.at).as_secs();
+        let mut bgp = sample.bgp.clone();
+        if let Some(route) = &mut bgp {
+            route.age_secs = age;
+        }
+        let mut trace = sample.trace(table).cloned();
+        if let Some(path) = &mut trace {
+            path.age_secs = age;
+        }
+        (bgp, trace)
+    }
+
+    pub(crate) fn path<'a>(&'a self, ip: IpAddr, table: Option<&'a Origins>, now: Instant) -> Option<AsPath<'a>> {
+        self.observation(ip, table, now).map(|(path, _)| path)
+    }
+
+    fn observation<'a>(&'a self, ip: IpAddr, table: Option<&'a Origins>, now: Instant) -> Option<(AsPath<'a>, u16)> {
+        let ip = ip.to_canonical();
+        let sample = self.fresh(ip, now);
+        let age = || u16::try_from(now.duration_since(sample?.at).as_secs()).ok();
+        if let Some(route) = sample.and_then(|s| s.bgp.as_ref())
+            && route.prefix.contains(&ip)
+            && !route.as_path.is_empty()
+        {
+            return Some((AsPath::Bgp(&route.as_path), age()?));
+        }
+        let origin = table?.lookup(ip)?;
+        if !origin.as_path.is_empty() {
+            // 本机手动表一直有效到表被替换。
+            return Some((AsPath::Bgp(origin.as_path), 0));
+        }
+        if let Some(trace) = sample.and_then(|s| s.trace(table)) {
+            // 丢失的跳点可能正是与原路重合的 AS。不能让残缺或未抵达的路径因看起来更短而获益。
+            if !trace.reached || trace.hops.contains(&None) || trace.hops.last() != Some(&Some(origin.asn)) {
+                return None;
+            }
+            return Some((AsPath::Trace(&trace.hops), age()?));
+        }
+        Some((AsPath::Origin(origin.asn), 0))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AsPath<'a> {
+    Bgp(&'a [u32]),
+    Trace(&'a [Option<u32>]),
+    Origin(u32),
+}
+
+/// 先比较共享的不同 ASN 数，平局时沿用优先分散相邻 AS 的规则。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Overlap {
+    pub(crate) shared: usize,
+    pub(crate) same_first: bool,
+}
+
+/// 同一组候选要么都用完整去程，要么都用本机可见的一段。
+pub(crate) struct Evidence<'a> {
+    pub(crate) first: AsPath<'a>,
+    pub(crate) whole: Option<BTreeSet<u32>>,
+}
+
+impl AsPath<'_> {
+    fn sequence(self) -> Option<(AsSource, Vec<u32>)> {
+        match self {
+            Self::Bgp(hops) => Some((AsSource::Bgp, hops.to_vec())),
+            Self::Trace(hops) => Some((AsSource::Trace, hops.iter().copied().collect::<Option<_>>()?)),
+            Self::Origin(_) => None,
+        }
+    }
+
+    pub(crate) fn overlap(self, other: AsPath<'_>) -> Option<Overlap> {
+        match (self, other) {
+            (Self::Bgp(a), AsPath::Bgp(b)) => Some(overlap(a, b)),
+            (Self::Trace(a), AsPath::Trace(b)) => Some(overlap(a, b)),
+            (Self::Origin(a), AsPath::Origin(b)) => Some(Overlap { shared: usize::from(a == b), same_first: a == b }),
+            _ => None,
+        }
+    }
+}
+
+fn overlap<T: Eq>(a: &[T], b: &[T]) -> Overlap {
+    // AS_PATH 最多 255 项，traceroute 最多 24 跳。重复通告或重复经过同一个 AS 都只算一次。
+    let shared = a.iter().enumerate().filter(|(i, asn)| !a[..*i].contains(asn) && b.contains(asn)).count();
+    Overlap { shared, same_first: a.first() == b.first() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_chains_follow_the_traffic_direction_and_stop_at_a_relay_destination() {
+        use i3t_proto::datagram::RelayPath;
+        let node = |n| NodeId::new(n).unwrap();
+        let cache = AsPaths::default();
+        let backbone = RelayAsLeg {
+            relay: node(2),
+            path: AsSegment { to: node(3), kind: AsSource::Trace, asns: vec![11, 12], age_secs: 0 },
+            report_age_secs: 0,
+        };
+        let first = AsPath::Trace(&[Some(10), Some(11)]);
+        let whole = |relays: &[NodeId], peer| {
+            let path = PathId::Relays(RelayPath::new(relays).unwrap());
+            cache.snapshot().evidence(first, path, node(1), peer, 5, Instant::now()).whole
+        };
+        cache.replace_remote(5, vec![], vec![backbone.clone()]);
+        assert_eq!(whole(&[node(2), node(3)], node(3)), Some(BTreeSet::from([10, 11, 12])));
+        assert_eq!(whole(&[node(2), node(3)], node(4)), None);
+        assert_eq!(whole(&[node(3), node(2)], node(2)), None);
+        assert_eq!(whole(&[node(1)], node(4)), Some(BTreeSet::from([10, 11])));
+        // 同一段重复出现时无法保证两份观测一致，撤回这组数据。
+        cache.replace_remote(5, vec![], vec![backbone.clone(), backbone]);
+        assert_eq!(whole(&[node(2), node(3)], node(3)), None);
+    }
+
+    #[test]
+    fn observations_expire_together_but_table_changes_only_invalidate_inference() {
+        let cache = AsPaths::default();
+        let ip = "11.0.0.1".parse().unwrap();
+        let table = Arc::new(Origins::parse(&b"11.0.0.0/24 456"[..]).unwrap());
+        let at = Instant::now();
+        let bgp = LocalBgp { prefix: "11.0.0.0/24".parse().unwrap(), as_path: vec![123, 123, 456], age_secs: 0 };
+        let trace = TraceAs { hops: vec![Some(234), Some(456)], reached: true, from_bgp_tools: false, age_secs: 0 };
+        cache.record(ip, at, Some(&table), Some(bgp), Some(trace.clone()));
+        let snapshot = cache.snapshot();
+        assert!(snapshot.get("11.0.0.2".parse().unwrap(), Some(&table), at).0.is_none());
+        assert_eq!(snapshot.get(ip, Some(&table), at + REFRESH).1.unwrap().age_secs, REFRESH.as_secs());
+        let other = Origins::default();
+        assert!(snapshot.get(ip, Some(&other), at).1.is_none());
+        assert_eq!(snapshot.path(ip, Some(&table), at), Some(AsPath::Bgp(&[123, 123, 456])));
+        assert_eq!(snapshot.path(ip, None, at), Some(AsPath::Bgp(&[123, 123, 456])));
+        assert_eq!(snapshot.get(ip, Some(&table), at + EXPIRY), (None, None));
+        assert_eq!(snapshot.path(ip, None, at + EXPIRY), None);
+        cache.record(ip, at, Some(&table), None, Some(trace));
+        assert_eq!(cache.snapshot().path(ip, Some(&table), at), Some(AsPath::Trace(&[Some(234), Some(456)])));
+        assert_eq!(cache.snapshot().path(ip, Some(&other), at), None);
+        assert_eq!(cache.snapshot().path(ip, Some(&table), at + EXPIRY), Some(AsPath::Origin(456)));
+        cache.clear();
+        assert_eq!(cache.snapshot().path(ip, Some(&table), at), Some(AsPath::Origin(456)));
+    }
+
+    #[test]
+    fn failed_or_shared_targets_are_throttled_and_round_robin_reaches_later_addresses() {
+        let cache = AsPaths::default();
+        let a = "11.0.0.1".parse().unwrap();
+        let b = "12.0.0.1".parse().unwrap();
+        let ips = ["10.0.0.1".parse().unwrap(), a, a, b];
+        let now = Instant::now();
+        assert_eq!(cache.next_due(&ips, None, true, now), Some(a));
+        assert_eq!(cache.next_due(&ips[..1], None, true, now), None);
+        cache.record(a, now, Some(&Arc::default()), None, None);
+        assert_eq!(cache.next_due(&ips[..3], None, true, now), None);
+        assert_eq!(cache.next_due(&ips, None, true, now), Some(b));
+        assert_eq!(cache.next_due(&ips, Some(a), true, now + REFRESH), Some(b));
+        assert_eq!(cache.next_due(&ips, Some(b), true, now + REFRESH), Some(a));
+    }
+
+    #[test]
+    fn only_distinct_shared_networks_count_and_only_like_evidence_is_comparable() {
+        let bgp = AsPath::Bgp(&[1, 2, 2, 3, 1, 4]);
+        assert_eq!(bgp.overlap(AsPath::Bgp(&[3, 2, 2, 3, 5])).unwrap().shared, 2);
+        assert_eq!(bgp.overlap(AsPath::Bgp(&[6, 7, 5])).unwrap().shared, 0);
+        assert_eq!(bgp.overlap(AsPath::Origin(5)), None);
+        assert_eq!(bgp.overlap(AsPath::Trace(&[Some(5)])), None);
+    }
+}

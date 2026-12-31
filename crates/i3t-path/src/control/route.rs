@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,8 @@ impl fmt::Display for RouteKey {
 
 /// 选路时看到的、这一刻的全部状态。
 pub(super) struct View<'a> {
+    pub(super) version: u64,
+    pub(super) origins: Option<&'a crate::origins::Origins>,
     pub(super) shared: &'a Arc<Shared>,
     pub(super) relays: &'a HashMap<NodeId, RelayEntry>,
     pub(super) legs: &'a HashMap<NodeId, TcpLegHandle>,
@@ -89,6 +91,16 @@ pub(super) struct View<'a> {
 }
 
 impl View<'_> {
+    /// 本地能直接观察的下一跳。无法据此推断后续骨干或对端的回程。
+    pub(super) fn next_hop_ip(&self, peer: NodeId, path: PathId) -> Option<IpAddr> {
+        let addr = match path {
+            PathId::Direct(addr) => addr,
+            PathId::Relays(chain) if chain.first() == self.shared.me => return self.shared.local_relay.get()?.session_ip(peer),
+            PathId::Relays(chain) => self.relays.get(&chain.first())?.link.remote_addr()?,
+        };
+        Some(addr.ip())
+    }
+
     /// 这个 relay 通知过自己不是正常服务的状态。
     fn avoided(&self, relay: NodeId) -> bool {
         self.relays.get(&relay).is_some_and(|entry| entry.state != RelayState::Serving)
@@ -108,7 +120,7 @@ impl View<'_> {
     pub(super) fn measured_at(&self, peer: &PeerState, path: PathId) -> Option<Instant> {
         match path {
             PathId::Direct(_) => peer.direct.last_answer(),
-            PathId::Relays(path) if path.first() == self.shared.me => peer.local_leg.measured().last_answer(),
+            PathId::Relays(path) if path.first() == self.shared.me => self.measured_local_leg(peer.slot.id, peer).map(|(_, at)| at),
             PathId::Relays(path) => self.relays.get(&path.first())?.link.last_answer(),
         }
     }
@@ -130,39 +142,46 @@ impl View<'_> {
         self.shared.local_relay.get().is_some_and(|local| local.has_session(peer))
     }
 
-    /// 对端挂靠在本节点自身 relay 上时，“本节点 relay → 对端”链路当前的测量值及其来源。
-    /// 本节点侧无传输延迟（数据包直接交由对端会话），该段质量完全取决于对端会话链路：
-    ///
-    /// 1. 对端为 relay 且其会话位于双方之间的骨干 TCP 连接上（[`crate::backbone`]）：本节点自身会话也在同一条 TCP 上，
-    ///    持续进行测量，因此直接采用本端测量值（按 TCP 估算规则，见 `crate::estimate`），使该路径与经对端 relay 的路径代价一致。
-    /// 2. 对端在挂靠列表中上报了本节点：采用其上报的延迟（对端在该会话上测得）。
-    /// 3. 均不可用时：采用本节点经该会话向对端发送的端到端探测（[`crate::estimate::Sampler`]，对端沿自身路由应答）。
-    ///
-    /// 尚未测得时返回 `None`。此前按 1 毫秒估算会导致该路径总代价低至 2 毫秒而异常优先。
+    /// 挂靠报告没有采样时间，只能补足初始估计。主动比价的代价与时间戳必须来自同一份实测。
     pub(super) fn local_leg(&self, id: NodeId, peer: &PeerState) -> Option<(Segment, HopSource)> {
-        let theirs = self.shared.local_relay.get()?.session_leg(id)?;
-        self.known_local_leg(id, peer, theirs).or_else(|| {
-            let measured = peer.local_leg.measured();
-            let quality = if theirs == SessionLeg::Udp { measured.quality(self.now) } else { measured.over_tcp(self.now) };
-            quality.map(|quality| (quality.segment(), HopSource::Measured))
-        })
-    }
-
-    /// [`local_leg`](Self::local_leg) 里不用另外探测就知道的那两种（1 和 2）。都没有时本节点要自己去量。
-    pub(super) fn needs_local_probe(&self, id: NodeId, peer: &PeerState) -> bool {
-        let theirs = self.shared.local_relay.get().and_then(|local| local.session_leg(id));
-        theirs.is_some_and(|theirs| self.known_local_leg(id, peer, theirs).is_none())
-    }
-
-    fn known_local_leg(&self, id: NodeId, peer: &PeerState, theirs: SessionLeg) -> Option<(Segment, HopSource)> {
-        let shared_tcp = theirs != SessionLeg::Udp && self.legs.get(&id).is_some_and(|leg| leg.carries(theirs));
-        let own = self.relays.get(&id).filter(|_| shared_tcp).and_then(|entry| entry.link.quality(self.now));
-        if let Some(quality) = own {
-            return Some((quality.segment(), HopSource::Measured));
+        if let Some((segment, _)) = self.measured_local_leg(id, peer) {
+            return Some((segment, HopSource::Measured));
         }
-        let me = self.shared.me;
-        let reported = peer.attached.iter().find(|attachment| attachment.relay == me);
-        reported.map(|attachment| (Segment::from_rtt_ms(f64::from(attachment.rtt_ms)), HopSource::Reported))
+        let reported = peer.attached.iter().find(|a| a.relay == self.shared.me)?;
+        self.local_session(id).then(|| (Segment::from_rtt_ms(f64::from(reported.rtt_ms)), HopSource::Reported))
+    }
+
+    /// 没有挂靠报告时主动采样。回切直连后继续测曾经用过的本机会话，避免实测过期后又按旧报告比价。
+    pub(super) fn needs_local_probe(&self, id: NodeId, peer: &PeerState) -> bool {
+        let comparing = self.allow_direct && peer.direct.active().is_some() && peer.local_leg.measured().last_answer().is_some();
+        (comparing || !peer.attached.iter().any(|a| a.relay == self.shared.me))
+            && peer.local_leg.session().is_some_and(|leg| self.shared_tcp(id, leg).is_none())
+    }
+
+    /// 骨干连接双向复用时，双方会话走的确实是同一条 TCP。即使 TCP 还没拆，已切到 UDP 的保活也不能借来比价。
+    fn shared_tcp(&self, id: NodeId, theirs: SessionLeg) -> Option<(Segment, Instant)> {
+        if theirs == SessionLeg::Udp || !self.legs.get(&id)?.carries(theirs) {
+            return None;
+        }
+        let link = &self.relays.get(&id)?.link;
+        if !matches!(link.leg(), Some(Leg::Tcp)) {
+            return None;
+        }
+        Some((link.quality(self.now)?.segment(), link.last_answer()?))
+    }
+
+    fn measured_local_leg(&self, id: NodeId, peer: &PeerState) -> Option<(Segment, Instant)> {
+        let theirs = self.shared.local_relay.get()?.session_leg(id)?;
+        if let Some(sample) = self.shared_tcp(id, theirs) {
+            return Some(sample);
+        }
+        if Some(theirs) != peer.local_leg.session() {
+            return None;
+        }
+        // 对端沿自己的路回答。这个值包含实际回程，不能用它推算单向损耗。
+        let measured = peer.local_leg.measured();
+        let quality = if theirs == SessionLeg::Udp { measured.quality(self.now) } else { measured.over_tcp(self.now) }?;
+        Some((quality.segment(), measured.last_answer()?))
     }
 
     /// 经 `relay` 到 `peer` 的那个会话信得过，可以把流量换过去。
@@ -298,6 +317,7 @@ impl View<'_> {
         if found.iter().any(|candidate| !doubtful(candidate)) {
             found.retain(|candidate| !doubtful(candidate));
         }
+        self.assess(id, peer, &mut found);
         found.sort_by(|a, b| a.cost_ms.total_cmp(&b.cost_ms));
         found
     }
@@ -733,8 +753,15 @@ mod tests {
         assert_eq!(cause(direct, RouteKey::None, None), RouteCause::Unreachable { hint: RouteHint::DirectUnavailable });
         assert_eq!(cause(via_udp, RouteKey::None, None), RouteCause::Unreachable { hint: RouteHint::RelayLost });
 
-        let candidate =
-            |path: PathId, cost_ms: f64| Candidate { path, legs: Vec::new(), cost_ms, load_percent: 0, lan: false, settled: true };
+        let candidate = |path: PathId, cost_ms: f64| Candidate {
+            quality: crate::routing::PathQuality::Estimated,
+            path,
+            legs: Vec::new(),
+            cost_ms,
+            load_percent: 0,
+            lan: false,
+            settled: true,
+        };
         let candidates = [candidate(PathId::Direct(addr("203.0.113.7:4000")), 12.5)];
         assert_eq!(
             explain(node(2), RoutingMode::LowestCost, Why::First, direct, RouteKey::None, &candidates, None).cause,
@@ -761,8 +788,15 @@ mod tests {
     fn every_cost_based_decision_is_explained_with_the_numbers_behind_it() {
         let direct = RouteKey::Direct(addr("203.0.113.7:4000"));
         let two_hops = RouteKey::Relay { path: path(&[8, 9]), via: Via::Udp(addr("198.51.100.8:20330")) };
-        let candidate =
-            |path: PathId, cost_ms: f64| Candidate { path, legs: Vec::new(), cost_ms, load_percent: 0, lan: false, settled: true };
+        let candidate = |path: PathId, cost_ms: f64| Candidate {
+            quality: crate::routing::PathQuality::Estimated,
+            path,
+            legs: Vec::new(),
+            cost_ms,
+            load_percent: 0,
+            lan: false,
+            settled: true,
+        };
         let candidates = [candidate(PathId::Relays(path(&[8, 9])), 185.8), candidate(PathId::Direct(addr("203.0.113.7:4000")), 201.4)];
 
         assert_eq!(

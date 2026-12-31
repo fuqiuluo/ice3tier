@@ -28,6 +28,7 @@ async fn the_handshake_opens_a_session_and_ping_reports_the_observed_address() {
     assert_eq!(ok.observed, client.addr());
     assert!(ok.valid_for >= 15, "有效期要比保活间隔长得多：{}", ok.valid_for);
     assert!(relay.relay().has_session(client.id));
+    assert_eq!(relay.relay().session_ip(client.id), Some(client.addr().ip()));
     assert!(relay.relay().session_at(client.id, client.addr()));
     assert!(!relay.relay().session_at(client.id, "127.0.0.1:9".parse().unwrap()));
 
@@ -202,6 +203,7 @@ async fn bad_handshakes_and_unknown_frames_get_no_reply_at_all() {
     client.expect_silence().await;
 
     assert!(!relay.relay().has_session(client.id));
+    assert_eq!(relay.relay().session_ip(client.id), None);
     let counters = relay.relay().counters();
     assert_eq!(counters.sessions_opened, 0);
     assert_eq!(counters.dropped(DropReason::UnknownClient), 1);
@@ -227,6 +229,7 @@ async fn a_tcp_leg_uses_the_same_handshake_and_mixes_with_udp_clients() {
     udp.attach(&relay).await;
     let ok = a.attach(&relay).await;
     assert_eq!(ok.observed, a.local, "走 TCP 时报的是那条 TCP 的来源地址");
+    assert_eq!(relay.relay().session_ip(a.id), Some(a.local.ip()));
     b.attach(&relay).await;
 
     // UDP → TCP
@@ -261,6 +264,7 @@ async fn a_tcp_leg_uses_the_same_handshake_and_mixes_with_udp_clients() {
     })
     .await
     .expect("TCP 断开之后会话应该被删掉");
+    assert_eq!(relay.relay().session_ip(a_id), None);
     assert!(relay.relay().has_session(b.id));
 }
 
@@ -398,6 +402,7 @@ async fn a_new_key_for_a_client_in_the_netmap_closes_the_session_its_old_key_ope
     let successor = a.rekeyed().await;
     relay.set_netmap(Role::On, &[&successor, &b]);
     assert!(relay.session_closes(a.id).await, "公钥换了的节点，旧钥匙建的会话应该立刻关闭");
+    assert_eq!(relay.relay().session_ip(a.id), None);
 
     // 拿着旧钥匙的一方还在原来的地址上：它发的包不转发，它的保活也续不了期（PING 没有签名，只认会话）。
     a.send(&relayed(b.id, a.id, b"sent under the old key"), &relay).await;

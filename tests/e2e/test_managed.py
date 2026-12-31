@@ -451,6 +451,69 @@ def relay_for_half(lab: Lab, work: Path, t: Checks) -> None:
         print(tail(a.read_log(), 30), tail(b.read_log(), 30), tail(controller.log.read_text(errors="replace"), 10), sep="\n  ---\n")
 
 
+def relay_as_diverse_loss(lab: Lab, work: Path, t: Checks) -> None:
+    """直连单向丢包时，计入中继到对端的 AS 路径，优先复测代价稍高但全程重叠更少的 r2。"""
+    from test_routing import check_as_diverse_loss, watch_quality_probes
+
+    web = lab.host("web")
+    start_whoami(web)
+    controller = Controller(lab.host("ctl"), work)
+    controller.ctl("network", "create", "lab", "--max-relay-hops", "1")
+    r1, r2 = (Node(lab.host(name), work, declare=("relay",)) for name in ("r1", "r2"))
+    a = Node(lab.host("a"), work)
+    d = Node(lab.host("d"), work, declare=("exit",))
+    shape_between(a.host, d.host, lablib.Shape(rtt_ms=200))
+    shape_between(a.host, r1.host, lablib.Shape(rtt_ms=240))
+    shape_between(a.host, r2.host, lablib.Shape(rtt_ms=246))
+
+    # d 只知道入口。r1 和 r2 各自只知道自己的末段。只看入口分别重叠 1、2 个 AS，
+    # 加上末段后分别重叠 4、3 个 AS。即使两个入口都绕过 AS64497，r1 到 a 又经过它。
+    tables = {
+        d: (f"{a.host.ip}/32 64499 path=64496,64497,64502,64499\n"
+            f"{r1.host.ip}/32 64500 path=64496,64498,64500\n"
+            f"{r2.host.ip}/32 64501 path=64496,64502,64501\n"),
+        r1: f"{a.host.ip}/32 64499 path=64497,64502,64499\n",
+        r2: f"{a.host.ip}/32 64499 path=64503,64499\n",
+    }
+    for node, table in tables.items():
+        routes = node.state / "routes.txt"
+        routes.write_text(table)
+        node.env.update(I3T_BGP_ROUTES=str(routes), I3T_TRACEROUTE="0")
+    a.env["I3T_BGP_AUTO"] = "0"
+    for node in (r1, r2, a, d):
+        node.join(controller)
+    for relay in (r1, r2):
+        controller.ctl("relay", "enable", str(relay.id))
+    controller.ctl("exit", "enable", str(d.id))
+    controller.add_proxy(a, d)
+
+    # 持续让 d 向 a 发数据，等双方稳定直连并留出数轮上报时间供 controller 转交末段观测。
+    stable_since = None
+
+    def ready() -> bool:
+        nonlocal stable_since
+        if a.curl(f"http://{web.ip}/", via=d, timeout=6).stdout != d.host.ip:
+            stable_since = None
+            return False
+        path = controller.ctl("path", str(d.id), str(a.id))
+        costs = {tuple(c["route"].get("relays") or ()): c["cost_us"] for c in path["forward"]["candidates"] or []}
+        first, second = costs.get((r1.id,), 0), costs.get((r2.id,), 0)
+        if (any((path[direction]["route"] or {}).get("via") != "direct" for direction in ("forward", "reverse"))
+                or min(first, second) <= 0 or max(first, second) > min(first, second) * 1.05):
+            stable_since = None
+            return False
+        stable_since = stable_since or time.monotonic()
+        if time.monotonic() - stable_since < 50 or first >= second:
+            return False
+        print(f"  丢包前 d 到 a 的中继代价为 r1 {first / 1000:.1f} ms、r2 {second / 1000:.1f} ms")
+        return True
+
+    wait_until(ready, timeout=120, interval=4, what="双向直连、两条中继代价接近持续 50 秒，且 r1 代价更低")
+    for relay in (r1, r2):
+        watch_quality_probes(d, relay)
+    check_as_diverse_loss(web, a, d, r1, r2, t)
+
+
 def backbone_rows(controller: Controller) -> dict[int, dict[int, int | None]]:
     """controller 问来的骨干矩阵：每个 relay 到别的 relay 的延迟（毫秒，连不上是 None）。"""
     return {row["relay"]["id"]: {link["to"]: link["rtt_ms"] for link in row["links"]} for row in controller.ctl("backbone")["relays"]}
@@ -760,6 +823,7 @@ SCENARIOS = {
     "relay_in_a_lan": relay_in_a_lan,
     "range_overlap_warning": range_overlap_warning,
     "relay_for_half": relay_for_half,
+    "relay_as_diverse_loss": relay_as_diverse_loss,
     "idle_held_offline": idle_held_offline,
     "chain_through_relay_without_udp": chain_through_relay_without_udp,
     "two_islands": two_islands,

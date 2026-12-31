@@ -1,7 +1,7 @@
 //! 路径层对外的入口：连接层通过它收发包，装配的一方通过它查状态、接信令。
 
 use std::io::{self, IoSliceMut};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use i3t_crypto::NodeKey;
 use i3t_model::Netmap;
-use i3t_model::control::{Route, RouteEntry, Signal};
+use i3t_model::control::{AsReport, Route, RouteEntry, Signal};
 use i3t_model::netmap::Attachment;
 use i3t_proto::datagram::{RelayHeader, RouteHeader};
 use i3t_proto::probe::{TestId, TestPing, TestPong};
@@ -29,7 +29,7 @@ use crate::diag::{
 };
 use crate::report::{BackboneRow, PathReport};
 use crate::table::{Clock, Packets, PeerSlot, Shared, Table};
-use crate::{LocalRelay, RouteChange, Status};
+use crate::{AsPaths, LocalRelay, Origins, RouteChange, Status};
 
 /// 交给控制任务的内部事件队列上限。
 const CTRL_QUEUE: usize = 1024;
@@ -74,6 +74,7 @@ pub struct PacketMeta {
 pub struct Paths {
     shared: Arc<Shared>,
     control: JoinHandle<()>,
+    origins: watch::Sender<Option<Arc<Origins>>>,
     /// 本节点的公钥：局域网信标里的标签是拿它算的。
     public: PublicKey,
     /// 给固定路编号用：解除时靠它认出是哪一次，免得解除了别人后来的固定。
@@ -106,15 +107,17 @@ impl Paths {
             changes: broadcast::Sender::new(CHANGE_BACKLOG),
             route_changed: Notify::new(),
             status: Mutex::new(Status::default()),
+            as_paths: Default::default(),
             lan: Mutex::new(None),
             open_tests: RwLock::default(),
             vnet_installed: AtomicBool::new(false),
         });
         let public = key.public();
         let control = Control::new(Arc::clone(&shared), key, current, addr_servers);
-        let queues = Queues { ctrl: ctrl_rx, from_relays: from_relays_rx, from_peers: from_peers_rx };
+        let (origins, origins_rx) = watch::channel(None);
+        let queues = Queues { ctrl: ctrl_rx, from_relays: from_relays_rx, from_peers: from_peers_rx, origins: origins_rx };
         let control = tokio::spawn(control.run(queues, netmap));
-        let paths = Self { shared, control, public, next_pin: AtomicU64::new(1) };
+        let paths = Self { shared, control, origins, public, next_pin: AtomicU64::new(1) };
         // 端口绑在未指定地址上的才是真的节点：只有它们自动在本地网段上找对端。绑在具体地址上的（测试）要自己明确打开。
         if paths.shared.port.local_addr().ip().is_unspecified()
             && let Err(error) = paths.start_lan_discovery(LanConfig::default())
@@ -413,11 +416,85 @@ impl Paths {
         self.shared.changes.subscribe()
     }
 
+    /// 只按节点 ID 解析当前已认证的中继会话。公网 IP 留在本机，不通过控制面传输。
+    fn relay_targets<'a>(
+        &'a self,
+        snapshot: &'a crate::as_paths::Snapshot,
+        version: u64,
+        now: Instant,
+    ) -> impl Iterator<Item = (NodeId, IpAddr)> + 'a {
+        snapshot.targets(version, now).iter().filter_map(|&id| {
+            let ip = self.shared.local_relay.get()?.session_ip(id)?.to_canonical();
+            Origins::is_public(ip).then_some((id, ip))
+        })
+    }
+
+    /// 有公网下一跳，或者有对端请求本节点测量它的候选中继段。
+    #[must_use]
+    pub fn needs_origins(&self) -> bool {
+        let (current, version) = {
+            let status = self.status();
+            (status.needs_origins, status.version)
+        };
+        current || self.relay_targets(&self.as_paths().snapshot(), version, Instant::now()).next().is_some()
+    }
+
+    /// 控制连接定期取得当前有竞争机会的中继链和本节点受请求的去程段。
+    #[must_use]
+    pub fn as_report(&self) -> Option<Box<AsReport>> {
+        let (version, requests, table) = {
+            let status = self.status();
+            (status.version, status.as_requests.clone(), status.origins.clone())
+        };
+        let relay = self.shared.local_relay.get().is_some_and(|r| r.status().is_some());
+        if !relay && requests.is_empty() {
+            return None;
+        }
+        let snapshot = self.as_paths().snapshot();
+        let now = Instant::now();
+        let paths =
+            self.relay_targets(&snapshot, version, now).filter_map(|(to, ip)| snapshot.segment(to, ip, table.as_deref(), now)).collect();
+        Some(Box::new(AsReport { version, requests, paths }))
+    }
+
+    /// 本机采集的 AS 路径，用于给可比的备选中继安排复测顺序。
+    #[must_use]
+    pub fn as_paths(&self) -> &AsPaths {
+        &self.shared.as_paths
+    }
+
+    /// 同一快照里已生效的前缀表、当前公网下一跳和有机会参加复测的中继首跳。相同地址只返回一次。
+    #[must_use]
+    pub fn origin_snapshot(&self) -> (Option<Arc<Origins>>, Vec<IpAddr>) {
+        let (version, table, mut hops) = {
+            let status = self.status();
+            let current = status.reports.iter().filter_map(|report| report.next_hop_ip);
+            (status.version, status.origins.clone(), current.chain(status.alternative_hops.iter().copied()).collect::<Vec<_>>())
+        };
+        hops.extend(self.relay_targets(&self.as_paths().snapshot(), version, Instant::now()).map(|(_, ip)| ip));
+        hops.sort_unstable();
+        hops.dedup();
+        (table, hops)
+    }
+
+    /// 交给控制任务一份已解析的 BGP 前缀表，传 `None` 清除。
+    /// 连续更新只保留最新的一份，下一批处理时整表替换，不主动换路或重置测量。
+    pub fn replace_origins(&self, table: Option<Arc<Origins>>) {
+        let _sent = self.origins.send(table);
+    }
+
     /// 到每个对端的选路情况：考虑过的候选路径和各自测出来的代价、现在走的是哪一条、为什么。
     /// 没有连接的对端也在里面，候选是按手上现有的测量值算的。
     #[must_use]
     pub fn path_reports(&self) -> Vec<PathReport> {
         self.status().reports.clone()
+    }
+
+    /// 供本机诊断使用。从同一份快照读取路径报告和当时生效的 BGP 表。
+    #[must_use]
+    pub fn reports_with_origins(&self) -> (Vec<PathReport>, Option<Arc<Origins>>) {
+        let status = self.status();
+        (status.reports.clone(), status.origins.clone())
     }
 
     /// 到 `peer` 的选路情况；它不在 netmap 里时返回 `None`。
@@ -824,6 +901,31 @@ mod tests {
         (Paths::new(PathConfig { key, port, netmap, addr_servers: Vec::new() }), sender)
     }
 
+    #[tokio::test]
+    async fn origin_snapshot_deduplicates_next_hops_and_uses_the_published_table() {
+        let (paths, _netmap) = paths();
+        let hop = addr("8.8.8.8:20330").ip();
+        let other = addr("9.9.9.9:20330").ip();
+        let table = Arc::new(Origins::parse(&b"8.8.8.0/24 15169"[..]).unwrap());
+        {
+            let mut status = paths.status();
+            assert_eq!(status.reports.len(), 2);
+            for report in &mut status.reports {
+                report.next_hop_ip = Some(hop);
+            }
+            status.origins = Some(Arc::clone(&table));
+            status.alternative_hops = vec![hop, other, other];
+        }
+        // 控制任务还没有机会处理这次清除，读到的应当仍是与报告对应的表。
+        paths.replace_origins(None);
+        let (reports, published) = paths.reports_with_origins();
+        assert!(Arc::ptr_eq(&published.unwrap(), &table));
+        assert_eq!(reports.iter().filter_map(|report| report.next_hop_ip).collect::<Vec<_>>(), [hop, hop]);
+        let (snapshot, hops) = paths.origin_snapshot();
+        assert!(Arc::ptr_eq(&snapshot.unwrap(), &table));
+        assert_eq!(hops, [hop, other]);
+    }
+
     fn relayed(dst: u32, src: u32, packet: &[u8]) -> Vec<u8> {
         let mut datagram = RelayHeader { dst: node(dst), src: node(src) }.to_bytes().to_vec();
         datagram.extend_from_slice(packet);
@@ -856,6 +958,38 @@ mod tests {
         clients: Vec<(NodeId, SocketAddr)>,
     }
 
+    #[tokio::test]
+    async fn relay_only_collects_requested_live_public_sessions_and_exports_complete_paths() {
+        let (paths, _netmap) = paths();
+        let ip = addr("11.0.0.1:20330");
+        let clients = vec![(node(2), ip), (node(3), addr("10.0.0.1:20330")), (node(4), addr("11.0.0.4:20330"))];
+        paths.set_local_relay(Arc::new(RecordingRelay { clients, ..RecordingRelay::default() }));
+        assert!(!paths.needs_origins());
+        paths.as_paths().replace_remote(1, vec![node(2), node(3), node(5)], vec![]);
+        assert!(paths.needs_origins());
+        assert_eq!(paths.origin_snapshot().1, [ip.ip()]);
+        let table = Arc::new(Origins::parse(&b"11.0.0.0/24 42"[..]).unwrap());
+        paths.status().origins = Some(table.clone());
+        assert!(paths.as_report().unwrap().paths.is_empty(), "不能上报仅有起源的段");
+        let trace = |hops| i3t_model::local::live::TraceAs { hops, reached: true, from_bgp_tools: false, age_secs: 0 };
+        let record = |hops| {
+            paths.as_paths().record(ip.ip(), Instant::now() - Duration::from_secs(15), Some(&table), None, Some(trace(hops)));
+            paths.as_report().unwrap().paths
+        };
+        assert!(record(vec![None, Some(42)]).is_empty());
+        let segments = record(vec![Some(7), Some(42)]);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].to, node(2));
+        assert_eq!(segments[0].asns, [7, 42]);
+        assert!(segments[0].age_secs >= 15);
+        paths.status().version = 2;
+        assert!(paths.as_report().unwrap().paths.is_empty());
+        assert!(!paths.needs_origins());
+        paths.as_paths().replace_remote(2, vec![node(2)], vec![]);
+        paths.as_paths().replace_remote(2, vec![], vec![]);
+        assert!(paths.origin_snapshot().1.is_empty());
+    }
+
     impl LocalRelay for RecordingRelay {
         fn handle_udp(&self, from: SocketAddr, _ecn: Option<Ecn>, data: &[u8], stride: usize) {
             self.handled.lock().unwrap().push((from, stride, data.to_vec()));
@@ -863,6 +997,10 @@ mod tests {
 
         fn has_session(&self, client: NodeId) -> bool {
             self.clients.iter().any(|(id, _)| *id == client)
+        }
+
+        fn session_ip(&self, client: NodeId) -> Option<IpAddr> {
+            self.clients.iter().find_map(|&(id, addr)| (id == client).then_some(addr.ip()))
         }
 
         fn session_reopened(&self, _client: NodeId) -> Option<Duration> {
@@ -886,7 +1024,7 @@ mod tests {
         fn leg_closed(&self, _conn: u64) {}
 
         fn status(&self) -> Option<crate::RelayStatus> {
-            None
+            Some(crate::RelayStatus { state: Default::default(), load_percent: 0, sessions_opened: 0 })
         }
 
         fn publish_row(&self, _links: &[i3t_proto::backbone::Link]) {}

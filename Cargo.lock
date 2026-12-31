@@ -4181,6 +4181,7 @@ name = "i3t-agent"
 version = "0.2.7"
 dependencies = [
  "anyhow",
+ "flate2",
  "gethostname",
  "i3t-access",
  "i3t-conn",
@@ -4212,6 +4213,7 @@ dependencies = [
  "toml_edit 0.25.19+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "windows-sys 0.61.2",
 ]
 
