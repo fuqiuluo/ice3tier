@@ -75,7 +75,7 @@ jobs:
         run: cargo test -p i3t-desktop
       - name: Stable desktop updater
         if: runner.os != 'Linux'
-        run: cargo test -p i3t-desktop --features desktop-auto-update update::
+        run: cargo test -p i3t-desktop --features desktop-auto-update "update::"
 
   # 真的建一块虚拟网卡、配上地址和路由、再拆掉（`i3t-vnet` 的 `a_real_device_…` 测试）：这台开发机上只能在 Linux 上做，
   # Windows 和 macOS 的 CI 机器以管理员 / 可以 sudo 的用户运行，在这里做。Windows 上 wintun.dll 要放在测试程序旁边
