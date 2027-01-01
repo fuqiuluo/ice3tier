@@ -371,11 +371,13 @@ impl DirectPath {
     }
 
     /// 本节点换网了：在用的地址照常用，但延迟和丢包从头测，并且马上问一次它还通不通。没有在用的地址就从头试一轮，
-    /// 已经发出去的探测说的是以前的网络。对端从哪里找到过本节点也是以前的事。
+    /// 已经发出去的探测说的是以前的网络。对端从哪里找到过本节点、和对端在不在同一个局域网里，也都是以前的事。
     pub(crate) fn uplink_changed(&mut self, uplink: Uplink) {
         self.uplink = uplink;
+        self.same_nat = false;
         for candidate in &mut self.candidates {
             candidate.unsolicited = None;
+            candidate.sighted = None;
         }
         self.candidates_changed();
         let link = self.next_link();
@@ -1446,6 +1448,24 @@ mod tests {
             path.answer_keepalive(peer, &nonce, now + 5 * MS);
         }
         assert_eq!(path.active().map(|(addr, _)| addr), Some(peer));
+    }
+
+    /// 在同一个局域网里的直连丢包也不离开。换了网就不知道还在不在同一个局域网里了，要重新听到信标、重新比过公网地址才算。
+    #[test]
+    fn a_direct_path_is_no_longer_taken_for_a_lan_one_after_a_network_change() {
+        let lan = addr("192.168.1.7:20330");
+        let (mut path, up) = established(lan);
+        assert!(!path.is_lan_active(), "只凭是私有地址不算");
+        for by_beacon in [true, false] {
+            if by_beacon {
+                path.on_lan_sighting(lan, up, &policy(&[]));
+            } else {
+                path.set_same_nat(true);
+            }
+            assert!(path.is_lan_active());
+            path.uplink_changed(Uplink(1));
+            assert!(!path.is_lan_active() && path.active().is_some(), "在用的地址照常用");
+        }
     }
 
     #[test]

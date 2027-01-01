@@ -7,8 +7,12 @@
 //! [`i3t_proto::session`]）：指示无会话的错误帧须回显待响应保活 PING 的随机数；指示路径不可达的错误帧
 //! 须回显本次会话握手的随机数。若指示无会话但回显无法核对（relay 响应中继帧时只能如此），仅作提示：立即发送 PING 核实。
 //!
-//! 等着回答的每一帧都记着它是在哪个上联网络里发的（[`Sent`]）。换网之后，以前发的那些不再等：握手从头来，保活马上重问一次，
-//! 迟到的回答不算样本，里面报的本节点地址也不算。会话本身照旧，还通不通由新网络里的保活判断。
+//! 等着回答的每一帧都记着它是在哪个上联网络里发的（[`Sent`]）。换网之后，以前发的那些不再等：握手从头来，保活马上重问一次。
+//! 一个帧是不是在回答还在等的那个，只由 [`Session::awaited`] 判断，不管它是应答还是拒绝：以前的网络里的回答迟到了，不算样本，
+//! 里面报的本节点地址不算，说会话没了也不算。会话本身照旧，还通不通由新网络里的保活判断。
+//!
+//! 唯一的例外是回显握手随机数的那些（[`Session::is_session_echo`]）：它们说的是 relay 和对端、relay 和下一段之间，
+//! 和本节点在哪个网络里无关。
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -136,6 +140,22 @@ impl Session {
     /// 换网了：从头测。在等回答的那些由下一次 [`poll`](Self::poll) 重新发。
     pub(crate) fn uplink_changed(&mut self, uplink: Uplink) {
         self.estimate.uplink_changed(uplink);
+        self.train.clear();
+    }
+
+    /// 现在等着哪个随机数的回答，它是什么时候发的。换网之前发的不算。
+    fn awaited(&self) -> Option<(Nonce, Sent)> {
+        let awaited = match self.state {
+            State::Idle | State::Held { .. } => None,
+            State::AwaitChallenge { nonce, sent, .. } | State::AwaitOk { nonce, sent, .. } => Some((nonce, sent)),
+            State::Up { awaiting, .. } => awaiting,
+        };
+        awaited.filter(|(_, sent)| self.estimate.covers(*sent))
+    }
+
+    /// 帧里的 `nonce` 是不是在回答还在等的那个。是的话返回它是什么时候发的。
+    fn answers(&self, nonce: &Nonce) -> Option<Sent> {
+        self.awaited().filter(|(awaited, _)| awaited == nonce).map(|(_, sent)| sent)
     }
 
     pub(crate) const fn set_interval(&mut self, interval: Duration) {
@@ -193,10 +213,8 @@ impl Session {
     }
 
     pub(crate) fn on_challenge(&mut self, challenge: &Challenge, now: Instant) -> Step {
-        let State::AwaitChallenge { nonce, sent, tries, hold } = self.state else { return Step::default() };
-        if challenge.nonce != nonce || !self.estimate.covers(sent) {
-            return Step::default();
-        }
+        let State::AwaitChallenge { nonce, tries, hold, .. } = self.state else { return Step::default() };
+        let Some(sent) = self.answers(&challenge.nonce) else { return Step::default() };
         // 握手的第一个往返顺便当一个延迟样本。重发过的话分不清这是在回答哪一个 INIT，就不取样。
         if tries == 1 {
             self.estimate.sample(sent, now);
@@ -211,15 +229,13 @@ impl Session {
 
     /// 这个 OK 是不是在回答本会话发出去的 AUTH。是的话外面要先验它的签名，再交给 [`on_ok`](Self::on_ok)。
     pub(crate) fn expects_ok(&self, ok: &Accepted) -> bool {
-        matches!(self.state, State::AwaitOk { nonce, sent, .. } if nonce == ok.nonce && self.estimate.covers(sent))
+        matches!(self.state, State::AwaitOk { .. }) && self.answers(&ok.nonce).is_some()
     }
 
     /// 签名已经验过的 OK。
     pub(crate) fn on_ok(&mut self, ok: &Accepted, now: Instant) -> Step {
-        let State::AwaitOk { nonce, sent, tries, .. } = self.state else { return Step::default() };
-        if !self.expects_ok(ok) {
-            return Step::default();
-        }
+        let State::AwaitOk { nonce, tries, .. } = self.state else { return Step::default() };
+        let Some(sent) = self.answers(&ok.nonce) else { return Step::default() };
         // 握手的第二个往返同样可以当延迟样本，重发过就不取。
         if tries == 1 {
             self.estimate.sample(sent, now);
@@ -231,19 +247,17 @@ impl Session {
 
     /// 处理 PONG 帧。返回 relay 观察到的本节点地址；随机数或包大小不匹配、或者回答的是换网之前的 PING 时返回 `None`。
     pub(crate) fn on_pong(&mut self, pong: &Pong, now: Instant) -> Option<SocketAddr> {
-        let State::Up { nonce: session, last_ping, awaiting, .. } = self.state else { return None };
-        match awaiting {
-            Some((nonce, sent)) if pong.nonce == nonce => {
-                if pong.size != self.ping_size || !self.estimate.sample(sent, now) {
-                    return None;
-                }
-                self.ping_size = self.ping_size.alternate();
-                self.state = State::Up { nonce: session, last_ping, awaiting: None, missed: 0 };
-                Some(pong.observed)
-            }
+        let State::Up { nonce: session, last_ping, .. } = self.state else { return None };
+        let Some(sent) = self.answers(&pong.nonce) else {
             // 不是在回答保活，那就看是不是探测包列里的一个。
-            Some(_) | None => self.train.on_reply(&(pong.nonce, pong.size), now, &mut self.estimate).then_some(pong.observed),
+            return self.train.on_reply(&(pong.nonce, pong.size), now, &mut self.estimate).then_some(pong.observed);
+        };
+        if pong.size != self.ping_size || !self.estimate.sample(sent, now) {
+            return None;
         }
+        self.ping_size = self.ping_size.alternate();
+        self.state = State::Up { nonce: session, last_ping, awaiting: None, missed: 0 };
+        Some(pong.observed)
     }
 
     /// 这是不是会话握手时的随机数：relay 回给会话主人的错误帧回显它，回显对得上才是这个 relay 说的。
@@ -256,11 +270,11 @@ impl Session {
     /// 若回显匹配待响应（或刚超时）的保活 PING 随机数，则确认 relay 已无对应会话。
     /// 其余无法核对的回显仅作为提示：立即发送 PING 向 relay 核实，以 relay 的实际响应为准。
     pub(crate) fn on_no_session(&mut self, echo: &Echo, now: Instant) -> Step {
-        let State::Up { nonce, last_ping, awaiting, missed } = self.state else { return Step::default() };
-        if awaiting.is_some_and(|(pinged, _)| pinged == *echo) || self.train.expected_size(echo).is_some() {
+        let State::Up { nonce, last_ping, missed, .. } = self.state else { return Step::default() };
+        if self.answers(echo).is_some() || self.train.expected_size(echo).is_some() {
             return self.fail("relay 报告本节点无会话");
         }
-        if awaiting.is_some() || self.checked.is_some_and(|at| now.saturating_duration_since(at) < NO_SESSION_CHECK_GAP) {
+        if self.awaited().is_some() || self.checked.is_some_and(|at| now.saturating_duration_since(at) < NO_SESSION_CHECK_GAP) {
             return Step::default();
         }
         self.checked = Some(now);
@@ -505,6 +519,32 @@ mod tests {
         assert!(session.on_challenge(&challenge(nonce), start + 130 * MS).send.is_some());
         assert!(session.on_ok(&ok(nonce), start + 160 * MS).event.is_some());
         assert_eq!(session.quality(start + 160 * MS).map(|quality| quality.rtt), Some(30 * MS), "只有新网络里的两个往返");
+    }
+
+    /// 在以前的网络里发的保活、探测包列和转发的业务引出的"没有会话"，换网之后才到：新网络里的会话不能因此没了。
+    #[test]
+    fn a_refusal_of_a_ping_sent_in_another_network_does_not_end_the_session() {
+        let refused = |trained: bool, moved: bool| {
+            let (mut session, up) = established();
+            session.set_training(trained);
+            let at = if trained { up + 10 * MS } else { up + PROBE_INTERVAL };
+            let Some(Send::Ping { nonce, .. }) = session.poll(at, false).send else { panic!("该发一个探测") };
+            if moved {
+                session.uplink_changed(Uplink(1));
+            }
+            let step = session.on_no_session(&nonce, at + 20 * MS);
+            (session, step, at + 20 * MS)
+        };
+        for trained in [false, true] {
+            let (session, step, _) = refused(trained, false);
+            assert!(matches!(step.event, Some(Event::Down { .. })) && session.is_idle(), "没换网：说的就是这个会话");
+
+            let (mut session, step, at) = refused(trained, true);
+            assert!(step.event.is_none() && session.is_up(), "说的是以前的网络");
+            let Some(Send::Ping { nonce, .. }) = step.send else { panic!("应该在新网络里问一次") };
+            assert_eq!(session.poll(at + 10 * MS, false), Step::default(), "只问一次");
+            assert!(matches!(session.on_no_session(&nonce, at + 20 * MS).event, Some(Event::Down { .. })), "新网络里也这样说才算");
+        }
     }
 
     #[test]
