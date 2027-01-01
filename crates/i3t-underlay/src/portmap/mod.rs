@@ -588,9 +588,10 @@ impl Worker {
                 active.renew_at = Instant::now();
                 false
             }
-            // 原映射位于旧网络中，无法从新地址访问或删除，等待其自然过期。已发布地址待重新探测完成后统一更新。
+            // 原映射位于旧网络中，无法从新地址访问或删除，等待其自然过期。它不再通向本节点：马上撤回，不等重新探测完。
             active @ (Some(_) | None) => {
                 *active = None;
+                self.publish();
                 true
             }
         }
