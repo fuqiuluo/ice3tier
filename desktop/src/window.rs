@@ -52,6 +52,8 @@ pub fn open(desk: Entity<Desk>, cx: &mut App) {
     match gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Panel::new(desk, window, cx))) {
         Ok((handle, _)) => {
             cx.set_global(Opened(handle));
+            #[cfg(any(target_os = "macos", windows))]
+            let _ = handle.update(cx, |_, window, _| window.on_next_frame(|_, cx| crate::update::window_ready(cx)));
             cx.activate(true);
             #[cfg(feature = "snapshot")]
             snapshots(handle, cx);
@@ -728,6 +730,40 @@ impl Panel {
             .into_any_element()
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    fn desktop_update(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        use crate::update::Status;
+
+        let desk = self.desk.read(cx);
+        let status = &desk.updater.as_ref()?.status;
+        let action = match status {
+            Status::Current => return None,
+            Status::Checking | Status::Downloading(_) => None,
+            Status::Failed(_) => Some(t!("page-retry")),
+            Status::Ready(_) => Some(t!("update-restart")),
+        };
+        let restart = matches!(status, Status::Ready(_));
+        let theme = cx.theme();
+        let row = h_flex().px_4().py_2().gap_2().border_t_1().border_color(theme.border);
+        let row = row
+            .when(action.is_none(), |row| row.child(Spinner::new()))
+            .child(div().flex_1().min_w_0().text_xs().text_color(theme.muted_foreground).child(status.label()));
+        Some(
+            row.when_some(action, |row, label| {
+                row.child(Button::new("desktop-update").xsmall().label(label).disabled(!status.enabled(desk)).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if restart {
+                            this.desk.update(cx, crate::update::restart);
+                        } else {
+                            this.desk.update(cx, crate::update::check);
+                        }
+                    },
+                )))
+            })
+            .into_any_element(),
+        )
+    }
+
     fn footer(&self, link: &Link, busy: Option<Kind>, system: bool, cx: &mut Context<Self>) -> AnyElement {
         let desktop = env!("CARGO_PKG_VERSION");
         let version = match link {
@@ -848,6 +884,8 @@ impl Render for Panel {
         };
         let body = self.body(&link, busy, system, cx);
         let footer = self.footer(&link, busy, system, cx);
+        #[cfg(any(target_os = "macos", windows))]
+        let footer = v_flex().children(self.desktop_update(cx)).child(footer);
         let recovery = (system && (self.troubleshooting || !matches!(link, Link::Connected(_) | Link::Connecting)))
             .then(|| self.troubleshooting(&link, busy, cx));
         let theme = cx.theme();

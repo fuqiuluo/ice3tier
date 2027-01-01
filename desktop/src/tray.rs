@@ -30,6 +30,7 @@ struct Shown {
     language: &'static str,
     /// 语言菜单里勾着的。
     choice: Choice,
+    update: Option<(&'static str, String, bool)>,
     headline: String,
     connected: bool,
     /// 连接开关：现在是不是开着、点不点得了。没加入网络时没有。
@@ -46,6 +47,10 @@ impl Shown {
         let mut shown = Self {
             language: texts::code(),
             choice: desk.language,
+            update: desk.updater.as_ref().map(|updater| {
+                let id = if matches!(updater.status, crate::update::Status::Ready(_)) { "desktop-restart" } else { "desktop-update" };
+                (id, updater.status.menu_label(), updater.status.enabled(desk))
+            }),
             headline,
             connected: tone == Tone::Good,
             toggle: None,
@@ -101,6 +106,9 @@ impl Shown {
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id("open", t!("tray-open"), true, None));
+        if let Some((id, label, enabled)) = &self.update {
+            let _ = menu.append(&MenuItem::with_id(*id, label, *enabled, None));
+        }
         let _ = menu.append(&self.languages());
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id("quit", t!("tray-quit"), true, None));
@@ -183,6 +191,8 @@ fn clicked_on(id: &MenuId, desk: &Entity<Desk>, shown: &RefCell<Option<Shown>>, 
     let language = match id.as_ref() {
         "open" => return crate::window::open(desk.clone(), cx),
         "quit" => return cx.quit(),
+        "desktop-update" => return desk.update(cx, crate::update::check),
+        "desktop-restart" => return desk.update(cx, crate::update::restart),
         "up" => return desk.update(cx, |desk, cx| desk.act(Action::Up, cx)),
         "down" => return desk.update(cx, |desk, cx| desk.act(Action::Down, cx)),
         FOLLOW_SYSTEM => Choice::System,

@@ -69,6 +69,11 @@ impl Reopens {
     }
 }
 
+/// 已经有 GUI 在运行时只唤醒它，不消费等待下次启动的更新。
+pub fn running(name: &str) -> bool {
+    Objects::open(name).is_ok_and(|objects| !objects.first)
+}
+
 /// 这是第一个（或者叫不醒已经在的那个）：返回 [`Reopens`]。已经有一个在运行，它也回答了：返回 `None`，调用的人该退出了。
 pub fn claim(name: &str) -> Option<Reopens> {
     for _ in 0..TRIES {

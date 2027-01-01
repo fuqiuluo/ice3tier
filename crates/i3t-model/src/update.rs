@@ -35,7 +35,7 @@ pub const SIGNATURE_FILE: &str = "manifest.json.sig";
 /// 发布源里放"最新正式版"的清单的目录。预发布版不会出现在这里。
 pub const LATEST_DIR: &str = "latest/download";
 
-/// 节点程序的名字。只有它走自动更新，清单里列的就是各个平台上的它。
+/// 节点程序的名字。节点更新用清单的 artifacts，桌面程序用 files 里的平台 ZIP。
 pub const NODE_PROGRAM: &str = "i3t";
 
 /// 版本号，写法是语义化版本：`主.次.修订`，预发布版在后面跟 `-标识`，例如 `0.3.0-rc.1`。

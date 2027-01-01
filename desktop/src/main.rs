@@ -24,6 +24,8 @@ mod settings;
 mod texts;
 #[cfg(any(target_os = "macos", windows))]
 mod tray;
+#[cfg(any(target_os = "macos", windows))]
+mod update;
 mod window;
 
 use std::path::PathBuf;
@@ -47,6 +49,10 @@ impl Global for Shared {}
 
 fn main() {
     let endpoint = Endpoint::of(&state_dir());
+    #[cfg(any(target_os = "macos", windows))]
+    if update::bootstrap(&endpoint) {
+        return;
+    }
     // Windows 上已经有一个在运行：叫它打开窗口，这个退出。
     #[cfg(windows)]
     let Some(reopens) = instance::claim(&instance::name(&endpoint)) else { return };
@@ -93,7 +99,10 @@ fn start(endpoint: &Endpoint, cx: &mut App) {
     let desk = Desk::new(requests, received, endpoint.is_system(), language, settings, cx);
     cx.set_global(Shared(desk.clone()));
     #[cfg(any(target_os = "macos", windows))]
-    tray::install(&desk, cx);
+    {
+        update::start(&desk, cx);
+        tray::install(&desk, cx);
+    }
     window::open(desk, cx);
 }
 

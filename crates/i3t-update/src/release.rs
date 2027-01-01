@@ -1,4 +1,4 @@
-//! 发布源：controller 从哪里取发布清单和节点程序。
+//! 发布源：controller 和桌面程序从哪里取发布清单和更新包。
 //!
 //! 发布源是一个地址前缀，下面的布局和 GitHub Release 的下载地址一样：
 //!
@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use i3t_model::admin::ReleaseCause;
 use i3t_model::update::{Artifact, LATEST_DIR, MANIFEST_FILE, SIGNATURE_FILE, SignedManifest, Version};
-use i3t_update::FileDigest;
+
+use crate::FileDigest;
 
 /// 项目的发布源：GitHub Release。
 pub const DEFAULT_SOURCE: &str = "https://github.com/fuqiuluo/ice3tier/releases";
@@ -177,7 +178,7 @@ impl Source {
             Self::Http(base) => {
                 let url = format!("{base}/{relative}");
                 let http_error = |source| FetchError::Http { url: url.clone(), source: Box::new(source) };
-                let mut response = agent(MANIFEST_TIMEOUT).get(&url).call().map_err(http_error)?;
+                let mut response = agent(base, MANIFEST_TIMEOUT).get(&url).call().map_err(http_error)?;
                 response.body_mut().with_config().limit(limit).read_to_string().map_err(http_error)
             }
             Self::Dir(dir) => {
@@ -199,7 +200,7 @@ impl Source {
             Self::Http(base) => {
                 let url = format!("{base}/{relative}");
                 let http_error = |source| FetchError::Http { url: url.clone(), source: Box::new(source) };
-                let response = agent(PACKAGE_TIMEOUT).get(&url).call().map_err(http_error)?;
+                let response = agent(base, PACKAGE_TIMEOUT).get(&url).call().map_err(http_error)?;
                 let mut body = response.into_body().into_reader().take(limit);
                 io::copy(&mut body, &mut out).map_err(|source| http_error(ureq::Error::Io(source)))?;
             }
@@ -224,8 +225,13 @@ pub fn prune_cache(cache_dir: &Path, keep: &Version) {
     }
 }
 
-fn agent(budget: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_connect(Some(CONNECT_TIMEOUT)).timeout_global(Some(budget)).build().new_agent()
+fn agent(base: &str, budget: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .https_only(base.starts_with("https://"))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(budget))
+        .build()
+        .new_agent()
 }
 
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> FetchError {

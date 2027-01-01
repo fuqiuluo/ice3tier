@@ -4326,16 +4326,22 @@ dependencies = [
 name = "i3t-desktop"
 version = "0.2.8"
 dependencies = [
+ "anyhow",
  "dirs 6.0.0",
  "fluent-bundle",
  "fluent-syntax",
  "gpui-kit",
+ "i3t-crypto",
  "i3t-lang",
  "i3t-local",
  "i3t-login",
  "i3t-model",
+ "i3t-update",
  "libc",
+ "plist",
  "resvg",
+ "same-file",
+ "serde",
  "serde_json",
  "smol",
  "tempfile",
@@ -4343,6 +4349,7 @@ dependencies = [
  "tray-icon",
  "unic-langid",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
@@ -4607,6 +4614,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "ureq",
 ]
 
 [[package]]
@@ -9385,6 +9393,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11305,6 +11319,23 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zip"
+version = "9.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00fb4744e923442ecadfd3f85f51a5d24e03bf43d53813b81ebb4c91d02baa62"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "getrandom 0.4.3",
+ "indexmap",
+ "libc",
+ "memchr",
+ "nix",
+ "typed-path",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

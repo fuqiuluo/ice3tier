@@ -144,7 +144,12 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --profile dist --locked --target "$TARGET" -p i3t-desktop
+        run: |
+          features=()
+          if [[ "${{ needs.check.outputs.prerelease }}" == false ]]; then
+            features+=(--features desktop-auto-update)
+          fi
+          cargo build --profile dist --locked --target "$TARGET" -p i3t-desktop "${features[@]}"
       # 包里当种子的 i3t 取 dist/ 里单独发布的那一份，冒烟时再和 $OUT_DIR 里的比：桌面程序那次编译没有动过节点程序。
       # 签的是 ad-hoc 签名，没有 Developer ID 签名和公证（scripts/package-desktop-macos.sh）。签 App 时种子跟着重签，
       # 所以冒烟在 macOS 上比的是链接器写的 LC_UUID，不是整个文件。

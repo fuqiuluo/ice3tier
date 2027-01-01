@@ -17,11 +17,13 @@ out=${1:-target/desktop}
 messages=$(cargo build --release -p i3t -p i3t-desktop --message-format=json-render-diagnostics)
 # 一个程序一行；配置了几个 build.target 时同一个程序有几行，那样不知道该打哪一个，停下（旧的包还没删）。
 built() {
-    found=$(printf '%s\n' "$messages" | grep '"reason":"compiler-artifact"' | grep '"executable":"' | while IFS= read -r line; do
-        if [ "$(printf '%s' "$line" | plutil -extract target.name raw -o - -)" = "$1" ]; then
-            printf '%s\n' "$(printf '%s' "$line" | plutil -extract executable raw -o - -)"
-        fi
-    done)
+    found=$(printf '%s\n' "$messages" | python3 -c '
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("reason") == "compiler-artifact" and msg.get("executable") and msg["target"]["name"] == sys.argv[1]:
+        print(msg["executable"])
+' "$1")
     case $(printf '%s' "$found" | grep -c '') in
     0)
         echo "cargo 没有说 $1 编到了哪里" >&2

@@ -69,6 +69,10 @@ pub enum Outcome {
 /// `i3t service install` 把自己复制到 Core 的位置，之后由 Core 自己更新，和这一份无关（第 7.2 节）。
 pub fn seed() -> io::Result<PathBuf> {
     let program = if cfg!(windows) { "i3t.exe" } else { "i3t" };
+    #[cfg(target_os = "macos")]
+    if let Some(path) = crate::update::stable_executable() {
+        return Ok(path.with_file_name(program));
+    }
     Ok(std::env::current_exe()?.with_file_name(program))
 }
 
@@ -78,7 +82,7 @@ pub fn seed() -> io::Result<PathBuf> {
 const BESIDE_SEED: &[&str] = if cfg!(windows) { &["wintun.dll"] } else { &[] };
 
 /// 装好的程序在哪里：只有 Windows 上要看（`%ProgramFiles%\ice3tier`，`bins/i3t/src/service/windows.rs` 的 `program_dir`）。
-fn installed() -> Option<PathBuf> {
+pub(crate) fn installed() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }

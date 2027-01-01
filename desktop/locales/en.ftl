@@ -217,3 +217,15 @@ exit-ready = Ready
 exit-partial = Partially available
 exit-cleaning = Cleaning up
 exit-gateway = This device is a company gateway
+
+update-check = Check for desktop updates
+update-checking = Checking for desktop updates…
+update-downloading = Updating the desktop app to { $version }…
+update-fetch-failed = Can't download the desktop update. Try again later.
+update-invalid = The desktop update failed verification. The previous version is unchanged.
+update-install-failed = Can't install the desktop update. Check write access to the app folder and free space.
+update-ready = Desktop { $version } is ready. Restart the app to install it.
+update-restart = Restart now
+update-startup-failed = The new app failed to start. The previous version is still available. Retry manually.
+update-restart-version = Restart the app to use { $version }
+update-retry = Retry desktop update

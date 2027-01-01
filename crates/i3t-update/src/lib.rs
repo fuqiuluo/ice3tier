@@ -1,4 +1,4 @@
-//! 节点更新。
+//! 节点和桌面程序的更新。
 //!
 //! 节点不直接连接发布源。controller 下发带签名的发布清单后，节点使用内置公钥验签，经控制链路分块下载更新包，
 //! 经校验、自检、替换后重启；新版本连接上 controller 后确认更新成功，否则回滚至旧版本。
@@ -6,6 +6,7 @@
 //! | 模块 | 内容 |
 //! |---|---|
 //! | `trust` | 受信任发布公钥管理，以及清单签名与验签（[`TrustedKeys`]、[`sign_manifest`]） |
+//! | `release`（`release-source` 特性） | controller 和桌面程序直接取签名清单、下载并校验发布文件 |
 //! | `source` | 更新包来源抽象：由调用方实现的 [`PackageSource`] |
 //! | `download` | 分块下载更新包、断点续传，以及大小与 SHA-256 校验 |
 //! | [`mod@self_check`] | 新版本自检：旧版本如何启动候选程序，以及候选程序需确认的检查项 |
@@ -22,6 +23,8 @@ mod digest;
 mod download;
 mod error;
 mod program;
+#[cfg(feature = "release-source")]
+pub mod release;
 pub mod self_check;
 mod source;
 mod state;

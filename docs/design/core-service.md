@@ -168,7 +168,7 @@
 
 - **Windows**：命令行和 Core 是同一个 `%ProgramFiles%\ice3tier\i3t.exe`。Core 以 SYSTEM 运行，自己更新这个文件；别人能执行，但改不了。
 - **Linux、macOS**：自己更新的那份在状态目录里（`/var/lib/i3t/bin/i3t`），别人进不去。Linux 上它还对 `i3t` 账户可写：普通用户执行它，就等于给了服务账户一条在别的账户下执行代码的路。所以命令行用 root 所有、不自己更新的那份（`/usr/local/libexec/i3t/i3t`）。`/usr/local/bin/i3t` 不再用 `sudo -u i3t` 转给服务账户，以调用者自己的身份执行这一份。
-  - 代价是命令行和 Core 的版本会错开（`docker` 和 `dockerd` 也是这样），靠 `local-rpc.md` 第 6.3 节的兼容规则。重新执行安装（或 GUI 更新自己）时这一份随之更新。
+  - 代价是命令行和 Core 的版本会错开（`docker` 和 `dockerd` 也是这样），靠 `local-rpc.md` 第 6.3 节的兼容规则。重新执行服务安装时这一份随之更新。GUI 更新自己时只换随包的种子。
   - 要提权的子命令（`service`、`hosts --apply`、`tune --apply`、`network cleanup`）由 root 执行同一份，和现在"root 从不执行服务账户可写的程序"一致。
 
 ## 7. 安装
@@ -337,7 +337,7 @@
 | `i3t-cli` | 命令行的前端：连不上时的诊断、各个经 RPC 的命令、状态的样子、`i3t` 的全部文字 | `i3t-local`、`i3t-model`、`i3t-lang` |
 | `i3t-agent` | Core：常驻的循环（`daemon`）、本机 RPC 的服务端（`local`）、节点本身 | `i3t-local`（端点和帧）及各层 |
 | `bins/i3t` | 一个程序：命令行的定义；`run`、`self-check`、`init` 是 Core 一侧的；`service`、`hosts --apply`、`tune`、`network cleanup`、`network status` 的本机勘查是改机器、看机器的；其余交给 `i3t-cli` | 以上全部，加 `i3t-vnet`、`i3t-underlay` |
-| 桌面程序（阶段 C） | GUI | `i3t-local`、`i3t-model`、`i3t-lang` |
+| 桌面程序（阶段 C） | GUI 和桌面更新 | `i3t-local`、`i3t-model`、`i3t-lang`、`i3t-update` |
 
 - `i3t-cli` 和桌面程序不依赖 `i3t-agent`：它们打不开状态目录，对节点的操作只能请 Core 去做（原则 2）。
 - 改机器的命令要 `i3t-vnet`（网卡、防火墙规则、hosts 区块）和 `i3t-underlay`（内核参数），所以留在 `bins/i3t`，不进 `i3t-cli`。
@@ -536,7 +536,16 @@
       两个程序的架构、Windows 上桌面程序是图形程序，macOS 上验 App 的签名、只链接系统的库。
     - Linux 上不发：怎么打包还没定（第 8 节倾向 deb/rpm，种子放在 root 所有的地方）。dmg、安装程序、Developer ID 签名和公证、
       Authenticode 也还没有做。
+- **桌面更新**（`desktop/src/update.rs`）由正式版发布流程为 macOS 和 Windows 开启 `desktop-auto-update`。普通构建、本机打包、预发布版、未打包的可执行文件和 `--state-dir` 跳过检查和安装。
+  - 启动时、每隔 6 小时或从托盘菜单触发。和 controller 共用 `i3t_update::release`，直接取项目正式版的清单与签名。即使节点服务没装也能更新。
+  - `TrustedKeys::compiled_in()` 验签通过后才比较版本。只接受更高的正式版，从 `files` 中精确匹配 `i3t-desktop-<平台>.zip`，按签过名的版本取包并核对长度和 SHA-256。
+  - 下载至安装目录下的 `.ice3tier-updates`，原子写入含签名清单的 `state.json`。待安装时继续检查，只有完整的更高版本才能替换待安装包。登录或服务操作期间禁用重启按钮。
+  - 重启时原程序先消费待安装记录，离线复验清单和 ZIP，只解出约定的文件。候选进程处理窗口首帧并持续运行一秒后回报自身版本。45 秒内没有确认、启动失败或提交失败就回到上一版。同一失败版本只允许手动重试，后续新版仍会自动检查。
+  - macOS 直接解析 Info.plist 核对应用标识、程序名和版本，并用 codesign 验证整个 App。候选程序成功后一次交换两个 App 目录。
+  - Windows 保持原来的 `ice3tier.exe` 入口及其配套文件，确认后原子更新 `active` 清单。每次从本地验证并解出完整包，子进程使用同目录下的种子和 DLL，退出时由启动程序清理临时目录。新版本启动失败时优先尝试上一个已确认版本，最后可直接运行原入口内的 GUI。
+  - 全程使用当前账户权限，已安装的 Core、系统命令行和节点状态目录都不改动。
 - **验收**：
+  - `cargo test -p i3t-desktop live_signed_release -- --ignored --nocapture` 从项目发布源下载真实安装包，在临时目录验证下载与解包，macOS 还会交换并再次验签。不启动真实 GUI。
   - `cargo test -p i3t-desktop`：界面的测试在 GPUI 的无头窗口里点按钮，看发给后台的是不是对的那件事：
     没装时"安装服务"、停着时"启动服务"、被拒时"把我加进来"、输入令牌之后"加入"、回车也是（Core 回答成功之后输入框清空，被吊销的
     节点加入没成时令牌留着）、运行时的开关是 `down`、停着时的按钮是 `up`；只能看的账户点了、按回车什么也不发；静态模式、

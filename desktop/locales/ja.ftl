@@ -217,3 +217,15 @@ exit-ready = 転送可能
 exit-partial = 一部利用可能
 exit-cleaning = 解除処理中
 exit-gateway = この端末が会社ゲートウェイです
+
+update-check = デスクトップアプリの更新を確認
+update-checking = デスクトップアプリの更新を確認中…
+update-downloading = デスクトップアプリを { $version } に更新中…
+update-fetch-failed = 更新をダウンロードできません。しばらくしてから再試行してください。
+update-invalid = 更新の検証に失敗したため、以前のバージョンを保持しました。
+update-install-failed = 更新をインストールできません。書き込み権限と空き容量を確認してください。
+update-ready = デスクトップアプリ { $version } をダウンロードしました。再起動するとインストールされます。
+update-restart = 今すぐ再起動
+update-startup-failed = 新版の起動に失敗したため、元のバージョンを維持しました。手動で再試行できます。
+update-restart-version = 再起動してデスクトップアプリ { $version } を使用
+update-retry = デスクトップアプリの更新を再試行
