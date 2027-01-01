@@ -60,6 +60,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Security",
     # 只开一个桌面程序（instance.rs）：对象的安全描述符、记着进程号的共享内存。
     "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Memory",
     # SHELLEXECUTEINFOW 里有注册表的句柄。

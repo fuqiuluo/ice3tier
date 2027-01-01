@@ -21,6 +21,8 @@ use zip::ZipArchive;
 use super::{Release, candidate};
 
 const STORE: &str = ".ice3tier-updates";
+const TRIAL_PREFIX: &str = "trial-";
+const TRIAL_SUFFIX_LEN: usize = 6;
 const TRIAL_ARG: &str = "--desktop-update-trial";
 const TIMEOUT: Duration = Duration::from_secs(45);
 static TRIAL: OnceLock<PathBuf> = OnceLock::new();
@@ -64,7 +66,7 @@ pub(super) fn bootstrap() -> Result<bool> {
     // 不从参数接受安装路径。子进程的临时目录总在原安装目录下两层。
     if dir.parent().is_some_and(|parent| parent.ends_with(STORE)) {
         if std::env::args_os().nth(1).is_some_and(|arg| arg == TRIAL_ARG)
-            && dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with("trial-"))
+            && dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(TRIAL_PREFIX))
         {
             let _ = TRIAL.set(dir.to_owned());
         }
@@ -258,7 +260,7 @@ impl Target {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
-        let staging = builder.prefix("trial-").tempdir_in(&self.store)?;
+        let staging = builder.prefix(TRIAL_PREFIX).rand_bytes(TRIAL_SUFFIX_LEN).tempdir_in(&self.store)?;
         extract(&archive, staging.path(), FILES)?;
         #[cfg(target_os = "macos")]
         verify_app(&staging.path().join("ice3tier.app"), &release.version)?;
@@ -272,6 +274,9 @@ impl Target {
             Err(error) if matches!(error.downcast_ref::<fs::TryLockError>(), Some(fs::TryLockError::WouldBlock)) => return Ok(true),
             Err(error) => return Err(error),
         };
+        // 在安装锁内、解压新包前回收旧目录。此时没有别的启动器在创建或试启新版本。
+        #[cfg(windows)]
+        prune_trials(&self.store);
         let mut state = State::load(&self.store)?;
         let active = state.active.clone().and_then(|signed| {
             candidate(signed, keys, running, &Platform::current()).unwrap_or_else(|error| {
@@ -330,6 +335,54 @@ impl Target {
         })?;
         Ok((child, stage))
     }
+}
+
+/// 父进程可能在 GUI 之前退出。用 Windows 的文件共享限制检查整套文件，
+/// 不依赖父进程 PID、目录年龄或上次是否来得及写就绪标记。
+#[cfg(windows)]
+fn prune_trials(store: &Path) {
+    let Ok(entries) = fs::read_dir(store) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(TRIAL_PREFIX)) else { continue };
+        if suffix.len() == TRIAL_SUFFIX_LEN && suffix.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            // 目录或其中某个文件仍被占用、权限不足等都留到下次启动再试。
+            let _ = remove_idle_trial(&entry.path());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_idle_trial(dir: &Path) -> io::Result<()> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_DELETE};
+
+    let metadata = dir.symlink_metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let metadata = entry.metadata()?;
+        if !metadata.is_file()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !name.to_str().is_some_and(|name| FILES.contains(&name) || name == "ready")
+        {
+            return Ok(());
+        }
+        // 不截断文件。运行中的 EXE、已加载的 DLL 或其他读写句柄会阻止独占打开。
+        // 全部打开后才开始删，持有句柄直到删完，防止中途又从这里启动程序。
+        let path = entry.path();
+        let guard = File::options().write(true).share_mode(FILE_SHARE_DELETE).open(&path)?;
+        files.push((path, guard));
+    }
+    for (path, _) in &files {
+        fs::remove_file(path)?;
+    }
+    drop(files);
+    fs::remove_dir(dir)
 }
 
 /// 父进程只终止自己启动的候选进程。启动失败、无响应或提交失败都回到原 GUI。
