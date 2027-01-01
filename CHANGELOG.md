@@ -2,6 +2,13 @@
 
 The node, the controller, the command line and the web UI share one version number.
 
+## 0.2.8 (2027-01-01)
+
+- **Automatic routing now compares latency and packet loss.** With the default `direct_first` setting, a node can switch to a relay when measurements show a clear advantage and return to the direct path once it recovers. A working LAN connection stays direct. After a network change, nodes measure paths again and discard old addresses and missed probes.
+- **Upgrade the controller first, then roll out nodes in batches.** Directional loss comparisons need an updated controller and both peers on protocol version 8 or later. Latency checks still work with older peers. Existing routing settings carry over.
+- **The topology globe can show cities.** Install the optional IP database under **Settings → About → City database**. The controller looks up public IP addresses locally. Without a city database the globe continues to show countries and regions.
+- Fixed two connection problems. Slow disk writes could make a node drop a healthy controller connection, and a node could miss the controller's reply when polling or cancelling a browser sign-in.
+
 ## 0.2.7 (2026-12-29)
 
 - **Web UI: topology by region and globe view.**
