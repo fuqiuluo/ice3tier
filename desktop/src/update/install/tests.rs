@@ -318,3 +318,71 @@ fn concurrent_boot_does_not_consume_pending_or_start_a_second_gui() {
     assert!(target.boot(&keys, &Version::new(1, 0, 0)).unwrap());
     assert_eq!(State::load(&target.store).unwrap().pending, Some(next.signed));
 }
+
+#[cfg(windows)]
+#[test]
+fn boot_reclaims_only_idle_windows_trial_directories() -> Result<()> {
+    let app = tempfile::tempdir()?;
+    let target = package(app.path());
+    fs::create_dir(&target.store)?;
+    let stage = || -> Result<PathBuf> {
+        let dir = tempfile::Builder::new().prefix(TRIAL_PREFIX).tempdir_in(&target.store)?.keep();
+        for &name in FILES {
+            fs::write(dir.join(name), b"old")?;
+        }
+        Ok(dir)
+    };
+    let abandoned = stage()?;
+    fs::write(abandoned.join("ready"), "1.0.0")?;
+    let partial = stage()?;
+    fs::remove_file(partial.join(FILES[0]))?;
+    let busy = stage()?;
+    let seed = File::open(busy.join("i3t.exe"))?;
+    let unknown = stage()?;
+    fs::write(unknown.join("user.txt"), "mine")?;
+    let unrelated = target.store.join("trial-personal");
+    fs::create_dir(&unrelated)?;
+    fs::write(unrelated.join("ice3tier.exe"), "mine")?;
+
+    let boot = || target.boot(&TrustedKeys::compiled_in(), &Version::new(1, 0, 0));
+    assert!(!boot()?);
+    assert!(!abandoned.exists() && !partial.exists());
+    for dir in [&busy, &unknown] {
+        for &name in FILES {
+            assert_eq!(fs::read(dir.join(name))?, b"old");
+        }
+    }
+    drop(seed);
+    assert!(!boot()?);
+    assert!(!busy.exists());
+    assert_eq!(fs::read(unknown.join("user.txt"))?, b"mine");
+    assert_eq!(fs::read(unrelated.join("ice3tier.exe"))?, b"mine");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn orphaned_gui_keeps_its_whole_package_until_exit() -> Result<()> {
+    let store = tempfile::tempdir()?;
+    let stage = tempfile::Builder::new().prefix(TRIAL_PREFIX).tempdir_in(store.path())?;
+    let executable = stage.path().join(FILES[0]);
+    fs::copy(std::env::current_exe()?, &executable)?;
+    for &name in &FILES[1..] {
+        fs::write(stage.path().join(name), b"seed")?;
+    }
+    let mut cmd = Command::new(&executable);
+    cmd.args(["--exact", "update::install::tests::trial_child"])
+        .env("I3T_TEST_TRIAL_DIR", stage.path())
+        .env("I3T_TEST_TRIAL_RESULT", "1.0.1")
+        .stdout(std::process::Stdio::null());
+    let mut gui = trial(cmd, stage.path(), &Version::new(1, 0, 1), Duration::from_secs(8), || Ok(()))?;
+    fs::remove_file(stage.path().join("ready"))?;
+    prune_trials(store.path());
+    let intact = FILES.iter().all(|name| stage.path().join(name).is_file());
+    gui.kill()?;
+    gui.wait()?;
+    assert!(intact);
+    prune_trials(store.path());
+    assert!(!stage.path().exists());
+    Ok(())
+}
