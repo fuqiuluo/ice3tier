@@ -225,8 +225,8 @@ pub(super) async fn paired_local_relay(leg: SessionLeg) -> (Harness, Arc<OwnRela
     now += 40 * MS;
     assert!(harness.control.peers[&id].verifier.in_round());
     answer_round(&mut harness, endpoint, RoundStep::Report { token: TOKEN, direct: all & !(3 | (3 << 10) | (3 << 20)), relayed: all }, now);
-    assert!(!harness.control.peers[&id].verifier.in_round());
     harness.control.update_routes(now, false);
+    assert!(!harness.control.peers[&id].verifier.in_round(), "有了报告，这一轮就结束");
     assert_eq!(harness.control.peers[&id].route, wan, "窗口之间不比较");
     (harness, relay, socket, now)
 }

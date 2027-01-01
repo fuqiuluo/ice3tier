@@ -6,12 +6,12 @@
 //! | 模块 | 内容 |
 //! |---|---|
 //! | [`paths`] | 对外的入口 [`Paths`]：收发包（按首字节分类）、状态查询、信令、局域网发现和端口映射的开关 |
-//! | `control` | 控制任务：处理 relay 的应答和探测、应用 netmap、选路。证据账本在 `control::ledger`，成对复测在 `control::round`，候选快照在 `control::registry`，决定在 `control::selection`，`control::route` 把结果落实成收发做法 |
+//! | `control` | 控制任务：处理 relay 的应答和探测、应用 netmap、选路。证据账本在 `control::ledger`，成对复测在 `control::round`，候选快照在 `control::registry`，决定在 `control::selection`，对端挂靠在哪在 `control::attachment`，`control::route` 把结果落实成收发做法 |
 //! | `routing` | 候选路径的穷举、代价的比较、两种模式的决定顺序和连续观察 |
 //! | `cost` | 一条路径的代价怎么算 |
 //! | `estimate` | 一段链路的延迟、抖动和丢包估计，探测包列 |
-//! | `identity` | 一份测量测的是哪条路：路径、首跳连接的编号、上联网络的编号 |
-//! | `matrix` | 骨干延迟矩阵在节点一侧的存放 |
+//! | `identity` | 一份测量说的是哪条路、哪一段没有中断过的时间：路径、首跳连接的编号、上联网络的编号，和第几代 |
+//! | `matrix` | 骨干延迟矩阵在节点一侧的存放，和每一段从哪一代起没有断过 |
 //! | `direct` | 到一个对端的直连：候选地址、验证、打洞的重试、保活 |
 //! | `attach` | 节点一侧的中转会话：握手、保活 |
 //! | `relays` | 到一个 relay 的联系（UDP 和 TCP 同时试，优先 UDP），挂靠哪几个 relay |

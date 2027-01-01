@@ -121,7 +121,7 @@ async fn loss_checks_and_speed_verification_proceed_side_by_side() {
             } else {
                 assert!(!peer.verifier.in_round() && peer.verifier.ordinary().is_none());
                 for check in [Check::Ordinary, Check::Paired] {
-                    assert!(peer.ledger.cooling(tested, check, now), "这条路不通，两种都不用测");
+                    assert!(peer.ledger.cooling(tested.key, check, now), "这条路不通，两种都不用测");
                 }
             }
         }
@@ -232,8 +232,8 @@ async fn ordinary_slots_rotate_even_when_six_loss_checks_start_midway() {
         while pending.front().is_some_and(|&(at, ..)| at <= now) {
             let (at, id, nonce) = pending.pop_front().unwrap();
             let peer = control.peers.get_mut(&id).unwrap();
-            let (key, size, sent) = peer.verifier.answered(&nonce, at).unwrap();
-            peer.ledger.answered(key, size, crate::estimate::ReturnPath::Relayed, sent, at);
+            let (basis, size, sent) = peer.verifier.answered(&nonce, at).unwrap();
+            peer.ledger.answered(basis, size, crate::estimate::ReturnPath::Relayed, sent, at);
         }
         scheduler.begin();
         if tick >= 100 {
@@ -247,10 +247,10 @@ async fn ordinary_slots_rotate_even_when_six_loss_checks_start_midway() {
         let mut peers = std::mem::take(&mut control.peers);
         let view = control.view(&[], now);
         for (&id, peer) in &mut peers {
-            let key = view.local_key(id, peer).unwrap();
-            view.send_ordinary(id, peer, &control.key, &mut scheduler, Some(key));
+            let basis = view.basis(id, peer, view.local_key(id, peer).unwrap().path).unwrap();
+            view.send_ordinary(id, peer, &control.key, &mut scheduler, Some(basis));
             if tick >= 600 && tick % 100 == 0 {
-                let sample = peer.ledger.confirmed(key, now, 240., None);
+                let sample = peer.ledger.confirmed(basis, now, 240., None);
                 let (previous, wins) = windows.entry(id).or_default();
                 if sample.is_some() && sample != *previous {
                     *wins += 1;

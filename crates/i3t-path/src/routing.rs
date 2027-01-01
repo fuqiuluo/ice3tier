@@ -31,7 +31,7 @@ use i3t_proto::backbone::LinkQuality;
 use i3t_proto::datagram::RelayPath;
 
 use crate::cost::{self, Segment};
-use crate::identity::Key;
+use crate::identity::Line;
 use crate::matrix::Matrix;
 #[cfg(test)]
 use crate::timing::Wait;
@@ -397,15 +397,15 @@ impl Detour {
 }
 
 /// 比较的一方：哪条路的哪一次连接，最近一份证据是什么时候的。
-pub(crate) type Side = (Key, Option<Instant>);
+pub(crate) type Side = (Line, Option<Instant>);
 
 /// 对同一条更好的路的连续观察。
 ///
-/// 两边的身份都不变才算同一次观察。一个窗口里没有等到新的证据只是没有进展，不推翻已经看到的；
+/// 两边都没有换过连接、没有中断过，才算同一次观察。一个窗口里没有等到新的证据只是没有进展，不推翻已经看到的；
 /// 相邻两份证据隔得太久，中间就不能算是连续看着的，从头开始。
 #[derive(Debug)]
 struct Trial {
-    sides: [Key; 2],
+    sides: [Line; 2],
     /// 从这时候起两边都有证据。
     since: Instant,
     seen: [Instant; 2],
@@ -522,7 +522,7 @@ impl Selector {
             .filter(|candidate| candidate.quality.measured_at().is_some() && candidate.cheaper_than(current))
             .collect();
         let near = near_best(&cheaper);
-        let observed = self.trial.as_ref().and_then(|trial| near.iter().copied().find(|c| c.path == trial.sides[1].path));
+        let observed = self.trial.as_ref().and_then(|trial| near.iter().copied().find(|c| c.path == trial.sides[1].key.path));
         let Some(best) = observed.or_else(|| two_choice(&near, pick)) else { return Proposal::Keep };
         Proposal::Compare(best.path, Why::Cheaper { from_ms: current.cost_ms, to_ms: best.cost_ms })
     }
@@ -544,19 +544,10 @@ impl Selector {
         Proposal::Now(chosen, why)
     }
 
-    /// 提交一个从 `candidates` 里得出的建议，返回换路了没有、为什么。`sides` 是比较的两边：现在的路和建议的路。
+    /// 提交一个建议，返回换路了没有、为什么。`sides` 是比较的两边：现在的路和建议的路。
     ///
     /// 窗口之间只处理必须马上换的。比较在每个窗口最多推进一步，要两边都有新的证据，不能把同一份测量连着读几次。
-    pub(crate) fn apply(
-        &mut self,
-        now: Instant,
-        candidates: &[Candidate],
-        proposal: Proposal,
-        window: bool,
-        sides: Option<[Side; 2]>,
-    ) -> Option<Why> {
-        // 对手中途不再是候选（例如对端重启、它的挂靠还没有报上来），回来时身份可能没有变，但以前的观察不能接着算。
-        self.trial.take_if(|trial| !candidates.iter().any(|c| c.path == trial.sides[1].path));
+    pub(crate) fn apply(&mut self, now: Instant, proposal: Proposal, window: bool, sides: Option<[Side; 2]>) -> Option<Why> {
         let (path, why) = match proposal {
             Proposal::Now(target, why) => return self.switch_to(target, why, now),
             _ if !window => return None,
@@ -640,7 +631,7 @@ mod tests {
     use i3t_proto::backbone::{Link, RelayState, Row};
 
     use super::*;
-    use crate::identity::{LinkId, Uplink};
+    use crate::identity::{Generation, Key, LinkId, Uplink};
     use crate::timing::EVAL_WINDOW;
 
     const A: u32 = 1;
@@ -907,7 +898,8 @@ mod tests {
     }
 
     fn side(path: PathId, link: u64, at: Instant) -> Side {
-        (Key { path, link: LinkId::Remote(link), uplink: Uplink::default() }, Some(at))
+        let key = Key { path, link: LinkId::Remote(link), uplink: Uplink::default() };
+        (Line { key, since: Generation::default() }, Some(at))
     }
 
     impl Selector {
@@ -918,7 +910,7 @@ mod tests {
 
         fn choose(&mut self, now: Instant, candidates: &[Candidate], window: bool, pick: &mut dyn FnMut(usize) -> usize) -> Option<Why> {
             let proposal = self.latency(candidates, pick);
-            self.apply(now, candidates, proposal, window, self.fresh(proposal, now))
+            self.apply(now, proposal, window, self.fresh(proposal, now))
         }
     }
 
@@ -953,7 +945,7 @@ mod tests {
             for i in 1..=16 {
                 let now = start + EVAL_WINDOW * i;
                 let action = selector.automatic(&paths, &auto, &mut first);
-                if selector.apply(now, &paths, action, true, selector.fresh(action, now)).is_some() {
+                if selector.apply(now, action, true, selector.fresh(action, now)).is_some() {
                     assert!(switched.replace(i).is_none(), "稳定输入不能触发反向切换");
                 }
             }
@@ -978,7 +970,7 @@ mod tests {
         let start = Instant::now();
         let at = |window: u32| start + EVAL_WINDOW * window;
         let mut step = |now: u32, relay: Option<u32>| {
-            s.apply(at(now), &paths, action, true, Some([side(d, 0, at(now)), (side(r, 0, start).0, relay.map(at))]))
+            s.apply(at(now), action, true, Some([side(d, 0, at(now)), (side(r, 0, start).0, relay.map(at))]))
         };
         assert_eq!(step(0, Some(0)), None);
         assert_eq!((step(1, Some(0)), step(2, None)), (None, None), "同一份测量不能连着算几次");
@@ -990,7 +982,6 @@ mod tests {
     fn a_comparison_starts_over_when_either_side_reconnects_or_the_watch_was_interrupted() {
         let (d, r) = (PathId::Direct(addr()), relays(&[B]));
         let action = Proposal::Compare(r, Why::AutoFaster { from_ms: 240., to_ms: 150. });
-        let both = [candidate(d, 240.), candidate(r, 150.)];
         let start = Instant::now();
         let at = |window: u32| start + EVAL_WINDOW * window;
         // 每一项是第几个窗口、两边的连接编号。
@@ -998,7 +989,7 @@ mod tests {
             let mut s = Selector::default();
             s.reset(Some(d), true);
             let mut step = |&(window, old, new): &(u32, u64, u64)| {
-                s.apply(at(window), &both, action, true, Some([side(d, old, at(window)), side(r, new, at(window))])).is_some()
+                s.apply(at(window), action, true, Some([side(d, old, at(window)), side(r, new, at(window))])).is_some()
             };
             steps.iter().position(&mut step)
         };
@@ -1007,6 +998,16 @@ mod tests {
         assert_eq!(windows(&[(0, 1, 1), (1, 1, 1), (2, 2, 1), (3, 2, 1), (4, 2, 1)]), Some(4), "现在的路重新验证过");
         assert_eq!(windows(&[(0, 1, 1), (3, 1, 1), (6, 1, 1)]), Some(2), "隔 15 秒还算连续");
         assert_eq!(windows(&[(0, 1, 1), (1, 1, 1), (5, 1, 1), (6, 1, 1), (7, 1, 1)]), Some(4), "机器休眠过");
+
+        let interrupted = Generation::next();
+        let mut s = Selector::default();
+        s.reset(Some(d), true);
+        let switched = (0..9).find(|&window| {
+            let (line, seen) = side(r, 1, at(window));
+            let relay = Line { since: if window < 2 { line.since } else { interrupted }, ..line };
+            s.apply(at(window), action, true, Some([side(d, 1, at(window)), (relay, seen)])).is_some()
+        });
+        assert_eq!(switched, Some(4), "连接没有换，后面的骨干断过");
     }
 
     /// 回到直连要看 30 秒。其间某一次应答来得晚，错过了一个窗口，不能从头再来。
@@ -1014,7 +1015,6 @@ mod tests {
     fn direct_recovery_takes_thirty_seconds_of_evidence_even_if_one_answer_is_late() {
         let (d, r) = (PathId::Direct(addr()), relays(&[B]));
         let action = Proposal::Compare(d, Why::AutoReturn);
-        let both = [candidate(d, 100.), candidate(r, 100.)];
         let start = Instant::now();
         for late in [None, Some(3)] {
             let mut s = Selector::default();
@@ -1022,7 +1022,7 @@ mod tests {
             let returned = (0..20u32).find(|&i| {
                 let now = start + EVAL_WINDOW * i;
                 let answered = if late == Some(i) { now - EVAL_WINDOW } else { now };
-                s.apply(now, &both, action, true, Some([side(r, 0, now), side(d, 0, answered)])).is_some()
+                s.apply(now, action, true, Some([side(r, 0, now), side(d, 0, answered)])).is_some()
             });
             assert_eq!(returned, Some(6), "{late:?}");
         }
@@ -1031,7 +1031,7 @@ mod tests {
         let quiet = |i: u32| if i < 2 { i } else { i + 4 };
         let returned = (0..20u32).find(|&i| {
             let now = start + EVAL_WINDOW * quiet(i);
-            s.apply(now, &both, action, true, Some([side(r, 0, now), side(d, 0, now)])).is_some()
+            s.apply(now, action, true, Some([side(r, 0, now), side(d, 0, now)])).is_some()
         });
         assert_eq!(returned, Some(8), "中间断了 25 秒，从头看");
 
@@ -1041,7 +1041,7 @@ mod tests {
         let returned = (2..20u32).find(|&i| {
             let now = start + EVAL_WINDOW * i;
             let relay = if i == 2 { start } else { now };
-            s.apply(now, &both, action, true, Some([side(r, 0, relay), side(d, 0, now)])).is_some()
+            s.apply(now, action, true, Some([side(r, 0, relay), side(d, 0, now)])).is_some()
         });
         assert_eq!(returned, Some(8), "不能把只有中继有证据的时间也算进去");
     }
@@ -1135,7 +1135,7 @@ mod tests {
         assert!(matches!(s.automatic(&paths, &auto, &mut first), Proposal::Keep));
         auto.healthy = true;
         let action = s.automatic(&paths, &auto, &mut first);
-        assert_eq!(s.apply(Instant::now(), &paths, action, false, None), Some(Why::AutoOverload));
+        assert_eq!(s.apply(Instant::now(), action, false, None), Some(Why::AutoOverload));
         assert_eq!(s.current(), Some(d));
     }
 
@@ -1425,22 +1425,6 @@ mod tests {
         let switched =
             (1..=3).find_map(|window| selector.choose(start + EVAL_WINDOW * window, &options, true, &mut random).map(|_| window));
         assert_eq!(switched, Some(3), "第一个窗口抽中的那条连续赢三个窗口就换");
-    }
-
-    /// 对端重启时，经它挂靠的 relay 的路会短暂地不再是候选。本端的会话没有变，所以两边的身份也没有变。
-    #[test]
-    fn a_challenger_that_stops_being_a_candidate_between_windows_starts_over() {
-        let start = Instant::now();
-        let (old, new) = (relays(&[B]), relays(&[11]));
-        let both = [candidate(old, 200.0), candidate(new, 100.0)];
-        let mut selector = Selector::default();
-        selector.choose(start, &both[..1], true, &mut first);
-        for window in 1..=2 {
-            assert_eq!(selector.choose(start + EVAL_WINDOW * window, &both, true, &mut first), None);
-        }
-        selector.choose(start + EVAL_WINDOW * 2 + Duration::from_secs(1), &both[..1], false, &mut first);
-        let switched = (3..=9).find(|&window| selector.choose(start + EVAL_WINDOW * window, &both, true, &mut first).is_some());
-        assert_eq!(switched, Some(5), "回来之后要重新连续领先三个窗口");
     }
 
     #[test]

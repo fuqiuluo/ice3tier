@@ -333,11 +333,6 @@ impl ProbePair {
         self.latest = Some(sample);
     }
 
-    /// 较早那个应答是什么时候到的。
-    pub(crate) fn since(&self) -> Option<Instant> {
-        self.previous.map(|sample| sample.at)
-    }
-
     /// 大小包都有了没有，够不够好：回程一致，往返耗时都不超过 `limit_ms`。样本不全、过期，或者当时的回程已经不在了，
     /// 就是还没有结论。`direct` 是直连此刻的编号。
     pub(crate) fn comparison(&self, now: Instant, limit_ms: f64, direct: Option<LinkId>) -> Option<bool> {
@@ -359,7 +354,9 @@ impl ProbePair {
 pub(crate) enum Answer {
     /// 按时回答了刚发的那个。
     Timely { size: Size, sent: Instant },
-    /// 超时之后才到，只补一个延迟样本。
+    /// 刚发的那个已经超时了，还没有人处理，回答就先到了。和超时一样处理，另外补一个延迟样本。
+    Overdue,
+    /// 早就当作超时处理过了，只补一个延迟样本。
     Late,
     /// 不是在回答它发过的探测。
     Unexpected,
@@ -441,10 +438,13 @@ impl Sampler {
     }
 
     /// 回答确认了这条路还在转发，但回程没有验证过，延迟不能用。下一个照样换一种大小，避免只用小包判断转发能力。
-    pub(crate) fn forwarded(&mut self, nonce: &Nonce) {
-        if self.pending.take_if(|(sent, _)| sent == nonce).is_some() {
+    /// 返回它确认的是不是刚发的那个。
+    pub(crate) fn forwarded(&mut self, nonce: &Nonce) -> bool {
+        let confirmed = self.pending.take_if(|(sent, _)| sent == nonce).is_some();
+        if confirmed {
             self.size = self.size.alternate();
         }
+        confirmed
     }
 
     /// 一个验过签名的回答到了。
@@ -459,7 +459,7 @@ impl Sampler {
             }
             self.estimate.late_answer(sent, now);
             if !on_time {
-                return Answer::Late;
+                return Answer::Overdue;
             }
             let size = self.size;
             self.size = size.alternate();
@@ -865,6 +865,7 @@ mod tests {
         let first = send(&mut sampler, start);
         assert!(matches!(sampler.on_reply(&first, ReturnPath::Relayed, start + 20 * MS), Answer::Timely { .. }));
         let slow = send(&mut sampler, start + 5000 * MS);
-        assert_eq!(sampler.on_reply(&slow, ReturnPath::Relayed, start + 5400 * MS), Answer::Late);
+        assert_eq!(sampler.on_reply(&slow, ReturnPath::Relayed, start + 5400 * MS), Answer::Overdue);
+        assert!(!sampler.expire(start + 5500 * MS), "这一次超时已经报告过了");
     }
 }

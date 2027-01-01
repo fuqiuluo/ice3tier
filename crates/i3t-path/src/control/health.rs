@@ -14,7 +14,7 @@ use i3t_proto::{NodeId, probe};
 use super::PeerState;
 use super::pacer::Stream;
 use super::route::{RouteKey, View};
-use crate::identity::{Key, LinkId};
+use crate::identity::{Generation, Key, LinkId};
 use crate::routing::PathId;
 use crate::table::{self, Hop};
 #[cfg(test)]
@@ -23,26 +23,31 @@ use crate::timing::{MAX_TIMEOUTS, PROBE_INTERVAL, PROBE_TIMEOUT_MAX};
 
 const BUSY: Duration = Duration::from_secs(1);
 
-/// 在验证的那条路，按身份认：换了路、重建了会话、换了网，都从头数。
+/// 在用的那条路，和它从哪一代起没有断过。此刻走不通、又没有别的路可走时，它照样在用，只是没有第二项。
+pub(super) type Watched = (Key, Option<Generation>);
+
+/// 在验证的那条路：换了路、重建了会话、换了网、中断过，都从头数，在等的也不算了。证据作废不算中断，不然它暂停一条路，
+/// 又会因为暂停而从头来。
 #[derive(Debug, Default)]
 pub(super) struct Monitor {
-    watched: Option<Key>,
+    watched: Option<Watched>,
     flight: Option<(Nonce, Instant)>,
     size: probe::Size,
     missed: u8,
 }
 
 impl Monitor {
-    /// 返回是不是换了一条路在验证。
-    fn watch(&mut self, key: Option<Key>) -> bool {
-        let changed = self.watched != key;
-        if changed {
-            *self = Self { watched: key, ..Self::default() };
+    /// 返回要不要马上验证：换了一条路、或者连接换了才要。只是中断过的照常按间隔来，relay 一直在拒绝时不能越拒绝发得越快。
+    fn watch(&mut self, watched: Option<Watched>) -> bool {
+        let key = |watched: Option<Watched>| watched.map(|(key, _)| key);
+        let moved = key(self.watched) != key(watched);
+        if self.watched != watched {
+            *self = Self { watched, ..Self::default() };
         }
-        changed
+        moved
     }
 
-    pub(super) const fn watched(&self) -> Option<Key> {
+    pub(super) const fn watched(&self) -> Option<Watched> {
         self.watched
     }
 
@@ -69,12 +74,7 @@ impl Monitor {
     pub(super) fn waits(&self) -> Option<Wait> {
         let Self { watched, flight, size: _, missed: _ } = self;
         let (_, sent) = (*flight)?;
-        Some(Wait::from("在用的路的验证", sent, patience(watched.expect("没有在验证的路，却在等应答"))))
-    }
-
-    #[cfg(test)]
-    pub(super) fn awaiting(nonce: Nonce, sent: Instant) -> Self {
-        Self { flight: Some((nonce, sent)), ..Self::default() }
+        Some(Wait::from("在用的路的验证", sent, patience(watched.expect("没有在验证的路，却在等应答").0)))
     }
 
     /// 在等的探测超时了没有。连续 [`MAX_TIMEOUTS`] 次时返回 `true`。
@@ -100,14 +100,17 @@ impl View<'_> {
     }
 
     /// 在用的中继路此刻的身份。没有业务、走着直连时没有。
-    fn in_use(&self, id: NodeId, peer: &PeerState) -> Option<Key> {
+    pub(super) fn in_use(&self, id: NodeId, peer: &PeerState) -> Option<Watched> {
         let RouteKey::Relay { path, .. } = peer.route else { return None };
         // 对端就是首跳时，到它的会话自己的保活已经覆盖了整条路。
         if path.as_slice() == [id] || !peer.slot.is_active(&self.shared.clock) {
             return None;
         }
         let path = PathId::Relays(path);
-        if self.route_key(id, peer, path) == Some(peer.route) { self.identity(id, peer, path) } else { None }
+        if self.route_key(id, peer, path) != Some(peer.route) {
+            return None;
+        }
+        Some((self.identity(id, peer, path)?, self.unbroken(id, peer, path)))
     }
 
     fn watch(&self, id: NodeId, peer: &mut PeerState) -> Option<Key> {
@@ -115,7 +118,7 @@ impl View<'_> {
         if peer.health.watch(watched) {
             peer.pacer.hurry(Stream::InUse);
         }
-        watched
+        watched.map(|(key, _)| key)
     }
 
     /// 等得太久的探测算超时。在选路之前做：在用的路刚被判定不通，这一轮就要换。
@@ -132,10 +135,8 @@ impl View<'_> {
             peer.hint = Some(if overloaded { RouteHint::RelayOverloaded } else { RouteHint::PathProbeSilent });
         }
         let local = self.local_key(id, peer);
-        if peer.local.expire(local, now)
-            && let Some(local) = local
-        {
-            peer.ledger.unanswered(local, now);
+        if let Some(basis) = peer.local.expire(local, now).filter(|&basis| self.current(id, peer, basis)) {
+            peer.ledger.unanswered(basis.key, now);
         }
     }
 
@@ -170,7 +171,8 @@ impl View<'_> {
         if !wanted || !peer.health.is_idle() || !peer.pacer.ready(Stream::Local, PROBE_INTERVAL, now) {
             return;
         }
-        let Some(nonce) = peer.local.ask(local, now) else { return };
+        let basis = self.basis(id, peer, local.path);
+        let Some(nonce) = peer.local.ask(local, basis, now) else { return };
         peer.pacer.sent(Stream::Local, now);
         let size = peer.local.size();
         if !self.send_ping(id, key, &Hop::Local, nonce, size) {
@@ -204,7 +206,7 @@ mod tests {
         let start = Instant::now();
         let key = |link| {
             let path = PathId::Relays(RelayPath::new(&[NodeId::new(3).unwrap()]).unwrap());
-            Some(Key { path, link: LinkId::Remote(link), uplink: Uplink(0) })
+            Some((Key { path, link: LinkId::Remote(link), uplink: Uplink(0) }, Some(Generation::default())))
         };
         let mut monitor = Monitor::default();
         assert!(monitor.watch(key(1)) && !monitor.watch(key(1)));
@@ -225,5 +227,13 @@ mod tests {
         assert!(!monitor.in_doubt());
         assert!(!miss(&mut monitor, start) && !miss(&mut monitor, start) && miss(&mut monitor, start));
         assert!(!monitor.in_doubt(), "暂停之后重新开始数");
+
+        assert!(!miss(&mut monitor, start) && !miss(&mut monitor, start));
+        let [interrupted, refused] = [Some(Generation::next()), None].map(|since| key(2).map(|(key, _)| (key, since)));
+        for watched in [interrupted, refused] {
+            monitor.flight = Some(([3; 8], start));
+            assert!(!monitor.watch(watched), "中断过：不因此提前发下一个");
+            assert!(!monitor.in_doubt() && monitor.is_idle(), "之前发的说的是断开以前");
+        }
     }
 }

@@ -14,35 +14,31 @@ use crate::timing::EVIDENCE_TTL;
 
 impl View<'_> {
     /// 把账本里属于各条候选此刻身份的证据写到候选上。首跳保活和挂靠报告可以估价，不能确认完整的备选转发链。
-    /// 路中断过、又重新成为候选的，只认那之后测的。
+    /// 中断过的路只认那之后测的，此刻走不通的没有证据（[`View::basis`]）。
     pub(super) fn assess(&self, id: NodeId, peer: &PeerState, candidates: &mut [Candidate]) {
         let now = self.now;
         let link = peer.direct.link();
         let direct = candidates.iter().find(|c| matches!(c.path, PathId::Direct(_)));
         let limit = direct.map(Candidate::rtt_ms);
-        let direct = direct.and_then(|c| self.identity(id, peer, c.path));
+        let direct = direct.and_then(|c| self.basis(id, peer, c.path));
         for c in candidates {
             c.quality = PathQuality::default();
             if matches!(c.path, PathId::Direct(_)) {
                 c.quality.measured = self.direct_answer(peer).map(|at| Measured { at, no_slower: true });
                 continue;
             }
-            let Some(key) = self.identity(id, peer, c.path) else { continue };
-            if !c.settled || peer.ledger.blocked(key, now) || !self.alive(id, peer, c.path) {
+            let Some(basis) = self.basis(id, peer, c.path) else { continue };
+            if !c.settled || peer.ledger.blocked(basis.key, now) || peer.ledger.suspended(basis.key, now) {
                 continue;
             }
-            let Some(since) = peer.paths.present_since(c.path) else { continue };
-            let loss = direct.and_then(|direct| peer.ledger.loss(key, direct, now)).filter(|loss| loss.at >= since);
+            let loss = direct.and_then(|direct| peer.ledger.loss(basis, direct, now));
             c.quality.lossier = loss.is_some_and(|loss| loss.direct_is_reliable());
             c.quality.reliable =
                 loss.filter(Loss::relay_is_reliable).map(|loss| Reliable { direct_lost: loss.direct_lost, relay_lost: loss.relay_lost });
-            if peer.ledger.answered_since(key).is_none_or(|at| at < since) {
-                continue;
-            }
             c.quality.measured = peer
                 .ledger
-                .confirmed(key, now, f64::INFINITY, link)
-                .map(|at| Measured { at, no_slower: limit.is_some_and(|limit| peer.ledger.confirmed(key, now, limit, link).is_some()) });
+                .confirmed(basis, now, f64::INFINITY, link)
+                .map(|at| Measured { at, no_slower: limit.is_some_and(|limit| peer.ledger.confirmed(basis, now, limit, link).is_some()) });
         }
     }
 
@@ -62,8 +58,8 @@ impl View<'_> {
         if peer.direct.is_lan_active() {
             return true;
         }
-        let key = peer.direct.active().and_then(|(addr, _)| self.identity(id, peer, PathId::Direct(addr)));
-        match key.and_then(|key| peer.ledger.latest_loss(key, self.now)) {
+        let basis = peer.direct.active().and_then(|(addr, _)| self.basis(id, peer, PathId::Direct(addr)));
+        match basis.and_then(|basis| peer.ledger.latest_loss(basis, self.now)) {
             Some(loss) => loss.direct_is_clean(),
             None => !matches!(peer.selector.detour(), Detour::Lossy { .. }) && peer.direct.loss_measured() && !peer.direct.loss_suspected(),
         }
@@ -129,7 +125,7 @@ impl View<'_> {
     /// 换路状态里到点的、条件已经不在了的先退出来（见 [`Selector::review`](crate::routing::Selector::review)）。
     pub(super) fn review_detour(&self, id: NodeId, peer: &mut PeerState) {
         let pairing = self.mode == RoutingMode::DirectFirst && self.allow_direct && self.allow_relay && peer.quality_probes;
-        let direct = peer.direct.active().and_then(|(addr, _)| self.identity(id, peer, PathId::Direct(addr)));
+        let direct = peer.direct.active().and_then(|(addr, _)| self.basis(id, peer, PathId::Direct(addr)));
         let checked = direct.and_then(|direct| peer.ledger.latest_loss(direct, self.now)).map(|loss| loss.at);
         peer.selector.review(self.now, pairing, checked);
     }
@@ -162,12 +158,12 @@ impl View<'_> {
         let sides = match (current, proposal) {
             (Some(current), Proposal::Compare(target, _)) => {
                 let measured = peer.paths.candidates.iter().find(|c| c.path == target).and_then(|c| c.quality.measured_at());
-                self.identity(id, peer, current)
-                    .zip(self.identity(id, peer, target))
+                self.line(id, peer, current)
+                    .zip(self.line(id, peer, target))
                     .map(|(old, new)| [(old, self.measured_at(peer, current)), (new, measured)])
             }
             _ => None,
         };
-        peer.selector.apply(self.now, &peer.paths.candidates, proposal, window, sides)
+        peer.selector.apply(self.now, proposal, window, sides)
     }
 }

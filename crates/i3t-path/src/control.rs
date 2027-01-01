@@ -18,7 +18,7 @@
 //! 收包路径提交的帧均未经过认证，来源地址也可能被伪造，因此采用以下防护规则：
 //!
 //! - 验签前先扣除配额（[`crate::budget`]），配额按对端、候选地址、矩阵行来源分别隔离，单一来源洪泛不会耗尽其他来源配额；
-//! - relay 错误帧仅在回显匹配时生效（[`crate::attach`]），报告多级路径不可达时还需匹配本节点当前正在使用的路径；
+//! - relay 错误帧仅在回显匹配时生效（[`crate::attach`]），报告多级路径不可达时，说的下一段还必须是 netmap 里的 relay；
 //! - 一个直连地址被几个对端认领时，收包表归正在把它当直连用的那个（[`rebuild_direct`]）；
 //! - 对端回答直连探测时报的"看到的本节点地址"必须像是本节点的（[`observed_is_mine`]），
 //!   不然可能是有人在中间来回转发，把自己插进了"直连"里。
@@ -37,7 +37,7 @@ use bytes::Bytes;
 use i3t_crypto::NodeKey;
 use i3t_model::Netmap;
 use i3t_model::control::{RouteCause, RouteHint, Signal};
-use i3t_model::netmap::{Attachment, Reach, RoutingMode};
+use i3t_model::netmap::{Reach, RoutingMode};
 use i3t_proto::backbone::RelayState;
 use i3t_proto::datagram::MAX_RELAY_HOPS;
 use i3t_proto::probe::TestId;
@@ -66,6 +66,7 @@ use crate::timing::{EVAL_WINDOW, PEER_ACTIVE, TICK};
 use crate::vnet::{Guard, is_own_virtual_ip};
 
 mod active;
+mod attachment;
 mod backbone;
 mod direct;
 mod health;
@@ -209,8 +210,8 @@ pub(crate) struct Queues {
 
 struct PeerState {
     key: PublicKey,
-    /// 对端挂靠的 relay，按它到 relay 的延迟从低到高。
-    attached: Vec<Attachment>,
+    /// 对端挂靠的 relay，和哪些 relay 说它不在。
+    attachments: attachment::Attachments,
     /// 对端上报的候选端点。用来推断它和本节点是不是在同一个 NAT 后面。
     endpoints: Vec<SocketAddr>,
     /// 对端自己是不是网络里的 relay。
@@ -241,10 +242,6 @@ struct PeerState {
     stranger_budget: Budget,
     /// 下一次换路的直接起因。
     hint: Option<RouteHint>,
-    /// 哪些 relay 说过这个对端没挂在它上面，到什么时候为止不把它们当作最后一个 relay。
-    unattached: Vec<(NodeId, Instant)>,
-    /// `unattached` 变过几次。
-    refusals: u64,
     /// 两种模式共用的换路状态。
     selector: Selector,
     /// 现在这条路是为什么选的，以及是什么时候换上的。
@@ -285,7 +282,7 @@ impl PeerState {
         // 写着 `_` 的没有要等的事：netmap 里的内容、此刻走的路和它的原因、按需重算的候选、额度和节奏。
         let Self {
             key: _,
-            attached: _,
+            attachments,
             endpoints: _,
             is_relay: _,
             dial_out_only: _,
@@ -304,8 +301,6 @@ impl PeerState {
             replied: _,
             stranger_budget: _,
             hint: _,
-            unattached,
-            refusals: _,
             selector,
             reason: _,
             switched: _,
@@ -323,7 +318,7 @@ impl PeerState {
         waits.extend(local.waits(now));
         waits.extend(verifier.waits(now));
         waits.extend(selector.waits(now));
-        waits.extend(unattached.iter().map(|&(_, until)| Wait { what: "中继说对端没有挂靠", until, longest: UNATTACHED_HOLD }));
+        waits.extend(attachments.waits());
         waits.extend(pin.as_ref().map(|pin| Wait { what: "固定的路", until: pin.until, longest: crate::diag::MAX_PIN }));
         waits.extend(Wait::limit("错开的直连尝试", *eager_from, EAGER_SPREAD, now));
         waits.extend(Wait::limit("陪对端打洞", signalled.map(|at| at + PEER_ACTIVE), PEER_ACTIVE, now));
@@ -583,8 +578,7 @@ impl Control {
         waits
     }
 
-    pub(crate) fn new(shared: Arc<Shared>, key: Arc<NodeKey>, netmap: Arc<Netmap>, addr_servers: Vec<SocketAddr>) -> Self {
-        let now = Instant::now();
+    pub(crate) fn new(shared: Arc<Shared>, key: Arc<NodeKey>, netmap: Arc<Netmap>, addr_servers: Vec<SocketAddr>, now: Instant) -> Self {
         // 端口绑在未指定地址上的才是真的节点（测试里的节点绑在回环的具体地址上）：只有它们自动去找网关要端口映射。
         let local = shared.port.local_addr();
         let portmap =
@@ -837,7 +831,7 @@ impl Control {
                 table.peers.insert(info.id, Arc::clone(&slot));
                 PeerState {
                     key: info.key,
-                    attached: Vec::new(),
+                    attachments: attachment::Attachments::default(),
                     endpoints: Vec::new(),
                     is_relay: false,
                     dial_out_only: false,
@@ -856,8 +850,6 @@ impl Control {
                     replied: None,
                     stranger_budget: Budget::new(STRANGER_VERIFIES_PER_PEER, STRANGER_VERIFY_BURST_PER_PEER, now),
                     hint: None,
-                    unattached: Vec::new(),
-                    refusals: 0,
                     selector: Selector::default(),
                     reason: Reason::no_route_yet(),
                     switched: None,
@@ -887,7 +879,7 @@ impl Control {
                 peer.selector.reset(peer.policy_route.path(), peer.direct.active().is_some());
             }
             peer.quality_probes = info.quality_probes;
-            peer.attached.clone_from(&info.attached);
+            peer.attachments.list(&info.attached);
             peer.endpoints.clone_from(&info.endpoints);
             peer.is_relay = netmap.relay(info.id).is_some();
             peer.dial_out_only = info.dial_out_only;
@@ -924,7 +916,7 @@ impl Control {
         drop(table);
         let slots = self.relay_addresses();
         self.shared.table_mut().relays = slots;
-        self.matrix.retain(now, |relay| netmap.relay(relay).is_some());
+        self.matrix.retain(|relay| netmap.relay(relay).is_some());
         self.row_gates.retain(|relay, _| netmap.relay(*relay).is_some());
         if let Some(mapper) = &self.portmap {
             // relay 在同一个端口号上还监听 TCP，那个端口也要映射出去。
@@ -1025,25 +1017,21 @@ impl Control {
     /// 本节点的候选端点：网卡地址，relay 和地址查询服务器看到的地址，路由器上映射出来的地址。
     fn refresh_endpoints(&mut self, now: Instant) {
         if self.local_dirty || self.local_refreshed.is_none_or(|at| now.saturating_duration_since(at) >= LOCAL_ADDRESS_REFRESH) {
-            self.local_dirty = false;
-            let sampled = self.shared.port.local_candidates();
+            let sampled = self.shared.local_candidates();
             self.local_checked = off_vnet(&sampled, self.vnet_address());
             let local = outside_overlay(sampled, &self.netmap);
             if local != self.local_candidates {
-                // 本机接口地址变更通常意味着网络环境切换：网关可能变更，需重新申请端口映射。首次采集地址不视为变更。
-                if let (Some(mapper), true) = (&self.portmap, self.local_refreshed.is_some()) {
-                    mapper.network_changed();
-                }
                 self.local_candidates = local;
                 let own = self.own_addresses();
                 for entry in self.relays.values_mut() {
                     entry.link.set_own(&own);
                 }
             }
-            self.local_refreshed = Some(now);
             if self.uplink.local(self.local_candidates.iter().map(SocketAddr::ip)) {
                 self.uplink_changed(now);
             }
+            self.local_refreshed = Some(now);
+            self.local_dirty = false;
         }
         // 只有公网上的观察点才拿来判断"映射出来的端口是否随对端变化"。
         let observed: Vec<SocketAddr> = self
@@ -1088,6 +1076,9 @@ impl Control {
 
     /// 换网了。在用的路照常转发，但以前测到的都不再说明现在的网络：证据按新的编号另记，延迟和丢包从头测，在用的马上问一次。
     /// 还在等的那些探测记着它们是在以前的网络里发的，之后回答了还是超时了都不算（[`Sent`](crate::identity::Sent)）。
+    ///
+    /// 本节点的地址也是在以前的网络里得知的，同一刻全部重新问：网卡上的下一次推进就重新采，relay 和地址查询服务器看到的忘掉，
+    /// 路由器上的映射由端口映射的任务核对，网关换了就撤回。不管换网是从哪种迹象看出来的，都从这里过。
     fn uplink_changed(&mut self, now: Instant) {
         tracing::info!("本节点的上联网络变了，重新测量到各个对端的路径");
         let uplink = self.uplink.current();
@@ -1099,6 +1090,10 @@ impl Control {
             entry.link.uplink_changed(uplink, now);
         }
         self.addr_query.uplink_changed();
+        if let Some(mapper) = &self.portmap {
+            mapper.network_changed();
+        }
+        self.local_dirty = true;
         self.topology += 1;
     }
 }
@@ -1231,6 +1226,7 @@ mod tests {
     use crate::timing::PROBE_INTERVAL;
     use i3t_crypto::Signature;
     use i3t_model::control::Route;
+    use i3t_model::netmap::Attachment;
     use i3t_proto::backbone::Link;
     use i3t_proto::datagram::RelayPath;
     use i3t_proto::probe::{TestPing, TestPong};
@@ -1423,8 +1419,13 @@ mod tests {
             });
             let port = Arc::new(i3t_underlay::UdpPort::bind(addr("127.0.0.1:0")).unwrap());
             let (shared, queues) = Shared::for_tests(node(ME), port, 16);
-            let control =
-                Control::new(shared, Arc::new(NodeKey::generate().unwrap()), Arc::new(serde_json::from_value(netmap).unwrap()), Vec::new());
+            let control = Control::new(
+                shared,
+                Arc::new(NodeKey::generate().unwrap()),
+                Arc::new(serde_json::from_value(netmap).unwrap()),
+                Vec::new(),
+                Instant::now(),
+            );
             Self { control, keys, _queues: queues }
         }
 
@@ -1646,20 +1647,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_complaint_about_a_path_this_node_is_not_using_is_ignored_and_repeats_do_not_pile_up() {
+    async fn a_complaint_about_a_path_nobody_uses_counts_and_repeats_do_not_pile_up() {
         let mut harness = Harness::new(&[(2, &[])]);
         let now = Instant::now();
+        let mut map = (*harness.control.netmap).clone();
+        map.relays.extend([8, 9].map(|id| i3t_model::netmap::Relay {
+            id: node(id),
+            key: NodeKey::generate().unwrap().public(),
+            name: format!("relay{id}"),
+            udp: vec![],
+            tcp: vec![],
+        }));
+        harness.control.apply_netmap(Arc::new(map), now);
+        for (origin, to) in [(8, 9), (9, 8)] {
+            let quality = Some(i3t_proto::backbone::LinkQuality { rtt_ms: 20, jitter_ms: 1, loss_half_percent: 0 });
+            let links = vec![Link { relay: node(to), quality }];
+            let row = i3t_proto::backbone::Row { origin: node(origin), seq: 1, state: RelayState::Serving, load_percent: 0, links };
+            harness.control.matrix.insert(row, bytes::Bytes::new(), now);
+        }
+        let hint = |harness: &Harness| harness.control.peers[&node(2)].hint;
+        let unbroken = |harness: &Harness| harness.control.matrix.unbroken(&[9, 8].map(node), now).unwrap();
+
+        // 引出报告的可能是备选路径上的探测：这一段不能用了，但不能说业务的路断了。
+        let before = unbroken(&harness);
         harness.control.on_complaint(node(9), Complaint::RouteUnavailable(node(8)), now);
-        assert!(harness.control.broken.is_empty(), "本节点没有在走 9 → 8");
+        assert_eq!((harness.control.broken.len(), hint(&harness)), (1, None));
+        assert!(unbroken(&harness) > before, "恢复之后要重新测，哪怕它的行里一直写着通");
 
         let path = RelayPath::new(&[node(9), node(8)]).unwrap();
         harness.control.peers.get_mut(&node(2)).unwrap().route = RouteKey::Relay { path, via: Via::Udp(9) };
+        let topology = harness.control.topology;
         for next in 1..=1000u32 {
-            harness.control.on_complaint(node(9), Complaint::RouteUnavailable(node(next)), now);
+            harness.control.on_complaint(node(9), Complaint::RouteUnavailable(node(next)), now + MS * next);
         }
-        harness.control.on_complaint(node(9), Complaint::RouteUnavailable(node(8)), now);
         let broken: Vec<(NodeId, NodeId)> = harness.control.broken.iter().map(|&(from, to, _)| (from, to)).collect();
-        assert_eq!(broken, [(node(9), node(8)), (node(9), node(9))], "只记正在走的那一段，和 9 自己不肯转发多级路径");
+        assert_eq!(broken, [(node(9), node(8)), (node(9), node(9))], "只记两个 relay 之间的，和 9 自己不肯转发多级路径");
+        assert_eq!(harness.control.topology, topology + 1, "同一段的重复报告只延长，不重新枚举路径");
+        assert_eq!(hint(&harness), Some(RouteHint::RelayPathBroken), "9 不肯转发，在走的这条也断了");
     }
 
     #[test]
@@ -1682,6 +1706,49 @@ mod tests {
         // 两边都只有私有地址说明不了什么：不相干的两个网络可以用同一个私有网段。
         assert!(!shares_public_address(&["192.168.1.5".parse().unwrap()], &[addr("192.168.1.5:20330")]));
         assert!(!shares_public_address(&[], &[addr("203.0.113.7:41000")]));
+    }
+
+    /// 换网是从地址查询的应答里看出来的：以前看到的地址当场不再公布，本机网卡上的也马上重新采，不等例行采样。
+    #[tokio::test]
+    async fn every_kind_of_own_address_is_learned_again_after_a_network_change() {
+        let server = addr("192.0.2.1:3478");
+        let mut harness = Harness::new(&[(2, &[])]);
+        let control = &mut harness.control;
+        control.addr_query = AddrQuery::new([server]);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&asked);
+        control.shared.port.divert(Arc::new(move |to, data: &[u8]| {
+            if let Ok(i3t_proto::Datagram::AddrQuery(query)) = i3t_proto::Datagram::parse(data) {
+                sink.lock().unwrap().push((to, query.nonce));
+            }
+            true
+        }));
+        let wear = |control: &Control, own: &str| *control.shared.interfaces.lock().unwrap() = Some(vec![addr(own)]);
+        let answer = |control: &mut Control, observed: &str, now: Instant| {
+            let (from, nonce) = asked.lock().unwrap().pop().expect("应该问过地址查询服务器");
+            let reply = addr::Reply { nonce, observed: addr(observed) };
+            control.handle(Ctrl::Frame { from, frame: Inbound::AddrReply(reply) }, now);
+        };
+        let start = Instant::now();
+        wear(control, "192.168.1.2:20330");
+        control.local_dirty = true;
+        control.poll(start);
+        answer(control, "198.51.100.1:4000", start + 20 * MS);
+        control.poll(start + TICK);
+        assert_eq!(control.endpoints, ["192.168.1.2:20330", "198.51.100.1:4000"].map(addr));
+
+        // 网卡上的地址也换了，例行采样还没有轮到，应答先说明了换网。
+        let later = start + Duration::from_secs(25);
+        control.poll(later);
+        wear(control, "192.168.7.2:20330");
+        let before = control.uplink.current();
+        answer(control, "203.0.113.1:4000", later + 20 * MS);
+        assert_ne!(control.uplink.current(), before);
+        control.poll(later + TICK);
+        assert_eq!(control.endpoints, ["192.168.7.2:20330"].map(addr), "以前的地址一个都不留");
+        answer(control, "203.0.113.1:4000", later + TICK + 20 * MS);
+        control.poll(later + TICK * 2);
+        assert_eq!(control.endpoints, ["192.168.7.2:20330", "203.0.113.1:4000"].map(addr));
     }
 
     #[test]
@@ -1883,6 +1950,8 @@ mod tests {
         /// 发送队列满了，一个包都交不出去。
         full: std::sync::atomic::AtomicBool,
         refused: std::sync::atomic::AtomicUsize,
+        /// 它说自己现在怎么样。没有说就当作正常。
+        state: std::sync::Mutex<Option<RelayState>>,
     }
 
     impl crate::LocalRelay for OwnRelay {
@@ -1924,7 +1993,8 @@ mod tests {
         fn leg_closed(&self, _conn: u64) {}
 
         fn status(&self) -> Option<crate::RelayStatus> {
-            None
+            let state = (*self.state.lock().unwrap())?;
+            Some(crate::RelayStatus { state, load_percent: 0, sessions_opened: 0 })
         }
 
         fn publish_row(&self, _links: &[Link]) {}
@@ -2043,14 +2113,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_multi_relay_path_that_answers_again_is_no_longer_blamed_for_the_next_switch() {
-        let mut harness = Harness::new(&[(2, &[])]);
+    async fn a_path_that_answers_again_is_no_longer_blamed_for_the_next_switch() {
+        let (mut harness, relay) = own_relay_harness();
         let now = Instant::now();
-        let nonce = [7; 8];
-        // 经多个 relay 的路径上连着几个探测没有回音，可是没有别的路可换：起因记下了，路没换。
-        let peer = harness.control.peers.get_mut(&node(2)).unwrap();
-        peer.hint = Some(RouteHint::PathProbeSilent);
-        peer.health = health::Monitor::awaiting(nonce, now);
+        harness.control.update_routes(now, true);
+        let nonce = probes_sent(&relay)[0].nonce;
+        // 在用的路上连着几个探测没有回音，可是没有别的路可换：起因记下了，路没换。
+        harness.control.peers.get_mut(&node(2)).unwrap().hint = Some(RouteHint::PathProbeSilent);
 
         let mut small = harness.pong(2, nonce, addr("0.0.0.0:0"));
         harness.control.on_path_pong(node(2), &small, now + 10 * MS);

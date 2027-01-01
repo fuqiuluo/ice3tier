@@ -282,9 +282,9 @@ async fn a_readded_relay_has_to_win_three_windows_on_the_new_session() {
         let mut peer = ctrl.peers.remove(&id).unwrap();
         let entries = ctrl.entries(now);
         let view = ctrl.view(&entries, now);
-        let key = view.identity(id, &peer, via_remote.path().unwrap()).unwrap();
+        let basis = view.basis(id, &peer, via_remote.path().unwrap()).unwrap();
         for size in [probe::Size::Large, probe::Size::Small] {
-            peer.ledger.answered(key, size, crate::estimate::ReturnPath::Relayed, sent, now);
+            peer.ledger.answered(basis, size, crate::estimate::ReturnPath::Relayed, sent, now);
         }
         view.decide(id, &mut peer, true);
         assert_eq!(peer.selector.current(), if window < 5 { via_local.path() } else { via_remote.path() }, "第 {window} 窗");
@@ -308,9 +308,9 @@ async fn evidence_from_before_a_path_stopped_being_a_candidate_does_not_count_wh
     let ctrl = &mut harness.control;
     let mut now = start + 100 * MS;
     ctrl.update_routes(now, true);
-    let identity = |ctrl: &Control, path| ctrl.view(&[], now).identity(id, &ctrl.peers[&id], path);
-    let tested = identity(ctrl, path).unwrap();
-    let compared = identity(ctrl, PathId::Direct(direct.addr())).unwrap();
+    let basis = |ctrl: &Control, path| ctrl.view(&[], now).basis(id, &ctrl.peers[&id], path).unwrap();
+    let tested = basis(ctrl, path);
+    let compared = basis(ctrl, PathId::Direct(direct.addr()));
     let ledger = &mut ctrl.peers.get_mut(&id).unwrap().ledger;
     for size in [probe::Size::Large, probe::Size::Small] {
         ledger.answered(tested, size, crate::estimate::ReturnPath::Relayed, now - 20 * MS, now);
@@ -331,7 +331,7 @@ async fn evidence_from_before_a_path_stopped_being_a_candidate_does_not_count_wh
     assert_eq!(quality(ctrl), None, "对端没挂在它上面，不是候选");
     ctrl.apply_netmap(attached, start);
     assert_eq!(quality(ctrl), Some(PathQuality::default()));
-    assert_eq!(ctrl.view(&[], start).identity(id, &ctrl.peers[&id], path), Some(tested), "首跳的会话没有变");
+    assert_eq!(ctrl.view(&[], start).identity(id, &ctrl.peers[&id], path), Some(tested.key), "首跳的会话没有变");
 }
 
 /// 旧会话在探测超时前后被替换，均不能让同地址的新会话背上 30 秒的退避。
@@ -354,11 +354,11 @@ async fn replacing_a_remote_session_drops_pending_probes_and_their_backoff() {
         let pings = answer_first_hop(&mut harness, &remote, sent).await;
         let [ping] = pings.as_slice() else { panic!("应在旧会话上复核备选中继") };
         let tested = harness.control.peers[&id].verifier.ordinary().unwrap();
-        assert_eq!(Some(tested.path), old.path());
+        assert_eq!(Some(tested.key.path), old.path());
 
         let change = if expired { sent + crate::timing::PROBE_TIMEOUT_MAX } else { sent + 150 * MS };
         harness.control.update_routes(change, false);
-        assert_eq!(harness.control.peers[&id].ledger.blocked(tested, change), expired);
+        assert_eq!(harness.control.peers[&id].ledger.blocked(tested.key, change), expired);
         let restored = Arc::clone(&harness.control.netmap);
         let mut removed = (*restored).clone();
         removed.relays.clear();
@@ -379,7 +379,9 @@ async fn replacing_a_remote_session_drops_pending_probes_and_their_backoff() {
             harness.control.update_routes(now, now == window || now == window + EVAL_WINDOW);
             let peer = &harness.control.peers[&id];
             assert!(!harness.control.view(&[], now).blocked(id, peer, new.path().unwrap()));
-            if peer.verifier.ordinary().is_some_and(|key| Some(key.path) == new.path()) && peer.pacer.last(Stream::Standby) == Some(now) {
+            if peer.verifier.ordinary().is_some_and(|basis| Some(basis.key.path) == new.path())
+                && peer.pacer.last(Stream::Standby) == Some(now)
+            {
                 break;
             }
             for ping in probes_sent(&local) {
