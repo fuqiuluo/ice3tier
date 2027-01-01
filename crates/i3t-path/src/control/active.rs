@@ -496,7 +496,7 @@ impl Control {
                 },
             ));
         } else if let Some(&last) = list.last().filter(|last| **last != id) {
-            let reported = peer.attached.iter().find(|attachment| attachment.relay == last);
+            let reported = peer.attachments.listed().iter().find(|attachment| attachment.relay == last);
             hops.push(match reported {
                 Some(attachment) => HopReport {
                     from: last,

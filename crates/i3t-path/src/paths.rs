@@ -109,9 +109,11 @@ impl Paths {
             lan: Mutex::new(None),
             open_tests: RwLock::default(),
             vnet_installed: AtomicBool::new(false),
+            #[cfg(test)]
+            interfaces: Mutex::new(None),
         });
         let public = key.public();
-        let control = Control::new(Arc::clone(&shared), key, current, addr_servers);
+        let control = Control::new(Arc::clone(&shared), key, current, addr_servers, Instant::now());
         let queues = Queues { ctrl: ctrl_rx, from_relays: from_relays_rx, from_peers: from_peers_rx };
         let control = tokio::spawn(control.run(queues, netmap));
         let paths = Self { shared, control, public, next_pin: AtomicU64::new(1) };

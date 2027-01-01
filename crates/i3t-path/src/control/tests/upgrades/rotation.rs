@@ -66,7 +66,7 @@ async fn overload_tries_every_eligible_path_before_retrying_failed_ones() {
             let ping = forwarded(&relays[&path.first()].0).await;
             answer(&mut harness, &ping, now + 30 * MS);
         }
-        if let Some(PathId::Relays(path)) = standby.map(|key| key.path) {
+        if let Some(PathId::Relays(path)) = standby.map(|basis| basis.key.path) {
             tried.push(path.first());
             let ping = forwarded(&relays[&path.first()].0).await;
             if path.first() == node(7) {

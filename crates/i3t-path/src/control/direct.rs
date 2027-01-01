@@ -9,11 +9,12 @@ use i3t_proto::probe::{RoundFrame, RoundStep};
 use i3t_proto::{NodeId, PublicKey, probe};
 use i3t_underlay::lan::Sighting;
 
-use super::ledger::Check;
+use super::local::Heard;
+use super::turn::Parts;
 use super::verify::signed;
 use super::{Control, PATH_PING_MIN_GAP, direct_policy, observed_is_mine};
 use crate::direct::{Action, Change};
-use crate::estimate::{Answer, ReturnPath};
+use crate::estimate::ReturnPath;
 use crate::vnet::is_own_virtual_ip;
 
 impl Control {
@@ -203,13 +204,14 @@ impl Control {
     /// 对端按自己的策略选择回程。带正确随机数的签名回答就能确认在用的路仍在转发；只有经已验证地址或中继返回的样本
     /// 才能计入比价。`via` 是 `None`：从没有验证过的地址直接回来的。
     fn receive_path_pong(&mut self, from: NodeId, pong: &probe::Pong, via: Option<ReturnPath>, now: Instant) {
-        let Some(peer) = self.peers.get_mut(&from) else { return };
+        let Parts { view, peers, .. } = self.parts(&[], now);
+        let Some(peer) = peers.get_mut(&from) else { return };
         let in_use = peer.health.expected_size(&pong.nonce);
         let local = peer.local.expected_size(&pong.nonce);
         let standby = peer.verifier.expected_size(&pong.nonce, now);
         if Some(pong.size) != in_use.or(via.and(local.or(standby)))
             || pong.src != from
-            || pong.dst != self.shared.me
+            || pong.dst != view.shared.me
             || pong.observed != SocketAddr::from(([0, 0, 0, 0], 0))
         {
             return;
@@ -219,27 +221,29 @@ impl Control {
             tracing::debug!(peer = %from, "路径探测应答签名校验失败，已丢弃");
             return;
         }
-        if in_use.is_some() {
+        if in_use.is_some()
+            && let Some(watched) = peer.health.watched().filter(|watched| view.in_use(from, peer) == Some(*watched))
+        {
             peer.health.confirmed();
-            if let Some(key) = peer.health.watched() {
-                peer.ledger.resume(key);
-            }
+            peer.ledger.resume(watched.0);
             // 路径已恢复可达：清除此前因探测持续无响应且无备选路径时遗留的起因，避免后续常规切换误报为探测超时。
             if peer.hint == Some(RouteHint::PathProbeSilent) {
                 peer.hint = None;
             }
         }
-        if let (Some(_), Some(key)) = (local, peer.local.key()) {
-            match via.map(|via| (via, peer.local.on_reply(&pong.nonce, via, now))) {
-                Some((via, Answer::Timely { size, sent })) => peer.ledger.answered(key, size, via, sent, now),
-                Some((_, Answer::Late)) => peer.ledger.unanswered(key, now),
-                Some((_, Answer::Unexpected)) => {}
-                None => peer.local.forwarded(&pong.nonce),
+        let heard = match via {
+            Some(via) if local.is_some() => peer.local.on_reply(&pong.nonce, via, now).map(|(basis, heard)| (basis, via, heard)),
+            Some(via) => peer.verifier.answered(&pong.nonce, now).map(|(basis, size, sent)| (basis, via, Heard::Timely { size, sent })),
+            None => {
+                peer.local.forwarded(&pong.nonce);
+                None
             }
-        } else if let Some(via) = via
-            && let Some((key, size, sent)) = peer.verifier.answered(&pong.nonce, now)
-        {
-            peer.ledger.answered(key, size, via, sent, now);
+        };
+        match heard {
+            Some((basis, ..)) if !view.current(from, peer, basis) => {}
+            Some((basis, via, Heard::Timely { size, sent })) => peer.ledger.answered(basis, size, via, sent, now),
+            Some((basis, _, Heard::Late)) => peer.ledger.unanswered(basis.key, now),
+            None => {}
         }
     }
 
@@ -275,13 +279,8 @@ impl Control {
             if request {
                 peer.receiver.on_request(&frame.step)
             } else {
-                if let Some(round) = peer.verifier.round_mut()
-                    && let Some((outcome, loss)) = round.on_reply(&frame.step, now)
-                {
-                    if let Some(loss) = loss {
-                        peer.ledger.report_loss(round.relay, loss);
-                    }
-                    peer.verifier.finish(Check::Paired, &mut peer.ledger, outcome, false, now);
+                if let Some(round) = peer.verifier.round_mut() {
+                    round.on_reply(&frame.step, now);
                 }
                 None
             }

@@ -7,6 +7,7 @@
 //! Sampling  ── 60 对样本 ──▶      收到第一个样本才换掉上一轮
 //! Querying  ── Query{令牌} ─▶
 //!           ◀─ Report{掩码} ──
+//! Done      有了结局，等控制任务核对这条路中途有没有断过，再决定结果算不算
 //! ```
 //!
 //! 丢了多少只看接收方报的掩码。接收方没有答应过、额度不够没验签、重启过不认识令牌的，都不会报成丢失。
@@ -17,13 +18,13 @@ use i3t_proto::probe::{ROUND_SAMPLES, RoundStep};
 
 use super::ledger::{Loss, Outcome};
 use crate::budget::Budget;
-use crate::identity::Key;
+use crate::identity::Basis;
 #[cfg(test)]
 use crate::timing::Wait;
 use crate::timing::{MIN_DWELL, PROBE_TIMEOUT_MAX};
 
 /// 一轮最多多久。排不到发包额度时可能拖得很长，早期和晚期的样本就不能放在一起比了。
-const LIMIT: Duration = Duration::from_secs(90);
+pub(super) const LIMIT: Duration = Duration::from_secs(90);
 /// 每对样本间隔多久。一轮覆盖 30 秒，短促的突发丢包只影响其中一两组。
 const SAMPLE_GAP: Duration = Duration::from_millis(500);
 const OPEN_TRIES: u8 = 3;
@@ -38,14 +39,15 @@ enum Stage {
     Opening { tries: u8 },
     Sampling { token: u64, seq: u8 },
     Querying { token: u64, tries: u8 },
+    Done(Outcome, Option<Loss>),
 }
 
 /// 发起方的一轮。
 #[derive(Debug)]
 pub(super) struct Round {
-    /// 测哪条中继，和哪一次验证的直连比。
-    pub(super) relay: Key,
-    pub(super) direct: Key,
+    /// 测哪条中继，和哪一次验证的直连比。都是这一轮开始时的身份，结果只有在两个都没变时才算。
+    pub(super) relay: Basis,
+    pub(super) direct: Basis,
     id: u64,
     stage: Stage,
     next: Instant,
@@ -57,24 +59,28 @@ pub(super) enum Next {
     Wait,
     /// 该在两条路上各发一份这一步。
     Send,
-    End(Outcome),
+    /// 有了结局，测成了的还有结果。
+    End(Outcome, Option<Loss>),
 }
 
 impl Round {
-    pub(super) fn new(relay: Key, direct: Key, now: Instant) -> Self {
+    pub(super) fn new(relay: Basis, direct: Basis, now: Instant) -> Self {
         let id = u64::from_be_bytes(i3t_underlay::random_bytes());
         Self { relay, direct, id, stage: Stage::Opening { tries: 0 }, next: now, deadline: now + LIMIT }
     }
 
     pub(super) fn poll(&self, now: Instant) -> Next {
+        if let Stage::Done(outcome, loss) = self.stage {
+            return Next::End(outcome, loss);
+        }
         if now >= self.deadline {
-            return Next::End(Outcome::Later(MIN_DWELL));
+            return Next::End(Outcome::Later(MIN_DWELL), None);
         }
         if now < self.next {
             return Next::Wait;
         }
         match self.stage {
-            Stage::Opening { tries: OPEN_TRIES } | Stage::Querying { tries: QUERY_TRIES, .. } => Next::End(Outcome::NoAnswer),
+            Stage::Opening { tries: OPEN_TRIES } | Stage::Querying { tries: QUERY_TRIES, .. } => Next::End(Outcome::NoAnswer, None),
             _ => Next::Send,
         }
     }
@@ -85,18 +91,21 @@ impl Round {
         let step = match stage {
             Stage::Opening { .. } | Stage::Querying { .. } => PROBE_TIMEOUT_MAX,
             Stage::Sampling { .. } => SAMPLE_GAP,
+            // 收到报告的同一轮就会结束，不该还留着。
+            Stage::Done(..) => Duration::ZERO,
         };
         let whole = Wait { what: "一轮成对复测", until: *deadline, longest: LIMIT };
         Wait::limit("成对复测的下一步", Some(*next), step, now).into_iter().chain([whole]).collect()
     }
 
     /// 这一步在一条路上发的内容。
-    pub(super) const fn step(&self, relayed: bool) -> RoundStep {
-        match self.stage {
+    pub(super) const fn step(&self, relayed: bool) -> Option<RoundStep> {
+        Some(match self.stage {
             Stage::Opening { .. } => RoundStep::Open { round: self.id },
             Stage::Sampling { token, seq } => RoundStep::Sample { token, seq, relayed },
             Stage::Querying { token, .. } => RoundStep::Query { token },
-        }
+            Stage::Done(..) => return None,
+        })
     }
 
     /// 两条路上都交出去了。
@@ -113,6 +122,7 @@ impl Round {
                     self.stage = Stage::Querying { token: *token, tries: 0 };
                 }
             }
+            Stage::Done(..) => {}
         }
     }
 
@@ -132,30 +142,29 @@ impl Round {
         }
     }
 
-    /// 一个验过签名、[`expects`](Self::expects) 的应答。返回这一轮的结局，测成了的还有结果。
-    pub(super) fn on_reply(&mut self, step: &RoundStep, now: Instant) -> Option<(Outcome, Option<Loss>)> {
-        match *step {
+    /// 一个验过签名、[`expects`](Self::expects) 的应答。有了结局也只是记在这里：结果算不算，由 [`poll`](Self::poll) 的一方核对过身份再定。
+    pub(super) fn on_reply(&mut self, step: &RoundStep, now: Instant) {
+        self.stage = match *step {
             RoundStep::Accept { token, .. } => {
-                self.stage = Stage::Sampling { token, seq: 0 };
                 self.next = now;
-                None
+                Stage::Sampling { token, seq: 0 }
             }
             RoundStep::Refuse { wait_secs, .. } => {
-                Some((Outcome::Later(Duration::from_secs(u64::from(wait_secs)).clamp(SHORT_WAIT, MIN_DWELL)), None))
+                Stage::Done(Outcome::Later(Duration::from_secs(u64::from(wait_secs)).clamp(SHORT_WAIT, MIN_DWELL)), None)
             }
-            RoundStep::Unknown { .. } => Some((Outcome::Later(SHORT_WAIT), None)),
+            RoundStep::Unknown { .. } => Stage::Done(Outcome::Later(SHORT_WAIT), None),
             RoundStep::Report { direct, relayed, .. } => {
                 let loss = compare(self.direct, direct, relayed, now);
                 let outcome = if loss.relay_lost > 1 && !loss.relay_is_reliable() { Outcome::NotBetter } else { Outcome::Passed };
-                Some((outcome, Some(loss)))
+                Stage::Done(outcome, Some(loss))
             }
-            RoundStep::Open { .. } | RoundStep::Sample { .. } | RoundStep::Query { .. } => None,
-        }
+            RoundStep::Open { .. } | RoundStep::Sample { .. } | RoundStep::Query { .. } => return,
+        };
     }
 }
 
 /// 位为 1 表示对端确实收到，按十个样本一组看失败是否跨越多个时段。
-fn compare(direct: Key, direct_seen: u64, relay_seen: u64, at: Instant) -> Loss {
+fn compare(direct: Basis, direct_seen: u64, relay_seen: u64, at: Instant) -> Loss {
     let missing = MASK & !direct_seen;
     let affected = (0..u32::from(ROUND_SAMPLES) / 10).filter(|group| missing & (0x3ff << (10 * group)) != 0).count();
     Loss { at, direct, direct_lost: missing.count_ones(), relay_lost: (MASK & !relay_seen).count_ones(), affected }
@@ -259,15 +268,15 @@ mod tests {
     use i3t_proto::datagram::RelayPath;
 
     use super::*;
-    use crate::identity::{LinkId, Uplink};
+    use crate::identity::{Generation, Key, LinkId, Uplink};
     use crate::routing::PathId;
 
     const MS: Duration = Duration::from_millis(1);
 
-    fn keys() -> (Key, Key) {
-        let path = PathId::Relays(RelayPath::new(&[NodeId::new(3).unwrap()]).unwrap());
-        let relay = Key { path, link: LinkId::Remote(7), uplink: Uplink(0) };
-        (relay, Key { path: PathId::Direct("203.0.113.7:4000".parse().unwrap()), link: LinkId::Direct(1), uplink: Uplink(0) })
+    fn sides() -> (Basis, Basis) {
+        let basis = |path, link| Basis { key: Key { path, link, uplink: Uplink(0) }, generation: Generation::default() };
+        let relay = PathId::Relays(RelayPath::new(&[NodeId::new(3).unwrap()]).unwrap());
+        (basis(relay, LinkId::Remote(7)), basis(PathId::Direct("203.0.113.7:4000".parse().unwrap()), LinkId::Direct(1)))
     }
 
     /// 两台机器之间的一轮：按各自的状态机推进，`lost` 决定哪一帧到不了（步骤、是不是经中继、是不是应答）。
@@ -280,7 +289,7 @@ mod tests {
     impl Pair {
         fn new() -> Self {
             let now = Instant::now();
-            let (relay, direct) = keys();
+            let (relay, direct) = sides();
             Self { round: Round::new(relay, direct, now), receiver: Receiver::new(now), now }
         }
 
@@ -288,14 +297,12 @@ mod tests {
             loop {
                 match self.round.poll(self.now) {
                     Next::Wait => {}
-                    Next::End(outcome) => return (outcome, None),
+                    Next::End(outcome, loss) => return (outcome, loss),
                     Next::Send => {
-                        let steps = [false, true].map(|relayed| (self.round.step(relayed), relayed));
+                        let steps = [false, true].map(|relayed| (self.round.step(relayed).unwrap(), relayed));
                         self.round.sent(self.now);
                         for (step, relayed) in steps.into_iter().filter(|(step, relayed)| !lost(step, *relayed)) {
-                            if let Some(end) = self.deliver(&step, relayed, &lost) {
-                                return end;
-                            }
+                            self.deliver(&step, relayed, &lost);
                         }
                     }
                 }
@@ -303,15 +310,14 @@ mod tests {
             }
         }
 
-        fn deliver(&mut self, step: &RoundStep, relayed: bool, lost: impl Fn(&RoundStep, bool) -> bool) -> Option<(Outcome, Option<Loss>)> {
+        fn deliver(&mut self, step: &RoundStep, relayed: bool, lost: impl Fn(&RoundStep, bool) -> bool) {
             if !self.receiver.expects(step, relayed) {
-                return None;
+                return;
             }
-            let reply = if self.receiver.take(self.now) { self.receiver.on_request(step) } else { self.receiver.skipped(step, false) }?;
-            if lost(&reply, false) || !self.round.expects(&reply) {
-                return None;
+            let reply = if self.receiver.take(self.now) { self.receiver.on_request(step) } else { self.receiver.skipped(step, false) };
+            if let Some(reply) = reply.filter(|reply| !lost(reply, false) && self.round.expects(reply)) {
+                self.round.on_reply(&reply, self.now);
             }
-            self.round.on_reply(&reply, self.now)
         }
     }
 
@@ -334,7 +340,7 @@ mod tests {
         let (outcome, loss) = Pair::new().run(dropped);
         let loss = loss.unwrap();
         assert_eq!((outcome, loss.direct_lost, loss.relay_lost, loss.affected), (Outcome::Passed, 6, 1, 6));
-        assert!(loss.relay_is_reliable() && loss.direct == keys().1);
+        assert!(loss.relay_is_reliable() && loss.direct == sides().1);
 
         let both = |step: &RoundStep, _| matches!(step, RoundStep::Sample { seq, .. } if seq % 10 == 3);
         assert_eq!(Pair::new().run(both).0, Outcome::NotBetter, "两边一样差");
@@ -351,7 +357,7 @@ mod tests {
         let mut pair = Pair::new();
         while !matches!(pair.round.stage, Stage::Sampling { seq: 30, .. }) {
             assert_eq!(pair.round.poll(pair.now), Next::Send);
-            let step = pair.round.step(false);
+            let step = pair.round.step(false).unwrap();
             pair.round.sent(pair.now);
             pair.deliver(&step, false, |_, _| false);
             pair.now += PROBE_TIMEOUT_MAX;
@@ -387,20 +393,22 @@ mod tests {
         let mut pair = Pair::new();
         let skipping = std::cell::Cell::new(false);
         let result = loop {
-            let Next::Send = pair.round.poll(pair.now) else {
-                pair.now += 50 * MS;
-                continue;
-            };
-            let step = pair.round.step(true);
+            match pair.round.poll(pair.now) {
+                Next::Send => {}
+                Next::Wait => {
+                    pair.now += 50 * MS;
+                    continue;
+                }
+                Next::End(outcome, loss) => break (outcome, loss),
+            }
+            let step = pair.round.step(true).unwrap();
             pair.round.sent(pair.now);
             if matches!(step, RoundStep::Sample { seq: 20, .. }) {
                 // 同一时刻有人用伪造的包把额度耗光了。
                 while pair.receiver.take(pair.now) {}
                 skipping.set(true);
             }
-            if let Some(end) = pair.deliver(&step, true, |_, _| false) {
-                break end;
-            }
+            pair.deliver(&step, true, |_, _| false);
         };
         assert!(skipping.get());
         assert_eq!(result, (Outcome::Later(SHORT_WAIT), None));
@@ -429,6 +437,6 @@ mod tests {
     fn a_round_that_cannot_get_its_packets_out_in_time_is_dropped() {
         let pair = Pair::new();
         assert_eq!(pair.round.poll(pair.now + LIMIT - MS), Next::Send);
-        assert_eq!(pair.round.poll(pair.now + LIMIT), Next::End(Outcome::Later(MIN_DWELL)));
+        assert_eq!(pair.round.poll(pair.now + LIMIT), Next::End(Outcome::Later(MIN_DWELL), None));
     }
 }

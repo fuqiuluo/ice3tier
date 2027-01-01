@@ -104,7 +104,8 @@ impl Control {
                 // 经一个 relay 的延迟是两段之和：本节点到 relay 是自己测的，relay 到对端是对端上报的。
                 [relay] => {
                     let near = self.relays.get(&relay).and_then(|entry| entry.link.rtt()).map(|rtt| rtt.millis());
-                    let far = peer.attached.iter().find(|attachment| attachment.relay == relay).map(|attachment| attachment.rtt_ms);
+                    let far =
+                        peer.attachments.listed().iter().find(|attachment| attachment.relay == relay).map(|attachment| attachment.rtt_ms);
                     match (near, far) {
                         // relay 就是对端自己：只有一段。
                         (near, None) if relay == id => near,

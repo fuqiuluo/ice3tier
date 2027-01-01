@@ -7,6 +7,9 @@
 //! 矩阵行由各 relay 自行上报，签名仅证明发布者身份而不保证数值真实。因此骨干链路须经两端矩阵行共同确认可达方视为有效，
 //! 链路质量取两侧测量值中的较差者：恶意 relay 虽可虚报极优质量，但无法篡改对端矩阵行，
 //! 因而无法通过虚报低代价诱导多级流量；在其下线后即使有人重放其最后一行，其他 relay 的矩阵行亦已标记其不可达。
+//!
+//! 这里也记着骨干的每一段从哪一代起没有断过（[`Matrix::unbroken`]）。断开、过期、relay 说自己下线、说它到不了下一段，
+//! 都在得知的那一刻记下来；等到重新算候选时再去比较，中间断过又恢复的就看不出来了。
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -15,6 +18,7 @@ use bytes::Bytes;
 use i3t_proto::NodeId;
 use i3t_proto::backbone::{LinkQuality, RelayState, Row};
 
+use crate::identity::Generation;
 use crate::timing::ESTIMATE_TTL;
 
 #[derive(Debug)]
@@ -23,15 +27,26 @@ struct Stored {
     /// 原样的帧（带着主人的签名）。本节点是 relay 时要把它传给自己的会话。
     frame: Bytes,
     received: Instant,
+    /// 这一行说通着的每一段，和它从哪一代起一直通着，按编号排。
+    up: Vec<(NodeId, Generation)>,
 }
 
 /// 手上的矩阵。
 #[derive(Debug, Default)]
 pub(crate) struct Matrix {
     rows: HashMap<NodeId, Stored>,
+    /// 每个 relay 最近一次下线是第几代。
+    drained: HashMap<NodeId, Generation>,
+    /// 通着的段或者 relay 的状态变过几次。
+    revision: u64,
 }
 
 impl Matrix {
+    /// 通着的段、relay 的状态、哪一段中断过，只要有变化就变。
+    pub(crate) const fn revision(&self) -> u64 {
+        self.revision
+    }
+
     fn fresh(&self, origin: NodeId, now: Instant) -> Option<&Stored> {
         self.rows.get(&origin).filter(|stored| now.saturating_duration_since(stored.received) < ESTIMATE_TTL)
     }
@@ -43,10 +58,50 @@ impl Matrix {
 
     /// 放进一行已经验过签名的。返回这个 relay 的状态是不是变了（包括头一次知道它不是正常服务的状态）。
     pub(crate) fn insert(&mut self, row: Row, frame: Bytes, now: Instant) -> bool {
-        let before = self.state(row.origin, now);
-        let changed = before != row.state;
-        self.rows.insert(row.origin, Stored { row, frame, received: now });
+        let changed = self.state(row.origin, now) != row.state;
+        // 手上那一行过期了的话，中间断没断过就不知道了，都当作断过。
+        let held = self.fresh(row.origin, now).map_or(&[][..], |stored| &stored.up[..]);
+        let since = |relay| held.iter().find(|(up, _)| *up == relay).map_or_else(Generation::next, |(_, since)| *since);
+        let mut up: Vec<_> = row.links.iter().filter(|link| link.quality.is_some()).map(|link| (link.relay, since(link.relay))).collect();
+        up.sort_unstable_by_key(|(relay, _)| *relay);
+        self.revision += u64::from(changed || up != held);
+        if row.state == RelayState::Draining {
+            self.drain(row.origin);
+        }
+        self.rows.insert(row.origin, Stored { row, frame, received: now, up });
         changed
+    }
+
+    /// `from` 说它现在到不了 `to`。两个相同时说的是它不转发任何多级路径。行里写的还是通着，也要当作断过。
+    pub(crate) fn interrupt(&mut self, from: NodeId, to: NodeId) {
+        let Some(stored) = self.rows.get_mut(&from) else { return };
+        for (_, since) in stored.up.iter_mut().filter(|(relay, _)| to == from || *relay == to) {
+            *since = Generation::next();
+        }
+        self.revision += 1;
+    }
+
+    /// `relay` 说自己要下线：等它回来，经它的每条路都要重新测。别的 relay 的从行里看得到，本节点自己的要另外告诉。
+    pub(crate) fn drain(&mut self, relay: NodeId) {
+        self.drained.insert(relay, Generation::next());
+        self.revision += 1;
+    }
+
+    /// 依次经过 `relays` 的这一串从哪一代起没有断过。有哪一段现在不通就是 `None`；只有一个 relay 时没有骨干可断。
+    pub(crate) fn unbroken(&self, relays: &[NodeId], now: Instant) -> Option<Generation> {
+        let up = |from: NodeId, to: NodeId| Some(self.fresh(from, now)?.up.iter().find(|(relay, _)| *relay == to)?.1);
+        let mut since = relays.iter().filter_map(|relay| self.drained.get(relay).copied()).max().unwrap_or_default();
+        for pair in relays.windows(2) {
+            since = since.max(up(pair[0], pair[1])?).max(up(pair[1], pair[0])?);
+        }
+        Some(since)
+    }
+
+    /// 扔掉过期的行。
+    pub(crate) fn expire(&mut self, now: Instant) {
+        let held = self.rows.len();
+        self.rows.retain(|_, stored| now.saturating_duration_since(stored.received) < ESTIMATE_TTL);
+        self.revision += u64::from(self.rows.len() != held);
     }
 
     /// `row` 里有没有一段是它的主人手上那一行（还没有过期的）里断着、现在通了的。手上没有它的行时，列着的通的都算。
@@ -98,9 +153,11 @@ impl Matrix {
         self.rows.values().filter(move |stored| now.saturating_duration_since(stored.received) < ESTIMATE_TTL).map(|stored| &stored.frame)
     }
 
-    /// 只留 `keep` 认的 relay 的行（netmap 里已经没有的 relay 不再留着），顺便扔掉过期的。
-    pub(crate) fn retain(&mut self, now: Instant, keep: impl Fn(NodeId) -> bool) {
-        self.rows.retain(|origin, stored| keep(*origin) && now.saturating_duration_since(stored.received) < ESTIMATE_TTL);
+    /// 只留 `keep` 认的 relay 的行：netmap 里已经没有的 relay 不再留着。它回来时要重新建会话、重新发行，都是新的一代。
+    pub(crate) fn retain(&mut self, keep: impl Fn(NodeId) -> bool) {
+        self.rows.retain(|origin, _| keep(*origin));
+        self.drained.retain(|relay, _| keep(*relay));
+        self.revision += 1;
     }
 }
 
@@ -242,7 +299,79 @@ mod tests {
         insert(&mut matrix, row(8, 1, RelayState::Serving, &[]), now);
         insert(&mut matrix, row(9, 1, RelayState::Serving, &[]), now);
         assert_eq!(matrix.frames(now).count(), 2);
-        matrix.retain(now, |relay| relay == node(9));
+        matrix.retain(|relay| relay == node(9));
         assert_eq!(matrix.rows(now).map(|(row, _)| row.origin).collect::<Vec<_>>(), [node(9)]);
+    }
+
+    /// 一段骨干两头都说通着才有，从较晚的那一头算起。同样的行再来一遍不算中断，断开之后再通就是新的一代。
+    #[test]
+    fn a_chain_lasts_until_any_of_its_segments_is_interrupted() {
+        let now = Instant::now();
+        let mut matrix = Matrix::default();
+        let mut seq = 0;
+        let mut tell = |matrix: &mut Matrix, origin: u32, state, links: &[(u32, Option<u16>)], at| {
+            seq += 1;
+            insert(matrix, row(origin, seq, state, links), at);
+        };
+        let path = [8, 9].map(node);
+        assert_eq!(matrix.unbroken(&path[..1], now), Some(Generation::default()), "只有一个 relay，没有骨干可断");
+        tell(&mut matrix, 8, RelayState::Serving, &[(9, Some(140)), (7, Some(10))], now);
+        assert_eq!(matrix.unbroken(&path, now), None, "另一头还没有说");
+        tell(&mut matrix, 9, RelayState::Serving, &[(8, Some(140))], now);
+        let first = matrix.unbroken(&path, now).unwrap();
+        assert_eq!(matrix.unbroken(&[9, 8].map(node), now), Some(first), "两个方向是同一段");
+
+        let held = matrix.revision();
+        tell(&mut matrix, 8, RelayState::Overloaded, &[(7, Some(20)), (9, Some(150))], now);
+        assert_ne!(matrix.revision(), held, "过载了");
+        assert_eq!(matrix.unbroken(&path, now), Some(first), "延迟、次序、过载都不是中断");
+        let held = matrix.revision();
+        tell(&mut matrix, 8, RelayState::Overloaded, &[(9, Some(150)), (7, Some(20))], now);
+        assert_eq!(matrix.revision(), held, "什么都没有变");
+
+        tell(&mut matrix, 9, RelayState::Serving, &[(8, None)], now);
+        assert_ne!(matrix.revision(), held);
+        assert_eq!(matrix.unbroken(&path, now), None, "一头说断了就是断了");
+        tell(&mut matrix, 9, RelayState::Serving, &[(8, Some(140))], now);
+        let second = matrix.unbroken(&path, now).unwrap();
+        assert!(second > first, "断过一次，哪怕一次都没有人看过它");
+
+        matrix.interrupt(node(8), node(7));
+        assert_eq!(matrix.unbroken(&path, now), Some(second), "断的是别的一段");
+        matrix.interrupt(node(8), node(9));
+        let third = matrix.unbroken(&path, now).unwrap();
+        matrix.interrupt(node(9), node(9));
+        let fourth = matrix.unbroken(&path, now).unwrap();
+        assert!(third > second && fourth > third, "说到不了这一段、说哪里都不转发，都算");
+
+        for state in [RelayState::Draining, RelayState::Serving] {
+            tell(&mut matrix, 9, state, &[(8, Some(140))], now);
+        }
+        let fifth = matrix.unbroken(&path, now).unwrap();
+        assert!(fifth > fourth && matrix.unbroken(&path[1..], now) == Some(fifth), "下线过的 relay，经它的单跳也重新算");
+        assert_eq!(matrix.unbroken(&path[..1], now), Some(Generation::default()));
+    }
+
+    /// 行过期之后再收到新的，中间断没断过不知道，当作断过。
+    #[test]
+    fn a_segment_whose_row_expired_starts_over() {
+        let start = Instant::now();
+        let later = start + ESTIMATE_TTL;
+        for swept in [false, true] {
+            let mut matrix = Matrix::default();
+            insert(&mut matrix, row(8, 1, RelayState::Serving, &[(9, Some(140))]), start);
+            insert(&mut matrix, row(9, 1, RelayState::Serving, &[(8, Some(140))]), start + Duration::from_secs(1));
+            let first = matrix.unbroken(&[8, 9].map(node), start + Duration::from_secs(1)).unwrap();
+            assert_eq!(matrix.unbroken(&[8, 9].map(node), later), None);
+            let held = matrix.revision();
+            if swept {
+                matrix.expire(later);
+                assert_ne!(matrix.revision(), held, "候选要重新算");
+                matrix.expire(later);
+                assert_eq!(matrix.revision(), held + 1);
+            }
+            insert(&mut matrix, row(8, 2, RelayState::Serving, &[(9, Some(140))]), later);
+            assert!(matrix.unbroken(&[8, 9].map(node), later).unwrap() > first);
+        }
     }
 }

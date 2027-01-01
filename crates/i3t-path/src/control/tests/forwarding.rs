@@ -108,7 +108,8 @@ async fn a_signed_reply_on_a_different_return_path_only_confirms_forwarding() {
         let peer = &harness.control.peers[&id];
         assert_eq!(peer.health.expected_size(&ping.nonce), None);
         assert!(!suspended(&harness, peer.route, sent));
-        assert!(peer.local.measured(peer.local.key().unwrap(), peer.direct.link()).is_none());
+        let key = harness.control.view(&[], sent).local_key(id, peer).unwrap();
+        assert!(peer.local.measured(key, peer.direct.link()).is_none());
         assert!(peer.direct.active().is_none());
     }
 }

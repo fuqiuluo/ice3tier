@@ -210,14 +210,10 @@ impl Control {
         match complaint {
             Complaint::PeerUnattached(peer) => self.mark_unattached(relay, peer, now),
             Complaint::RouteUnavailable(next) => {
-                // 仅采信与本节点当前多级路径匹配的报告：首跳为 `relay` 且下一跳为 `next`（若 `next == relay` 表示其拒绝转发多级路径）。
-                // 由此限制该表上限不超过 relay 两两组合数。
-                let on_route = |peer: &PeerState| {
-                    matches!(peer.route, RouteKey::Relay { path, .. }
-                        if path.first() == relay && path.as_slice().len() > 1 && (next == relay || path.as_slice().get(1) == Some(&next)))
-                };
-                if !self.peers.values().any(on_route) {
-                    tracing::debug!(%relay, %next, "relay 报告多级路径不可达，但本节点当前未使用该段，已忽略");
+                // `next == relay` 表示它拒绝转发任何多级路径。引出报告的可能是业务，也可能是备选路径上的探测：不管哪一种，
+                // 这一段现在都走不通。两头都要是 netmap 里的 relay，所以这张表不会超过 relay 两两组合的数目。
+                if self.netmap.relay(next).is_none() {
+                    tracing::debug!(%relay, %next, "relay 报告多级路径不可达，但下一段不是 netmap 中的 relay，已忽略");
                     return;
                 }
                 let until = now + UNATTACHED_HOLD;
@@ -227,7 +223,12 @@ impl Control {
                 }
                 tracing::info!(%relay, %next, "relay 报告多级路径不可达，暂停使用该骨干链路");
                 self.broken.push((relay, next, until));
+                self.matrix.interrupt(relay, next);
                 self.topology += 1;
+                let on_route = |peer: &PeerState| {
+                    matches!(peer.route, RouteKey::Relay { path, .. }
+                        if path.first() == relay && path.as_slice().len() > 1 && (next == relay || path.as_slice().get(1) == Some(&next)))
+                };
                 for peer in self.peers.values_mut().filter(|peer| on_route(peer)) {
                     peer.hint = Some(RouteHint::RelayPathBroken);
                 }
@@ -238,9 +239,7 @@ impl Control {
     /// relay 说 `peer` 没有挂在它上面：一段时间里先经对端挂靠的别的 relay 去找它。
     pub(super) fn mark_unattached(&mut self, relay: NodeId, peer: NodeId, now: Instant) {
         let Some(state) = self.peers.get_mut(&peer) else { return };
-        state.unattached.retain(|(id, _)| *id != relay);
-        state.unattached.push((relay, now + UNATTACHED_HOLD));
-        state.refusals += 1;
+        state.attachments.refuse(relay, now);
         state.hint = Some(RouteHint::PeerNotAttached);
     }
 

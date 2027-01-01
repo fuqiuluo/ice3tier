@@ -1,10 +1,12 @@
 //! 证据和复核的生命周期：发不出去要轮到下一条，换网后不用旧证据，两个窗口之间没有变化就不重新枚举候选。
 
 use i3t_proto::Datagram;
+use i3t_proto::probe::RoundStep;
 use i3t_proto::session::{Accepted, Challenge, Frame, Pong};
 
-use super::automatic::{answer_direct, ask, paired_local_relay};
+use super::automatic::{answer_direct, ask, paired_local_relay, round_steps, suspicious_direct};
 use super::*;
+use crate::timing::PROBE_TIMEOUT_MAX;
 
 /// 对端 2 或者中继 `relay` 对本节点发到 `to` 的一个包的回答，在 `at` 到达。
 fn reply(harness: &mut Harness, to: SocketAddr, data: &[u8], (relay, key): (NodeId, &NodeKey), at: Instant) {
@@ -161,9 +163,9 @@ async fn a_paired_result_does_not_hide_the_round_trips_of_the_same_relay() {
     let ctrl = &mut harness.control;
     let id = node(2);
     let path = PathId::Relays(RelayPath::new(&[node(ME)]).unwrap());
-    let key = ctrl.view(&[], now).identity(id, &ctrl.peers[&id], path).unwrap();
+    let basis = ctrl.view(&[], now).basis(id, &ctrl.peers[&id], path).unwrap();
     for size in [probe::Size::Large, probe::Size::Small] {
-        ctrl.peers.get_mut(&id).unwrap().ledger.answered(key, size, crate::estimate::ReturnPath::Relayed, now - 30 * MS, now);
+        ctrl.peers.get_mut(&id).unwrap().ledger.answered(basis, size, crate::estimate::ReturnPath::Relayed, now - 30 * MS, now);
     }
     let candidates = ctrl.view(&[], now).candidates(id, &ctrl.peers[&id]);
     let quality = candidates.iter().find(|c| c.path == path).unwrap().quality;
@@ -213,4 +215,85 @@ async fn candidates_are_only_rebuilt_when_something_changed_or_a_window_starts()
     ctrl.uplink_changed(start + EVAL_WINDOW);
     ctrl.update_routes(start + EVAL_WINDOW + TICK, false);
     assert_eq!(built(ctrl), before + 2, "换网马上重新枚举，不等下一个窗口");
+}
+
+/// 一轮成对复测的中途那条路中断过：这一轮说明不了恢复之后的情况，马上结束，不等报告，也不让这条路退避。
+#[tokio::test]
+async fn a_round_ends_when_its_path_is_interrupted_and_another_may_start_at_once() {
+    let (mut harness, relay, socket, begin, _) = suspicious_direct(SessionLeg::Accepted(7)).await;
+    let [RoundStep::Open { round: old }, _] = round_steps(&harness, &socket, &relay).await else { panic!("先请求开始一轮") };
+    harness.control.matrix.drain(node(ME));
+    harness.control.update_routes(begin + TICK, false);
+    let [RoundStep::Open { round: new }, _] = round_steps(&harness, &socket, &relay).await else { panic!("应该重新开始一轮") };
+    assert_ne!(new, old);
+}
+
+/// 本机会话的一次采样还在等的时候，这条路中断过又恢复了，随后测到了新的证据。以前那次采样不管是迟到还是超时，
+/// 说的都是中断之前，不能把新的证据作废。
+#[tokio::test]
+async fn a_sample_from_before_an_interruption_does_not_void_what_was_measured_after_it() {
+    for (interrupted, answered) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut harness, relay) = own_relay_harness();
+        let (id, start) = (node(2), Instant::now());
+        let path = PathId::Relays(RelayPath::new(&[node(ME)]).unwrap());
+        harness.control.update_routes(start, true);
+        let ping = probes_sent(&relay)[0];
+        if interrupted {
+            harness.control.matrix.drain(node(ME));
+        }
+        let at = start + 10 * MS;
+        let basis = harness.control.view(&[], at).basis(id, &harness.control.peers[&id], path).unwrap();
+        for size in [probe::Size::Large, probe::Size::Small] {
+            let ledger = &mut harness.control.peers.get_mut(&id).unwrap().ledger;
+            ledger.answered(basis, size, crate::estimate::ReturnPath::Relayed, start, at);
+        }
+        let late = start + PROBE_TIMEOUT_MAX + TICK;
+        if answered {
+            let pong = harness.signed_pong(id, ping.nonce, addr("0.0.0.0:0"), ping.size);
+            harness.control.on_path_pong(id, &pong, late);
+        } else {
+            harness.control.update_routes(late, false);
+        }
+        let view = harness.control.view(&[], late);
+        let peer = &harness.control.peers[&id];
+        let kept = view.basis(id, peer, path).and_then(|basis| peer.ledger.confirmed(basis, late, f64::INFINITY, None));
+        assert_eq!(kept.is_some(), interrupted, "中断过={interrupted}，迟到={answered}");
+    }
+}
+
+/// 在用的路中断过。中断之前发的探测现在才有回答，说明不了它现在通不通。
+#[tokio::test]
+async fn an_answer_from_before_an_interruption_does_not_vouch_for_the_path_in_use() {
+    for interrupted in [false, true] {
+        let (mut harness, relay) = own_relay_harness();
+        let (id, start) = (node(2), Instant::now());
+        harness.control.update_routes(start, true);
+        let ping = probes_sent(&relay)[0];
+        harness.control.peers.get_mut(&id).unwrap().hint = Some(RouteHint::PathProbeSilent);
+        if interrupted {
+            harness.control.matrix.drain(node(ME));
+        }
+        let pong = harness.signed_pong(id, ping.nonce, addr("0.0.0.0:0"), ping.size);
+        harness.control.on_path_pong(id, &pong, start + 20 * MS);
+        assert_eq!(harness.control.peers[&id].hint.is_some(), interrupted);
+    }
+}
+
+/// 本节点自己的 relay 要下线时先停用经它的路。它又正常服务之后，以前测的不再算数。
+#[tokio::test]
+async fn evidence_on_this_nodes_own_relay_does_not_outlive_its_going_offline() {
+    let (mut harness, relay) = own_relay_harness();
+    let (id, start) = (node(2), Instant::now());
+    let path = PathId::Relays(RelayPath::new(&[node(ME)]).unwrap());
+    let mut basis = |state, step: u32| {
+        *relay.state.lock().unwrap() = Some(state);
+        let now = start + step * TICK;
+        harness.control.poll(now);
+        harness.control.view(&[], now).basis(id, &harness.control.peers[&id], path)
+    };
+    let before = basis(RelayState::Serving, 0).unwrap();
+    assert_eq!(basis(RelayState::Overloaded, 1), Some(before), "过载不是中断");
+    assert_eq!(basis(RelayState::Draining, 2), None);
+    let after = basis(RelayState::Serving, 3).unwrap();
+    assert!(after.key == before.key && after.generation > before.generation);
 }

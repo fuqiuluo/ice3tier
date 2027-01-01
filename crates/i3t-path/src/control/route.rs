@@ -19,7 +19,7 @@ use super::{PeerState, RelayEntry};
 use crate::SessionLeg;
 use crate::cost::Segment;
 use crate::diag::HopSource;
-use crate::identity::{Key, LinkId, Uplink};
+use crate::identity::{Basis, Generation, Key, Line, LinkId, Uplink};
 use crate::matrix::Matrix;
 use crate::relays::Leg;
 use crate::routing::{self, Candidate, Destination, DirectLink, Entry, Graph, PathId, Why};
@@ -163,7 +163,7 @@ impl View<'_> {
         if let Some((segment, _)) = self.measured_local_leg(id, peer) {
             return Some((segment, HopSource::Measured));
         }
-        let reported = peer.attached.iter().find(|a| a.relay == self.shared.me)?;
+        let reported = peer.attachments.listed().iter().find(|a| a.relay == self.shared.me)?;
         self.local_session(id).then(|| (Segment::from_rtt_ms(f64::from(reported.rtt_ms)), HopSource::Reported))
     }
 
@@ -172,7 +172,7 @@ impl View<'_> {
         let Some(key) = self.local_key(id, peer) else { return false };
         let LinkId::Local(session) = key.link else { return false };
         let comparing = self.allow_direct && peer.direct.active().is_some() && peer.local.measured(key, peer.direct.link()).is_some();
-        (comparing || !peer.attached.iter().any(|a| a.relay == self.shared.me)) && self.shared_tcp(id, session.leg).is_none()
+        (comparing || !peer.attachments.listed().iter().any(|a| a.relay == self.shared.me)) && self.shared_tcp(id, session.leg).is_none()
     }
 
     /// 骨干连接双向复用时，双方会话走的确实是同一条 TCP。即使 TCP 还没拆，已切到 UDP 的保活也不能借来比价。
@@ -251,10 +251,9 @@ impl View<'_> {
         let current = relay_in_use(peer, self.now);
         // 通知过下线或者过载的 relay、刚说过"对端没挂在我这里"的 relay 排到后面，但不是完全不用：
         // 只有它一个可走时，对端可能只是还没来得及挂上去。
-        let refused = |relay: NodeId| peer.unattached.iter().any(|(held, _)| *held == relay);
         let order = rank_relays(relay_candidates(self.shared.me, id, peer, current).collect(), current, |relay| RelayStanding {
             avoided: self.avoided(relay),
-            refused: refused(relay),
+            refused: peer.attachments.is_refused(relay),
             settled: self.settled(id, relay),
         });
         let first = routing::direct_first(direct, order.iter().copied(), |relay| self.usable(id, relay));
@@ -317,7 +316,7 @@ impl View<'_> {
         let mut entries: Cow<'_, [Entry]> = Cow::Borrowed(&[]);
         let mut exits: Vec<(NodeId, Option<Segment>)> = Vec::new();
         if self.allow_relay {
-            for attachment in peer.attached.iter().filter(|attachment| attachment.relay != id && attachment.relay != me) {
+            for attachment in peer.attachments.listed().iter().filter(|attachment| attachment.relay != id && attachment.relay != me) {
                 exits.push((attachment.relay, Some(Segment::from_rtt_ms(f64::from(attachment.rtt_ms)))));
             }
             if peer.is_relay {
@@ -363,9 +362,7 @@ impl View<'_> {
         // 只有一条可用路径时允许暂时可疑的路径继续兜底。
         let doubtful = |candidate: &Candidate| match candidate.path {
             PathId::Direct(_) => false,
-            PathId::Relays(path) => {
-                self.is_suspended(id, peer, candidate.path) || peer.unattached.iter().any(|(relay, _)| *relay == path.last())
-            }
+            PathId::Relays(path) => self.is_suspended(id, peer, candidate.path) || peer.attachments.is_refused(path.last()),
         };
         if found.iter().any(|candidate| !doubtful(candidate)) {
             found.retain(|candidate| !doubtful(candidate));
@@ -401,7 +398,7 @@ impl View<'_> {
         Some(self.binding(id, peer, path)?.key())
     }
 
-    /// 这条路此刻的证据身份。现在走不通时没有。
+    /// 这条路此刻是哪一条、经哪一次连接。首跳没有连着时没有。退避和暂停按它记。
     pub(super) fn identity(&self, id: NodeId, peer: &PeerState, path: PathId) -> Option<Key> {
         let link = match self.binding(id, peer, path)? {
             Binding::Direct(_) => peer.direct.link()?,
@@ -410,6 +407,42 @@ impl View<'_> {
             Binding::Tcp { leg, .. } => LinkId::Remote(leg.conn),
         };
         Some(Key { path, link, uplink: self.uplink })
+    }
+
+    /// 首跳之后从哪一代起没有断过。有哪里此刻不通，就是 `None`。
+    ///
+    /// 直连没有首跳之后，重新验证过就是另一个编号。会让它变成 `None` 的每一件事，恢复时都是新的一代：骨干的一段断了、
+    /// relay 下线、relay 说它到不了下一段或者对端不在它上面、对端不再挂靠它。本节点自己改了设置（跳数上限）不算中断。
+    pub(super) fn unbroken(&self, id: NodeId, peer: &PeerState, path: PathId) -> Option<Generation> {
+        let PathId::Relays(path) = path else { return Some(Generation::default()) };
+        let (relays, last) = (path.as_slice(), path.last());
+        let listed = || peer.attachments.listed().iter().any(|attachment| attachment.relay == last);
+        let attached = last == self.shared.me || (last == id && peer.is_relay) || listed();
+        let blocked = relays.len() > self.max_hops
+            || relays.iter().any(|relay| self.draining(*relay))
+            || relays.windows(2).any(|pair| self.is_broken(pair[0], pair[1]))
+            || peer.attachments.is_refused(last);
+        if !attached || blocked {
+            return None;
+        }
+        Some(self.matrix.unbroken(relays, self.now)?.max(peer.attachments.since(last)))
+    }
+
+    /// 这条路此刻没有中断过的这一段。走不通时没有。
+    pub(super) fn line(&self, id: NodeId, peer: &PeerState, path: PathId) -> Option<Line> {
+        Some(Line { key: self.identity(id, peer, path)?, since: self.unbroken(id, peer, path)? })
+    }
+
+    /// 现在开始测这条路的话，结果属于哪一份证据。走不通时没有，也就读不到任何证据。
+    pub(super) fn basis(&self, id: NodeId, peer: &PeerState, path: PathId) -> Option<Basis> {
+        Some(peer.ledger.basis(self.line(id, peer, path)?))
+    }
+
+    /// 一次测量说的是不是现在的情况。`basis` 是开始测的时候定下来的。
+    ///
+    /// 应答、超时、一轮复测的报告，凡是隔了一段时间才有结果的，都先问这里：不是的话什么都不能改，不管说的是好是坏。
+    pub(super) fn current(&self, id: NodeId, peer: &PeerState, basis: Basis) -> bool {
+        self.basis(id, peer, basis.key.path) == Some(basis)
     }
 
     /// 最近连续没有回答，暂时不选。
@@ -439,20 +472,7 @@ impl View<'_> {
 
     /// 现在选定的路是不是还能走。不能走了要立刻重新选，不等评估窗口。
     pub(super) fn alive(&self, id: NodeId, peer: &PeerState, path: PathId) -> bool {
-        if self.route_key(id, peer, path).is_none() || self.is_suspended(id, peer, path) {
-            return false;
-        }
-        let PathId::Relays(path) = path else { return true };
-        let relays = path.as_slice();
-        let last = path.last();
-        let attached = last == self.shared.me || (last == id && peer.is_relay) || peer.attached.iter().any(|a| a.relay == last);
-        attached
-            && relays.len() <= self.max_hops
-            && !relays.iter().any(|relay| self.draining(*relay))
-            && relays
-                .windows(2)
-                .all(|pair| !self.is_broken(pair[0], pair[1]) && self.matrix.links_from(pair[0], self.now).any(|(to, _)| to == pair[1]))
-            && !peer.unattached.iter().any(|(relay, _)| *relay == path.last())
+        self.route_key(id, peer, path).is_some() && !self.is_suspended(id, peer, path) && self.unbroken(id, peer, path).is_some()
     }
 }
 
@@ -483,7 +503,7 @@ pub(super) fn relay_in_use(peer: &PeerState, now: Instant) -> Option<NodeId> {
 ///
 /// 前两个候选不适用时（对端不是 relay、本节点不是 relay 或者对端没挂在它上面）在选路时自然落空。
 pub(super) fn relay_candidates(me: NodeId, id: NodeId, peer: &PeerState, current: Option<NodeId>) -> impl Iterator<Item = NodeId> + '_ {
-    let listed = || peer.attached.iter().filter(move |attachment| attachment.relay != id && attachment.relay != me);
+    let listed = || peer.attachments.listed().iter().filter(move |attachment| attachment.relay != id && attachment.relay != me);
     let lowest = listed().map(|attachment| attachment.rtt_ms).min();
     // "明显更高"的标准和换挂靠对象时一样：高出 max(10ms, 20%)。
     let close_enough = |rtt_ms: u32| lowest.is_some_and(|lowest| rtt_ms <= lowest.saturating_add((lowest / 5).max(10)));
@@ -712,6 +732,7 @@ mod tests {
     use i3t_proto::PublicKey;
 
     use super::*;
+    use crate::control::attachment::Attachments;
     use crate::direct::DirectPath;
     use crate::routing::Selector;
     use crate::table::PeerSlot;
@@ -908,10 +929,17 @@ mod tests {
         );
     }
 
+    fn attached_to(relays: impl Iterator<Item = (u32, u32)>) -> Attachments {
+        let listed: Vec<_> = relays.map(|(relay, rtt_ms)| Attachment { relay: node(relay), rtt_ms, shared: false }).collect();
+        let mut attachments = Attachments::default();
+        attachments.list(&listed);
+        attachments
+    }
+
     fn peer_attached_to(relays: &[u32]) -> PeerState {
         PeerState {
             key: PublicKey::from_bytes([2; 32]),
-            attached: relays.iter().zip(1..).map(|(&relay, rtt_ms)| Attachment { relay: node(relay), rtt_ms, shared: false }).collect(),
+            attachments: attached_to(relays.iter().copied().zip(1..)),
             endpoints: Vec::new(),
             is_relay: false,
             dial_out_only: false,
@@ -930,8 +958,6 @@ mod tests {
             replied: None,
             stranger_budget: crate::budget::Budget::new(1.0, 1.0, Instant::now()),
             hint: None,
-            unattached: Vec::new(),
-            refusals: 0,
             selector: Selector::default(),
             reason: Reason::no_route_yet(),
             switched: None,
@@ -998,7 +1024,7 @@ mod tests {
         let (me, peer) = (node(1), node(2));
         let listed = |rtts: &[(u32, u32)], current: u32| {
             let mut state = peer_attached_to(&[]);
-            state.attached = rtts.iter().map(|&(relay, rtt_ms)| Attachment { relay: node(relay), rtt_ms, shared: false }).collect();
+            state.attachments = attached_to(rtts.iter().copied());
             relay_candidates(me, peer, &state, Some(node(current))).skip(2).collect::<Vec<_>>()
         };
         // 对端到两个 relay 的延迟差不多，这一次上报把顺序换了：现在走着的 9 还是排在前面。

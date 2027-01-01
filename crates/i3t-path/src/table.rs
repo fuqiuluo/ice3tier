@@ -487,9 +487,21 @@ pub(crate) struct Shared {
     /// 本节点的虚拟网卡现在装没装着（[`crate::Paths::set_vnet_installed`]）。控制任务每批开头读它，和 netmap 的网段
     /// 一起算出保护范围（见 [`crate::vnet`]）。
     pub(crate) vnet_installed: AtomicBool,
+    /// 代替本机网卡上真实的地址：模拟里的节点换网时用。
+    #[cfg(test)]
+    pub(crate) interfaces: Mutex<Option<Vec<SocketAddr>>>,
 }
 
 impl Shared {
+    /// 本机网卡上的地址，配上本节点的端口。
+    pub(crate) fn local_candidates(&self) -> Vec<SocketAddr> {
+        #[cfg(test)]
+        if let Some(addrs) = self.interfaces.lock().unwrap().clone() {
+            return addrs;
+        }
+        self.port.local_candidates()
+    }
+
     pub(crate) fn table(&self) -> std::sync::RwLockReadGuard<'_, Table> {
         self.table.read().expect("path table lock poisoned")
     }
@@ -547,6 +559,7 @@ impl Shared {
             lan: Mutex::new(None),
             open_tests: RwLock::default(),
             vnet_installed: AtomicBool::new(false),
+            interfaces: Mutex::new(None),
         });
         (shared, [ctrl_rx, from_relays_rx, from_peers_rx])
     }

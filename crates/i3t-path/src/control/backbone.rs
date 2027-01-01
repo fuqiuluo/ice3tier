@@ -5,7 +5,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use i3t_crypto::Signature;
 use i3t_proto::NodeId;
-use i3t_proto::backbone::{Link, LinkQuality, Row};
+use i3t_proto::backbone::{Link, LinkQuality, RelayState, Row};
 
 use super::{Control, NEWCOMER_BATCH, RelayEntry, RowGate};
 use crate::relays::Leg;
@@ -39,7 +39,6 @@ impl Control {
         let state = row.state;
         let brings_up = self.matrix.brings_up_links(&row, now);
         let state_changed = self.matrix.insert(row, frame.clone(), now);
-        self.topology += u64::from(brings_up);
         if state_changed {
             tracing::info!(relay = %origin, ?state, %via, "relay 状态已变更");
         }
@@ -63,6 +62,9 @@ impl Control {
         };
         let state_changed = self.own_state != Some(status.state);
         self.topology += u64::from(state_changed);
+        if state_changed && status.state == RelayState::Draining {
+            self.matrix.drain(self.shared.me);
+        }
         let since_sent = self.rows_sent.map(|at| now.saturating_duration_since(at));
         let due = since_sent.is_none_or(|since| since >= ROW_INTERVAL);
         // 有新的会话：让它马上拿到矩阵。一批节点同时挂上来时合成一次发，不是每来一个发一轮。

@@ -15,18 +15,49 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use i3t_crypto::NodeKey;
 use i3t_model::control::{RouteCause, RouteHint};
 use i3t_model::netmap::RoutingMode;
 use i3t_proto::NodeId;
 
 use super::route::{Reason, RouteKey, Via, View, explain, relay_in_use};
+use super::scheduler::Scheduler;
 use super::{Control, PeerState};
 use crate::RouteChange;
 use crate::diag::TestPath;
-use crate::routing::{PathId, Why};
+use crate::routing::{Entry, PathId, Why};
 use crate::table::{Hop, Table};
 
+/// 控制任务拆成两半：不再变的那一刻的状态，和要改的各个对端。
+pub(super) struct Parts<'a> {
+    pub(super) view: View<'a>,
+    pub(super) peers: &'a mut HashMap<NodeId, PeerState>,
+    pub(super) key: &'a NodeKey,
+    pub(super) scheduler: &'a mut Scheduler,
+}
+
 impl Control {
+    /// 要按此刻的状态改对端时用。`entries` 同 [`Control::view`](Control::view)。
+    pub(super) fn parts<'a>(&'a mut self, entries: &'a [Entry], now: Instant) -> Parts<'a> {
+        let view = View {
+            shared: &self.shared,
+            relays: &self.relays,
+            legs: &self.legs,
+            matrix: &self.matrix,
+            broken: &self.broken,
+            entries,
+            allow_direct: self.allow_direct,
+            allow_relay: self.allow_relay,
+            max_hops: self.max_hops,
+            mode: self.mode,
+            uplink: self.uplink.current(),
+            topology: self.topology,
+            window: self.window,
+            now,
+        };
+        Parts { view, peers: &mut self.peers, key: &self.key, scheduler: &mut self.scheduler }
+    }
+
     /// 重新看一遍到每个对端走哪条路，把变化写进收发路径上的表（见模块文档）。`window`：这一轮是不是一个评估窗口的开始。
     /// 返回有没有变化。
     pub(super) fn update_routes(&mut self, now: Instant, window: bool) -> bool {
@@ -34,25 +65,10 @@ impl Control {
         let held = self.broken.len();
         self.broken.retain(|(_, _, until)| now < *until);
         self.topology += u64::from(self.broken.len() != held);
+        self.matrix.expire(now);
         self.sync_links();
         let entries = self.entries(now);
-        let Self { shared, key, relays, legs, peers, matrix, broken, allow_direct, allow_relay, mode, max_hops, scheduler, .. } = self;
-        let view = View {
-            shared,
-            relays,
-            legs,
-            matrix,
-            broken,
-            entries: &entries,
-            allow_direct: *allow_direct,
-            allow_relay: *allow_relay,
-            max_hops: *max_hops,
-            mode: *mode,
-            uplink: self.uplink.current(),
-            topology: self.topology,
-            window: self.window,
-            now,
-        };
+        let Parts { view, peers, key, scheduler } = self.parts(&entries, now);
 
         let mut claims_changed = false;
         for (&id, peer) in peers.iter_mut() {
@@ -60,7 +76,7 @@ impl Control {
             view.advance(id, peer);
         }
         if claims_changed {
-            rebuild_direct(&mut shared.table_mut(), peers);
+            rebuild_direct(&mut view.shared.table_mut(), peers);
         }
 
         let mut announcements = Vec::new();
@@ -103,9 +119,7 @@ impl Control {
 impl View<'_> {
     /// 选路之前把这个对端到点的超时和状态转换全部做完。之后到做出决定为止，账本不再变。
     fn advance(&self, id: NodeId, peer: &mut PeerState) {
-        let refused = peer.unattached.len();
-        peer.unattached.retain(|(_, until)| self.now < *until);
-        peer.refusals += u64::from(peer.unattached.len() != refused);
+        peer.attachments.expire(self.now);
         if peer.pin.is_some_and(|pin| self.now >= pin.until) {
             tracing::info!(peer = %id, "主动测试的固定路由已到期，自动解除");
             peer.pin = None;
