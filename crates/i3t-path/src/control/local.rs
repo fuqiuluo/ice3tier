@@ -60,6 +60,11 @@ impl LocalSampler {
     }
 
     #[cfg(test)]
+    pub(super) fn pending_timeout(&self, nonce: &Nonce) -> Option<std::time::Duration> {
+        self.sampler.pending_timeout(nonce)
+    }
+
+    #[cfg(test)]
     pub(super) fn waits(&self, now: Instant) -> Vec<Wait> {
         let Self { key: _, sampler, asked: _ } = self;
         sampler.waits(now)

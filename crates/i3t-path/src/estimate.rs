@@ -385,6 +385,11 @@ impl Sampler {
         self.estimate.rtt().map_or(PROBE_TIMEOUT_MAX, Rtt::probe_timeout)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_timeout(&self, nonce: &Nonce) -> Option<Duration> {
+        self.pending.filter(|(pending, _)| pending == nonce).map(|_| self.timeout())
+    }
+
     pub(crate) const fn size(&self) -> Size {
         self.size
     }

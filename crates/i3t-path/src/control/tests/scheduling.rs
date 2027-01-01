@@ -118,6 +118,13 @@ async fn loss_checks_and_speed_verification_proceed_side_by_side() {
                 assert!(matches!(socket.probe().await, Some(probe::Frame::Round(_))));
                 assert_eq!(peer.verifier.ordinary(), Some(tested), "两种复核可以同时测一条路");
                 assert_eq!(peer.verifier.expected_size(&pings[0].nonce, now), Some(probe::Size::Large), "已经发出去的照样等");
+                // 普通探测已发出、还没超时时开始的这一轮，也要随这次超时一起作废。
+                let deadline = retry + crate::timing::PROBE_TIMEOUT_MAX;
+                control.view(&[], deadline - MS).expire_checks(id, &mut peer);
+                assert!(peer.verifier.in_round());
+                control.view(&[], deadline).expire_checks(id, &mut peer);
+                assert!(!peer.verifier.in_round() && peer.verifier.ordinary().is_none());
+                assert!(peer.ledger.blocked(tested.key, deadline));
             } else {
                 assert!(!peer.verifier.in_round() && peer.verifier.ordinary().is_none());
                 for check in [Check::Ordinary, Check::Paired] {

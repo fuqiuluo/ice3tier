@@ -94,7 +94,7 @@ enum Break {
     Leaving(NodeId),
     /// 对端没有挂在这个 relay 上：netmap 里没有，或者 relay 自己这样说。
     Detached(NodeId),
-    /// 沿这条路发的普通探测没有应答。记的是它什么时候发的。
+    /// 沿这条路发的普通探测没有应答。记下判定超时的时刻，在等待期间开始的测量也作废。
     Silent(RelayPath),
 }
 
@@ -145,13 +145,36 @@ struct Asked {
     nonce: Nonce,
     at: Instant,
     size: probe::Size,
-    /// 发的时候这条路不在用：一次没有应答就说明它此刻转发不了。在用的路要连续几次。
-    standby: bool,
-    /// 在用的路连续第几次没有应答，不算这一次。
+    /// 普通复核或本机采样的期限。一次超时就作废证据。
+    evidence_deadline: Option<Instant>,
+    /// 在用的路的验证期限。本机采样和验证可以共用一个包，各自计时。
+    monitor_deadline: Option<Instant>,
+    /// 在用的路连续几次没有应答。
     missed: u8,
-    /// 等多久还没有应答就不等了。走着的多跳路问得更勤。
-    patience: Duration,
-    end: Option<bool>,
+}
+
+impl Machine {
+    /// 先结算上一批探测，再登记这一轮新发的，避免同一路径上的重试覆盖刚超时的探测。
+    fn expire_probes(&mut self, now: Instant) {
+        let uplink = self.control.uplink.current();
+        if self.uplink.0 != uplink {
+            self.uplink = (uplink, now);
+            // 旧网络里的等待和连续超时都不算在新网络上。
+            self.asked.retain(|_, asked| self.issued[&asked.nonce] == uplink);
+        }
+        for (&path, asked) in &mut self.asked {
+            if asked.evidence_deadline.take_if(|until| now >= *until).is_some() {
+                self.breaks.insert(Break::Silent(path), now);
+            }
+            if asked.monitor_deadline.take_if(|until| now >= *until).is_some() {
+                asked.missed += 1;
+                if asked.missed >= crate::timing::MAX_TIMEOUTS {
+                    asked.missed = 0;
+                    self.breaks.insert(Break::Silent(path), now);
+                }
+            }
+        }
+    }
 }
 
 struct Relay {
@@ -805,6 +828,7 @@ impl World {
                     machine.control.peers[&peer].slot.send(&shared, &Packets { contents: &[0x40; 64], segment_size: None, ecn: None });
             }
             machine.control.poll(next);
+            machine.expire_probes(next);
             self.check_waits(id);
             self.pump();
             self.check(id);
@@ -898,11 +922,13 @@ impl World {
         if let Some(before) = before {
             assert_eq!(before, readings(&machine.control, self.now), "{id} 把换网之前发的探测的应答当成了现在的情况");
         }
-        if let Some((path, asked)) = machine.asked.iter_mut().find(|(_, asked)| Some(asked.nonce) == answer)
-            && asked.end.is_none()
-        {
-            asked.end = Some(true);
-            machine.answered.entry(*path).or_default()[usize::from(asked.size == probe::Size::Large)] = Some(asked.at);
+        if let Some((path, asked)) = machine.asked.iter_mut().find(|(_, asked)| Some(asked.nonce) == answer) {
+            if asked.monitor_deadline.take().is_some() {
+                asked.missed = 0;
+            }
+            if asked.evidence_deadline.take_if(|until| self.now < *until).is_some() {
+                machine.answered.entry(*path).or_default()[usize::from(asked.size == probe::Size::Large)] = Some(asked.at);
+            }
         }
         self.pump();
     }
@@ -1109,18 +1135,17 @@ impl World {
             // 一轮成对复测从第一个样本算起，后面的都用同一个令牌。
             machine.issued.entry(nonce).or_insert(machine.control.uplink.current());
             if let Some(path) = path {
-                let standby = machine.control.peers.values().all(|peer| peer.route.path() != Some(PathId::Relays(path)));
-                // 只有等到底也没有应答的才算，而且得是这一次走上这条路以后的；数满了就是中断，从头再数。
+                let peer = &machine.control.peers[&Self::other(from)];
+                let active = peer.route.path() == Some(PathId::Relays(path));
+                // 只取发包时的等待时长。何时超时、有没有按时收到应答由模拟器自己判断。
+                let sample = peer.local.pending_timeout(&nonce);
+                let evidence_deadline = sample.or((!active).then_some(crate::timing::PROBE_TIMEOUT_MAX)).map(|wait| self.now + wait);
+                let patience = if path.as_slice().len() > 1 { Duration::from_secs(1) } else { crate::timing::PROBE_TIMEOUT_MAX };
+                let monitor_deadline = active.then_some(self.now + patience);
                 let using = machine.history.last().map(|(since, ..)| *since);
-                let missed = machine
-                    .asked
-                    .get(&path)
-                    .filter(|last| !standby && !last.standby && last.end == Some(false) && Some(last.at) >= using)
-                    .map_or(0, |last| (last.missed + 1) % crate::timing::MAX_TIMEOUTS);
+                let missed = machine.asked.get(&path).filter(|last| active && Some(last.at) >= using).map_or(0, |last| last.missed);
                 let size = if data.len() > probe::LARGE_LEN { probe::Size::Large } else { probe::Size::Small };
-                let chain = !standby && path.as_slice().len() > 1;
-                let patience = if chain { Duration::from_secs(1) } else { crate::timing::PROBE_TIMEOUT_MAX };
-                machine.asked.insert(path, Asked { nonce, at: self.now, size, standby, missed, patience, end: None });
+                machine.asked.insert(path, Asked { nonce, at: self.now, size, evidence_deadline, monitor_deadline, missed });
             }
         }
         match round_step(data) {
@@ -1245,21 +1270,10 @@ impl World {
             assert!(current.as_ref().is_some_and(usable), "{id} 停在不能走的 {current:?}，{better:?} 却能走");
         }
 
-        if machine.uplink.0 != control.uplink.current() {
-            machine.uplink = (control.uplink.current(), now);
-        }
         // 发现换网之后，别人在以前的网络里看到的地址就不是自己的了。
         for (old, uplink) in &machine.outdated {
             let stale = control.uplink.current() != *uplink && control.endpoints.contains(old);
             assert!(!stale, "{id} 换网了，还在公布以前的地址 {old}：{:?}", control.endpoints);
-        }
-        for (&path, asked) in machine.asked.iter_mut().filter(|(_, asked)| asked.end.is_none()) {
-            if now - asked.at >= asked.patience {
-                asked.end = Some(false);
-                if asked.standby || asked.missed + 1 >= crate::timing::MAX_TIMEOUTS {
-                    machine.breaks.insert(Break::Silent(path), asked.at);
-                }
-            }
         }
         let mut known = HashMap::new();
         let candidates = peer.paths.candidates.iter().map(|candidate| candidate.path);
@@ -1359,4 +1373,52 @@ impl World {
             machine.known = known;
         }
     }
+}
+
+/// 让 A 的下一个探测丢失，核对模拟器记下的中断时刻。
+fn check_silent_probe(world: &mut World, path: RelayPath, timeout: Duration) {
+    let id = node(A);
+    let until = world.now + Duration::from_secs(30);
+    loop {
+        world.tick();
+        if world.nodes[&id].asked.get(&path).is_some_and(|asked| asked.at == world.now) {
+            break;
+        }
+        assert!(world.now < until, "没有沿 {path:?} 发出探测");
+    }
+    let deadline = world.now + timeout;
+    world.run(timeout - TICK);
+    assert!(!world.nodes[&id].breaks.contains_key(&Break::Silent(path)));
+    world.tick();
+    assert_eq!(world.nodes[&id].breaks[&Break::Silent(path)], deadline);
+    world.run(crate::timing::PROBE_TIMEOUT_MAX - timeout);
+    assert_eq!(world.nodes[&id].breaks[&Break::Silent(path)], deadline);
+}
+
+/// 普通复核还在等的时候，成对复测也能开始。模拟器要把这段时间里开始的测量算在中断之前。
+#[test]
+fn a_silent_probe_breaks_the_path_when_it_times_out() {
+    let mut world = World::new(1, Shape { max_hops: 1, hosted: false, lan: false, split: false });
+    let [only, others @ ..] = World::relays();
+    for relay in others {
+        world.hide(relay, true);
+    }
+    world.run(Duration::from_secs(20));
+    world.forwarding(only, false);
+    for (from, to) in [(A, B), (B, A)] {
+        world.link(node(from), node(to), |link| link.delay = 120 * MS);
+    }
+    check_silent_probe(&mut world, RelayPath::new(&[only]).unwrap(), crate::timing::PROBE_TIMEOUT_MAX);
+}
+
+/// 本机会话正常时往返只要 30 ms。丢了下一次采样，应在最短等待时间到时作废证据，不能再按最长时间作废一次。
+#[test]
+fn a_local_sample_breaks_the_path_once_at_its_own_deadline() {
+    let mut world = World::new(1, Shape { max_hops: 1, hosted: true, lan: false, split: false });
+    let id = node(A);
+    let path = RelayPath::new(&[id]).unwrap();
+    world.set_mode(id, RoutingMode::LowestCost);
+    world.run(Duration::from_secs(20));
+    world.link(id, node(B), |link| link.up = false);
+    check_silent_probe(&mut world, path, crate::timing::PROBE_TIMEOUT_MIN);
 }
