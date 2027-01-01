@@ -727,6 +727,31 @@ async fn a_network_change_that_leaves_the_gateway_as_it_was_only_renews_the_mapp
     assert_eq!(mapper.mapped().udp, Some(external(PORT)));
 }
 
+/// 换到了另一个网关后面：以前的映射不再通向本机，马上撤回，不等新网关回答。
+#[tokio::test]
+async fn a_network_change_that_moves_to_another_gateway_withdraws_the_mapping_at_once() {
+    let gateway = FakeUdpGateway::start(UdpBehaviour::PCP).await;
+    let behind = |gateway| GatewaySource::Fixed { local: LOCALHOST, natpmp_pcp: Some(gateway), ssdp: None };
+    let (mapped_tx, mapped) = watch::channel(Mapped::default());
+    let mut worker = Worker {
+        config: PortMapConfig { port: PORT, gateway: behind(gateway.addr) },
+        timing: fast(),
+        nonces: [crate::random_bytes(), crate::random_bytes()],
+        mapped: mapped_tx,
+        want_tcp: false,
+        active: None,
+    };
+    worker.probe().await;
+    assert_eq!(mapped.borrow().udp, Some(external(PORT)));
+    assert!(!worker.network_changed().await, "网关没有换");
+    assert_eq!(mapped.borrow().udp, Some(external(PORT)), "映射多半还在，续期时再确认");
+
+    let other = FakeUdpGateway::start(UdpBehaviour::SILENT).await;
+    worker.config.gateway = behind(other.addr);
+    assert!(worker.network_changed().await, "马上去问新的网关");
+    assert_eq!(*mapped.borrow(), Mapped::default());
+}
+
 #[tokio::test]
 async fn a_gateway_without_a_public_address_yields_no_mapping() {
     let gateway = FakeUdpGateway::start(UdpBehaviour { external_ip: Ipv4Addr::UNSPECIFIED, ..UdpBehaviour::NAT_PMP }).await;
