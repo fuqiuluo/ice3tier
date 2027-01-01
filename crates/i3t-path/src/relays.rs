@@ -54,7 +54,7 @@ use crate::SessionLeg;
 use crate::attach::{Event, Send, Session, Step};
 use crate::backbone::Gate;
 use crate::estimate::{Estimate, Quality};
-use crate::identity::{Sent, Uplink};
+use crate::identity::Uplink;
 use crate::timing::{
     BACKBONE_RETRY_MAX, DIAL_DEFER, ESTIMATE_TTL, KNOCK_GAP, OFFER_RETRY, ONE_SIDED_GRACE, PROBE_INTERVAL, RELAY_RETRY_MAX, RELAY_SURVEY,
     RETURN_PROBATION, Rtt, SETTLE, UDP_HEAD_START, UDP_RETRY, backbone_udp_retry, udp_evidence_ttl,
@@ -171,8 +171,6 @@ pub(crate) struct RelayLink {
     /// 上一个 TCP 会话保留的链路测量值。断线重连仍属于同一链路，新会话继续沿用：
     /// 否则频繁中断的链路每次重连后都显得质量良好，会导致延迟优先选路反复切回。
     tcp_measured: Estimate,
-    /// 本节点现在在哪个上联网络里，用来认出换网之前发的 `survey`。
-    uplink: Uplink,
     /// 最近一次因 UDP 握手未完成而回退至 TCP 建立会话。此类会话断开重连时直接尝试 TCP，不再预留 1 秒 UDP 先行窗口，
     /// 避免重复无效等待；连上后仍定期尝试切回 UDP。
     fell_back: bool,
@@ -187,7 +185,7 @@ pub(crate) struct RelayLink {
     /// relay 看到的本节点 UDP 地址。
     observed: Option<(SocketAddr, Instant)>,
     /// 不保持会话的 relay 靠一个 INIT / CHALLENGE 的往返测延迟：relay 那边不留任何状态。
-    survey: Option<(Nonce, Sent)>,
+    survey: Option<(Nonce, Instant)>,
     surveyed: Option<(Duration, Instant)>,
     next_survey: Instant,
     /// 会话保活的间隔，见 [`set_probe_interval`](Self::set_probe_interval)。
@@ -240,7 +238,6 @@ impl RelayLink {
             tcp_good: None,
             tcp_bad: None,
             tcp_measured: Estimate::new(uplink),
-            uplink,
             fell_back: false,
             steadiness: Steadiness::Unbroken,
             attempt: None,
@@ -510,24 +507,75 @@ impl RelayLink {
     }
 
     /// 本节点换网了：这段链路从头测，没有会话的也马上重新询问。会话照旧，断没断由它自己的保活判断。
+    ///
+    /// 在以前的网络里得知的都忘掉：延迟，试出来的结果，relay 看到的本节点地址。退避和限速留着，它们管的是多久打扰一次，
+    /// 不说明链路怎么样。每个字段都要在这里列出来，新加的不先决定换网时怎么办就编译不过。
     pub(crate) fn uplink_changed(&mut self, uplink: Uplink, now: Instant) {
-        self.uplink = uplink;
-        self.udp.uplink_changed(uplink);
+        let Self {
+            // netmap 里的内容和外面给的要求。
+            id: _,
+            key: _,
+            udp_addrs: _,
+            tcp_addrs: _,
+            own: _,
+            wanted: _,
+            wanted_since: _,
+            probe_interval: _,
+            training: _,
+            backbone: _,
+            // 会话和连接还在不在，由它们自己在新网络里的保活判断。
+            udp,
+            udp_target: _,
+            udp_conn: _,
+            target_changed: _,
+            tcp,
+            steadiness: _,
+            tcp_link: _,
+            one_sided_since: _,
+            lingering: _,
+            // 只决定先试谁，试不通就轮到下一个。
+            tcp_good: _,
+            tcp_bad: _,
+            fell_back: _,
+            // 退避和限速。
+            attempt: _,
+            retry_at: _,
+            failures: _,
+            udp_retry_at: _,
+            spoiled_offer: _,
+            returned: _,
+            backbone_retry: _,
+            knock_answered: _,
+            // 在以前的网络里得知的。
+            udp_shunned,
+            tcp_measured,
+            observed,
+            survey,
+            surveyed,
+            next_survey,
+            tried,
+            seen,
+            sightings,
+            udp_reached,
+        } = self;
+        udp.uplink_changed(uplink);
+        if let Some(tcp) = tcp {
+            tcp.session.uplink_changed(uplink);
+        }
+        tcp_measured.uplink_changed(uplink);
+        udp_shunned.clear();
+        (*observed, *seen, *sightings) = (None, None, [None; 2]);
+        (*survey, *surveyed, *next_survey) = (None, None, now);
+        (*tried, *udp_reached) = (None, None);
         if !self.udp.is_up() {
             // 握手会从 INIT 重来，发给每个地址：以前回答过的那个在新网络里不一定还到得了。
             self.set_target(None);
         }
-        if let Some(tcp) = &mut self.tcp {
-            tcp.session.uplink_changed(uplink);
-        }
-        self.tcp_measured.uplink_changed(uplink);
-        self.surveyed = None;
-        self.next_survey = now;
     }
 
     /// 未保持会话时每分钟一次的 UDP 探测本次未收到响应（UDP 不可达，TCP 尚未尝试）。
     pub(crate) fn survey_silent(&self, now: Instant) -> bool {
-        !self.wanted && self.survey.is_some_and(|(_, sent)| sent.uplink == self.uplink && sent.waited(now) >= SURVEY_SILENCE)
+        !self.wanted && self.survey.is_some_and(|(_, sent)| now.saturating_duration_since(sent) >= SURVEY_SILENCE)
     }
 
     /// 推进定时器。`urgent` 表示当前有数据包经该 relay 发出，但已有一段时间未收到其任何响应。
@@ -1033,12 +1081,10 @@ impl RelayLink {
     pub(crate) fn on_udp_frame(&mut self, from: SocketAddr, frame: &Frame, now: Instant, who: Identity<'_>, wire: &mut dyn Wire) {
         match frame {
             Frame::Challenge(challenge) => {
-                if self.survey.is_some_and(|(nonce, _)| nonce == challenge.nonce) {
-                    if let Some((_, sent)) = self.survey.take().filter(|(_, sent)| sent.uplink == self.uplink) {
-                        self.surveyed = Some((sent.waited(now), now));
-                        self.tried = Some((TryOutcome::Udp, now));
-                        self.next_survey = now + RELAY_SURVEY;
-                    }
+                if let Some((_, sent)) = self.survey.take_if(|(nonce, _)| *nonce == challenge.nonce) {
+                    self.surveyed = Some((now.saturating_duration_since(sent), now));
+                    self.tried = Some((TryOutcome::Udp, now));
+                    self.next_survey = now + RELAY_SURVEY;
                 } else if self.udp_target.is_none_or(|target| target == from) && self.udp_candidates().contains(&from) {
                     let step = self.udp.on_challenge(challenge, now);
                     if matches!(step.send, Some(Send::Auth { .. })) {
@@ -1191,7 +1237,6 @@ impl RelayLink {
             tcp_good: _,
             tcp_bad: _,
             tcp_measured: _,
-            uplink: _,
             fell_back: _,
             steadiness: _,
             attempt,
@@ -1258,7 +1303,7 @@ impl RelayLink {
         // 未收到响应时较快重试以尽早确认可达性；收到响应后则按完整周期继续探测。
         self.next_survey = now + RELAY_SURVEY / 6;
         let nonce: Nonce = i3t_underlay::random_bytes();
-        self.survey = Some((nonce, Sent { at: now, uplink: self.uplink }));
+        self.survey = Some((nonce, now));
         // 向所有候选地址并发发送探测，以最先返回的结果作为延迟样本。
         let init = Init { node: who.me, nonce }.to_bytes();
         for to in candidates {
@@ -2110,6 +2155,52 @@ mod tests {
         assert_ne!(new.nonce, old.nonce, "不等间隔，马上重新问");
         setup.udp_frame(Frame::Challenge(Challenge { nonce: new.nonce, cookie: [0; 16] }), 80 * MS);
         assert_eq!(setup.link.estimate(setup.start + 80 * MS), Some(30 * MS));
+    }
+
+    /// 换网之后，relay 以前看到的地址、试出来的结果都不再说明本节点现在的情况；会话照旧，该等多久再试也照旧。
+    #[test]
+    fn what_was_learned_in_another_network_is_forgotten_but_sessions_and_backoff_stay() {
+        let mut setup = Setup::new(&["198.51.100.9:20330"], &[]);
+        setup.poll(Duration::ZERO);
+        setup.complete_udp(10 * MS);
+        let (now, conn) = (setup.start + 20 * MS, setup.link.udp_conn());
+        assert!(setup.link.observed(now).is_some() && setup.link.seen_as(now).is_some() && setup.link.udp_reached.is_some());
+        setup.link.uplink_changed(Uplink(1), now);
+        assert_eq!((setup.link.observed(now), setup.link.seen_as(now)), (None, None), "那是以前的网络里的地址");
+        assert_eq!(setup.link.take_sightings(), [None; 2]);
+        assert!(setup.link.udp_reached.is_none() && setup.link.quality(now).is_none());
+        assert!(setup.link.leg().is_some() && setup.link.udp_conn() == conn, "会话还在不在，由新网络里的保活判断");
+        setup.poll(30 * MS);
+        let Frame::Ping(ping) = setup.last_udp() else { panic!("应该马上在新网络里问一次：{:?}", setup.wire.udp) };
+        let moved = addr("198.51.100.77:4000");
+        setup.udp_frame(Frame::Pong(Pong { size: ping.size, nonce: ping.nonce, observed: moved }), 60 * MS);
+        assert_eq!(setup.link.observed(setup.start + 60 * MS), Some(moved));
+
+        let mut setup = Setup::new(&["198.51.100.9:20330"], &[]);
+        let mut at = Duration::ZERO;
+        while setup.link.last_try(setup.start + at).is_none() {
+            setup.poll(at);
+            at += 100 * MS;
+        }
+        let (retry_at, sent) = (setup.link.retry_at, setup.wire.udp.len());
+        assert!(retry_at > setup.start + at);
+        setup.link.uplink_changed(Uplink(1), setup.start + at);
+        assert_eq!(setup.link.last_try(setup.start + at), None, "在以前的网络里连不上，说明不了现在的");
+        setup.poll(at);
+        assert_eq!((setup.link.retry_at, setup.wire.udp.len()), (retry_at, sent), "退避没有因此解除");
+    }
+
+    /// 回答了 CHALLENGE、握手却走不完的地址，这一轮不再试。换了网就是另一回事，所有地址重新试。
+    #[test]
+    fn an_address_shunned_in_another_network_is_tried_again() {
+        let mut setup = Setup::new(&[DEAD, LAN], &[]);
+        setup.poll(Duration::ZERO);
+        setup.link.udp_shunned.push(addr(LAN));
+        assert_eq!(setup.link.udp_candidates(), [addr(DEAD)]);
+        setup.link.uplink_changed(Uplink(1), setup.start + 10 * MS);
+        let sent = setup.wire.udp.len();
+        setup.poll(20 * MS);
+        assert_eq!(init_targets(&setup.wire, sent), [DEAD, LAN].map(addr));
     }
 
     #[test]
