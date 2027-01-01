@@ -8,6 +8,10 @@ repository.workspace = true
 publish = false
 description = "ice3tier 的节点更新：验签、取包、自检、替换与回退"
 
+[features]
+# 只有 controller 和桌面程序直接访问发布源，节点仍经控制链路下载。
+release-source = ["dep:ureq"]
+
 [dependencies]
 i3t-crypto = { path = "../i3t-crypto" }
 i3t-model = { path = "../i3t-model" }
@@ -18,6 +22,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+ureq = { version = "3.5.2", optional = true, default-features = false, features = ["rustls"] }
 
 [lints]
 workspace = true

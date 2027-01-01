@@ -30,6 +30,8 @@ pub enum Notice {
 pub struct Joined;
 
 pub struct Desk {
+    #[cfg(any(target_os = "macos", windows))]
+    pub updater: Option<crate::update::Updater>,
     pub link: Link,
     pub last_exit: Option<(String, crate::core::Exit)>,
     /// 正在做的事：它的按钮转圈，别的按钮置灰。
@@ -60,6 +62,8 @@ impl Desk {
         cx: &mut App,
     ) -> Entity<Self> {
         let desk = cx.new(|_| Self {
+            #[cfg(any(target_os = "macos", windows))]
+            updater: None,
             link: Link::Connecting,
             last_exit: None,
             busy: None,

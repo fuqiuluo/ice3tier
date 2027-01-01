@@ -10,6 +10,8 @@ publish = false
 description = "ice3tier 的桌面程序：菜单栏图标加一个小窗口，经本机 RPC 和系统服务里的节点程序（Core）说话"
 
 [features]
+# 只有正式发布流水线会打开。日常构建和本机打包均不跟随 GitHub 的正式版。
+desktop-auto-update = []
 # 开发用：设了环境变量 I3T_DESKTOP_SNAPSHOT=<文件> 时，每秒把窗口离屏渲染成那个 PNG，不用系统的截屏权限。
 snapshot = ["gpui-kit/test-support"]
 
@@ -36,9 +38,18 @@ fluent-syntax = "0.12"
 
 # Linux 上的托盘要 GTK 的事件循环，和 GPUI 的不是一个：第一版不做，Linux 上只有窗口。
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
+# 发布包的自动更新。
+anyhow.workspace = true
+i3t-update = { path = "../crates/i3t-update", features = ["release-source"] }
+same-file = "1.0.6"
+serde.workspace = true
+zip = { version = "9.2.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # 画菜单栏图标（assets/logo.svg）。GPUI 本来就用它，不多编一份。
 resvg = { version = "0.49", default-features = false }
 tray-icon = "0.28"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = { version = "1.10.3", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
@@ -61,6 +72,9 @@ windows-sys = { workspace = true, features = [
 
 [lints]
 workspace = true
+
+[target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
+i3t-crypto = { path = "../crates/i3t-crypto" }
 
 [dev-dependencies]
 # 界面的测试：无头窗口里点按钮、打字。

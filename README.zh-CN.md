@@ -122,6 +122,10 @@ curl -x socks5h://127.0.0.1:1080 https://example.com
 
 macOS 和 Windows 上的桌面程序（菜单栏图标加一个小窗口，安装、控制节点服务）是 `i3t-desktop-macos-aarch64.zip`、`i3t-desktop-macos-x86_64.zip`、`i3t-desktop-windows-x86_64.zip`。它还没有 Apple、微软的签名：macOS 上打开之前先执行 `xattr -dr com.apple.quarantine ice3tier.app`；Windows 上 `i3t.exe`、`wintun.dll` 要留在 `ice3tier.exe` 旁边。
 
+macOS 和 Windows 正式版支持**桌面程序自动更新**。启动时和运行期间每隔 6 小时，程序会从 GitHub Releases 检查正式版。也可以在托盘菜单里选“检查桌面程序更新”。程序会验证清单签名、安装包大小和 SHA-256，再保存下载的更新。选择“立即重启”或退出后重新打开桌面程序即可安装。新版成功打开窗口后才会切换，启动失败时自动回到原版，可以手动重试。节点服务会继续运行。
+
+请把桌面程序放在当前账户可写的目录中，保留发布包里的文件名。Windows 上请保留 `ice3tier.exe` 旁的 `.ice3tier-updates` 目录，原启动程序从中加载已确认的新版。使用 0.2.8 或更早版本的用户需要先手动安装一次带自动更新功能的桌面正式版。
+
 不用安装脚本、直接运行的话，顺序相同：
 
 ```sh

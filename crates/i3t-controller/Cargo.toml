@@ -20,7 +20,7 @@ i3t-metrics = { path = "../i3t-metrics" }
 i3t-model = { path = "../i3t-model" }
 i3t-proto = { path = "../i3t-proto" }
 i3t-underlay = { path = "../i3t-underlay" }
-i3t-update = { path = "../i3t-update" }
+i3t-update = { path = "../i3t-update", features = ["release-source"] }
 ipnet.workspace = true
 # 浏览器授权入网：验身份源签的 ID Token（只用 ring 做签名验证，不引入别的密码库）。
 jsonwebtoken = { version = "9.3.1", default-features = false }

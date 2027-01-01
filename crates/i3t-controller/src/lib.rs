@@ -55,7 +55,7 @@ mod node_addresses;
 pub mod node_server;
 mod reachability;
 mod relay_reach;
-pub mod release;
+pub use i3t_update::release;
 mod secret;
 mod server;
 pub mod store;

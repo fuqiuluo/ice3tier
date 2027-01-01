@@ -122,6 +122,10 @@ Download the programs for your platform from the [latest release](https://github
 
 The desktop app for macOS and Windows, a menu bar icon with a small window that installs and controls the node service, is `i3t-desktop-macos-aarch64.zip`, `i3t-desktop-macos-x86_64.zip` or `i3t-desktop-windows-x86_64.zip`. It is not signed by Apple or Microsoft yet: on macOS, run `xattr -dr com.apple.quarantine ice3tier.app` before opening it; on Windows, keep `i3t.exe` and `wintun.dll` next to `ice3tier.exe`.
 
+**Desktop updates** are enabled in stable macOS and Windows releases. The app checks GitHub Releases at startup and every six hours. Choose **Check for desktop updates** in the tray menu to check sooner. It verifies the signed manifest, package size and SHA-256 before saving the download. Choose **Restart now** or quit and reopen the app later. The new version must open a window before the switch takes effect. If startup fails, the previous version opens and you can retry manually. The node service keeps running.
+
+Keep the original filenames and use a writable folder. On Windows, keep the `.ice3tier-updates` folder beside `ice3tier.exe`. The original launcher uses it to start the latest confirmed version. If you use 0.2.8 or earlier, manually install a stable desktop release with the updater once.
+
 Run them without the install script, in the same order:
 
 ```sh

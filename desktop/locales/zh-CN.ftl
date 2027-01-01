@@ -231,3 +231,16 @@ exit-ready = 可转发
 exit-partial = 部分可用
 exit-cleaning = 清理中
 exit-gateway = 本机作为公司网关
+
+# 桌面程序独立更新，不动节点服务。
+update-check = 检查桌面程序更新
+update-checking = 正在检查桌面程序更新…
+update-downloading = 正在更新桌面程序到 { $version }…
+update-fetch-failed = 暂时无法下载桌面更新，请稍后重试。
+update-invalid = 桌面更新未通过验证，已保留原版本。
+update-install-failed = 无法安装桌面更新，请检查安装目录的写入权限和可用空间。
+update-ready = 桌面程序 { $version } 已下载，重启桌面程序即可安装。
+update-restart = 立即重启
+update-startup-failed = 新版启动失败，已保留原版本。可手动重试。
+update-restart-version = 重启桌面程序以使用 { $version }
+update-retry = 重试桌面程序更新
