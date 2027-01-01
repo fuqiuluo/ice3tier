@@ -1,6 +1,12 @@
 # Changelog
 
-The node, the controller, the command line and the web UI share one version number.
+The node, the controller, the command line, the web UI and the desktop app share one version number.
+
+## 0.2.9 (2027-01-02)
+
+- **Automatic desktop updates on macOS and Windows.** Install 0.2.9 manually once if you use 0.2.8 or earlier. The desktop app checks for stable releases at startup and every six hours. You can also check from the tray menu.
+- The desktop app verifies the signed release manifest and the downloaded package. Restart the app to apply an update. If the new window fails to open, the previous version starts again. The node service keeps running.
+- Keep the app in a writable folder. On Windows, keep `.ice3tier-updates` beside `ice3tier.exe`. The launcher uses it to start the last confirmed version and cleans up unused temporary folders at startup.
 
 ## 0.2.8 (2027-01-01)
 
