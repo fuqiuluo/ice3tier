@@ -144,6 +144,10 @@ impl Round {
 
     /// 一个验过签名、[`expects`](Self::expects) 的应答。有了结局也只是记在这里：结果算不算，由 [`poll`](Self::poll) 的一方核对过身份再定。
     pub(super) fn on_reply(&mut self, step: &RoundStep, now: Instant) {
+        // 控制任务先收应答再 poll。只让期限内收到的应答进入 Done，即使结算时已经过期。
+        if now >= self.deadline {
+            return;
+        }
         self.stage = match *step {
             RoundStep::Accept { token, .. } => {
                 self.next = now;
@@ -431,6 +435,27 @@ mod tests {
         assert!(!receiver.expects(&RoundStep::Sample { token: token ^ 1, seq: 1, relayed: true }, true), "没有答应过的令牌");
         assert!(!receiver.expects(&RoundStep::Unknown { token }, true), "应答不当请求处理");
         assert_eq!(receiver.on_request(&RoundStep::Open { round: 1 }), Some(RoundStep::Accept { round: 1, token }), "开始之后才到的那一份");
+    }
+
+    /// 先处理本批应答再推进定时器。两步之间跨过期限，按收到报告的时刻判断。
+    #[test]
+    fn a_report_must_arrive_before_the_deadline_even_when_polled_later() {
+        let start = Instant::now();
+        let deadline = start + LIMIT;
+        let (relay, direct) = sides();
+        let report = RoundStep::Report { token: 7, direct: MASK, relayed: MASK };
+        for received in [deadline - MS, deadline, deadline + MS] {
+            let mut round = Round::new(relay, direct, start);
+            round.stage = Stage::Querying { token: 7, tries: 1 };
+            assert!(round.expects(&report));
+            round.on_reply(&report, received);
+            let result = round.poll(deadline + 2 * MS);
+            if received < deadline {
+                assert!(matches!(result, Next::End(Outcome::Passed, Some(loss)) if loss.at == received));
+            } else {
+                assert_eq!(result, Next::End(Outcome::Later(MIN_DWELL), None));
+            }
+        }
     }
 
     #[test]

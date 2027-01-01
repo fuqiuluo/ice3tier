@@ -141,6 +141,11 @@ impl Session {
     pub(crate) fn uplink_changed(&mut self, uplink: Uplink) {
         self.estimate.uplink_changed(uplink);
         self.train.clear();
+        // 迟到的 NoSession 可能在下一次 poll 之前就引出新保活，旧的等待和计数必须一起作废。
+        if let State::Up { awaiting, missed, .. } = &mut self.state {
+            *awaiting = None;
+            *missed = 0;
+        }
     }
 
     /// 现在等着哪个随机数的回答，它是什么时候发的。换网之前发的不算。
@@ -340,8 +345,6 @@ impl Session {
         let since_ping = now.saturating_duration_since(last_ping);
         let timeout = self.rtt().map_or(crate::timing::PROBE_TIMEOUT_MAX, Rtt::probe_timeout);
         let (due, missed) = match awaiting {
-            // 换网之前发的：等不等得到都说明不了现在的网络，连同之前连续没有回答的次数一起不算。
-            Some((_, sent)) if !self.estimate.covers(sent) => (true, 0),
             Some((_, sent)) if sent.waited(now) < timeout => (false, missed),
             // 超时之后不等下一个保活间隔，立刻再问。它的回答要是迟到了（走 TCP 时常见：TCP 在重传），照样记下延迟。
             Some((nonce, sent)) => {
@@ -545,6 +548,30 @@ mod tests {
             assert_eq!(session.poll(at + 10 * MS, false), Step::default(), "只问一次");
             assert!(matches!(session.on_no_session(&nonce, at + 20 * MS).event, Some(Event::Down { .. })), "新网络里也这样说才算");
         }
+    }
+
+    /// 换网之后、下一次 poll 之前，旧保活的拒绝先引出一次核实。新网络要独立数满三次超时。
+    #[test]
+    fn a_recheck_before_the_first_poll_on_a_new_uplink_starts_with_no_misses() {
+        let (mut session, up) = established();
+        let timeout = session.rtt().unwrap().probe_timeout();
+        let start = up + PROBE_INTERVAL;
+        session.poll(start, false);
+        session.poll(start + timeout, false);
+        let at = start + timeout * 2;
+        let Some(Send::Ping { nonce: old, .. }) = session.poll(at, false).send else { panic!("应发出第三次保活") };
+        assert!(session.in_doubt());
+
+        session.uplink_changed(Uplink(1));
+        assert!(!session.in_doubt());
+        let recheck = at + 20 * MS;
+        assert!(matches!(session.on_no_session(&old, recheck).send, Some(Send::Ping { .. })));
+        for missed in 1..MAX_TIMEOUTS {
+            let step = session.poll(recheck + timeout * u32::from(missed), false);
+            assert!(matches!(step.send, Some(Send::Ping { .. })) && session.is_up(), "新网络才超时 {missed} 次：{step:?}");
+        }
+        let step = session.poll(recheck + timeout * u32::from(MAX_TIMEOUTS), false);
+        assert!(matches!(step.event, Some(Event::Down { .. })));
     }
 
     #[test]
