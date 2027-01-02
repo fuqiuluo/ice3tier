@@ -70,21 +70,27 @@ pub(crate) async fn ping(runtime: &Runtime, target: &str, count: u32) -> PingRep
         Ok(peer) => peer,
         Err(outcome) => return PingReport { outcome, ..PingReport::default() },
     };
-    ping_peer(runtime, &netmap, peer, count).await
+    ping_peer(runtime, &netmap, peer, count).await.report
 }
 
-pub(crate) async fn ping_peer(runtime: &Runtime, netmap: &Netmap, peer: &i3t_model::netmap::Peer, count: u32) -> PingReport {
+/// 进程内的测量保留途中切走又切回的情况，原有 RPC 仍只传首尾路径。
+pub struct Measurement {
+    pub report: PingReport,
+    pub route_changed: bool,
+}
+
+pub(crate) async fn ping_peer(runtime: &Runtime, netmap: &Netmap, peer: &i3t_model::netmap::Peer, count: u32) -> Measurement {
     let mut report = PingReport {
         peer: Some(PingPeer { id: peer.id.get(), name: peer.name.clone(), virtual_ip: peer.virtual_ip }),
         ..PingReport::default()
     };
     if !peer.outbound {
         report.outcome = PingOutcome::NotAllowed;
-        return report;
+        return Measurement { report, route_changed: false };
     }
     let Some(_running) = Running::enter() else {
         report.outcome = PingOutcome::Busy;
-        return report;
+        return Measurement { report, route_changed: false };
     };
     let (id, endpoint) = (peer.id, &*runtime.endpoint);
     let routes = EndpointRoutes(Arc::clone(&runtime.endpoint));
@@ -105,7 +111,7 @@ pub(crate) async fn ping_peer(runtime: &Runtime, netmap: &Netmap, peer: &i3t_mod
     report.relays = relay_names(netmap, on_routes);
     (report.route_start, report.route_end) = (span.start, span.end);
     tracing::info!(peer = %id, outcome = ?report.outcome, sent = report.sent, received = report.received, "ping 测量完成");
-    report
+    Measurement { report, route_changed: span.changed }
 }
 
 /// 首次往返：用于建立到 `peer` 的连接，不计入测量结果。`connected` 表示当前是否已与 `peer` 建立连接。

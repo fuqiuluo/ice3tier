@@ -22,7 +22,7 @@ android {
         applicationId = "net.ice3tier.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
+        versionCode = 5
         versionName = coreVersion
         ndk { abiFilters += "arm64-v8a" }
     }

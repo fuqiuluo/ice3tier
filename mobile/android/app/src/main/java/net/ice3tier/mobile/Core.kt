@@ -22,7 +22,10 @@ data class Device(
 
 data class PingResult(val outcome: String, val rttMs: Double?, val routeKey: String?)
 
-data class Pairing(val code: String, val url: String, val fingerprint: String, val device: String, val submitting: Boolean)
+data class Pairing(
+    val code: String, val url: String, val verificationUrl: String,
+    val fingerprint: String, val device: String, val submitting: Boolean
+)
 
 data class Snapshot(
     val network: String = "", val device: String = "", val ip: String = "",
@@ -36,8 +39,8 @@ data class Snapshot(
     companion object {
         fun parse(data: JSONObject): Snapshot {
             val pairing = data.optJSONObject("pairing")?.let {
-                Pairing(it.getString("code"), it.getString("url"), it.getString("fingerprint"), it.getString("device"),
-                    it.optBoolean("submitting"))
+                Pairing(it.getString("code"), it.getString("url"), it.getString("verificationUrl"),
+                    it.getString("fingerprint"), it.getString("device"), it.optBoolean("submitting"))
             }
             val peers = data.optJSONArray("peers")
             return Snapshot(

@@ -9,6 +9,6 @@
     <string name="connected">Connected</string>
     <string name="reconnecting">VPN active · Reconnecting to controller</string>
     <string name="disconnect">Disconnect</string>
-    <string name="no_browser">No browser available. Open the sign-in page on another device.</string>
+    <string name="no_browser">Couldn’t open a browser. Use the link below on another device.</string>
     <string name="copied">IP address copied</string>
 </resources>

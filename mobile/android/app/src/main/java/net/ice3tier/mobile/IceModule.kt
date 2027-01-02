@@ -39,7 +39,7 @@ class IceModule(private val context: ReactApplicationContext) : NativeIce3tierSp
         "running" to s.running, "online" to s.online, "pending" to s.pending,
         "switching" to Core.switching.value, "error" to Core.error.value,
         "pairing" to s.pairing?.let {
-            mapOf("code" to it.code, "device" to it.device,
+            mapOf("code" to it.code, "device" to it.device, "verificationUrl" to it.verificationUrl,
                 "fingerprint" to it.fingerprint, "submitting" to it.submitting)
         },
         "peers" to s.peers.map {
@@ -115,7 +115,7 @@ class IceModule(private val context: ReactApplicationContext) : NativeIce3tierSp
             val url = Core.snapshot.value?.pairing?.url ?: return@launch
             runCatching {
                 val intent = Intent(Intent.ACTION_VIEW, url.toUri()).addCategory(Intent.CATEGORY_BROWSABLE)
-                context.currentActivity?.startActivity(intent)
+                checkNotNull(context.currentActivity).startActivity(intent)
             }.onFailure { Core.error.value = context.getString(R.string.no_browser) }
         }
     }

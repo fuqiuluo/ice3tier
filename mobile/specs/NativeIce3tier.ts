@@ -20,6 +20,7 @@ export type PingResult = {
 
 export type Pairing = {
   code: string;
+  verificationUrl: string;
   fingerprint: string;
   device: string;
   submitting: boolean;

@@ -41,6 +41,13 @@ test('completed measurements stay only on the route actually measured', () => {
   assert.equal(resultForRoute(null, peer.routeKey), null);
 });
 
+test('a route change during a probe requests a retry even after the device list refreshes', () => {
+  const result = {outcome: 'route_changed', rttMs: null, routeKey: null};
+  assert.equal(resultForRoute(result, 'direct'), result);
+  assert.match(pingLabel(result, en), /Test again/);
+  assert.match(pingLabel(result, zh), /重新测试/);
+});
+
 test('absent RTT preserves the cause and cancellation stays silent', () => {
   for (const t of [en, zh]) {
     const outcomes = [
@@ -67,6 +74,19 @@ test('login failures follow the current locale while native messages pass throug
   assert.match(errorLabel('login.denied', en), /denied/);
   assert.match(errorLabel('login.denied', zh), /拒绝/);
   assert.equal(errorLabel('VPN permission required', en), 'VPN permission required');
+});
+
+test('cancellation and controller decisions have actionable localized messages', () => {
+  assert.match(errorLabel('login.cancel_unconfirmed', en), /unconfirmed/);
+  assert.match(errorLabel('login.cancel_unconfirmed', zh), /尚未确认/);
+  assert.match(errorLabel('login.already_joined', zh), /已完成/);
+  assert.match(errorLabel('node.rejected', en), /Network details/);
+  assert.match(errorLabel('node.revoked', zh), /管理员/);
+  for (const key of ['node.rejected', 'node.revoked', 'node.not_joined', 'login.invalid_token', 'login.enrollment_rejected']) {
+    assert.match(errorLabel(key, zh), /[\u4e00-\u9fff]/);
+    assert.doesNotMatch(errorLabel(key, en), /[\u4e00-\u9fff]|i3t join/);
+    assert.notEqual(errorLabel(key, en), key);
+  }
 });
 
 test('address entry accepts full-width punctuation from Chinese keyboards', () => {

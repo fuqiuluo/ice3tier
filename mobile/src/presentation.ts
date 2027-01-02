@@ -19,6 +19,8 @@ export function measurementKey(peer: Peer, running: boolean) {
 }
 
 export function resultForRoute(result: PingResult | null, routeKey: string) {
+  // The retry hint still applies when the next status update shows the new route.
+  if (result?.outcome === 'route_changed') return result;
   return result?.routeKey === routeKey ? result : null;
 }
 

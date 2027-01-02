@@ -9,6 +9,6 @@
     <string name="connected">已连接</string>
     <string name="reconnecting">VPN 已开启，正在重连控制器</string>
     <string name="disconnect">断开连接</string>
-    <string name="no_browser">未找到浏览器，请在其他设备上打开入网页面。</string>
+    <string name="no_browser">无法打开浏览器，请在其他设备上打开下方的验证网址。</string>
     <string name="copied">已复制 IP 地址</string>
 </resources>

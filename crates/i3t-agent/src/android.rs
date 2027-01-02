@@ -12,6 +12,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::node::{self, Source, Start};
+use crate::ping::Measurement;
 use crate::program::Program;
 use crate::runtime::Runtime;
 use crate::state::StateDir;
@@ -98,13 +99,14 @@ impl Node {
     }
 
     /// 探测只借用节点运行时，不持有 JNI 的状态锁。调用方在停机前取消任务。
-    pub fn start_ping(&self, target: u32, handle: &tokio::runtime::Handle) -> anyhow::Result<JoinHandle<PingReport>> {
+    pub fn start_ping(&self, target: u32, handle: &tokio::runtime::Handle) -> anyhow::Result<JoinHandle<Measurement>> {
         let runtime = self.runtime.upgrade().context("node.offline")?;
         Ok(handle.spawn(async move {
             // 继任节点可以复用 IP 和名称。只探测用户选中的节点。
             let map = runtime.netmap.borrow().clone();
             let Some(peer) = NodeId::new(target).and_then(|id| map.peer(id)) else {
-                return PingReport { outcome: PingOutcome::UnknownNode, ..PingReport::default() };
+                let report = PingReport { outcome: PingOutcome::UnknownNode, ..PingReport::default() };
+                return Measurement { report, route_changed: false };
             };
             crate::ping::ping_peer(&runtime, &map, peer, 1).await
         }))

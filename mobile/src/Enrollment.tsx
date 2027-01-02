@@ -38,6 +38,10 @@ export function Enrollment({state}: {state: NetworkState}) {
           <Info label={t.fingerprint} value={pair.fingerprint} mono />
           <View style={{height: 24}} />
           <Button label={t.open_browser} disabled={busy} onPress={() => core.openBrowser()} />
+          <Text style={[s.body, {color: colors.sub, marginTop: 18}]}>{t.manual_verification}</Text>
+          <Text selectable style={[s.body, {color: colors.primary, marginVertical: 8}]}>
+            {pair.verificationUrl}
+          </Text>
           <Button
             label={t.cancel}
             kind="link"

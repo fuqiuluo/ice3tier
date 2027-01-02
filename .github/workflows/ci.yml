@@ -44,6 +44,9 @@ jobs:
       # 根目录的 default-members 不含桌面程序和 Android Core，下面有单独的任务。
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: Mobile Core bridge tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked -p i3t-mobile
       # controller 的测试要一个 PostgreSQL。
       - uses: ./.github/actions/test-postgres
       # 一个测试程序失败了也把剩下的跑完：一次运行就看得到这个平台上全部的失败。
