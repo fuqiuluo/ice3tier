@@ -1,0 +1,4 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Debug builds fetch JavaScript from the local Metro server. -->
+    <application android:usesCleartextTraffic="true" />
+</manifest>

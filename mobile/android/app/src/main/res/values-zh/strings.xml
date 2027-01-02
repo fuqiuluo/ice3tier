@@ -1,0 +1,14 @@
+<resources>
+    <string name="channel">VPN 连接</string>
+    <string name="connecting">正在连接…</string>
+    <string name="not_joined">请先加入网络。</string>
+    <string name="invalid_route">网络地址段无效。</string>
+    <string name="overlap">组网地址段 %1$s 与本地网络冲突。VPN 已关闭，请切换网络后重新连接。</string>
+    <string name="vpn_denied">未获得系统 VPN 授权。请重新连接并允许 VPN 请求。</string>
+    <string name="vpn_start_failed">无法启动 VPN 服务，请打开应用后重新连接。</string>
+    <string name="connected">已连接</string>
+    <string name="reconnecting">VPN 已开启，正在重连控制器</string>
+    <string name="disconnect">断开连接</string>
+    <string name="no_browser">未找到浏览器，请在其他设备上打开入网页面。</string>
+    <string name="copied">已复制 IP 地址</string>
+</resources>

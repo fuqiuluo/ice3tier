@@ -288,6 +288,21 @@ impl Tun {
         }
     }
 
+    #[cfg(target_os = "android")]
+    fn build(_: &DeviceSpec, _: bool) -> Result<Self, DeviceError> {
+        Err(DeviceError::Unsupported)
+    }
+
+    /// 接管 Android VpnService 已经配置好的 TUN。必须在 Tokio 运行时内调用。
+    #[cfg(target_os = "android")]
+    pub fn from_vpn(fd: std::os::fd::OwnedFd) -> io::Result<Self> {
+        use std::os::fd::IntoRawFd;
+        // SAFETY: fd 有效且由调用者独占持有，into_raw_fd 将关闭责任交给 tun-rs。
+        let device = unsafe { tun_rs::AsyncDevice::from_fd(fd.into_raw_fd())? };
+        Ok(Self { device, name: "VpnService".into() })
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn build(spec: &DeviceSpec, offload: bool) -> Result<Self, DeviceError> {
         let mut builder = tun_rs::DeviceBuilder::new().ipv4(spec.address, spec.prefix, None).mtu(spec.mtu).enable(true);
         if let Some(name) = &spec.name {

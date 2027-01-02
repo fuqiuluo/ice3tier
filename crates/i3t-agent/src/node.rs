@@ -95,6 +95,8 @@ pub enum Outcome {
 
 /// 运行一次节点要的东西。
 pub(crate) struct Start {
+    #[cfg(target_os = "android")]
+    pub(crate) vpn: Option<crate::android::Vpn>,
     pub(crate) state: StateDir,
     pub(crate) source: Source,
     pub(crate) program: Program,
@@ -173,7 +175,9 @@ pub(crate) fn read_static(path: &Path) -> anyhow::Result<Netmap> {
 ///
 /// 配置文件有误、尚未加入网络、端口绑定失败，或运行期间被 controller 吊销、拒绝。
 pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> anyhow::Result<Outcome> {
-    let Start { state, source, program, threads, ready, ending, updates, exit_problem } = start;
+    #[cfg(target_os = "android")]
+    let vpn = start.vpn;
+    let Start { state, source, program, threads, ready, ending, updates, exit_problem, .. } = start;
     let config = Config::load(&state.config_path())?;
     for section in config.retired() {
         tracing::info!(section, "配置文件中的该节已废弃（透明访问已由虚拟网卡取代，见 [network]），将忽略该配置，可安全删除");
@@ -207,7 +211,8 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     .await??;
 
     // 更新启动检查必须在连接 controller 和绑定端口之前执行：若上次替换的新版本未获确认，将在此回退并请求重启。
-    let updater = controller.is_some().then(|| updater_for(&state, &program));
+    let use_updater = controller.is_some() && !cfg!(target_os = "android");
+    let updater = use_updater.then(|| updater_for(&state, &program));
     let mut awaiting_confirmation = false;
     let updater = match updater.map(|updater| (updates.check(&updater, &program.version), updater)) {
         Some((Ok(Startup::Clean), updater)) => Some(updater),
@@ -229,9 +234,11 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     };
     // 上报给 controller 并在本机状态中展示的自更新能力。受 controller 管理但本次停用自更新时，
     // 上报“不可自更新”而不附带原因码：原因不在可执行文件本身，而是更新启动流程失败。
-    let self_update = match (&updater, &controller) {
-        (None, Some(_)) => SelfUpdate { able: false, blocker: None },
-        (Some(_), _) | (None, None) => program.self_update(),
+    let self_update = if use_updater && updater.is_none() {
+        SelfUpdate { able: false, blocker: None }
+    } else {
+        // Android 始终由包管理器负责更新，连接后保留注册时上报的原因。
+        program.self_update()
     };
 
     let key = Arc::new(key);
@@ -277,7 +284,6 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     tracing::info!(profile = %performance.profile, threads, overrides = ?performance.overrides, "性能档位");
     apply(&performance, &endpoint);
     let (performance_tx, performance_rx) = watch::channel(performance.report(threads));
-    let give_back_memory = tokio::spawn(memory::give_back());
     let quota = state.exit_quota().unwrap_or_else(|error| {
         // 加载失败时仅本账期用量从零开始统计，不应阻断节点启动。
         tracing::warn!("无法加载已保存的出口配额用量，将从零开始统计：{error:#}");
@@ -335,15 +341,27 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         InternetMode::Off
     };
     let dns = crate::vnet::dns::Gateway::new(&mode, local_rx.clone());
-    let vnet = Arc::new(Vnet::start(
-        state.clone(),
-        config.network,
-        config.gateway.as_ref().map(|g| g.interface.clone()),
-        mode,
-        local_rx.clone(),
-        Arc::clone(&endpoint),
-        access.own_listeners(),
-    ));
+    let system_vnet = || {
+        Vnet::start(
+            state.clone(),
+            config.network,
+            config.gateway.as_ref().map(|g| g.interface.clone()),
+            mode,
+            local_rx.clone(),
+            Arc::clone(&endpoint),
+            access.own_listeners(),
+        )
+    };
+    #[cfg(target_os = "android")]
+    let vnet = match vpn {
+        Some(vpn) => Vnet::android(vpn, local_rx.clone(), Arc::clone(&endpoint))?,
+        None => system_vnet(),
+    };
+    #[cfg(not(target_os = "android"))]
+    let vnet = system_vnet();
+    let vnet = Arc::new(vnet);
+    // 网卡等初始化步骤可能提前返回，成功后再启动需要显式停止的任务。
+    let give_back_memory = tokio::spawn(memory::give_back());
     let follow_lanes = tokio::spawn(Arc::clone(&lanes).follow(local_rx.clone()));
     // 主动测试：测量服务和出口一起接别的节点开过来的流；结果经长连接送给 controller。
     let (test_reports_tx, test_reports) = mpsc::channel(32);
@@ -399,7 +417,8 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         flows::publish(move || runtime.sample_flows(), flows_tx)
     });
     let follow_routes = tokio::spawn(runtime.history.clone().follow(endpoint.route_changes()));
-    let local_servers = LocalServers::start(&runtime, &state, config.metrics.listen.addr()).await;
+    let local_servers =
+        if cfg!(target_os = "android") { None } else { Some(LocalServers::start(&runtime, &state, config.metrics.listen.addr()).await) };
     ready(Arc::clone(&runtime));
 
     let outcome = match controller {
@@ -780,6 +799,13 @@ pub(crate) fn local_entries(config: &Config) -> Vec<LocalEntry> {
 /// 不能一直阻止已授权的两端重建转发。只调整数据面副本，选择列表和持久快照仍保留原报告。
 fn forwarding_map(map: &Netmap, config: &Config, offline: bool) -> Netmap {
     let mut local = localize(map, config);
+    // 手机仅提供虚拟网卡，不能让远端在手机上开启代理监听或转发到其他服务。
+    #[cfg(target_os = "android")]
+    {
+        local.me.proxies.clear();
+        local.me.forwards.clear();
+        local.me.forward_targets.clear();
+    }
     if offline {
         let selected = config.network.exit_node.filter(|id| local.internet.gateways.contains(id));
         local.no_vnet.retain(|id| Some(*id) != selected && !local.internet.clients.contains(id));

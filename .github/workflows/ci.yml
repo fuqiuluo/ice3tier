@@ -41,7 +41,7 @@ jobs:
       - name: Fuzz targets compile
         if: matrix.os == 'ubuntu-latest'
         run: cargo check --manifest-path fuzz/Cargo.toml --bins
-      # 不写包名，就是根目录 Cargo.toml 里的 default-members：除了桌面程序都在。桌面程序在下面的 desktop 任务里。
+      # 根目录的 default-members 不含桌面程序和 Android Core，下面有单独的任务。
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       # controller 的测试要一个 PostgreSQL。
@@ -76,6 +76,76 @@ jobs:
       - name: Stable desktop updater
         if: runner.os != 'Linux'
         run: cargo test -p i3t-desktop --features desktop-auto-update "update::"
+
+  android:
+    name: Android (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: mobile/android
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Install and test React Native
+        working-directory: mobile
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            mobile/android/**/*.gradle.kts
+            mobile/android/gradle.properties
+            mobile/android/gradle/wrapper/gradle-wrapper.properties
+            mobile/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64
+      - name: Install Android SDK and NDK
+        run: |
+          ndk=29.0.14206865
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-36" "build-tools;36.0.0" "ndk;$ndk" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+      - name: Clippy (Android Core)
+        run: bash build-core.sh --clippy
+      - name: Test, lint and build preview APK
+        run: ./gradlew --no-daemon :app:testPreviewUnitTest :app:lintPreview :app:assemblePreview
+      - name: Verify and name the APK
+        id: apk
+        run: |
+          out=app/build/outputs/apk/preview
+          apk="$out/app-preview.apk"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify "$apk"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          for entry in lib/arm64-v8a/libi3t_mobile.so lib/arm64-v8a/libhermesvm.so assets/index.android.bundle; do
+            unzip -t "$apk" "$entry"
+          done
+          version=$(jq -er '.elements[0].versionName' "$out/output-metadata.json")
+          name="ice3tier-$version-arm64-v8a"
+          cp "$apk" "$out/$name.apk"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.apk.outputs.name }}
+          path: mobile/android/app/build/outputs/apk/preview/${{ steps.apk.outputs.name }}.apk
+          if-no-files-found: error
+          retention-days: 14
 
   # 真的建一块虚拟网卡、配上地址和路由、再拆掉（`i3t-vnet` 的 `a_real_device_…` 测试）：这台开发机上只能在 Linux 上做，
   # Windows 和 macOS 的 CI 机器以管理员 / 可以 sudo 的用户运行，在这里做。Windows 上 wintun.dll 要放在测试程序旁边

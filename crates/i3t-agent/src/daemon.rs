@@ -820,6 +820,8 @@ impl Core {
         let finishing = Arc::new(Mutex::new(false));
         let finished_flag = Arc::clone(&finishing);
         let start = Start {
+            #[cfg(target_os = "android")]
+            vpn: None,
             state: self.shared.state.clone(),
             source: self.shared.source.clone(),
             program: self.shared.program.clone(),

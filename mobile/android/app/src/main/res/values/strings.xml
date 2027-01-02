@@ -1,0 +1,14 @@
+<resources>
+    <string name="channel">VPN connection</string>
+    <string name="connecting">Connecting…</string>
+    <string name="not_joined">Join a network first.</string>
+    <string name="invalid_route">Invalid network range.</string>
+    <string name="overlap">The range %1$s overlaps a local network. VPN is off. Switch networks and reconnect.</string>
+    <string name="vpn_denied">VPN permission is required. Reconnect to grant access.</string>
+    <string name="vpn_start_failed">Could not start the VPN service. Open the app and reconnect.</string>
+    <string name="connected">Connected</string>
+    <string name="reconnecting">VPN active · Reconnecting to controller</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="no_browser">No browser available. Open the sign-in page on another device.</string>
+    <string name="copied">IP address copied</string>
+</resources>

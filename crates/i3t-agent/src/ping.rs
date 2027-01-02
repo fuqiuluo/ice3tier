@@ -70,6 +70,10 @@ pub(crate) async fn ping(runtime: &Runtime, target: &str, count: u32) -> PingRep
         Ok(peer) => peer,
         Err(outcome) => return PingReport { outcome, ..PingReport::default() },
     };
+    ping_peer(runtime, &netmap, peer, count).await
+}
+
+pub(crate) async fn ping_peer(runtime: &Runtime, netmap: &Netmap, peer: &i3t_model::netmap::Peer, count: u32) -> PingReport {
     let mut report = PingReport {
         peer: Some(PingPeer { id: peer.id.get(), name: peer.name.clone(), virtual_ip: peer.virtual_ip }),
         ..PingReport::default()
@@ -98,7 +102,7 @@ pub(crate) async fn ping(runtime: &Runtime, target: &str, count: u32) -> PingRep
     }
     let span = route.ended(&routes);
     let on_routes = [span.start.as_ref(), span.end.as_ref()].into_iter().flatten().flat_map(|route| route.relays().iter().copied());
-    report.relays = relay_names(&netmap, on_routes);
+    report.relays = relay_names(netmap, on_routes);
     (report.route_start, report.route_end) = (span.start, span.end);
     tracing::info!(peer = %id, outcome = ?report.outcome, sent = report.sent, received = report.received, "ping 测量完成");
     report

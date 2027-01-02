@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "bins/*", "bench/pretest", "bench/llmgw", "desktop"]
+members = ["crates/*", "bins/*", "bench/pretest", "bench/llmgw", "desktop", "mobile/core"]
 # 不写包名时（`cargo build`、`cargo test`、`cargo clippy`）只管这些：桌面程序（desktop/）要用 `-p i3t-desktop` 点名。
 # 它的 GUI 框架有几百个依赖、要更新的 Rust（1.100），Linux 上还要图形库的开发包，平时改节点和 controller 用不着它。
 default-members = ["crates/*", "bins/*", "bench/pretest", "bench/llmgw"]

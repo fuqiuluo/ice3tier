@@ -22,6 +22,8 @@
 //!
 //! 节点更新的验签、取包、替换和回退在 `i3t-update` 里，这里只是把它接到长连接和数据面上。
 
+#[cfg(target_os = "android")]
+pub mod android;
 mod assigned;
 pub mod config;
 pub mod control;

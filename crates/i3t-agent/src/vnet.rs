@@ -221,6 +221,52 @@ pub(crate) struct Vnet {
 }
 
 impl Vnet {
+    /// 系统已建立路由，直接使用应用传来的网卡，不执行桌面系统命令。
+    #[cfg(target_os = "android")]
+    pub(crate) fn android(
+        vpn: crate::android::Vpn,
+        mut netmap: watch::Receiver<Arc<Netmap>>,
+        endpoint: Arc<Endpoint>,
+    ) -> anyhow::Result<Self> {
+        let initial = netmap.borrow_and_update().clone();
+        let mtu = initial.network.adapter_mtu(i3t_vnet::DEFAULT_MTU);
+        let tun = Tun::from_vpn(vpn.fd)?;
+        let installed = Installed::mark(&endpoint);
+        let counters = Arc::new(Counters::default());
+        let internet = InternetFlows::default();
+        let engine = Engine::new(Arc::new(tun), endpoint, netmap.clone(), counters.clone()).with_internet_flows(internet.clone());
+        let (stop_tx, mut stop) = oneshot::channel();
+        let (_, status) =
+            watch::channel(Status::of(VnetState::Installed { device: "VpnService".to_owned(), mtu, names: NameService::Unknown }));
+        let task = tokio::spawn(async move {
+            let _installed = installed;
+            let run = engine.run();
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    _ = &mut stop => break,
+                    reason = &mut run => {
+                        let _ = vpn.failed.send(reason.to_string());
+                        break;
+                    }
+                    change = netmap.changed() => {
+                        if change.is_err() {
+                            break;
+                        }
+                        let next = netmap.borrow_and_update();
+                        // 地址和路由归 Android 管理。旧网卡不能继续承载变更后的网络。
+                        if next.me.virtual_ip != initial.me.virtual_ip || next.network.cidr != initial.network.cidr
+                            || next.network.adapter_mtu(i3t_vnet::DEFAULT_MTU) != mtu {
+                            let _ = vpn.failed.send("node.route_changed".into());
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self { status, counters, internet, stop: Mutex::new(Some(stop_tx)), task: Mutex::new(Some(task)) })
+    }
+
     /// 按本机配置（`[network]`）开始。装的过程在自己的任务里，状态从 [`report`](Self::report) 看。
     ///
     /// 名字服务开着的时候登记在 `own_listeners` 里：它只答本机来的查询，认的是来源地址，而出口替别的节点连
